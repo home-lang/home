@@ -459,6 +459,22 @@ fn setNonBlocking(fd: c_int) void {
     _ = c.setsockopt(fd, 6, 1, &one, @sizeOf(c_int));
 }
 
+/// Writes what a non-blocking `fd` has room for. Null when it is broken.
+fn writeSome(fd: c_int, data: []const u8) ?usize {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = c.write(fd, data.ptr + off, data.len - off);
+        if (n < 0) switch (std.posix.errno(n)) {
+            .INTR => continue,
+            .AGAIN => break,
+            else => return null,
+        };
+        if (n == 0) return null;
+        off += @intCast(n);
+    }
+    return off;
+}
+
 fn writeAllFd(fd: c_int, data: []const u8) bool {
     var off: usize = 0;
     var deadline_ms: i64 = 0;
@@ -495,12 +511,17 @@ const MAX_PIPE_FDS = 128;
 const MAX_HEADER_BYTES = 64 * 1024;
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const HTTP_READ_IDLE_TIMEOUT_MS: i64 = 30_000;
+/// How long a peer may take nothing of a response before it is given up.
+const HTTP_WRITE_IDLE_TIMEOUT_MS: i64 = 30_000;
+const HTTP_BACKLOG = 512;
 
 const HttpConnState = enum {
     free,
     reading,
     waiting_js,
     streaming,
+    /// The response is complete, but the peer has yet to take all of it.
+    flushing,
 };
 
 const HttpServer = struct {
@@ -529,6 +550,73 @@ const HttpConn = struct {
     remote_ip_buf: [64]u8 = @splat(0),
     remote_ip_len: usize = 0,
     remote_port: u16 = 0,
+    /// Response bytes the socket had no room for, sent as the peer reads.
+    out: std.ArrayListUnmanaged(u8) = .empty,
+    out_sent: usize = 0,
+    /// A file whose contents follow `out`.
+    out_file: c_int = -1,
+    last_sent_ms: i64 = 0,
+
+    fn hasUnsent(self: *const HttpConn) bool {
+        return self.out_sent < self.out.items.len or self.out_file >= 0;
+    }
+
+    /// Sends `bytes` after everything sent before, without waiting for a slow
+    /// peer. False when the connection is gone.
+    fn send(self: *HttpConn, allocator: std.mem.Allocator, bytes: []const u8) bool {
+        var rest = bytes;
+        if (!self.hasUnsent()) {
+            self.last_sent_ms = nowMs();
+            rest = bytes[writeSome(self.fd, bytes) orelse return false ..];
+        }
+        if (rest.len == 0) return true;
+        self.out.appendSlice(allocator, rest) catch return false;
+        return true;
+    }
+
+    /// Sends what the socket has room for now. False when the connection is gone.
+    fn flush(self: *HttpConn, allocator: std.mem.Allocator) bool {
+        // One fast reader of a large file must not keep the others waiting.
+        var turns: usize = 16;
+        while (turns > 0) : (turns -= 1) {
+            const unsent = self.out.items[self.out_sent..];
+            const sent = writeSome(self.fd, unsent) orelse return false;
+            if (sent > 0) self.last_sent_ms = nowMs();
+            self.out_sent += sent;
+            if (sent < unsent.len) return true;
+            self.out.clearRetainingCapacity();
+            self.out_sent = 0;
+            if (self.out_file < 0) break;
+            self.out.ensureTotalCapacity(allocator, 64 * 1024) catch return false;
+            const space = self.out.allocatedSlice();
+            const n = c.read(self.out_file, space.ptr, space.len);
+            if (n < 0) {
+                if (std.posix.errno(n) == .INTR) continue;
+                return false;
+            }
+            self.out.items.len = @intCast(n);
+            if (n == 0) {
+                _ = c.close(self.out_file);
+                self.out_file = -1;
+            }
+        }
+        if (!self.hasUnsent() and self.out.capacity > 64 * 1024) self.out.clearAndFree(allocator);
+        return true;
+    }
+
+    fn unsentValue(self: *const HttpConn, cx: *JSContextRef) ?*JSValue {
+        return api.JSValueMakeNumber(cx, @floatFromInt(self.out.items.len - self.out_sent));
+    }
+
+    /// Closes the connection once the peer has everything.
+    fn finish(self: *HttpConn, allocator: std.mem.Allocator) void {
+        if (self.hasUnsent()) self.state = .flushing else self.reset(allocator);
+    }
+
+    /// Sends the last bytes there are and closes the connection.
+    fn end(self: *HttpConn, allocator: std.mem.Allocator, last: []const u8) void {
+        if (self.send(allocator, last)) self.finish(allocator) else self.reset(allocator);
+    }
 
     fn reset(self: *HttpConn, allocator: std.mem.Allocator) void {
         if (self.fd >= 0) {
@@ -539,6 +627,13 @@ const HttpConn = struct {
         if (self.read_buf.capacity > 64 * 1024) {
             self.read_buf.deinit(allocator);
             self.read_buf = .empty;
+        }
+        self.out.clearRetainingCapacity();
+        if (self.out.capacity > 64 * 1024) self.out.clearAndFree(allocator);
+        self.out_sent = 0;
+        if (self.out_file >= 0) {
+            _ = c.close(self.out_file);
+            self.out_file = -1;
         }
         self.state = .free;
         self.req_id = 0;
@@ -574,6 +669,11 @@ const HttpConn = struct {
             _ = c.close(self.fd);
             self.fd = -1;
         }
+        if (self.out_file >= 0) {
+            _ = c.close(self.out_file);
+            self.out_file = -1;
+        }
+        self.out.deinit(allocator);
         self.read_buf.deinit(allocator);
         self.state = .free;
     }
@@ -1383,7 +1483,8 @@ pub const Host = struct {
             srv.handler_raw = null;
         }
         for (&self.conns) |*conn| {
-            if (conn.state != .free and conn.server_idx == idx) conn.reset(self.allocator);
+            if (conn.state == .free or conn.state == .flushing or conn.server_idx != idx) continue;
+            if (conn.state == .reading and conn.hasUnsent()) conn.state = .flushing else conn.reset(self.allocator);
         }
     }
 
@@ -1491,7 +1592,8 @@ pub const Host = struct {
         const now = nowMs();
         var tmp: [16 * 1024]u8 = undefined;
         for (&self.conns) |*conn| {
-            if (conn.state != .reading or conn.fd < 0) continue;
+            // The next request waits until the last response is out.
+            if (conn.state != .reading or conn.fd < 0 or conn.hasUnsent()) continue;
             var got_bytes = false;
             while (true) {
                 const n = c.read(conn.fd, &tmp, tmp.len);
@@ -1500,8 +1602,7 @@ pub const Host = struct {
                     conn.last_activity_ms = now;
                     const count: usize = @intCast(n);
                     if (conn.read_buf.items.len + count > MAX_BODY_BYTES + MAX_HEADER_BYTES) {
-                        _ = writeAllFd(conn.fd, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                        conn.reset(self.allocator);
+                        conn.end(self.allocator, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         break;
                     }
                     try conn.read_buf.appendSlice(self.allocator, tmp[0..count]);
@@ -1515,16 +1616,14 @@ pub const Host = struct {
                                 conn.chunks = ChunkedBody.init(idx + 4);
                             }
                         } else if (conn.read_buf.items.len > MAX_HEADER_BYTES) {
-                            _ = writeAllFd(conn.fd, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                            conn.reset(self.allocator);
+                            conn.end(self.allocator, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                             break;
                         }
                     }
                     if (conn.header_end) |hend| {
                         if (conn.chunks) |*chunks| {
                             const chunk_progress = chunks.advance(&conn.read_buf) catch {
-                                _ = writeAllFd(conn.fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                                conn.reset(self.allocator);
+                                conn.end(self.allocator, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                                 break;
                             };
                             if (chunk_progress == .incomplete) continue;
@@ -1533,6 +1632,9 @@ pub const Host = struct {
                         }
                         if (conn.read_buf.items.len >= hend + conn.content_length) {
                             try self.dispatchHttpConn(conn, uncaught_handler);
+                            // Handlers take time, and only so many connections
+                            // can wait to be accepted before more are refused.
+                            _ = self.acceptConnections();
                             break;
                         }
                     }
@@ -1562,6 +1664,27 @@ pub const Host = struct {
         return progressed;
     }
 
+    /// Sends more of the responses whose peers have made room.
+    fn writeConnections(self: *Host) bool {
+        var progressed = false;
+        for (&self.conns) |*conn| {
+            if (conn.fd < 0 or !conn.hasUnsent()) continue;
+            const before = conn.last_sent_ms;
+            const now = nowMs();
+            if (!conn.flush(self.allocator) or now - conn.last_sent_ms > HTTP_WRITE_IDLE_TIMEOUT_MS) {
+                conn.reset(self.allocator);
+                progressed = true;
+                continue;
+            }
+            if (conn.last_sent_ms != before) progressed = true;
+            if (conn.hasUnsent()) continue;
+            progressed = true;
+            if (conn.state == .flushing) conn.reset(self.allocator);
+            if (conn.state == .reading) conn.last_activity_ms = now;
+        }
+        return progressed;
+    }
+
     fn dispatchHttpConn(self: *Host, conn: *HttpConn, uncaught_handler: *JSValue) !void {
         const hend = conn.header_end orelse {
             conn.reset(self.allocator);
@@ -1572,8 +1695,7 @@ pub const Host = struct {
         const body_bytes = conn.read_buf.items[hend..body_end];
 
         const srv = if (conn.server_idx < self.servers.len) &self.servers[conn.server_idx] else {
-            _ = writeAllFd(conn.fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            conn.reset(self.allocator);
+            conn.end(self.allocator, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         };
 
@@ -1621,8 +1743,7 @@ pub const Host = struct {
                 defer if (msg) |m| self.allocator.free(m);
                 std.debug.print("home-app http handler error: {s}\n", .{msg orelse "exception"});
                 if (conn.state == .waiting_js and conn.fd >= 0) {
-                    _ = writeAllFd(conn.fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error");
-                    conn.reset(self.allocator);
+                    conn.end(self.allocator, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error");
                 }
                 _ = uncaught_handler;
             }
@@ -1630,8 +1751,7 @@ pub const Host = struct {
         }
 
         const handler = srv.handler orelse {
-            _ = writeAllFd(conn.fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            conn.reset(self.allocator);
+            conn.end(self.allocator, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         };
 
@@ -1709,8 +1829,7 @@ pub const Host = struct {
             std.debug.print("home-app http handler error: {s}\n", .{msg orelse "exception"});
             // Ensure client gets a 500 if handler threw synchronously
             if (conn.state == .waiting_js and conn.fd >= 0) {
-                _ = writeAllFd(conn.fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error");
-                conn.reset(self.allocator);
+                conn.end(self.allocator, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error");
             }
             _ = uncaught_handler;
         }
@@ -1824,6 +1943,7 @@ pub const Host = struct {
 
             // 2. Accept & read HTTP connections
             if (self.acceptConnections()) did_work = true;
+            if (self.writeConnections()) did_work = true;
             if (try self.readConnections(uncaught_handler)) {
                 did_work = true;
                 js_already_drained = true;
@@ -1895,8 +2015,8 @@ pub const Host = struct {
                 }
             }
             for (&self.conns) |*conn| {
-                if ((conn.state == .reading or conn.state == .streaming) and conn.fd >= 0) {
-                    pfds[nfds] = .{ .fd = conn.fd, .events = c.POLL.IN, .revents = 0 };
+                if ((conn.state == .reading or conn.state == .streaming or conn.state == .flushing) and conn.fd >= 0) {
+                    pfds[nfds] = .{ .fd = conn.fd, .events = if (conn.hasUnsent()) c.POLL.OUT else c.POLL.IN, .revents = 0 };
                     nfds += 1;
                 }
             }
@@ -2000,7 +2120,7 @@ fn httpServeImpl(ctx: ?*JSContextRef, argc: usize, argv: [*c]const ?*JSValue, is
         _ = c.close(fd);
         return api.JSValueMakeNull(cx);
     }
-    if (c.listen(fd, 128) != 0) {
+    if (c.listen(fd, HTTP_BACKLOG) != 0) {
         _ = c.close(fd);
         return api.JSValueMakeNull(cx);
     }
@@ -2084,7 +2204,7 @@ fn httpServeUnixNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
         host.allocator.free(unix_path);
         return api.JSValueMakeNull(cx);
     }
-    if (c.listen(fd, 128) != 0) {
+    if (c.listen(fd, HTTP_BACKLOG) != 0) {
         _ = c.close(fd);
         host.allocator.free(unix_path);
         return api.JSValueMakeNull(cx);
@@ -2291,7 +2411,7 @@ fn httpFinishRawNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
             @memcpy(out_stack[off .. off + body_to_send.len], body_to_send);
             off += body_to_send.len;
         }
-        write_ok = writeAllFd(conn.fd, out_stack[0..off]);
+        write_ok = conn.send(host.allocator, out_stack[0..off]);
     } else {
         // Large response fallback
         var hdr_buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -2302,9 +2422,7 @@ fn httpFinishRawNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
             hdr_buf.appendSliceAssumeCapacity(cl_line);
             hdr_buf.appendSliceAssumeCapacity(conn_line);
             hdr_buf.appendSliceAssumeCapacity("\r\n");
-            if (writeAllFd(conn.fd, hdr_buf.items)) {
-                write_ok = if (body_to_send.len > 0) writeAllFd(conn.fd, body_to_send) else true;
-            }
+            write_ok = conn.send(host.allocator, hdr_buf.items) and conn.send(host.allocator, body_to_send);
         } else |_| {}
     }
 
@@ -2332,7 +2450,8 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         }
     }
     const conn = target orelse return api.JSValueMakeBoolean(cx, false);
-    defer conn.reset(host.allocator);
+    var sent = false;
+    defer if (sent) conn.finish(host.allocator) else conn.reset(host.allocator);
     if (conn.fd < 0) return api.JSValueMakeBoolean(cx, false);
 
     const status_f = api.JSValueToNumber(cx, argv[1], null);
@@ -2370,7 +2489,7 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
                 }
             }
         } else {
-            _ = writeAllFd(conn.fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
+            sent = conn.send(host.allocator, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
             return api.JSValueMakeBoolean(cx, true);
         }
     } else if (argc >= 4 and argv[3] != null and !api.JSValueIsNull(cx, argv[3]) and !api.JSValueIsUndefined(cx, argv[3])) {
@@ -2417,35 +2536,20 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     }
     hdr_buf.appendSlice(host.allocator, "\r\n") catch return api.JSValueMakeBoolean(cx, false);
 
-    if (!conn.is_head and file_fd < 0 and body_slice.len > 0 and body_slice.len <= 64 * 1024) {
-        // Coalesce headers + small response body into a single write() syscall.
-        hdr_buf.appendSlice(host.allocator, body_slice) catch {
-            if (!writeAllFd(conn.fd, hdr_buf.items)) return api.JSValueMakeBoolean(cx, false);
-            _ = writeAllFd(conn.fd, body_slice);
-            host.gc_work_ops +|= 1;
-            return api.JSValueMakeBoolean(cx, true);
-        };
-        if (!writeAllFd(conn.fd, hdr_buf.items)) return api.JSValueMakeBoolean(cx, false);
+    if (conn.is_head) {
+        sent = conn.send(host.allocator, hdr_buf.items);
+    } else if (file_fd >= 0) {
+        sent = conn.send(host.allocator, hdr_buf.items);
+        conn.out_file = file_fd;
+        file_fd = -1;
+        sent = sent and conn.flush(host.allocator);
     } else {
-        if (!writeAllFd(conn.fd, hdr_buf.items)) return api.JSValueMakeBoolean(cx, false);
-
-        if (!conn.is_head) {
-            if (file_fd >= 0) {
-                var fbuf: [64 * 1024]u8 = undefined;
-                while (true) {
-                    const n = c.read(file_fd, &fbuf, fbuf.len);
-                    if (n < 0) {
-                        if (std.posix.errno(n) == .INTR) continue;
-                        break;
-                    }
-                    if (n == 0) break;
-                    if (!writeAllFd(conn.fd, fbuf[0..@intCast(n)])) break;
-                }
-            } else if (body_slice.len > 0) {
-                _ = writeAllFd(conn.fd, body_slice);
-            }
-        }
+        // Headers and a small body go out in a single write().
+        const together = body_slice.len <= 64 * 1024;
+        if (together) hdr_buf.appendSlice(host.allocator, body_slice) catch return api.JSValueMakeBoolean(cx, false);
+        sent = conn.send(host.allocator, hdr_buf.items) and (together or conn.send(host.allocator, body_slice));
     }
+    if (!sent) return api.JSValueMakeBoolean(cx, false);
 
     host.gc_work_ops +|= 1;
     return api.JSValueMakeBoolean(cx, true);
@@ -2524,12 +2628,12 @@ fn httpStreamStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc
         return api.JSValueMakeBoolean(cx, false);
     };
 
-    if (!writeAllFd(conn.fd, hdr_buf.items)) {
+    if (!conn.send(host.allocator, hdr_buf.items)) {
         conn.reset(host.allocator);
         return api.JSValueMakeBoolean(cx, false);
     }
     if (conn.is_head) {
-        conn.reset(host.allocator);
+        conn.finish(host.allocator);
         return api.JSValueMakeBoolean(cx, false);
     }
     conn.state = .streaming;
@@ -2538,10 +2642,11 @@ fn httpStreamStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc
     return api.JSValueMakeBoolean(cx, true);
 }
 
+/// Returns how many bytes still wait for the peer, or -1 once it is gone.
 fn httpStreamChunkNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
-    const host = currentHost(cx) orelse return api.JSValueMakeBoolean(cx, false);
-    if (argc < 2) return api.JSValueMakeBoolean(cx, false);
+    const host = currentHost(cx) orelse return api.JSValueMakeNumber(cx, -1);
+    if (argc < 2) return api.JSValueMakeNumber(cx, -1);
 
     const req_id: u64 = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
     var target: ?*HttpConn = null;
@@ -2551,22 +2656,22 @@ fn httpStreamChunkNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc
             break;
         }
     }
-    const conn = target orelse return api.JSValueMakeBoolean(cx, false);
+    const conn = target orelse return api.JSValueMakeNumber(cx, -1);
     if (conn.fd < 0) {
         conn.reset(host.allocator);
-        return api.JSValueMakeBoolean(cx, false);
+        return api.JSValueMakeNumber(cx, -1);
     }
-    const slice = getTypedArraySlice(cx, argv[1]) orelse return api.JSValueMakeBoolean(cx, true);
-    if (slice.len == 0) return api.JSValueMakeBoolean(cx, true);
+    const slice = getTypedArraySlice(cx, argv[1]) orelse return conn.unsentValue(cx);
+    if (slice.len == 0) return conn.unsentValue(cx);
 
     var len_buf: [24]u8 = undefined;
-    const len_hdr = std.fmt.bufPrint(&len_buf, "{x}\r\n", .{slice.len}) catch return api.JSValueMakeBoolean(cx, false);
-    if (!writeAllFd(conn.fd, len_hdr) or !writeAllFd(conn.fd, slice) or !writeAllFd(conn.fd, "\r\n")) {
+    const len_hdr = std.fmt.bufPrint(&len_buf, "{x}\r\n", .{slice.len}) catch return api.JSValueMakeNumber(cx, -1);
+    if (!conn.send(host.allocator, len_hdr) or !conn.send(host.allocator, slice) or !conn.send(host.allocator, "\r\n")) {
         conn.reset(host.allocator);
-        return api.JSValueMakeBoolean(cx, false);
+        return api.JSValueMakeNumber(cx, -1);
     }
     conn.last_activity_ms = nowMs();
-    return api.JSValueMakeBoolean(cx, true);
+    return conn.unsentValue(cx);
 }
 
 fn httpStreamEndNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
@@ -2577,8 +2682,7 @@ fn httpStreamEndNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
     const req_id: u64 = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
     for (&host.conns) |*conn| {
         if (conn.state == .streaming and conn.req_id == req_id) {
-            if (conn.fd >= 0) _ = writeAllFd(conn.fd, "0\r\n\r\n");
-            conn.reset(host.allocator);
+            conn.end(host.allocator, "0\r\n\r\n");
             host.gc_work_ops +|= 1;
             return api.JSValueMakeBoolean(cx, true);
         }
@@ -2610,38 +2714,39 @@ fn httpDetachNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     return api.JSValueMakeNull(cx);
 }
 
+/// Returns how many bytes still wait for the peer, or -1 once it is gone.
 fn httpStreamOpenNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
-    const host = currentHost(cx) orelse return api.JSValueMakeBoolean(cx, false);
-    if (argc < 1) return api.JSValueMakeBoolean(cx, false);
+    const host = currentHost(cx) orelse return api.JSValueMakeNumber(cx, -1);
+    if (argc < 1) return api.JSValueMakeNumber(cx, -1);
 
     const req_id: u64 = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
     for (&host.conns) |*conn| {
         if ((conn.state == .streaming or conn.state == .waiting_js) and conn.req_id == req_id) {
             if (conn.fd < 0) {
                 conn.reset(host.allocator);
-                return api.JSValueMakeBoolean(cx, false);
+                return api.JSValueMakeNumber(cx, -1);
             }
             var pfd = c.pollfd{ .fd = conn.fd, .events = c.POLL.IN, .revents = 0 };
             const prc = c.poll(@ptrCast(&pfd), 1, 0);
             if (prc > 0) {
                 if ((pfd.revents & (c.POLL.ERR | c.POLL.HUP | c.POLL.NVAL)) != 0) {
                     conn.reset(host.allocator);
-                    return api.JSValueMakeBoolean(cx, false);
+                    return api.JSValueMakeNumber(cx, -1);
                 }
                 if ((pfd.revents & c.POLL.IN) != 0) {
                     var peek_byte: [1]u8 = undefined;
                     const rn = c.recv(conn.fd, &peek_byte, 1, c.MSG.PEEK);
                     if (rn == 0) {
                         conn.reset(host.allocator);
-                        return api.JSValueMakeBoolean(cx, false);
+                        return api.JSValueMakeNumber(cx, -1);
                     }
                 }
             }
-            return api.JSValueMakeBoolean(cx, true);
+            return conn.unsentValue(cx);
         }
     }
-    return api.JSValueMakeBoolean(cx, false);
+    return api.JSValueMakeNumber(cx, -1);
 }
 
 fn tcpListenOpenNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
