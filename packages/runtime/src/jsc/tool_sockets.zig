@@ -986,7 +986,8 @@ fn sockPoll(
     } else null;
 
     for (0..n_fds) |i| {
-        const ev: c_short = if (want_out_slice != null and want_out_slice.?[i] != 0) (POLLIN | POLLOUT) else POLLIN;
+        const interest: u8 = if (want_out_slice) |slice| slice[i] else 0;
+        const ev: c_short = (if (interest & no_read == 0) POLLIN else 0) | (if (interest & want_out != 0) POLLOUT else 0);
         pfds[i] = .{ .fd = @intCast(fds_slice[i]), .events = ev, .revents = 0 };
     }
 
@@ -1011,6 +1012,9 @@ fn sockPoll(
     return @ptrCast(out_ta);
 }
 
+/// What tool_net_dgram.js waits for with a socket: it has something to write, it takes nothing more to read.
+const want_out: u8 = 1;
+const no_read: u8 = 2;
 pub const MAX_TRACKED_POLL_FDS: usize = 256;
 threadlocal var tracked_fds: [MAX_TRACKED_POLL_FDS]c_int = @splat(-1);
 threadlocal var tracked_want_out: [MAX_TRACKED_POLL_FDS]u8 = @splat(0);
@@ -1034,7 +1038,8 @@ pub fn appendTrackedPollFds(pfds: []c.pollfd, start_idx: usize) usize {
         if (nfds >= pfds.len) break;
         const fd = tracked_fds[i];
         if (fd < 0) continue;
-        const ev: i16 = if (tracked_want_out[i] != 0) (c.POLL.IN | c.POLL.OUT) else c.POLL.IN;
+        const interest = tracked_want_out[i];
+        const ev: i16 = (if (interest & no_read == 0) @as(i16, c.POLL.IN) else 0) | (if (interest & want_out != 0) @as(i16, c.POLL.OUT) else 0);
         pfds[nfds] = .{ .fd = fd, .events = ev, .revents = 0 };
         nfds += 1;
     }
@@ -1116,7 +1121,7 @@ fn syncHostPoll(
     } else null;
     for (0..n_fds) |i| {
         tracked_fds[i] = @intCast(fds_slice[i]);
-        tracked_want_out[i] = if (want_out_slice != null and want_out_slice.?[i] != 0) 1 else 0;
+        tracked_want_out[i] = if (want_out_slice) |slice| slice[i] else 0;
     }
     tracked_count = n_fds;
     has_cached_revents = false;
