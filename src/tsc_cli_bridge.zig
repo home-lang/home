@@ -260,6 +260,14 @@ fn hasHoistedExportOrReExport(hir: *const hir_mod.Hir, interner: anytype, root: 
     return false;
 }
 
+fn isNodeModulesPlainJs(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    const is_js = std.mem.eql(u8, ext, ".js") or std.mem.eql(u8, ext, ".mjs") or std.mem.eql(u8, ext, ".cjs");
+    if (!is_js) return false;
+    return std.mem.indexOf(u8, path, "/node_modules/") != null or
+        std.mem.indexOf(u8, path, "\\node_modules\\") != null;
+}
+
 export fn home_tsc_transpile_module(
     src_ptr: [*]const u8,
     src_len: usize,
@@ -386,10 +394,15 @@ export fn home_tsc_transpile_module(
         }
     }
 
-    const emitted_pair = ts_driver.emitPreparedSourceWithSourceMap(compilation, options.emit, path) catch return 1;
+    const emitted_js: []u8, const emitted_mappings: []u8 = if (isNodeModulesPlainJs(path))
+        .{ ts_driver.emitPreparedSource(compilation, options.emit) catch return 1, &.{} }
+    else blk: {
+        const pair = ts_driver.emitPreparedSourceWithSourceMap(compilation, options.emit, path) catch return 1;
+        break :blk .{ pair.js, pair.mappings };
+    };
     out.* = .{
-        .emitted_ptr = emitted_pair.js.ptr,
-        .emitted_len = emitted_pair.js.len,
+        .emitted_ptr = emitted_js.ptr,
+        .emitted_len = emitted_js.len,
         .meta_ptr = meta_binding.ptr,
         .meta_len = meta_binding.len,
         .module_ptr = if (module_binding) |b| b.ptr else null,
@@ -402,8 +415,8 @@ export fn home_tsc_transpile_module(
         .eval_deps_len = if (eval_deps_binding) |b| b.len else 0,
         .static_imports_ptr = static_json.ptr,
         .static_imports_len = static_json.len,
-        .source_map_ptr = if (emitted_pair.mappings.len > 0) emitted_pair.mappings.ptr else null,
-        .source_map_len = emitted_pair.mappings.len,
+        .source_map_ptr = if (emitted_mappings.len > 0) emitted_mappings.ptr else null,
+        .source_map_len = emitted_mappings.len,
         .is_esm = if (is_esm) 1 else 0,
         .top_await = if (top_await) 1 else 0,
     };
