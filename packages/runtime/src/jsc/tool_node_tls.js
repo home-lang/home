@@ -220,6 +220,17 @@ globalThis.__home_tool_init_tls = function(deps) {
       };
       streamSock.getSession = () => null;
       streamSock.isSessionReused = () => false;
+      streamSock.setServername = TLSSocket.prototype.setServername;
+      streamSock.disableRenegotiation = () => { streamSock._renegDisabled = true; };
+      streamSock.setMaxSendFragment = TLSSocket.prototype.setMaxSendFragment;
+      streamSock.enableTrace = TLSSocket.prototype.enableTrace;
+      streamSock.setKeyCert = TLSSocket.prototype.setKeyCert;
+      streamSock.renegotiate = TLSSocket.prototype.renegotiate;
+      streamSock.exportKeyingMaterial = exportKeyingMaterialImpl;
+      streamSock.getSharedSigalgs = TLSSocket.prototype.getSharedSigalgs;
+      streamSock.getEphemeralKeyInfo = () => (isServer ? null : {});
+      streamSock.getFinished = () => undefined;
+      streamSock.getPeerFinished = () => undefined;
       streamSock.setNoDelay = (v) => { if (typeof rawSock.setNoDelay === 'function') rawSock.setNoDelay(v); return streamSock; };
       streamSock.setKeepAlive = (e, d) => { if (typeof rawSock.setKeepAlive === 'function') rawSock.setKeepAlive(e, d); return streamSock; };
       streamSock.setTimeout = (ms, fn) => {
