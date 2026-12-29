@@ -572,6 +572,23 @@ fn evaluateModuleNative(
     return extern_fns.JSEvaluateScript(c, source, null, url, 1, exception);
 }
 
+/// Hands the engine the loader's `import()`, for code that never passes
+/// through the loader as source: `eval`, `Function` and its async variants.
+fn setImportHandlerNative(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    argument_count: usize,
+    arguments: [*c]const ?*JSValue,
+    _: extern_fns.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const c = ctx orelse return null;
+    const installed = argument_count > 0 and arguments[0] != null and
+        extern_fns.JSValueIsObject(c, arguments[0]) and
+        extern_fns.ZJSContextSetImportHandler(c, @ptrCast(arguments[0].?));
+    return extern_fns.JSValueMakeBoolean(c, installed);
+}
+
 fn transpileVirtualModuleNative(
     ctx: ?*JSContextRef,
     _: ?*JSObject,
@@ -695,8 +712,12 @@ pub fn installWithOptions(allocator: std.mem.Allocator, ctx: *JSContextRef, glob
     callback.registerCallback(ctx, global, "__home_tool_resolve_module", resolveModuleNative);
     callback.registerCallback(ctx, global, "__home_tool_transpile_virtual_module", transpileVirtualModuleNative);
     callback.registerCallback(ctx, global, "__home_tool_bundle_transpile", transpileBundleModuleNative);
-    if (comptime !@import("build_options").use_zig_js)
-        callback.registerCallback(ctx, global, "__home_tool_evaluate_module", evaluateModuleNative);
+    if (comptime @import("build_options").use_zig_js) {
+        // The event loop is one engine call, so a ceiling on what one call may
+        // do would end every server once it had done enough work.
+        _ = extern_fns.ZJSContextSetStepBudget(ctx, 0);
+        callback.registerCallback(ctx, global, "__home_tool_set_import_handler", setImportHandlerNative);
+    } else callback.registerCallback(ctx, global, "__home_tool_evaluate_module", evaluateModuleNative);
     const result = evaluate.evaluateUtf8Detailed(allocator, ctx, install_glue, "home:tool-module-install", 1) catch return;
     result.deinit(allocator);
     const bundler_res = evaluate.evaluateUtf8Detailed(allocator, ctx, bundler_glue, "home:tool-bundler-install", 1) catch return;
