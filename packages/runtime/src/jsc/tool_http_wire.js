@@ -2028,8 +2028,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       });
       let emittingClientErrorOnSock = false;
+      let failed = false;
+      // Whether the last word on this connection is out. Whatever still comes in is read, so that the client gets to see
+      // that word, but nobody looks at it: an answer to it would fail, and the failure would ask for the next answer.
+      let refused = false;
       socket.on('error', (err) => {
-        if (!emittingClientErrorOnSock && !detached && socket.listenerCount('error') <= 1) {
+        if (!emittingClientErrorOnSock && !detached && !failed && socket.listenerCount('error') <= 1) {
+          failed = true;
           handleClientError(err);
         }
       });
@@ -2037,7 +2042,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       const handleClientError = (err) => {
         if (this.listenerCount('clientError') > 0) {
           this.emit('clientError', err, socket);
-        } else if (!socket.destroyed) {
+        } else if (!socket.destroyed && !refused) {
+          refused = true;
           if (err && err.code === 'HPE_HEADER_OVERFLOW') {
             socket.end('HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n');
             if (socket.listenerCount('error') > 1) {
@@ -2058,6 +2064,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
       const processBuffer = () => {
         if (detached || socket.destroyed || waitingDrain || inProcessBuffer) return;
+        if (refused) {
+          rawBuf = EMPTY_BUF;
+          return;
+        }
         inProcessBuffer = true;
         try {
         while (!detached && !socket.destroyed && !waitingDrain) {
@@ -2278,6 +2288,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             dropReq.url = url;
             dropReq.headers = parsed.headers;
             this.emit('dropRequest', dropReq, socket);
+            refused = true;
+            rawBuf = EMPTY_BUF;
             socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
             return;
           }
