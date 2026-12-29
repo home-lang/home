@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-29 22:47 UTC",
+  "generated_at": "2026-12-29 23:38 UTC",
   "git_sha": "3019ae44f",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 193,
+      "passed": 195,
       "skipped": 16,
-      "failed": 56,
-      "pass_rate_pct": 77.51,
-      "coverage_pct": 72.83,
-      "elapsed_sec": 152.7,
+      "failed": 54,
+      "pass_rate_pct": 78.31,
+      "coverage_pct": 73.58,
+      "elapsed_sec": 150.0,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1313,12 +1313,12 @@
           "coverage_pct": 100.0
         },
         "crypto": {
-          "passed": 14,
+          "passed": 15,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 17,
-          "pass_rate_pct": 82.4,
-          "coverage_pct": 82.4
+          "pass_rate_pct": 88.2,
+          "coverage_pct": 88.2
         },
         "dgram": {
           "passed": 1,
@@ -1489,12 +1489,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 16,
+          "passed": 17,
           "skipped": 3,
-          "failed": 3,
+          "failed": 2,
           "total": 22,
-          "pass_rate_pct": 84.2,
-          "coverage_pct": 72.7
+          "pass_rate_pct": 89.5,
+          "coverage_pct": 77.3
         },
         "url": {
           "passed": 9,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 17
+          "count": 15
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -1571,11 +1571,15 @@
           "count": 1
         },
         {
+          "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
+          "count": 1
+        },
+        {
           "error": "Error: Expected function to throw",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c0f::65', family: 6 } to equal { address: '2a00:<line>:c0f::64', family: 6 }",
+          "error": "Error: Expected { address: '2a00:<line>:c0f::64', family: 6 } to equal { address: '2a00:<line>:c0f::8b', family: 6 }",
           "count": 1
         },
         {
@@ -1623,15 +1627,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 27.0703125 < 25",
+          "error": "Error: Expected 27.0234375 < 25",
           "count": 1
         },
         {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: boom\\n    at <anonymous> (/tmp/sourcemap-truncated-vlq_m7BJFT/entry.",
-          "count": 1
-        },
-        {
-          "error": "SyntaxError: JSON Parse error: Unexpected EOF",
+          "error": "Error: Expected 'Uncaught uncaughtException: Error: boom\\n    at <anonymous> (/tmp/sourcemap-truncated-vlq_8HwM6M/entry.",
           "count": 1
         }
       ],
@@ -1646,7 +1646,7 @@
       "failed": 28,
       "pass_rate_pct": 98.97,
       "coverage_pct": 95.6,
-      "elapsed_sec": 676.4,
+      "elapsed_sec": 646.8,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2674,7 +2674,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 40.7,
+      "elapsed_sec": 37.4,
       "categories": {
         "buffer": {
           "passed": 0,
