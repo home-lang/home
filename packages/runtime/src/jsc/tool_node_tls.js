@@ -9,7 +9,8 @@ globalThis.__home_tool_init_tls = function(deps) {
     const tlsExecArgv = (globalThis.process && Array.isArray(globalThis.process.execArgv)) ? globalThis.process.execArgv : [];
     const defaultTlsMinVersion = (() => {
       let v = null;
-      for (const a of tlsExecArgv) {
+      for (let i = 0; i < tlsExecArgv.length; i++) {
+        const a = tlsExecArgv[i];
         let cand = null;
         if (a === '--tls-min-v1.0') cand = 'TLSv1';
         else if (a === '--tls-min-v1.1') cand = 'TLSv1.1';
@@ -21,7 +22,8 @@ globalThis.__home_tool_init_tls = function(deps) {
     })();
     const defaultTlsMaxVersion = (() => {
       let v = null;
-      for (const a of tlsExecArgv) {
+      for (let i = 0; i < tlsExecArgv.length; i++) {
+        const a = tlsExecArgv[i];
         let cand = null;
         if (a === '--tls-max-v1.2') cand = 'TLSv1.2';
         else if (a === '--tls-max-v1.3') cand = 'TLSv1.3';

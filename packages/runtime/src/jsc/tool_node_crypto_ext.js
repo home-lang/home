@@ -5362,31 +5362,34 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
   }
 
   class SubtleCrypto {}
-  class Crypto {}
   if (typeof globalThis.SubtleCrypto !== 'function') globalThis.SubtleCrypto = SubtleCrypto;
-  if (typeof globalThis.Crypto !== 'function') globalThis.Crypto = Crypto;
+  if (typeof globalThis.Crypto !== 'function') {
+    class Crypto {}
+    globalThis.Crypto = Crypto;
+  }
   Object.setPrototypeOf(subtleCrypto, globalThis.SubtleCrypto.prototype);
 
   cryptoApi.subtle = subtleCrypto;
-  cryptoApi.webcrypto = Object.assign(Object.create(globalThis.Crypto.prototype), {
-    subtle: subtleCrypto,
-    CryptoKey,
-    getRandomValues: cryptoApi.getRandomValues || function getRandomValues(arr) {
+  cryptoApi._makeCryptoKey = makeCryptoKey;
+  const wc = (cryptoApi.webcrypto && typeof cryptoApi.webcrypto === 'object')
+    ? cryptoApi.webcrypto
+    : Object.create(globalThis.Crypto.prototype);
+  Object.defineProperties(wc, {
+    subtle: { value: subtleCrypto, writable: true, enumerable: true, configurable: true },
+    CryptoKey: { value: CryptoKey, writable: true, enumerable: true, configurable: true },
+    randomUUIDv7: { value: cryptoApi.randomUUIDv7, writable: true, enumerable: true, configurable: true },
+  });
+  if (typeof wc.getRandomValues !== 'function') {
+    wc.getRandomValues = cryptoApi.getRandomValues || function getRandomValues(arr) {
       if (!ArrayBuffer.isView(arr)) argError('ERR_INVALID_ARG_TYPE', 'Expected TypedArray');
       return cryptoApi.randomFillSync(arr);
-    },
-    randomUUID: cryptoApi.randomUUID,
-    randomUUIDv7: cryptoApi.randomUUIDv7,
-  });
-  try {
-    globalThis.crypto = cryptoApi.webcrypto;
-  } catch {
-    if (globalThis.crypto) {
-      try { Object.setPrototypeOf(globalThis.crypto, globalThis.Crypto.prototype); } catch {}
-      if (!globalThis.crypto.subtle) globalThis.crypto.subtle = subtleCrypto;
-      cryptoApi.webcrypto = globalThis.crypto;
-    }
+    };
   }
+  if (typeof wc.randomUUID !== 'function') wc.randomUUID = cryptoApi.randomUUID;
+  cryptoApi.webcrypto = wc;
+  try {
+    if (!globalThis.crypto) globalThis.crypto = wc;
+  } catch {}
 
   // ---- crypto.generateKeySync / generateKey / randomFill / getCiphers / getCurves ----
   if (typeof cryptoApi.generateKeySync !== 'function') {
@@ -5500,9 +5503,10 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
     ];
     const cipherByName = new Map();
     const cipherByNid = new Map();
-    for (const entry of CIPHER_INFO_LIST) {
+    for (let i = 0; i < CIPHER_INFO_LIST.length; i++) {
+      const entry = CIPHER_INFO_LIST[i];
       cipherByNid.set(entry.nid, entry);
-      for (const a of entry.aliases) cipherByName.set(a, entry);
+      for (let j = 0; j < entry.aliases.length; j++) cipherByName.set(entry.aliases[j], entry);
     }
     cryptoApi.getCipherInfo = function getCipherInfo(nameOrNid, options) {
       if (typeof nameOrNid !== 'string' && typeof nameOrNid !== 'number') {

@@ -2354,7 +2354,7 @@ globalThis.__home_tool_init_stream_iter = function(deps) {
       globalThis.process.execArgv.includes('--experimental-stream-iter')
     );
     if (builtins.stream && builtins.stream.Readable && builtins.stream.Readable.prototype) {
-      if (typeof builtins.stream.Readable.prototype[toAsyncStreamable] !== 'function') {
+      if (typeof builtins.stream.Readable.prototype[toAsyncStreamable] !== 'function' || builtins.stream.Readable.prototype[toAsyncStreamable].__home_lazy) {
         builtins.stream.Readable.prototype[toAsyncStreamable] = function readableToAsyncStreamable() {
           if (!hasStreamIterFlag2) {
             throw nodeErr('ERR_STREAM_ITER_MISSING_FLAG', 'The --experimental-stream-iter flag is required to use Readable[Stream.toAsyncStreamable]', Error);

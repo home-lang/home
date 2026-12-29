@@ -10512,13 +10512,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         rlExports = typeof initFn === 'function'
           ? initFn({ builtins, Buffer, EventEmitter, stream, Readable, Writable, Duplex, Transform, PassThrough, nodeErr })
           : { readline: baseRl, 'node:readline': baseRl };
-        for (const [k, v] of Object.entries(rlExports)) {
+        const rlKeys = Object.keys(rlExports);
+        for (let i = 0; i < rlKeys.length; i++) {
+          const k = rlKeys[i];
+          const v = rlExports[k];
           if (v !== undefined) Object.defineProperty(builtins, k, { value: v, writable: true, enumerable: true, configurable: true });
         }
       }
       return rlExports;
     }
-    for (const k of ['readline', 'node:readline', 'readline/promises', 'node:readline/promises']) {
+    const rlNames = ['readline', 'node:readline', 'readline/promises', 'node:readline/promises'];
+    for (let i = 0; i < rlNames.length; i++) {
+      const k = rlNames[i];
       Object.defineProperty(builtins, k, {
         get() { return ensureReadline()[k]; },
         set(v) { Object.defineProperty(builtins, k, { value: v, writable: true, enumerable: true, configurable: true }); },
@@ -18737,7 +18742,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } catch {
           throw new TypeError(`Cannot read module '${filePath}'`);
         }
-        const parsed = parseEsmSource(code);
+        const parsed = builtins.vm._parseEsmSource(code);
         const dir = pathMod ? pathMod.dirname(filePath) : '.';
         const resolvedImports = [];
         for (let i = 0; i < parsed.imports.length; i++) {
@@ -18800,13 +18805,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         dnsExports = typeof initFn === 'function'
           ? initFn({ builtins, Buffer, nodeErr })
           : { dns: baseDns, 'node:dns': baseDns, 'dns/promises': baseDns.promises, 'node:dns/promises': baseDns.promises };
-        for (const [k, v] of Object.entries(dnsExports)) {
+        const dnsKeys = Object.keys(dnsExports);
+        for (let i = 0; i < dnsKeys.length; i++) {
+          const k = dnsKeys[i];
+          const v = dnsExports[k];
           if (v !== undefined) Object.defineProperty(builtins, k, { value: v, writable: true, enumerable: true, configurable: true });
         }
       }
       return dnsExports;
     }
-    for (const k of ['dns', 'node:dns', 'dns/promises', 'node:dns/promises']) {
+    const dnsNames = ['dns', 'node:dns', 'dns/promises', 'node:dns/promises'];
+    for (let i = 0; i < dnsNames.length; i++) {
+      const k = dnsNames[i];
       Object.defineProperty(builtins, k, {
         get() { return ensureDns()[k]; },
         set(v) { Object.defineProperty(builtins, k, { value: v, writable: true, enumerable: true, configurable: true }); },
@@ -23608,7 +23618,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         tlsExports = typeof initFn === 'function'
           ? initFn({ builtins, Buffer, EventEmitter, stream, Readable, Writable, Duplex, Transform, PassThrough, nodeErr })
           : {};
-        for (const [k, v] of Object.entries(tlsExports)) {
+        const tlsExportKeys = Object.keys(tlsExports);
+        for (let i = 0; i < tlsExportKeys.length; i++) {
+          const k = tlsExportKeys[i];
+          const v = tlsExports[k];
           if (v !== undefined) {
             Object.defineProperty(builtins, k, { value: v, writable: true, enumerable: true, configurable: true });
           }
@@ -27033,6 +27046,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       get() { return ensureStreamIterMods().streamIterMod; },
       configurable: true,
     });
+    const toAsyncStreamableSym = Symbol.for('Stream.toAsyncStreamable');
+    if (builtins.stream && builtins.stream.Readable && builtins.stream.Readable.prototype && typeof builtins.stream.Readable.prototype[toAsyncStreamableSym] !== 'function') {
+      const lazyToAsync = function readableToAsyncStreamableLazy() {
+        ensureStreamIterMods();
+        const fn = builtins.stream.Readable.prototype[toAsyncStreamableSym];
+        if (typeof fn === 'function' && fn !== lazyToAsync) return fn.call(this);
+        throw nodeErr('ERR_STREAM_ITER_MISSING_FLAG', 'The --experimental-stream-iter flag is required to use Readable[Stream.toAsyncStreamable]', Error);
+      };
+      lazyToAsync.__home_lazy = true;
+      builtins.stream.Readable.prototype[toAsyncStreamableSym] = lazyToAsync;
+    }
     if (hasStreamIterFlag2) {
       let streamIterWarned = false;
       const getStreamIterWithWarn = () => {

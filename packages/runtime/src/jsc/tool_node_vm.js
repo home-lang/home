@@ -2217,6 +2217,7 @@ globalThis.__home_tool_init_vm = function(deps) {
     vmMod.Module = Module;
     vmMod.SyntheticModule = SyntheticModule;
     vmMod.SourceTextModule = SourceTextModule;
+    vmMod._parseEsmSource = parseEsmSource;
   }
   return builtins.vm;
 };

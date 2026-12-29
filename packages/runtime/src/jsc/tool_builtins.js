@@ -2464,6 +2464,11 @@
       ensureBunTest();
       return typeof runTestsFn === 'function' && runTestsFn !== runBunTestsLazy ? runTestsFn(...args) : undefined;
     };
+    globalThis.__home_tool_discover_bunfig_preloads = function discoverBunfigLazy(...args) {
+      ensureBunTest();
+      const fn = globalThis.__home_tool_discover_bunfig_preloads;
+      return typeof fn === 'function' && fn !== discoverBunfigLazy ? fn(...args) : [];
+    };
     if (builtins['node:worker_threads'] === undefined) {
       const wt = { isMainThread: true, threadId: 0, workerData: null, resourceLimits: {}, parentPort: null };
       builtins['node:worker_threads'] = wt;

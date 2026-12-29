@@ -6415,7 +6415,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             }
           }
         }
-        return makeCryptoKey(val.type, val.extractable, decodeWorkerVal(val.algorithm), val.usages, internals);
+        ensureCryptoExt();
+        return cryptoApi._makeCryptoKey(val.type, val.extractable, decodeWorkerVal(val.algorithm), val.usages, internals);
       }
       if (val.__home_wt === 'filehandle' && typeof val.path === 'string') {
         const fsMod = builtins['node:fs'] || builtins.fs;

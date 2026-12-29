@@ -17,7 +17,10 @@ globalThis.__home_tool_init_dns = function(deps) {
       LOADIPHLPAPI: 'ELOADIPHLPAPI', ADDRGETNETWORKPARAMS: 'EADDRGETNETWORKPARAMS',
       CANCELLED: 'ECANCELLED',
     };
-    for (const [k, v] of Object.entries(dnsConst)) {
+    const dnsConstKeys = Object.keys(dnsConst);
+    for (let i = 0; i < dnsConstKeys.length; i++) {
+      const k = dnsConstKeys[i];
+      const v = dnsConst[k];
       if (dnsMod[k] === undefined) dnsMod[k] = v;
       if (builtins['node:dns'] && builtins['node:dns'][k] === undefined) builtins['node:dns'][k] = v;
     }
@@ -26,7 +29,8 @@ globalThis.__home_tool_init_dns = function(deps) {
     const origDnsPromisesLookup = dnsPromises.lookup;
     let defaultOrder = 'verbatim';
     if (typeof process !== 'undefined' && Array.isArray(process.execArgv)) {
-      for (const arg of process.execArgv) {
+      for (let i = 0; i < process.execArgv.length; i++) {
+        const arg = process.execArgv[i];
         if (typeof arg === 'string' && arg.startsWith('--dns-result-order=')) {
           const val = arg.slice('--dns-result-order='.length);
           if (val === 'ipv4first' || val === 'ipv6first' || val === 'verbatim') defaultOrder = val;
@@ -480,7 +484,8 @@ globalThis.__home_tool_init_dns = function(deps) {
       'EOF', 'FILE', 'NOMEM', 'DESTRUCTION', 'BADSTR', 'BADFLAGS', 'NONAME',
       'BADHINTS', 'NOTINITIALIZED', 'LOADIPHLPAPI', 'ADDRGETNETWORKPARAMS', 'CANCELLED',
     ];
-    for (const code of DNS_ERR_CODES) {
+    for (let i = 0; i < DNS_ERR_CODES.length; i++) {
+      const code = DNS_ERR_CODES[i];
       if (dnsMod[code] === undefined) dnsMod[code] = 'E' + code;
       if (dnsPromises[code] === undefined) dnsPromises[code] = dnsMod[code];
     }
@@ -1015,7 +1020,9 @@ globalThis.__home_tool_init_dns = function(deps) {
     defaultResolver = new Resolver();
     defaultPromResolver = new PromisesResolver();
     const kDnsPromisifyCustom = Symbol.for('nodejs.util.promisify.custom');
-    for (const m of ['resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCaa', 'resolveCname', 'resolveMx', 'resolveNaptr', 'resolveNs', 'resolvePtr', 'resolveSoa', 'resolveSrv', 'resolveTxt', 'reverse']) {
+    const dnsResolveMethods = ['resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCaa', 'resolveCname', 'resolveMx', 'resolveNaptr', 'resolveNs', 'resolvePtr', 'resolveSoa', 'resolveSrv', 'resolveTxt', 'reverse'];
+    for (let i = 0; i < dnsResolveMethods.length; i++) {
+      const m = dnsResolveMethods[i];
       dnsMod[m] = defaultResolver[m].bind(defaultResolver);
       dnsPromises[m] = defaultPromResolver[m].bind(defaultPromResolver);
       Object.defineProperty(dnsMod[m], kDnsPromisifyCustom, { value: dnsPromises[m], configurable: true });
