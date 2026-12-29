@@ -2485,7 +2485,16 @@ globalThis.__home_tool_init_http2 = function(deps) {
         }
         return !this.destroyed;
       }
+      // Answers go out together once all of it is read, as nghttp2 does. When the peer hangs up right after it said why, an
+      // answer sent in between would fail and end the session before its reason was read.
       _onSocketData(chunk) {
+        const raw = this._rawSocket;
+        const corked = raw && typeof raw.cork === 'function' && typeof raw.uncork === 'function';
+        if (corked) raw.cork();
+        try { this._readFrames(chunk); }
+        finally { if (corked) raw.uncork(); }
+      }
+      _readFrames(chunk) {
         if (this.destroyed) return;
         this._bytesRead += chunk.length;
         this._rxBuf = this._rxBuf.length > 0 ? Buffer.concat([this._rxBuf, chunk]) : chunk;
@@ -3818,6 +3827,8 @@ globalThis.__home_tool_init_http2 = function(deps) {
           }
         }
         if (this._rawSocket && !this._rawSocket.destroyed) {
+          // What was held back until everything is read, the reason for hanging up above all.
+          if (this._rawSocket.writableCorked > 0) this._rawSocket.uncork();
           if (code !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
             const raw = this._rawSocket;
             const schedRaw = typeof setImmediate === 'function' ? setImmediate : queueMicrotask;
