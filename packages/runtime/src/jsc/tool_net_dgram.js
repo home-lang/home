@@ -897,9 +897,21 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
     }
 
+    _writeFailed(err) {
+      if (err.code !== 'EPIPE' && err.code !== 'ECONNRESET') { this.destroy(err); return; }
+      if (this._hungUp) return;
+      // Not now: whoever writes does not expect to be handed anything.
+      this._hungUp = err;
+      (globalThis.process?.nextTick ?? queueMicrotask)(() => this._finishHungUp());
+    }
+
     /** The peer is gone, but it may have said why, and that is still there to be read. */
     _finishHungUp() {
-      while (!this.destroyed && this._wantsRead() && !this._paused && this._handlePoll(1));
+      // Until nothing more comes, for the reason itself is the last thing to be read.
+      for (let had = -1; !this.destroyed && this._wantsRead() && !this._paused && this.bytesRead !== had;) {
+        had = this.bytesRead;
+        this._handlePoll(1);
+      }
       if (!this.destroyed) this.destroy(this._hungUp);
     }
 
@@ -985,13 +997,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             for (const item of cbs) {
               if (item && typeof item.cb === 'function') item.cb(err);
             }
-            if (err.code === 'EPIPE' || err.code === 'ECONNRESET') {
-              // Not now: whoever writes does not expect to be handed anything.
-              this._hungUp = err;
-              (globalThis.process?.nextTick ?? queueMicrotask)(() => this._finishHungUp());
-            } else {
-              this.destroy(err);
-            }
+            this._writeFailed(err);
             return;
           }
           this._bytesWritten += n;
@@ -1745,7 +1751,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           }
           const err = makeSysError(res, 'write');
           if (typeof cb === 'function') schedCb(cb, err);
-          this.destroy(err);
+          this._writeFailed(err);
           return false;
         }
         if (res !== null && res instanceof Uint8Array) {
@@ -1786,7 +1792,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (typeof n === 'number' && n < 0) {
           const err = makeSysError(n, 'write');
           if (typeof cb === 'function') schedCb(cb, err);
-          this.destroy(err);
+          this._writeFailed(err);
           return false;
         }
         if (typeof n === 'number' && n > 0) {
