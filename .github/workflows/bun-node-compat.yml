@@ -89,10 +89,10 @@ jobs:
       - name: Build zig-js static library from Pantry package
         run: ./scripts/build-zig-js.sh
 
+      # The build takes 14 minutes, and home-tsc-cli alone 6 GB, so the guard keeps its
+      # default ceiling here; its check of the host is what protects the machine.
       - name: Build unified home binary against Pantry zig-js
-        env:
-          HOME_RUN_MAX_MB: '3840'
-        run: perl scripts/run-bounded.pl 1200 ./pantry/.bin/zig build home -Doptimize=ReleaseSafe -j2 --summary all
+        run: perl scripts/run-bounded.pl 1800 ./pantry/.bin/zig build home -Doptimize=ReleaseSafe -j2 --summary all
 
       - name: Keep the home binary
         uses: actions/upload-artifact@v4
