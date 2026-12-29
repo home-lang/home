@@ -2483,6 +2483,7 @@
   let rawBunExtrasSpawn = null;
   let rawBunExtrasSpawnSync = null;
   const bunExtrasProps = [
+    'MD4', 'MD5', 'SHA1', 'SHA224', 'SHA256', 'SHA384', 'SHA512', 'SHA512_256',
     'deepEquals', 'escapeHTML', 'stringWidth', 'hash', 'JSONC',
     'gzipSync', 'gunzipSync', 'deflateSync', 'inflateSync',
     'zstdCompressSync', 'zstdDecompressSync', 'zstdCompress', 'zstdDecompress',

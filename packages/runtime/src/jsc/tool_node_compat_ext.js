@@ -2401,7 +2401,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         ensureWsLoaded();
         return globalThis.Bun.serve.call(this, opts);
       }
-      return origServeForWs.call(this, opts);
+      let serveOpts = opts;
+      const alsMod = builtins.async_hooks || builtins['node:async_hooks'];
+      const alsBind = alsMod && alsMod.AsyncLocalStorage && typeof alsMod.AsyncLocalStorage.bind === 'function'
+        ? alsMod.AsyncLocalStorage.bind
+        : null;
+      if (alsBind && opts && typeof opts === 'object') {
+        const bound = Object.assign({}, opts);
+        if (typeof opts.fetch === 'function') bound.fetch = alsBind(opts.fetch);
+        if (typeof opts.error === 'function') bound.error = alsBind(opts.error);
+        serveOpts = bound;
+      }
+      const srv = origServeForWs.call(this, serveOpts);
+      if (srv && typeof Symbol !== 'undefined' && Symbol.dispose && typeof srv[Symbol.dispose] !== 'function') {
+        srv[Symbol.dispose] = function() { if (typeof this.stop === 'function') this.stop(true); };
+      }
+      return srv;
     }
     if (globalThis.Bun && typeof globalThis.Bun.serve === 'function') {
       origServeForWs = globalThis.Bun.serve;
@@ -10647,6 +10662,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return globalThis.process.binding.call(this, name);
     };
     lazyHooks.onHttpWire(() => ensureBinding());
+    if (globalThis.process.versions) {
+      const defaultVersions = {
+        icu: '76.1',
+        openssl: '3.5.0',
+        zlib: '1.3.1',
+        brotli: '1.1.0',
+        nghttp2: '1.64.0',
+        llhttp: '9.2.1',
+        uv: '1.50.0',
+        ares: '1.34.4',
+        modules: '137',
+        napi: '10',
+        unicode: '16.0',
+        cldr: '46.0',
+        tz: '2024b',
+        v8: '13.6.233.10-node.18',
+      };
+      const dvKeys = Object.keys(defaultVersions);
+      for (let i = 0; i < dvKeys.length; i++) {
+        const k = dvKeys[i];
+        if (!globalThis.process.versions[k]) {
+          try { globalThis.process.versions[k] = defaultVersions[k]; } catch {}
+        }
+      }
+    }
   }
 
   // 24b. node:module (builtinModules, isBuiltin, _nodeModulePaths, _initPaths, globalPaths) + sys alias
