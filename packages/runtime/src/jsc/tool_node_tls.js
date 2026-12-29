@@ -429,9 +429,10 @@ globalThis.__home_tool_init_tls = function(deps) {
     return target;
   };
 
-  /** A certificate as getPeerCertificate() gives it. */
-  function legacyCertificate(der) {
-    const text = native.certificate(der);
+  const readCertificate = der => ({ der, text: native.certificate(der), key: native.certificateKey(der) });
+
+  /** A certificate that was read, as getPeerCertificate() gives it: new each time, for whoever asks may change it. */
+  function legacyCertificate({ der, text, key }) {
     if (typeof text !== 'string') return undefined;
     const said = JSON.parse(text);
     const out = {
@@ -440,11 +441,10 @@ globalThis.__home_tool_init_tls = function(deps) {
       subjectaltname: said.subjectaltname ?? undefined,
       infoAccess: said.infoAccess.length ? grouped(said.infoAccess, { __proto__: null }, false) : undefined,
     };
-    const key = native.certificateKey(der);
-    if (said.modulus !== null) Object.assign(out, { modulus: said.modulus, exponent: said.exponent, bits: said.bits, pubkey: fromDer(key) });
-    else if (said.asn1Curve !== null) Object.assign(out, { bits: said.bits, pubkey: fromDer(key), asn1Curve: said.asn1Curve, nistCurve: said.nistCurve });
+    if (said.modulus !== null) Object.assign(out, { modulus: said.modulus, exponent: said.exponent, bits: said.bits, pubkey: Buffer.from(key) });
+    else if (said.asn1Curve !== null) Object.assign(out, { bits: said.bits, pubkey: Buffer.from(key), asn1Curve: said.asn1Curve, nistCurve: said.nistCurve });
     const { valid_from, valid_to, fingerprint, fingerprint256, fingerprint512, ext_key_usage, serialNumber, ca } = said;
-    return Object.assign(out, { valid_from, valid_to, fingerprint, fingerprint256, fingerprint512, ext_key_usage: ext_key_usage ?? undefined, serialNumber, raw: fromDer(der), ca });
+    return Object.assign(out, { valid_from, valid_to, fingerprint, fingerprint256, fingerprint512, ext_key_usage: ext_key_usage ?? undefined, serialNumber, raw: Buffer.from(der), ca });
   }
 
   const unfqdn = name => name.replace(/[.]$/, '');
@@ -867,6 +867,32 @@ globalThis.__home_tool_init_tls = function(deps) {
     early = [];
     stepping = false;
     again = false;
+
+    /** Reads certificates once: the handshake settles them, and nothing changes them after it. */
+    settled(name, read) {
+      if (this.certificates?.[name]) return this.certificates[name];
+      if (!this.id) return undefined;
+      const found = read(this.id);
+      if (this.established && found) (this.certificates ??= {})[name] = found;
+      return found;
+    }
+    ownCertificate() {
+      return this.settled('own', (id) => {
+        const der = native.ownCertificate(id);
+        return der && readCertificate(der);
+      });
+    }
+    /** What the peer sent, only the first of it, or all with what leads on to its anchor. */
+    peerCertificates(all) {
+      return this.settled(all ? 'all' : 'first', (id) => {
+        const chain = native.peerChain(id, false);
+        if (chain.length === 0) return undefined;
+        if (!all) return [readCertificate(chain[0])];
+        const verified = native.peerChain(id, true), last = fromDer(chain.at(-1));
+        const at = verified.findIndex(der => last.equals(der));
+        return (at < 0 ? chain : [...chain, ...verified.slice(at + 1)]).map(readCertificate);
+      }) ?? [];
+    }
 
     constructor(socket, carrier) {
       this.socket = socket;
@@ -1558,20 +1584,15 @@ globalThis.__home_tool_init_tls = function(deps) {
     getCertificate() {
       const connection = this[kConnection];
       if (!connection || connection.closed) return null;
-      const der = connection.id ? native.ownCertificate(connection.id) : undefined;
-      return (der && legacyCertificate(der)) ?? {};
+      const own = connection.ownCertificate();
+      return (own && legacyCertificate(own)) ?? {};
     }
     getPeerCertificate(detailed) {
       const connection = this[kConnection];
       if (!connection || connection.closed) return null;
-      const chain = connection.id ? native.peerChain(connection.id, false) : [];
+      const chain = connection.peerCertificates(Boolean(detailed));
       if (chain.length === 0) return {};
       if (!detailed) return legacyCertificate(chain[0]);
-      // From the last one that came on to its anchor.
-      const verified = native.peerChain(connection.id, true);
-      const last = fromDer(chain.at(-1));
-      const at = verified.findIndex(der => last.equals(der));
-      if (at >= 0) chain.push(...verified.slice(at + 1));
       const certificates = chain.map(legacyCertificate);
       certificates.forEach((certificate, i) => {
         const issuer = certificates[i + 1] ?? (JSON.stringify(certificate.issuer) === JSON.stringify(certificate.subject) ? certificate : undefined);
