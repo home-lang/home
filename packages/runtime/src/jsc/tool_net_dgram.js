@@ -793,7 +793,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
       // 2. Flush pending writes
       if (this._writeQueue.length > 0 || (this._wantEnd && !this._shutdownSent)) {
-        this._flushWrites();
+        this._flushWrites(true);
         if (this.destroyed || this._fd < 0) return;
       }
 
@@ -896,7 +896,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
     }
 
-    _flushWrites() {
+    /** `polled` says that nobody up the stack waits for this, so what comes in may be handed out. */
+    _flushWrites(polled = false) {
       if (this.destroyed || this._fd < 0 || this.connecting || this._corked > 0) return;
       if (this._flushingWrites) return;
       this._flushingWrites = true;
@@ -977,6 +978,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             this._writeQueueBytes = 0;
             for (const item of cbs) {
               if (item && typeof item.cb === 'function') item.cb(err);
+            }
+            // A peer that is gone may have said why, and that is still there to be read.
+            if (polled && (err.code === 'EPIPE' || err.code === 'ECONNRESET')) {
+              while (this._wantsRead() && !this._paused && this._handlePoll(1));
             }
             this.destroy(err);
             return;
