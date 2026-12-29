@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-29 06:47 UTC",
+  "generated_at": "2026-12-29 08:09 UTC",
   "git_sha": "484686659",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 177,
+      "passed": 179,
       "skipped": 16,
-      "failed": 72,
-      "pass_rate_pct": 71.08,
-      "coverage_pct": 66.79,
-      "elapsed_sec": 71.4,
+      "failed": 70,
+      "pass_rate_pct": 71.89,
+      "coverage_pct": 67.55,
+      "elapsed_sec": 74.0,
       "categories": {
         "(root)": {
           "passed": 15,
@@ -1337,12 +1337,12 @@
           "coverage_pct": 0.0
         },
         "dns": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 3,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 66.7
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "events": {
           "passed": 1,
@@ -1537,12 +1537,12 @@
           "coverage_pct": 40.0
         },
         "worker_threads": {
-          "passed": 3,
+          "passed": 4,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 5,
-          "pass_rate_pct": 60.0,
-          "coverage_pct": 60.0
+          "pass_rate_pct": 80.0,
+          "coverage_pct": 80.0
         },
         "zlib": {
           "passed": 7,
@@ -1556,14 +1556,10 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 18
+          "count": 17
         },
         {
           "error": "Error: Failed to spawn process: null",
-          "count": 2
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
           "count": 2
         },
         {
@@ -1587,15 +1583,15 @@
           "count": 1
         },
         {
+          "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
+          "count": 1
+        },
+        {
           "error": "Error: Expected function to throw",
           "count": 1
         },
         {
-          "error": "Error: Expected 44669337 >= 45822771",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected { address: '2a00:<line>:c17::64', family: 6 } to equal { address: '2a00:<line>:c17::65', family: 6 }",
+          "error": "Error: Expected 44215500 >= 45421363",
           "count": 1
         },
         {
@@ -1623,15 +1619,19 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
-          "count": 1
-        },
-        {
           "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
         },
         {
+          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
+          "count": 1
+        },
+        {
           "error": "Uncaught uncaughtException: RangeError: Array buffer allocation failed",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: RangeError: Invalid string length",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2685,
+      "passed": 2687,
       "skipped": 96,
-      "failed": 37,
-      "pass_rate_pct": 98.64,
-      "coverage_pct": 95.28,
-      "elapsed_sec": 237.6,
+      "failed": 35,
+      "pass_rate_pct": 98.71,
+      "coverage_pct": 95.35,
+      "elapsed_sec": 264.2,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 104,
+          "passed": 105,
           "skipped": 1,
-          "failed": 2,
+          "failed": 1,
           "total": 107,
-          "pass_rate_pct": 98.1,
-          "coverage_pct": 97.2
+          "pass_rate_pct": 99.1,
+          "coverage_pct": 98.1
         },
         "datetime": {
           "passed": 1,
@@ -2033,12 +2033,12 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 351,
+          "passed": 352,
           "skipped": 1,
-          "failed": 5,
+          "failed": 4,
           "total": 357,
-          "pass_rate_pct": 98.6,
-          "coverage_pct": 98.3
+          "pass_rate_pct": 98.9,
+          "coverage_pct": 98.6
         },
         "http2": {
           "passed": 268,
@@ -2619,11 +2619,11 @@
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (6.0s)",
-          "count": 13
+          "error": "at NodeAssertionError (<anonymous>:<line>)",
+          "count": 11
         },
         {
-          "error": "at NodeAssertionError (<anonymous>:<line>)",
+          "error": "TIMEOUT (6.0s)",
           "count": 11
         },
         {
@@ -2639,7 +2639,7 @@
           "count": 1
         },
         {
-          "error": "TypeError: The \"val\" argument must be of type boolean. Received type number (1)",
+          "error": "Uncaught uncaughtException: Error: FIPS mode not supported",
           "count": 1
         },
         {
@@ -2686,7 +2686,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 30.7,
+      "elapsed_sec": 31.4,
       "categories": {
         "buffer": {
           "passed": 0,
