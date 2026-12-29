@@ -490,7 +490,7 @@ fn writeAllFd(fd: c_int, data: []const u8) bool {
 // ---------------------------------------------------------------------------
 
 const MAX_HTTP_SERVERS = 16;
-const MAX_HTTP_CONNS = 64;
+const MAX_HTTP_CONNS = 512;
 const MAX_PIPE_FDS = 128;
 const MAX_HEADER_BYTES = 64 * 1024;
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
@@ -520,6 +520,9 @@ const HttpConn = struct {
     read_buf: std.ArrayListUnmanaged(u8) = .empty,
     header_end: ?usize = null,
     content_length: usize = 0,
+    /// Set while a `Transfer-Encoding: chunked` body arrives. Chunks are joined
+    /// in place, so once the last one is in the request looks like any other.
+    chunks: ?ChunkedBody = null,
     last_activity_ms: i64 = 0,
     is_head: bool = false,
     keep_alive: bool = false,
@@ -541,6 +544,7 @@ const HttpConn = struct {
         self.req_id = 0;
         self.header_end = null;
         self.content_length = 0;
+        self.chunks = null;
         self.last_activity_ms = 0;
         self.is_head = false;
         self.keep_alive = false;
@@ -560,6 +564,7 @@ const HttpConn = struct {
         self.req_id = next_req_id;
         self.header_end = null;
         self.content_length = 0;
+        self.chunks = null;
         self.is_head = false;
         self.keep_alive = false;
     }
@@ -573,6 +578,88 @@ const HttpConn = struct {
         self.state = .free;
     }
 };
+
+/// Joins the chunks of a request body inside the buffer they were read into.
+const ChunkedBody = struct {
+    /// Where the joined body ends so far.
+    out: usize,
+    /// Where the next unread chunk starts.
+    in: usize,
+
+    const Progress = enum { incomplete, complete };
+
+    fn init(header_end: usize) ChunkedBody {
+        return .{ .out = header_end, .in = header_end };
+    }
+
+    fn advance(self: *ChunkedBody, buf: *std.ArrayListUnmanaged(u8)) error{InvalidChunk}!Progress {
+        while (true) {
+            const items = buf.items;
+            const line_end = std.mem.indexOfPos(u8, items, self.in, "\r\n") orelse {
+                // A size and its extensions are short. Anything longer is not a chunk.
+                return if (items.len - self.in > 1024) error.InvalidChunk else .incomplete;
+            };
+            const line = items[self.in..line_end];
+            const digits = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, ';') orelse line.len], " \t");
+            if (digits.len == 0) return error.InvalidChunk;
+            for (digits) |digit| if (!std.ascii.isHex(digit)) return error.InvalidChunk;
+            const size = std.fmt.parseInt(u32, digits, 16) catch return error.InvalidChunk;
+            const start = line_end + 2;
+            if (size == 0) {
+                // Trailers, if any, end with an empty line.
+                var pos = start;
+                while (true) {
+                    const end = std.mem.indexOfPos(u8, items, pos, "\r\n") orelse
+                        return if (items.len - pos > MAX_HEADER_BYTES) error.InvalidChunk else .incomplete;
+                    const empty = end == pos;
+                    pos = end + 2;
+                    if (empty) break;
+                }
+                // What follows belongs to the next request.
+                std.mem.copyForwards(u8, items[self.out..], items[pos..]);
+                buf.items.len = self.out + (items.len - pos);
+                return .complete;
+            }
+            const end = start + size;
+            if (items.len < end + 2) return .incomplete;
+            if (!std.mem.eql(u8, items[end .. end + 2], "\r\n")) return error.InvalidChunk;
+            std.mem.copyForwards(u8, items[self.out..], items[start..end]);
+            self.out += size;
+            self.in = end + 2;
+        }
+    }
+};
+
+test "chunked bodies are joined in place however they arrive" {
+    const request = "HEAD5\r\nhello\r\n6;note=1\r\n world\r\n0\r\nTrailer: x\r\n\r\nNEXT";
+    for (1..request.len) |step| {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(std.testing.allocator);
+        try buf.appendSlice(std.testing.allocator, request[0..4]);
+        var body = ChunkedBody.init(4);
+        var sent: usize = 4;
+        var done = false;
+        while (!done) {
+            const next = @min(request.len, sent + step);
+            try std.testing.expect(next > sent);
+            try buf.appendSlice(std.testing.allocator, request[sent..next]);
+            sent = next;
+            done = try body.advance(&buf) == .complete;
+        }
+        try std.testing.expectEqualStrings("HEADhello world", buf.items[0..body.out]);
+        try std.testing.expectEqualStrings("NEXT"[0 .. buf.items.len - body.out], buf.items[body.out..]);
+    }
+}
+
+test "chunked bodies with a bad size or ending are refused" {
+    for ([_][]const u8{ "zz\r\nhi\r\n", "\r\nhi", "2\r\nhiXX", "-1\r\nhi\r\n", "fffffffff\r\n" }) |text| {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(std.testing.allocator);
+        try buf.appendSlice(std.testing.allocator, text);
+        var body = ChunkedBody.init(0);
+        try std.testing.expectError(error.InvalidChunk, body.advance(&buf));
+    }
+}
 
 fn parseHostV4(host: []const u8) u32 {
     if (host.len == 0 or std.mem.eql(u8, host, "0.0.0.0")) return 0;
@@ -1105,6 +1192,7 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_http_stream_chunk", httpStreamChunkNative);
         callback.registerCallback(self.ctx, global, "__home_app_http_stream_end", httpStreamEndNative);
         callback.registerCallback(self.ctx, global, "__home_app_http_stream_open", httpStreamOpenNative);
+        callback.registerCallback(self.ctx, global, "__home_app_http_detach", httpDetachNative);
         callback.registerCallback(self.ctx, global, "__home_app_http_stop", httpStopNative);
         callback.registerCallback(self.ctx, global, "__home_app_listen_open", tcpListenOpenNative);
         callback.registerCallback(self.ctx, global, "__home_app_listen_close", tcpListenCloseNative);
@@ -1293,6 +1381,7 @@ pub const Host = struct {
                         conn.read_buf.clearRetainingCapacity();
                         conn.header_end = null;
                         conn.content_length = 0;
+                        conn.chunks = null;
                         if (srv.is_unix) {
                             conn.remote_ip_len = 0;
                             conn.remote_port = 0;
@@ -1350,6 +1439,10 @@ pub const Host = struct {
                         if (std.mem.indexOf(u8, conn.read_buf.items, "\r\n\r\n")) |idx| {
                             conn.header_end = idx + 4;
                             conn.content_length = parseContentLength(conn.read_buf.items[0..idx]);
+                            if (hasChunkedBody(conn.read_buf.items[0..idx])) {
+                                conn.content_length = 0;
+                                conn.chunks = ChunkedBody.init(idx + 4);
+                            }
                         } else if (conn.read_buf.items.len > MAX_HEADER_BYTES) {
                             _ = writeAllFd(conn.fd, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                             conn.reset(self.allocator);
@@ -1357,6 +1450,16 @@ pub const Host = struct {
                         }
                     }
                     if (conn.header_end) |hend| {
+                        if (conn.chunks) |*chunks| {
+                            const chunk_progress = chunks.advance(&conn.read_buf) catch {
+                                _ = writeAllFd(conn.fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                conn.reset(self.allocator);
+                                break;
+                            };
+                            if (chunk_progress == .incomplete) continue;
+                            conn.content_length = chunks.out - hend;
+                            conn.chunks = null;
+                        }
                         if (conn.read_buf.items.len >= hend + conn.content_length) {
                             try self.dispatchHttpConn(conn, uncaught_handler);
                             break;
@@ -1365,7 +1468,7 @@ pub const Host = struct {
                 } else if (n == 0) {
                     // Peer closed before sending a full request.
                     if (conn.header_end) |hend| {
-                        if (conn.read_buf.items.len >= hend) {
+                        if (conn.chunks == null and conn.read_buf.items.len >= hend) {
                             try self.dispatchHttpConn(conn, uncaught_handler);
                             progressed = true;
                             break;
@@ -1771,6 +1874,17 @@ pub const Host = struct {
         }
     }
 };
+
+fn hasChunkedBody(headers: []const u8) bool {
+    var lines = std.mem.splitSequence(u8, headers, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), "transfer-encoding")) continue;
+        if (containsIgnoreCase(line[colon + 1 ..], "chunked")) return true;
+    }
+    return false;
+}
 
 fn parseContentLength(headers: []const u8) usize {
     var lines = std.mem.splitSequence(u8, headers, "\r\n");
@@ -2413,6 +2527,30 @@ fn httpStreamEndNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
         }
     }
     return api.JSValueMakeBoolean(cx, false);
+}
+
+/// Gives a request's connection away, for a protocol that takes it over.
+/// Args: (reqId). Returns [fd, bytes already read past the request], or null.
+/// The server forgets the connection: closing it is now the caller's job.
+fn httpDetachNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const host = currentHost(cx) orelse return api.JSValueMakeNull(cx);
+    if (argc < 1) return api.JSValueMakeNull(cx);
+
+    const req_id: u64 = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    for (&host.conns) |*conn| {
+        if (conn.state != .waiting_js or conn.req_id != req_id or conn.fd < 0) continue;
+        const request_end = @min(conn.read_buf.items.len, (conn.header_end orelse 0) + conn.content_length);
+        const rest = makeJsUint8Array(cx, conn.read_buf.items[request_end..]) orelse return api.JSValueMakeNull(cx);
+        api.JSValueProtect(cx, rest);
+        defer api.JSValueUnprotect(cx, rest);
+        const items = [_]?*JSValue{ api.JSValueMakeNumber(cx, @floatFromInt(conn.fd)), rest };
+        const taken = api.JSObjectMakeArray(cx, items.len, &items, null) orelse return api.JSValueMakeNull(cx);
+        conn.fd = -1;
+        conn.reset(host.allocator);
+        return @ptrCast(taken);
+    }
+    return api.JSValueMakeNull(cx);
 }
 
 fn httpStreamOpenNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {

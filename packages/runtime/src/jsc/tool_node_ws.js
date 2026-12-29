@@ -299,20 +299,22 @@ globalThis.__home_tool_init_ws = function(deps) {
         }
       }
 
-      close(code = 1000, reason = '') {
+      close(code, reason = '') {
         const state = getWsState(this);
         if (state.readyState >= 2) return;
         const wasOpen = state.readyState === 1;
         state.readyState = 2;
         if (wasOpen) {
           const rBuf = Buffer.from(String(reason), 'utf8');
-          const payload = Buffer.alloc(2 + rBuf.byteLength);
-          payload[0] = (code >> 8) & 0xff;
-          payload[1] = code & 0xff;
-          rBuf.copy(payload, 2);
+          // Without a code the frame is empty, and both ends report 1005.
+          const payload = Buffer.alloc(code === undefined ? 0 : 2 + rBuf.byteLength);
+          if (code !== undefined) {
+            payload.writeUInt16BE(code, 0);
+            rBuf.copy(payload, 2);
+          }
           try { this._sendFrame(0x8, payload); } catch {}
         }
-        this._finishClose(code, String(reason), true);
+        this._finishClose(code === undefined ? 1005 : code, String(reason), true);
       }
 
       _fail(err, closeCode = 1006) {
@@ -357,6 +359,9 @@ globalThis.__home_tool_init_ws = function(deps) {
     const netMod = builtins.net;
     const cryptoMod = builtins.crypto;
     const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+    const DETACH = Symbol.for('home.serve.detach');
+    // Windows has a server of its own that cannot give a connection away yet.
+    const canDetach = globalThis.process.platform !== 'win32';
     const HTTP_REASONS = {
       101: 'Switching Protocols', 200: 'OK', 201: 'Created', 202: 'Accepted', 204: 'No Content',
       301: 'Moved Permanently', 302: 'Found', 304: 'Not Modified', 307: 'Temporary Redirect', 308: 'Permanent Redirect',
@@ -402,37 +407,239 @@ globalThis.__home_tool_init_ws = function(deps) {
       return null;
     }
 
+    // The WebSocket half of a server: its open sockets, their topics and frames.
+    // `open` takes over a connection once the server has read its request.
+    function createServerSockets(initialHandler) {
+      let handler = initialHandler || {};
+      const active = new Set();
+      const topics = new Map();
+
+      const call = (name, ...args) => {
+        if (typeof handler[name] !== 'function') return;
+        try {
+          const result = handler[name](...args);
+          if (result && typeof result.catch === 'function') result.catch(() => {});
+        } catch {}
+      };
+      const bytesOf = (data) => {
+        if (data instanceof ArrayBuffer) return Buffer.from(data);
+        if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+        return Buffer.from(String(data), 'utf8');
+      };
+      const isBinary = (data) => data instanceof ArrayBuffer || ArrayBuffer.isView(data);
+
+      function publish(topic, data, sender) {
+        const members = topics.get(String(topic));
+        if (!members) return 0;
+        let reached = false;
+        for (const member of Array.from(members)) {
+          if (member !== sender && member.send(data) !== 0) reached = true;
+        }
+        return reached ? bytesOf(data).byteLength : 0;
+      }
+
+      function open(connection) {
+        const { header, options } = connection;
+        const key = header('sec-websocket-key');
+        if (!key || !(header('upgrade') || '').toLowerCase().includes('websocket')) return false;
+        const taken = connection.take();
+        if (!taken) return false;
+        const sock = taken.socket;
+
+        const accept = cryptoMod.createHash('sha1').update(key.trim() + WS_GUID).digest('base64');
+        const lines = [
+          'HTTP/1.1 101 Switching Protocols',
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Accept: ${accept}`,
+        ];
+        const extra = options && options.headers;
+        if (extra && typeof extra.forEach === 'function') extra.forEach((v, k) => lines.push(`${k}: ${v}`));
+        else if (extra && typeof extra === 'object') {
+          for (const [k, v] of Object.entries(extra)) {
+            if (v !== undefined && v !== null) lines.push(`${k}: ${v}`);
+          }
+        }
+        sock.write(lines.join('\r\n') + '\r\n\r\n');
+
+        const joined = new Set();
+        let closed = false;
+        let blocked = false;
+        let buf = Buffer.from(taken.rest);
+        let fragOpcode = 0;
+        let fragChunks = [];
+
+        const finishClose = (code, reason) => {
+          if (closed) return;
+          closed = true;
+          ws.readyState = 3;
+          active.delete(ws);
+          for (const topic of Array.from(joined)) leave(topic);
+          call('close', ws, code, reason);
+        };
+        const leave = (topic) => {
+          joined.delete(topic);
+          const members = topics.get(topic);
+          if (!members) return;
+          members.delete(ws);
+          if (members.size === 0) topics.delete(topic);
+        };
+        // As in Bun: the size when it went out, -1 when it is waiting for the
+        // reader, and 0 when it was dropped.
+        const sendFrame = (opcode, payload) => {
+          if (closed || ws.readyState !== 1 || sock.destroyed) return 0;
+          const limit = handler.backpressureLimit === undefined ? 16 * 1024 * 1024 : Number(handler.backpressureLimit);
+          if (sock.writableLength > limit) return 0;
+          sock.write(encodeServerWsFrame(opcode, payload));
+          if (sock.writableLength === 0) return payload.byteLength;
+          blocked = true;
+          return -1;
+        };
+
+        const ws = {
+          data: options && options.data !== undefined ? options.data : undefined,
+          readyState: 1,
+          binaryType: 'nodebuffer',
+          remoteAddress: sock.remoteAddress || '127.0.0.1',
+          get subscriptions() { return Array.from(joined); },
+          send(data) { return sendFrame(isBinary(data) ? 0x2 : 0x1, bytesOf(data)); },
+          sendText(text) { return sendFrame(0x1, bytesOf(String(text))); },
+          sendBinary(bytes) { return sendFrame(0x2, bytesOf(bytes)); },
+          ping(data) { return sendFrame(0x9, data === undefined ? Buffer.alloc(0) : bytesOf(data)); },
+          pong(data) { return sendFrame(0xA, data === undefined ? Buffer.alloc(0) : bytesOf(data)); },
+          getBufferedAmount() { return sock.writableLength; },
+          cork(fn) { return fn(ws); },
+          close(code = 1000, reason = '') {
+            if (closed) return;
+            const text = Buffer.from(String(reason || ''), 'utf8');
+            const payload = Buffer.alloc(2 + text.byteLength);
+            payload.writeUInt16BE(code, 0);
+            text.copy(payload, 2);
+            try {
+              if (!sock.destroyed) sock.write(encodeServerWsFrame(0x8, payload));
+            } catch {}
+            // Invoke websocket.close synchronously per Bun's ServerWebSocket contract
+            finishClose(code, String(reason || ''));
+            try { sock.end(); } catch {}
+          },
+          terminate() {
+            if (closed) return;
+            finishClose(1006, '');
+            try { sock.destroy(); } catch {}
+          },
+          subscribe(topic) {
+            const name = String(topic);
+            joined.add(name);
+            let members = topics.get(name);
+            if (!members) topics.set(name, members = new Set());
+            members.add(ws);
+            return true;
+          },
+          unsubscribe(topic) { leave(String(topic)); return true; },
+          isSubscribed(topic) { return joined.has(String(topic)); },
+          publish(topic, data) { return publish(topic, data, ws); },
+          publishText(topic, text) { return publish(topic, String(text), ws); },
+          publishBinary(topic, bytes) { return publish(topic, bytes, ws); },
+        };
+        const typed = (payload) => {
+          if (ws.binaryType === 'uint8array') return new Uint8Array(payload);
+          if (ws.binaryType === 'arraybuffer') return new Uint8Array(payload).buffer;
+          return payload;
+        };
+
+        function readFrames() {
+          while (!closed && buf.byteLength >= 2) {
+            const fin = (buf[0] & 0x80) !== 0;
+            const opcode = buf[0] & 0x0f;
+            const masked = (buf[1] & 0x80) !== 0;
+            let len = buf[1] & 0x7f;
+            let off = 2;
+            if (len === 126) {
+              if (buf.byteLength < 4) return;
+              len = buf.readUInt16BE(2);
+              off = 4;
+            } else if (len === 127) {
+              if (buf.byteLength < 10) return;
+              len = Number(buf.readBigUInt64BE(2));
+              off = 10;
+            }
+            if (len > (handler.maxPayloadLength === undefined ? 16 * 1024 * 1024 : Number(handler.maxPayloadLength))) {
+              ws.terminate();
+              return;
+            }
+            const start = off + (masked ? 4 : 0);
+            if (buf.byteLength < start + len) return;
+            const payload = Buffer.from(buf.subarray(start, start + len));
+            if (masked) {
+              for (let i = 0; i < len; i++) payload[i] ^= buf[off + (i & 3)];
+            }
+            buf = buf.subarray(start + len);
+
+            if (opcode === 0x8) {
+              const code = payload.byteLength >= 2 ? payload.readUInt16BE(0) : 1005;
+              try {
+                if (!sock.destroyed) sock.write(encodeServerWsFrame(0x8, payload));
+              } catch {}
+              finishClose(code, payload.byteLength > 2 ? payload.subarray(2).toString('utf8') : '');
+              try { sock.end(); } catch {}
+            } else if (opcode === 0x9) {
+              sendFrame(0xA, payload);
+              call('ping', ws, payload);
+            } else if (opcode === 0xA) {
+              call('pong', ws, payload);
+            } else if (opcode <= 0x2) {
+              if (opcode !== 0x0) {
+                fragOpcode = opcode;
+                fragChunks = [];
+              }
+              fragChunks.push(payload);
+              if (!fin) continue;
+              const whole = fragChunks.length === 1 ? payload : Buffer.concat(fragChunks);
+              fragChunks = [];
+              call('message', ws, fragOpcode === 0x1 ? whole.toString('utf8') : typed(whole));
+            }
+          }
+        }
+
+        sock.on('close', () => finishClose(1006, ''));
+        sock.on('error', () => finishClose(1006, ''));
+        sock.on('drain', () => {
+          if (!blocked || closed) return;
+          blocked = false;
+          call('drain', ws);
+        });
+        active.add(ws);
+        // Bun runs `open` before `upgrade` returns, so nothing arrives ahead of it.
+        call('open', ws);
+        sock.on('data', (chunk) => {
+          buf = buf.byteLength > 0 ? Buffer.concat([buf, chunk]) : Buffer.from(chunk);
+          readFrames();
+        });
+        if (buf.byteLength > 0) queueMicrotask(readFrames);
+        return true;
+      }
+
+      return {
+        open,
+        publish: (topic, data) => publish(topic, data, null),
+        subscriberCount: (topic) => { const members = topics.get(String(topic)); return members ? members.size : 0; },
+        get size() { return active.size; },
+        closeAll() { for (const ws of Array.from(active)) ws.terminate(); },
+        reload(next) { handler = next || {}; },
+      };
+    }
+
     function serveWithWebSocket(options) {
       const hostname = options.hostname || '0.0.0.0';
       const requestedPort = options.port !== undefined ? Number(options.port) : 3000;
       let fetchHandler = typeof options.fetch === 'function' ? options.fetch : () => new Response('Not Found', { status: 404 });
       let errorHandler = typeof options.error === 'function' ? options.error : null;
-      let wsHandler = options.websocket || {};
+      const sockets = createServerSockets(options.websocket);
 
       const upgradeCtxMap = new WeakMap();
       const activeSockets = new Set();
-      const activeWs = new Set();
-      const topicSubs = new Map();
       let pendingCount = 0;
       let stopped = false;
-
-      function unsubscribeAll(ws) {
-        for (const [topic, set] of topicSubs.entries()) {
-          set.delete(ws);
-          if (set.size === 0) topicSubs.delete(topic);
-        }
-      }
-
-      function publishToTopic(topic, data, excludeWs) {
-        const set = topicSubs.get(String(topic));
-        if (!set || set.size === 0) return 0;
-        let bytes = 0;
-        for (const target of Array.from(set)) {
-          if (target === excludeWs || target.readyState !== 1) continue;
-          bytes += target.send(data);
-        }
-        return bytes;
-      }
 
       async function writeHttpResponse(socket, resp, keepAlive) {
         if (socket.destroyed) return;
@@ -471,99 +678,13 @@ globalThis.__home_tool_init_ws = function(deps) {
       function onTcpConnection(socket) {
         activeSockets.add(socket);
         let buf = Buffer.alloc(0);
-        let wsState = null;
+        let upgraded = false;
 
-        socket.on('close', () => {
-          activeSockets.delete(socket);
-          if (wsState && !wsState.closed) {
-            wsState.finishClose(1006, '');
-          }
-        });
-        socket.on('error', () => {
-          if (wsState && !wsState.closed) {
-            wsState.finishClose(1006, '');
-          }
-        });
-
-        function pumpWsFrames() {
-          if (!wsState || wsState.closed) return;
-          while (buf.byteLength >= 2) {
-            const b0 = buf[0], b1 = buf[1];
-            const fin = (b0 & 0x80) !== 0;
-            const opcode = b0 & 0x0f;
-            const masked = (b1 & 0x80) !== 0;
-            let len = b1 & 0x7f;
-            let off = 2;
-            if (len === 126) {
-              if (buf.byteLength < 4) break;
-              len = (buf[2] << 8) | buf[3];
-              off = 4;
-            } else if (len === 127) {
-              if (buf.byteLength < 10) break;
-              len = Number(buf.readBigUInt64BE(2));
-              off = 10;
-            }
-            const maskLen = masked ? 4 : 0;
-            if (buf.byteLength < off + maskLen + len) break;
-            let payload = buf.subarray(off + maskLen, off + maskLen + len);
-            if (masked) {
-              const mask = buf.subarray(off, off + 4);
-              const unmasked = Buffer.allocUnsafe(len);
-              for (let i = 0; i < len; i++) unmasked[i] = payload[i] ^ mask[i & 3];
-              payload = unmasked;
-            } else {
-              payload = Buffer.from(payload);
-            }
-            buf = buf.subarray(off + maskLen + len);
-
-            if (opcode === 0x8) {
-              const code = payload.byteLength >= 2 ? ((payload[0] << 8) | payload[1]) : 1005;
-              const reason = payload.byteLength > 2 ? payload.subarray(2).toString('utf8') : '';
-              try {
-                if (!socket.destroyed) socket.write(encodeServerWsFrame(0x8, payload));
-              } catch {}
-              wsState.finishClose(code, reason);
-              try { socket.end(); } catch {}
-              return;
-            } else if (opcode === 0x9) {
-              try {
-                if (!socket.destroyed) socket.write(encodeServerWsFrame(0xA, payload));
-              } catch {}
-              if (typeof wsHandler.ping === 'function') {
-                try { wsHandler.ping(wsState.ws, payload); } catch {}
-              }
-            } else if (opcode === 0xA) {
-              if (typeof wsHandler.pong === 'function') {
-                try { wsHandler.pong(wsState.ws, payload); } catch {}
-              }
-            } else if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
-              let finalOpcode = opcode;
-              let finalPayload = payload;
-              if (opcode !== 0x0 && !fin) {
-                wsState.fragOpcode = opcode;
-                wsState.fragChunks = [payload];
-                continue;
-              } else if (opcode === 0x0) {
-                wsState.fragChunks.push(payload);
-                if (!fin) continue;
-                finalOpcode = wsState.fragOpcode || 0x2;
-                finalPayload = Buffer.concat(wsState.fragChunks);
-                wsState.fragOpcode = 0;
-                wsState.fragChunks = [];
-              }
-              if (typeof wsHandler.message === 'function') {
-                const msg = finalOpcode === 0x1 ? finalPayload.toString('utf8') : finalPayload;
-                try {
-                  const res = wsHandler.message(wsState.ws, msg);
-                  if (res && typeof res.catch === 'function') res.catch(() => {});
-                } catch {}
-              }
-            }
-          }
-        }
+        socket.on('close', () => { activeSockets.delete(socket); });
+        socket.on('error', () => {});
 
         function pumpHttp() {
-          while (!wsState && !socket.destroyed) {
+          while (!upgraded && !socket.destroyed) {
             const headEnd = buf.indexOf('\r\n\r\n');
             if (headEnd === -1) return;
             const headStr = buf.subarray(0, headEnd).toString('utf8');
@@ -615,9 +736,12 @@ globalThis.__home_tool_init_ws = function(deps) {
               socket,
               headers: headersObj,
               upgraded: false,
-              attachWs(state) {
-                wsState = state;
-                wsState.pump = pumpWsFrames;
+              // The WebSocket reads this connection from here on.
+              takeRest() {
+                upgraded = true;
+                const rest = buf;
+                buf = Buffer.alloc(0);
+                return rest;
               },
             };
             upgradeCtxMap.set(req, upCtx);
@@ -663,9 +787,9 @@ globalThis.__home_tool_init_ws = function(deps) {
         }
 
         socket.on('data', (chunk) => {
+          if (upgraded) return;
           buf = Buffer.concat([buf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
-          if (wsState) pumpWsFrames();
-          else pumpHttp();
+          pumpHttp();
         });
       }
 
@@ -686,7 +810,7 @@ globalThis.__home_tool_init_ws = function(deps) {
         url: typeof URL === 'function' ? new URL(`http://${displayHost}:${actualPort}/`) : `http://${displayHost}:${actualPort}/`,
         development: Boolean(options.development),
         get pendingRequests() { return pendingCount; },
-        get pendingWebSockets() { return activeWs.size; },
+        get pendingWebSockets() { return sockets.size; },
         requestIP(req) {
           const ctx = req && typeof req === 'object' ? upgradeCtxMap.get(req) : null;
           if (!ctx || !ctx.socket) return null;
@@ -698,160 +822,21 @@ globalThis.__home_tool_init_ws = function(deps) {
         upgrade(req, upgradeOpts) {
           const ctx = upgradeCtxMap.get(req);
           if (!ctx || ctx.upgraded || ctx.socket.destroyed) return false;
-          const upg = (ctx.headers.upgrade || '').toLowerCase();
-          const wsKey = ctx.headers['sec-websocket-key'];
-          if (!upg.includes('websocket') || !wsKey) return false;
-
-          const accept = cryptoMod.createHash('sha1').update(wsKey.trim() + WS_GUID).digest('base64');
-          const lines = [
-            'HTTP/1.1 101 Switching Protocols',
-            'Upgrade: websocket',
-            'Connection: Upgrade',
-            `Sec-WebSocket-Accept: ${accept}`,
-          ];
-          if (upgradeOpts && upgradeOpts.headers) {
-            const h = upgradeOpts.headers;
-            if (typeof h.forEach === 'function') h.forEach((v, k) => lines.push(`${k}: ${v}`));
-            else if (typeof h === 'object') {
-              for (const [k, v] of Object.entries(h)) {
-                if (v !== undefined && v !== null) lines.push(`${k}: ${v}`);
-              }
-            }
-          }
-          ctx.socket.write(lines.join('\r\n') + '\r\n\r\n');
-          ctx.upgraded = true;
-
-          const sock = ctx.socket;
-          const subs = new Set();
-          let closed = false;
-
-          const ws = {
-            data: upgradeOpts && upgradeOpts.data !== undefined ? upgradeOpts.data : undefined,
-            readyState: 1,
-            remoteAddress: sock.remoteAddress || '127.0.0.1',
-            send(data) {
-              if (closed || ws.readyState !== 1 || sock.destroyed) return 0;
-              let frame;
-              if (typeof data === 'string') {
-                const b = Buffer.from(data, 'utf8');
-                frame = encodeServerWsFrame(0x1, b);
-              } else if (ArrayBuffer.isView(data)) {
-                const b = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-                frame = encodeServerWsFrame(0x2, b);
-              } else if (data instanceof ArrayBuffer) {
-                frame = encodeServerWsFrame(0x2, Buffer.from(data));
-              } else {
-                const b = Buffer.from(String(data), 'utf8');
-                frame = encodeServerWsFrame(0x1, b);
-              }
-              sock.write(frame);
-              return frame.byteLength;
-            },
-            sendText(str) { return ws.send(String(str)); },
-            sendBinary(bytes) {
-              if (closed || ws.readyState !== 1 || sock.destroyed) return 0;
-              const b = bytes instanceof ArrayBuffer ? Buffer.from(bytes) : (ArrayBuffer.isView(bytes) ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) : Buffer.from(String(bytes)));
-              const frame = encodeServerWsFrame(0x2, b);
-              sock.write(frame);
-              return frame.byteLength;
-            },
-            ping(data) {
-              if (closed || ws.readyState !== 1 || sock.destroyed) return 0;
-              const b = data === undefined ? Buffer.alloc(0) : (typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data));
-              const frame = encodeServerWsFrame(0x9, b);
-              sock.write(frame);
-              return frame.byteLength;
-            },
-            pong(data) {
-              if (closed || ws.readyState !== 1 || sock.destroyed) return 0;
-              const b = data === undefined ? Buffer.alloc(0) : (typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data));
-              const frame = encodeServerWsFrame(0xA, b);
-              sock.write(frame);
-              return frame.byteLength;
-            },
-            close(code = 1000, reason = '') {
-              if (closed) return;
-              const rBuf = Buffer.from(String(reason || ''), 'utf8');
-              const payload = Buffer.alloc(2 + rBuf.byteLength);
-              payload[0] = (code >> 8) & 0xff;
-              payload[1] = code & 0xff;
-              rBuf.copy(payload, 2);
-              try {
-                if (!sock.destroyed) sock.write(encodeServerWsFrame(0x8, payload));
-              } catch {}
-              // Invoke websocket.close synchronously per Bun's ServerWebSocket contract
-              state.finishClose(code, String(reason || ''));
-              try { sock.end(); } catch {}
-            },
-            terminate() {
-              if (closed) return;
-              state.finishClose(1006, '');
-              try { sock.destroy(); } catch {}
-            },
-            subscribe(topic) {
-              const t = String(topic);
-              subs.add(t);
-              let set = topicSubs.get(t);
-              if (!set) { set = new Set(); topicSubs.set(t, set); }
-              set.add(ws);
-            },
-            unsubscribe(topic) {
-              const t = String(topic);
-              subs.delete(t);
-              const set = topicSubs.get(t);
-              if (set) {
-                set.delete(ws);
-                if (set.size === 0) topicSubs.delete(t);
-              }
-            },
-            isSubscribed(topic) { return subs.has(String(topic)); },
-            publish(topic, data) { return publishToTopic(topic, data, ws); },
-            publishText(topic, str) { return publishToTopic(topic, String(str), ws); },
-            publishBinary(topic, bytes) { return publishToTopic(topic, bytes, ws); },
-          };
-
-          const state = {
-            ws,
-            get closed() { return closed; },
-            fragOpcode: 0,
-            fragChunks: [],
-            pump: null,
-            finishClose(code, reason) {
-              if (closed) return;
-              closed = true;
-              ws.readyState = 3;
-              activeWs.delete(ws);
-              unsubscribeAll(ws);
-              if (typeof wsHandler.close === 'function') {
-                try { wsHandler.close(ws, code, reason); } catch {}
-              }
-            },
-          };
-
-          activeWs.add(ws);
-          ctx.attachWs(state);
-          queueMicrotask(() => {
-            if (!closed && typeof wsHandler.open === 'function') {
-              try {
-                const res = wsHandler.open(ws);
-                if (res && typeof res.catch === 'function') res.catch(() => {});
-              } catch {}
-            }
-            if (!closed && state.pump) state.pump();
+          ctx.upgraded = sockets.open({
+            take: () => ({ socket: ctx.socket, rest: ctx.takeRest() }),
+            header: name => ctx.headers[name],
+            options: upgradeOpts,
           });
-          return true;
+          return ctx.upgraded;
         },
-        publish(topic, data) {
-          return publishToTopic(topic, data, null);
-        },
+        publish: sockets.publish,
+        subscriberCount: sockets.subscriberCount,
         stop(closeActiveConnections) {
           if (stopped) return;
           stopped = true;
           try { tcpServer.close(); } catch {}
           if (closeActiveConnections) {
-            for (const ws of Array.from(activeWs)) {
-              try { ws.close(1001, ''); } catch {}
-            }
+            sockets.closeAll();
             for (const sock of Array.from(activeSockets)) {
               try { sock.destroy(); } catch {}
             }
@@ -864,7 +849,7 @@ globalThis.__home_tool_init_ws = function(deps) {
         reload(nextOpts) {
           if (nextOpts && typeof nextOpts.fetch === 'function') fetchHandler = nextOpts.fetch;
           if (nextOpts && typeof nextOpts.error === 'function') errorHandler = nextOpts.error;
-          if (nextOpts && nextOpts.websocket) wsHandler = nextOpts.websocket;
+          if (nextOpts && nextOpts.websocket) sockets.reload(nextOpts.websocket);
         },
         fetch(reqOrUrl, init) {
           const req = (typeof globalThis.Request === 'function' && reqOrUrl instanceof globalThis.Request)
@@ -889,6 +874,37 @@ globalThis.__home_tool_init_ws = function(deps) {
       return server;
     }
 
+    // The normal server, which can also give a connection to its WebSockets.
+    function serveAndUpgrade(options) {
+      const sockets = createServerSockets(options.websocket);
+      const server = origBunServe(options);
+      const stop = server.stop;
+      const reload = server.reload;
+      Object.defineProperty(server, 'pendingWebSockets', { get: () => sockets.size, enumerable: true, configurable: true });
+      return Object.assign(server, {
+        upgrade(req, upgradeOpts) {
+          return sockets.open({
+            take: () => {
+              const connection = server[DETACH](req);
+              return connection && { socket: new netMod.Socket({ fd: connection.fd, readable: true, writable: true }), rest: connection.rest };
+            },
+            header: name => req.headers.get(name),
+            options: upgradeOpts,
+          });
+        },
+        publish: sockets.publish,
+        subscriberCount: sockets.subscriberCount,
+        stop(closeActiveConnections) {
+          if (closeActiveConnections) sockets.closeAll();
+          return stop.call(server, closeActiveConnections);
+        },
+        reload(next) {
+          reload.call(server, next);
+          if (next && next.websocket) sockets.reload(next.websocket);
+        },
+      });
+    }
+
     const wrappedServe = function serve(options) {
       let serveOpts = options;
       const alsMod = builtins.async_hooks || builtins['node:async_hooks'];
@@ -908,9 +924,10 @@ globalThis.__home_tool_init_ws = function(deps) {
         }
         serveOpts = bound;
       }
-      const srv = (serveOpts && typeof serveOpts === 'object' && serveOpts.websocket)
-        ? serveWithWebSocket(serveOpts)
-        : origBunServe(serveOpts);
+      const wantsSockets = Boolean(serveOpts && typeof serveOpts === 'object' && serveOpts.websocket);
+      const srv = !wantsSockets
+        ? origBunServe(serveOpts)
+        : canDetach ? serveAndUpgrade(serveOpts) : serveWithWebSocket(serveOpts);
       if (srv && typeof Symbol !== 'undefined' && Symbol.dispose && typeof srv[Symbol.dispose] !== 'function') {
         srv[Symbol.dispose] = function() { if (typeof this.stop === 'function') this.stop(true); };
       }
