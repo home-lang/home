@@ -1,10 +1,12 @@
 //! Native zig-js VM realm isolation (#454), watchdog timeouts (#891),
 //! context retirement (#885), and real per-context memory accounting (#870).
 const std = @import("std");
+const builtin = @import("builtin");
 const options = @import("build_options");
 const api = @import("extern_fns.zig");
 const types = @import("opaques.zig");
 const callback = @import("callback.zig");
+const app_host = if (builtin.os.tag != .windows) @import("tool_app_host.zig") else struct {};
 
 const JSContextGroupRef = ?*anyopaque;
 
@@ -123,6 +125,21 @@ fn makeTimeoutError(ctx: *types.JSContextRef, timeout_ms: u64) ?*types.JSValue {
     return @ptrCast(err_obj);
 }
 
+fn makeInterruptedError(ctx: *types.JSContextRef) ?*types.JSValue {
+    const msg_ptr: [*:0]const u8 = "Script execution was interrupted by `SIGINT`";
+    const js_msg = api.JSStringCreateWithUTF8CString(msg_ptr) orelse return null;
+    defer api.JSStringRelease(js_msg);
+    const msg_val = api.JSValueMakeString(ctx, js_msg);
+    if (msg_val) |mv| api.JSValueProtect(ctx, mv);
+    defer if (msg_val) |mv| api.JSValueUnprotect(ctx, mv);
+    var err_args = [_]?*types.JSValue{msg_val};
+    const err_obj = api.JSObjectMakeError(ctx, 1, &err_args, null) orelse return null;
+    api.JSValueProtect(ctx, @ptrCast(err_obj));
+    defer api.JSValueUnprotect(ctx, @ptrCast(err_obj));
+    setProp(ctx, err_obj, "code", makeStringVal(ctx, "ERR_SCRIPT_EXECUTION_INTERRUPTED"));
+    return @ptrCast(err_obj);
+}
+
 fn evaluateWithOptionalTimeout(
     host_ctx: *types.JSContextRef,
     eval_ctx: *types.JSContextRef,
@@ -130,6 +147,7 @@ fn evaluateWithOptionalTimeout(
     filename: *types.JSString,
     starting_line: c_int,
     timeout_ms: u64,
+    break_on_sigint: bool,
     exception: api.ExceptionRef,
 ) ?*types.JSValue {
     const vm_ref: ?*anyopaque = if (comptime options.use_zig_js) JSC__JSGlobalObject__vm(host_ctx) else null;
@@ -138,11 +156,36 @@ fn evaluateWithOptionalTimeout(
             JSC__VM__setExecutionTimeLimit(vm_ref, @as(f64, @floatFromInt(timeout_ms)) / 1000.0);
         }
     }
+    if (comptime builtin.os.tag != .windows) {
+        if (break_on_sigint) {
+            app_host.enterVmBreakOnSigint(vm_ref, eval_ctx);
+        }
+    }
+    defer if (comptime builtin.os.tag != .windows) {
+        if (break_on_sigint) {
+            app_host.exitVmBreakOnSigint();
+        }
+    };
     var local_exc: ?*types.JSValue = null;
     const res = api.JSEvaluateScript(eval_ctx, source, null, filename, starting_line, &local_exc);
+    const caught_sigint = if (comptime builtin.os.tag != .windows)
+        (break_on_sigint and app_host.takeVmBreakSigintCaught())
+    else
+        false;
     if (comptime options.use_zig_js) {
         if (timeout_ms > 0 and vm_ref != null) {
             JSC__VM__clearExecutionTimeLimit(vm_ref);
+        }
+        if (caught_sigint) {
+            if (vm_ref != null) JSC__VM__clearHasTerminationRequest(vm_ref);
+            JSGlobalObject__clearTerminationException(host_ctx);
+            if (eval_ctx != host_ctx) JSGlobalObject__clearTerminationException(eval_ctx);
+            if (exception != null) {
+                exception[0] = makeInterruptedError(host_ctx);
+            }
+            return null;
+        }
+        if (timeout_ms > 0 and vm_ref != null) {
             if (JSC__VM__hasTerminationRequest(vm_ref)) {
                 JSC__VM__clearHasTerminationRequest(vm_ref);
                 JSGlobalObject__clearTerminationException(host_ctx);
@@ -177,6 +220,7 @@ fn runScript(
     defer api.JSStringRelease(filename);
     var line_num: c_int = 1;
     var timeout_ms: u64 = 0;
+    var break_on_sigint: bool = false;
     if (count >= 3 and api.JSValueIsNumber(c, args[2])) {
         const ln = api.JSValueToNumber(c, args[2], null);
         if (std.math.isFinite(ln)) line_num = @intFromFloat(@max(1.0, @min(ln + 1.0, 2_000_000_000.0)));
@@ -185,7 +229,10 @@ fn runScript(
         const tm = api.JSValueToNumber(c, args[3], null);
         if (std.math.isFinite(tm) and tm > 0) timeout_ms = @intFromFloat(@min(tm, 4_294_967_295.0));
     }
-    return evaluateWithOptionalTimeout(c, c, source, filename, line_num, timeout_ms, exception);
+    if (count >= 5 and args[4] != null) {
+        break_on_sigint = api.JSValueToBoolean(c, args[4]);
+    }
+    return evaluateWithOptionalTimeout(c, c, source, filename, line_num, timeout_ms, break_on_sigint, exception);
 }
 
 fn vmCreateRealm(
@@ -255,6 +302,7 @@ fn vmEvalRealm(
 
     var line_num: c_int = 1;
     var timeout_ms: u64 = 0;
+    var break_on_sigint: bool = false;
     if (count >= 4 and api.JSValueIsNumber(c, args[3])) {
         const ln = api.JSValueToNumber(c, args[3], null);
         if (std.math.isFinite(ln)) line_num = @intFromFloat(@max(1.0, @min(ln + 1.0, 2_000_000_000.0)));
@@ -263,8 +311,11 @@ fn vmEvalRealm(
         const tm = api.JSValueToNumber(c, args[4], null);
         if (std.math.isFinite(tm) and tm > 0) timeout_ms = @intFromFloat(@min(tm, 4_294_967_295.0));
     }
+    if (count >= 6 and args[5] != null) {
+        break_on_sigint = api.JSValueToBoolean(c, args[5]);
+    }
 
-    return evaluateWithOptionalTimeout(c, entry.sub_ctx, source, filename, line_num, timeout_ms, exception);
+    return evaluateWithOptionalTimeout(c, entry.sub_ctx, source, filename, line_num, timeout_ms, break_on_sigint, exception);
 }
 
 fn vmReleaseRealm(

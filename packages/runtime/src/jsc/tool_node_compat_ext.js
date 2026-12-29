@@ -8718,6 +8718,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           enoent.spawnargs = prep.effArgs;
           return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error: enoent };
         }
+        if (Array.isArray(effOpts.stdio)) {
+          const fsMod = builtins.fs;
+          if (fsMod && typeof fsMod.fstatSync === 'function') {
+            for (let si = 0; si < effOpts.stdio.length; si++) {
+              const sv = effOpts.stdio[si];
+              if (typeof sv === 'number' && sv > 2) {
+                try {
+                  fsMod.fstatSync(sv);
+                } catch (fdErr) {
+                  if (fdErr && fdErr.code === 'EBADF') {
+                    const ebadf = new Error(`spawnSync ${command} EBADF`);
+                    ebadf.errno = -9;
+                    ebadf.code = 'EBADF';
+                    ebadf.syscall = `spawnSync ${command}`;
+                    ebadf.path = command;
+                    ebadf.spawnargs = prep.effArgs;
+                    return { pid: 0, output: null, stdout: null, stderr: null, status: null, signal: null, error: ebadf };
+                  }
+                }
+              }
+            }
+          }
+        }
         const res = origSpawnSync(prep.effCmd, prep.effArgs, prep.safeOpts);
         if (res && typeof res === 'object') {
           if (res.error && res.error.code === 'ETIMEDOUT' && res.signal === null && typeof res.status === 'number' && res.status >= 129 && res.status <= 192) {

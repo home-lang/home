@@ -154,7 +154,12 @@
   Module.Module = Module;
   Module._cache = Object.create(null);
   Module._nodeModulePaths = function(from) {
-    const resolved = pathApi.resolve(from || '.');
+    if (typeof from !== 'string') {
+      const err = new TypeError(`The "from" argument must be of type string. Received ${from === null ? 'null' : typeof from}`);
+      err.code = 'ERR_INVALID_ARG_TYPE';
+      throw err;
+    }
+    const resolved = pathApi.resolve(from);
     const paths = [];
     let current = resolved;
     while (true) {
@@ -174,13 +179,26 @@
       request.startsWith('./') || request.startsWith('../') ||
       (isWindows && (request.startsWith('.\\') || request.startsWith('..\\')));
     if (isRelative && (!parent || (!parent.filename && !parent.path))) return ['.'];
-    const baseDir = parent && typeof parent.filename === 'string' && parent.filename.length > 0
-      ? pathApi.dirname(parent.filename)
-      : (parent && typeof parent.path === 'string' && parent.path.length > 0
-        ? pathApi.resolve(parent.path)
-        : (typeof process !== 'undefined' && typeof process.cwd === 'function' ? process.cwd() : '.'));
-    if (isRelative) return [baseDir];
-    const paths = Module._nodeModulePaths(baseDir);
+    if (isRelative) {
+      const baseDir = parent && typeof parent.filename === 'string' && parent.filename.length > 0
+        ? pathApi.dirname(parent.filename)
+        : pathApi.resolve(parent.path);
+      return [baseDir];
+    }
+    const paths = [];
+    if (parent && Array.isArray(parent.paths)) {
+      for (let i = 0; i < parent.paths.length; i++) {
+        if (paths.indexOf(parent.paths[i]) === -1) paths.push(parent.paths[i]);
+      }
+    } else if (parent && ((typeof parent.filename === 'string' && parent.filename.length > 0) || (typeof parent.path === 'string' && parent.path.length > 0))) {
+      const baseDir = typeof parent.filename === 'string' && parent.filename.length > 0
+        ? pathApi.dirname(parent.filename)
+        : pathApi.resolve(parent.path);
+      const fromParent = Module._nodeModulePaths(baseDir);
+      for (let i = 0; i < fromParent.length; i++) {
+        if (paths.indexOf(fromParent[i]) === -1) paths.push(fromParent[i]);
+      }
+    }
     const nodePathEnv = typeof process !== 'undefined' && process.env && process.env.NODE_PATH;
     if (typeof nodePathEnv === 'string' && nodePathEnv.length > 0) {
       nodePathEnv.split(isWindows ? ';' : ':').forEach(function(entry) {

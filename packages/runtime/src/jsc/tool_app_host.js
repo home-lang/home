@@ -30,6 +30,7 @@
   const unregisterPipeFdNative = globalThis.__home_app_unregister_pipe_fd;
   const ptySetRawModeNative = globalThis.__home_tool_pty_set_raw_mode;
   const takeSignals = globalThis.__home_app_take_signals;
+  const setSignalMask = globalThis.__home_app_set_signal_mask;
   const tzLocalNameNative = globalThis.__home_app_tz_local_name;
   const tzPartsNative = globalThis.__home_app_tz_parts;
   const iconvDecodeNative = globalThis.__home_app_iconv_decode;
@@ -70,7 +71,7 @@
     '__home_app_fetch_start', '__home_app_fetch_poll',
     '__home_app_spawn_async', '__home_app_spawn_detached', '__home_app_waitpid', '__home_app_kill',
     '__home_app_fd_read_into', '__home_app_fd_write_from', '__home_app_fd_close',
-    '__home_app_register_pipe_fd', '__home_app_unregister_pipe_fd', '__home_app_take_signals',
+    '__home_app_register_pipe_fd', '__home_app_unregister_pipe_fd', '__home_app_take_signals', '__home_app_set_signal_mask',
     '__home_app_tz_local_name', '__home_app_tz_parts', '__home_app_iconv_decode',
     '__home_app_fs_read_into', '__home_app_fs_write_from', '__home_app_fs_opendir_check',
     '__home_app_fs_statfs', '__home_app_fs_rmdir', '__home_app_fs_truncate',
@@ -2544,6 +2545,7 @@
           process.exit(128 + num);
         }
       }
+      if (typeof syncSignalMask === 'function') syncSignalMask();
     }
 
     // 2. Background native TLS fetches
@@ -2830,6 +2832,42 @@
     globalThis.__home_tool_net_sync_host_mode();
   }
   setEventTick(eventTick);
+
+  // Dynamically toggle POSIX SIGINT/SIGTERM/SIGHUP trapping based on JS listeners
+  // without polluting process.eventNames() with internal newListener/removeListener hooks.
+  let syncSignalMask = null;
+  if (typeof setSignalMask === 'function' && globalThis.process) {
+    const proc = globalThis.process;
+    let curSigMask = 0;
+    syncSignalMask = function syncSignalMaskImpl() {
+      let mask = 0;
+      if (typeof proc.listenerCount === 'function') {
+        if (proc.listenerCount('SIGINT') > 0) mask |= 1;
+        if (proc.listenerCount('SIGTERM') > 0) mask |= 2;
+        if (proc.listenerCount('SIGHUP') > 0) mask |= 4;
+      }
+      if (mask !== curSigMask) {
+        curSigMask = mask;
+        setSignalMask(mask);
+      }
+    };
+    syncSignalMask();
+    const sigMethods = ['on', 'addListener', 'once', 'prependListener', 'prependOnceListener', 'off', 'removeListener', 'removeAllListeners'];
+    for (let i = 0; i < sigMethods.length; i++) {
+      const m = sigMethods[i];
+      if (typeof proc[m] === 'function') {
+        const orig = proc[m];
+        proc[m] = function wrappedProcessSignalHook() {
+          const res = orig.apply(this, arguments);
+          const ev = arguments[0];
+          if (ev === undefined || ev === 'SIGINT' || ev === 'SIGTERM' || ev === 'SIGHUP') {
+            syncSignalMask();
+          }
+          return res;
+        };
+      }
+    }
+  }
 
   // -------------------------------------------------------------------------
   // Augment node:fs & node:fs/promises
@@ -3449,6 +3487,13 @@
     if (errTargetFd >= 0) stderrMode = 'pipe';
     const extraPipePairs = [];
     if (Array.isArray(stdio)) {
+      let hasExtraPipe = false;
+      for (let i = 3; i < stdio.length; i++) {
+        if (stdio[i] === 'pipe') { hasExtraPipe = true; break; }
+      }
+      if (hasExtraPipe && !globalThis.__home_tool_ipc_sockets && builtins) {
+        void builtins.net;
+      }
       const ipcSocks = globalThis.__home_tool_ipc_sockets;
       for (let i = 3; i < stdio.length; i++) {
         const entry = stdio[i];
@@ -5601,8 +5646,11 @@
         try { delete globalThis.process.env.HOME_STDIN_IS_FILE; } catch {}
       }
       let stdinIsFile = hadHomeStdinIsFile;
-      if (!stdinIsFile && fs && typeof fs.fstatSync === 'function') {
-        try { stdinIsFile = Boolean(fs.fstatSync(0).isFile()); } catch {}
+      if (!stdinIsFile && typeof fsFdFstat === 'function') {
+        try {
+          const st0 = fsFdFstat(0);
+          if (st0) stdinIsFile = Boolean(st0.isFile);
+        } catch {}
       }
       const ttyMod = builtins['node:tty'] || builtins.tty;
       const stdinIsTty = !stdinIsFile && Boolean((globalThis.process.stdin && globalThis.process.stdin.isTTY) || (ttyMod && typeof ttyMod.isatty === 'function' && ttyMod.isatty(0)));

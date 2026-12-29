@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const options = @import("build_options");
 const api = @import("extern_fns.zig");
 const types = @import("opaques.zig");
 const callback = @import("callback.zig");
@@ -99,13 +100,22 @@ const IfAddrs = extern struct {
 extern "c" fn getifaddrs(ifap: *?*IfAddrs) c_int;
 extern "c" fn freeifaddrs(ifa: ?*IfAddrs) void;
 
+extern "c" fn JSC__VM__notifyNeedTermination(vm_ref: ?*anyopaque) void;
+extern "c" fn JSGlobalObject__requestTermination(global: ?*JSContextRef) void;
+
 // ---------------------------------------------------------------------------
 // POSIX signal flag (async-signal-safe atomic bitmask)
 // ---------------------------------------------------------------------------
 
 var g_pending_signals = std.atomic.Value(u32).init(0);
+var g_trapped_signal_mask = std.atomic.Value(u32).init(0);
 var g_signals_installed = std.atomic.Value(bool).init(false);
 var g_wake_pipe = [2]c_int{ -1, -1 };
+
+var g_vm_break_on_sigint_active = std.atomic.Value(bool).init(false);
+var g_vm_break_sigint_caught = std.atomic.Value(bool).init(false);
+var g_vm_break_vm_ref = std.atomic.Value(usize).init(0);
+var g_vm_break_ctx_ref = std.atomic.Value(usize).init(0);
 
 const SIG_BIT_INT: u32 = 1 << 0;
 const SIG_BIT_TERM: u32 = 1 << 1;
@@ -135,6 +145,16 @@ fn nowMs() i64 {
 }
 
 fn signalHandler(sig: c.SIG) callconv(.c) void {
+    if (sig == .INT and g_vm_break_on_sigint_active.load(.acquire)) {
+        g_vm_break_sigint_caught.store(true, .release);
+        if (comptime options.use_zig_js) {
+            const vm_ptr = g_vm_break_vm_ref.load(.acquire);
+            if (vm_ptr != 0) JSC__VM__notifyNeedTermination(@ptrFromInt(vm_ptr));
+            const ctx_ptr = g_vm_break_ctx_ref.load(.acquire);
+            if (ctx_ptr != 0) JSGlobalObject__requestTermination(@ptrFromInt(ctx_ptr));
+        }
+        return;
+    }
     const bit: u32 = switch (sig) {
         .INT => SIG_BIT_INT,
         .TERM => SIG_BIT_TERM,
@@ -154,6 +174,46 @@ fn emptySigset() c.sigset_t {
     return mask;
 }
 
+fn updatePosixSignalHandlers() void {
+    const mask = g_trapped_signal_mask.load(.acquire);
+    const trap_int = ((mask & SIG_BIT_INT) != 0) or g_vm_break_on_sigint_active.load(.acquire);
+    const trap_term = (mask & SIG_BIT_TERM) != 0;
+    const trap_hup = (mask & SIG_BIT_HUP) != 0;
+
+    var act = c.Sigaction{
+        .handler = .{ .handler = signalHandler },
+        .mask = emptySigset(),
+        .flags = c.SA.RESTART,
+    };
+    var dfl = c.Sigaction{
+        .handler = .{ .handler = c.SIG.DFL },
+        .mask = emptySigset(),
+        .flags = 0,
+    };
+    _ = c.sigaction(c.SIG.INT, if (trap_int) &act else &dfl, null);
+    _ = c.sigaction(c.SIG.TERM, if (trap_term) &act else &dfl, null);
+    _ = c.sigaction(c.SIG.HUP, if (trap_hup) &act else &dfl, null);
+}
+
+pub fn enterVmBreakOnSigint(vm_ref: ?*anyopaque, eval_ctx: ?*JSContextRef) void {
+    g_vm_break_sigint_caught.store(false, .release);
+    g_vm_break_vm_ref.store(if (vm_ref) |p| @intFromPtr(p) else 0, .release);
+    g_vm_break_ctx_ref.store(if (eval_ctx) |p| @intFromPtr(p) else 0, .release);
+    g_vm_break_on_sigint_active.store(true, .release);
+    updatePosixSignalHandlers();
+}
+
+pub fn exitVmBreakOnSigint() void {
+    g_vm_break_on_sigint_active.store(false, .release);
+    g_vm_break_vm_ref.store(0, .release);
+    g_vm_break_ctx_ref.store(0, .release);
+    updatePosixSignalHandlers();
+}
+
+pub fn takeVmBreakSigintCaught() bool {
+    return g_vm_break_sigint_caught.swap(false, .acq_rel);
+}
+
 fn installPosixSignals() void {
     if (g_signals_installed.swap(true, .acq_rel)) return;
     if (c.pipe(&g_wake_pipe) == 0) {
@@ -168,14 +228,9 @@ fn installPosixSignals() void {
     };
     _ = c.sigaction(c.SIG.PIPE, &ign, null);
 
-    var act = c.Sigaction{
-        .handler = .{ .handler = signalHandler },
-        .mask = emptySigset(),
-        .flags = c.SA.RESTART,
-    };
-    _ = c.sigaction(c.SIG.INT, &act, null);
-    _ = c.sigaction(c.SIG.TERM, &act, null);
-    _ = c.sigaction(c.SIG.HUP, &act, null);
+    // Leave SIGINT/SIGTERM/SIGHUP at SIG_DFL until JS registers a listener or
+    // vm breakOnSigint activates, so default OS signals terminate infinite loops.
+    updatePosixSignalHandlers();
     var chld = c.Sigaction{
         .handler = .{ .handler = signalHandler },
         .mask = emptySigset(),
@@ -948,6 +1003,7 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_register_pipe_fd", registerPipeFdNative);
         callback.registerCallback(self.ctx, global, "__home_app_unregister_pipe_fd", unregisterPipeFdNative);
         callback.registerCallback(self.ctx, global, "__home_app_take_signals", takeSignalsNative);
+        callback.registerCallback(self.ctx, global, "__home_app_set_signal_mask", setSignalMaskNative);
         callback.registerCallback(self.ctx, global, "__home_app_tz_local_name", tzLocalNameNative);
         callback.registerCallback(self.ctx, global, "__home_app_tz_parts", tzPartsNative);
         callback.registerCallback(self.ctx, global, "__home_app_iconv_decode", iconvDecodeNative);
@@ -2938,6 +2994,19 @@ fn takeSignalsNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize
     const cx = ctx orelse return null;
     const bits = g_pending_signals.fetchAnd(~USER_SIG_MASK, .acq_rel) & USER_SIG_MASK;
     return api.JSValueMakeNumber(cx, @floatFromInt(bits));
+}
+
+fn setSignalMaskNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc >= 1 and api.JSValueIsNumber(cx, argv[0])) {
+        const num = api.JSValueToNumber(cx, argv[0], null);
+        if (std.math.isFinite(num) and num >= 0) {
+            const mask: u32 = @as(u32, @intFromFloat(@min(num, 255.0))) & USER_SIG_MASK;
+            g_trapped_signal_mask.store(mask, .release);
+            updatePosixSignalHandlers();
+        }
+    }
+    return api.JSValueMakeUndefined(cx);
 }
 
 fn gcRequestNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {

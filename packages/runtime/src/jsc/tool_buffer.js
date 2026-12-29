@@ -1168,7 +1168,14 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
         return writeEncodedDirect(this, string, offset, length, enc);
       };
       Buffer.prototype[prefix + 'Slice'] = function(start, end) {
-        return this.toString(enc, start, end);
+        if (!ArrayBuffer.isView(this)) throw new TypeError('argument must be a buffer');
+        const s = start === undefined ? 0 : Math.trunc(Number(start));
+        const e = end === undefined ? this.byteLength : Math.trunc(Number(end));
+        if (s < 0 || e < 0) throw new RangeError('Index out of range');
+        if (e > this.byteLength && s < e) throw new RangeError('Index out of range');
+        if (s >= e || s >= this.byteLength) return '';
+        const view = this instanceof Bytes ? this : new Bytes(this.buffer, this.byteOffset, this.byteLength);
+        return Buffer.prototype.toString.call(view, enc, s, e);
       };
     }
 

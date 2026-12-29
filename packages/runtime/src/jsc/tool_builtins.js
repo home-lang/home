@@ -858,7 +858,7 @@
       let prev = statForWatch(key, asBigInt);
       let missingNotified = false;
       let stopped = false;
-      const timer = globalThis.setInterval(() => {
+      const pollStat = () => {
         if (stopped) return;
         const curr = statForWatch(key, asBigInt);
         const isZeroIno = curr.ino === 0 || curr.ino === 0n;
@@ -872,13 +872,23 @@
           missingNotified = true;
           watcher.emit('change', curr, prev);
         }
-      }, interval);
+      };
+      let initTimer = null;
+      if (prev.ino === 0 || prev.ino === 0n) {
+        initTimer = globalThis.setTimeout(pollStat, 0);
+        if (!persistent && initTimer && typeof initTimer.unref === 'function') initTimer.unref();
+      }
+      const timer = globalThis.setInterval(pollStat, interval);
       if (!persistent && timer && typeof timer.unref === 'function') timer.unref();
       watcher.ref = function() { if (timer && typeof timer.ref === 'function') timer.ref(); return watcher; };
       watcher.unref = function() { if (timer && typeof timer.unref === 'function') timer.unref(); return watcher; };
       watcher.stop = function() {
         if (stopped) return;
         stopped = true;
+        if (initTimer !== null) {
+          globalThis.clearTimeout(initTimer);
+          initTimer = null;
+        }
         globalThis.clearInterval(timer);
         statWatchers.delete(key);
         if (globalThis.process && typeof globalThis.process.nextTick === 'function') {

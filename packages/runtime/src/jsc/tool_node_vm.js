@@ -766,7 +766,7 @@ globalThis.__home_tool_init_vm = function(deps) {
       }
     }
 
-    function evalInNativeRealm(entry, sandbox, code, filename, lineOffset, timeoutMs, importModuleDynamically, referrer, columnOffset, displayErrors) {
+    function evalInNativeRealm(entry, sandbox, code, filename, lineOffset, timeoutMs, importModuleDynamically, referrer, columnOffset, displayErrors, breakOnSigint) {
       const codeStr = String(code);
       let runCode = codeStr;
       let installedDynImport = false;
@@ -806,12 +806,12 @@ globalThis.__home_tool_init_vm = function(deps) {
       const protoSnapshots = shouldSync ? syncInToRealm(sandbox, entry.global) : null;
       try {
         return runWithVmDeadline(timeoutMs || 0, (effTimeout) => {
-          const res = nativeEvalRealm(entry.id, runCode, filename || 'evalmachine.<anonymous>', lineOffset || 0, effTimeout);
+          const res = nativeEvalRealm(entry.id, runCode, filename || 'evalmachine.<anonymous>', lineOffset || 0, effTimeout, Boolean(breakOnSigint));
           if (entry && typeof entry._drainMicrotasks === 'function' && entry._microtaskQueue && entry._microtaskQueue.length > 0) {
-            if (effTimeout > 0) {
+            if (effTimeout > 0 || breakOnSigint) {
               try {
                 Object.defineProperty(entry.global, '__home_vm_drain', { value: entry._drainMicrotasks, configurable: true, writable: true, enumerable: false });
-                nativeEvalRealm(entry.id, 'globalThis.__home_vm_drain()', filename || 'evalmachine.<anonymous>', lineOffset || 0, effTimeout);
+                nativeEvalRealm(entry.id, 'globalThis.__home_vm_drain()', filename || 'evalmachine.<anonymous>', lineOffset || 0, effTimeout, Boolean(breakOnSigint));
               } finally {
                 try { delete entry.global.__home_vm_drain; } catch {}
               }
@@ -903,12 +903,12 @@ globalThis.__home_tool_init_vm = function(deps) {
 
     vmMod.runInThisContext = function runInThisContext(code, options) {
       const cOpts = parseScriptConstructOpts(options, true);
-      const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, false) : { timeout: 0 };
+      const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, false) : { timeout: 0, breakOnSigint: false };
       const dispErr = (options && typeof options === 'object') ? options.displayErrors : undefined;
       try {
         if (typeof nativeRunScript === 'function') {
           return runWithVmDeadline(eOpts.timeout || 0, (effTimeout) =>
-            nativeRunScript(String(code), cOpts.filename, cOpts.lineOffset, effTimeout)
+            nativeRunScript(String(code), cOpts.filename, cOpts.lineOffset, effTimeout, Boolean(eOpts.breakOnSigint))
           );
         }
         return origRunInThis(String(code), { filename: cOpts.filename });
@@ -925,11 +925,11 @@ globalThis.__home_tool_init_vm = function(deps) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "contextifiedObject" argument must be an vm.Context.${vmReceived(contextifiedObject)}`, TypeError);
       }
       const cOpts = parseScriptConstructOpts(options, true);
-      const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, false) : { timeout: 0 };
+      const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, false) : { timeout: 0, breakOnSigint: false };
       const dispErr = (options && typeof options === 'object') ? options.displayErrors : undefined;
       const entry = contextMap.get(contextifiedObject);
       if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
-        return evalInNativeRealm(entry, contextifiedObject, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout, undefined, undefined, cOpts.columnOffset, dispErr);
+        return evalInNativeRealm(entry, contextifiedObject, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout, undefined, undefined, cOpts.columnOffset, dispErr, eOpts.breakOnSigint);
       }
       const fn = new Function('ctx', `with (ctx) { return eval(${JSON.stringify(String(code))}); }`);
       return fn(contextifiedObject);
@@ -937,12 +937,12 @@ globalThis.__home_tool_init_vm = function(deps) {
 
     vmMod.runInNewContext = function runInNewContext(code, contextObject, options) {
       const cOpts = parseScriptConstructOpts(options, true);
-      const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, true) : { timeout: 0 };
+      const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, true) : { timeout: 0, breakOnSigint: false };
       const dispErr = (options && typeof options === 'object') ? options.displayErrors : undefined;
       if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && contextObject !== null && typeof contextObject === 'object' && contextMap.has(contextObject)) {
         const entry = contextMap.get(contextObject);
         if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
-          return evalInNativeRealm(entry, contextObject, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout, undefined, undefined, cOpts.columnOffset, dispErr);
+          return evalInNativeRealm(entry, contextObject, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout, undefined, undefined, cOpts.columnOffset, dispErr, eOpts.breakOnSigint);
         }
       }
       if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && (typeof contextObject !== 'object' || contextObject === null)) {
@@ -953,7 +953,7 @@ globalThis.__home_tool_init_vm = function(deps) {
       if (entry && typeof nativeEvalRealm === 'function') {
         const sandbox = (contextObject === undefined || contextObject === DONT_CONTEXTIFY) ? null : contextObject;
         try {
-          return evalInNativeRealm(entry, sandbox, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout, undefined, undefined, cOpts.columnOffset, dispErr);
+          return evalInNativeRealm(entry, sandbox, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout, undefined, undefined, cOpts.columnOffset, dispErr, eOpts.breakOnSigint);
         } finally {
           if (typeof nativeReleaseRealm === 'function') nativeReleaseRealm(entry.id);
         }
@@ -1029,7 +1029,7 @@ globalThis.__home_tool_init_vm = function(deps) {
         }
         try {
           if (typeof nativeRunScript === 'function') {
-            return nativeRunScript(runCode, this._filename, this._lineOffset, e.timeout);
+            return nativeRunScript(runCode, this._filename, this._lineOffset, e.timeout, Boolean(e.breakOnSigint));
           }
           return origRunInThis(runCode, { filename: this._filename });
         } catch (err) {
@@ -1054,7 +1054,7 @@ globalThis.__home_tool_init_vm = function(deps) {
         const e = parseScriptExecOpts(options, false);
         const entry = contextMap.get(contextifiedObject);
         if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
-          return evalInNativeRealm(entry, contextifiedObject, this._execCode, this._filename, this._lineOffset, e.timeout, this._importModuleDynamically, this);
+          return evalInNativeRealm(entry, contextifiedObject, this._execCode, this._filename, this._lineOffset, e.timeout, this._importModuleDynamically, this, undefined, undefined, e.breakOnSigint);
         }
         return vmMod.runInContext(this._execCode, contextifiedObject, { filename: this._filename });
       }
@@ -1069,7 +1069,7 @@ globalThis.__home_tool_init_vm = function(deps) {
         if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && contextObject !== null && typeof contextObject === 'object' && contextMap.has(contextObject)) {
           const entry = contextMap.get(contextObject);
           if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
-            return evalInNativeRealm(entry, contextObject, this._execCode, this._filename, this._lineOffset, e.timeout, this._importModuleDynamically, this);
+            return evalInNativeRealm(entry, contextObject, this._execCode, this._filename, this._lineOffset, e.timeout, this._importModuleDynamically, this, undefined, undefined, e.breakOnSigint);
           }
         }
         if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && (typeof contextObject !== 'object' || contextObject === null)) {
@@ -1079,7 +1079,7 @@ globalThis.__home_tool_init_vm = function(deps) {
         if (entry && typeof nativeEvalRealm === 'function') {
           const sandbox = (contextObject === undefined || contextObject === DONT_CONTEXTIFY) ? null : contextObject;
           try {
-            return evalInNativeRealm(entry, sandbox, this._execCode, this._filename, this._lineOffset, e.timeout, this._importModuleDynamically, this);
+            return evalInNativeRealm(entry, sandbox, this._execCode, this._filename, this._lineOffset, e.timeout, this._importModuleDynamically, this, undefined, undefined, e.breakOnSigint);
           } finally {
             if (typeof nativeReleaseRealm === 'function') nativeReleaseRealm(entry.id);
           }
