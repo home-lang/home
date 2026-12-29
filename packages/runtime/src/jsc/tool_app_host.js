@@ -2712,7 +2712,9 @@
     }
 
     // 2. Background native TLS fetches
-    for (const f of activeFetches) {
+    // By index: a program may have taken the iterator away from arrays.
+    for (let i = 0; i < activeFetches.length; i++) {
+      const f = activeFetches[i];
       if (f.id !== -2 || f.done) continue;
       f.id = f.start();
       if (f.id === -2) break;
