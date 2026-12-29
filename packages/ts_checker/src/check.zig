@@ -90787,8 +90787,9 @@ pub const Checker = struct {
                             try self.lowererLowerWithTypeParams(ia.index);
                         // `(v: Cfg[K]) => void` with a generic `K` does not take
                         // the union of every member: `Fn<"a">` still has to pick
-                        // `Cfg["a"]`.
-                        if (!self.typeIsGenericIndexType(index_t, 0) or !self.typeNodeIsInFunctionType(type_node)) {
+                        // `Cfg["a"]`. Nor can `Ev[K] extends undefined ? [] : [Ev[K]]`
+                        // choose a branch before `K` is known.
+                        if (!self.typeIsGenericIndexType(index_t, 0) or !self.typeNodeNeedsExactKey(type_node)) {
                             if (try self.resolveObjectIndexedAccessType(object_t, index_t)) |resolved| {
                                 return resolved;
                             }
@@ -99134,11 +99135,11 @@ pub const Checker = struct {
         return self.lookupNarrow(name) != null;
     }
 
-    fn typeNodeIsInFunctionType(self: *Checker, node: NodeId) bool {
+    fn typeNodeNeedsExactKey(self: *Checker, node: NodeId) bool {
         var parent = self.hir.parentOf(node);
         while (parent != hir_mod.none_node_id) : (parent = self.hir.parentOf(parent)) {
             switch (self.hir.kindOf(parent)) {
-                .fn_type => return true,
+                .fn_type, .conditional_type => return true,
                 .type_alias_decl, .interface_decl, .class_decl, .class_expr, .fn_decl, .fn_expr, .arrow_fn => return false,
                 else => {},
             }
@@ -335733,4 +335734,18 @@ test "checker: generator methods of a class yield their inferred type" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a conditional on a keyed lookup waits for the key" {
+    const b = try newBoundSetup(
+        \\type Ev = { open: undefined; msg: { text: string } }; type Args<K extends keyof Ev> = Ev[K] extends undefined ? [] : [Ev[K]]; declare function emit<K extends keyof Ev>(k: K, ...a: Args<K>): void; emit("open"); emit("msg", { text: "a" });
+        \\type Pick1<K extends keyof Ev> = Ev[K] extends undefined ? 1 : 2; const a: Pick1<"open"> = 1; const b: Pick1<"msg"> = 2;
+        \\emit("msg");
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.expected_n_arguments, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
