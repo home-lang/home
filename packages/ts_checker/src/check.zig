@@ -97412,7 +97412,11 @@ pub const Checker = struct {
                 });
             }
         }
-        const broad = try self.materializeBroadMappedIndexType(node, m, tp.name, constraint_t, homomorphic_source);
+        // An enum is number-like, but names its members and nothing else.
+        const broad = if (self.enumNameFromNominal(constraint_t) != null)
+            null
+        else
+            try self.materializeBroadMappedIndexType(node, m, tp.name, constraint_t, homomorphic_source);
         const string_index = if (broad) |index_type| self.interner.objectStringIndex(index_type) else types.Primitive.none;
         const broad_number_index = if (broad) |index_type| self.interner.objectNumberIndex(index_type) else types.Primitive.none;
         const symbol_index = if (broad) |index_type| self.interner.objectSymbolIndex(index_type) else types.Primitive.none;
@@ -98439,13 +98443,16 @@ pub const Checker = struct {
             }
             return true;
         }
-        if (flags.is_intersection) {
+        if (flags.is_intersection and self.enumNameFromNominal(t) == null) {
             const start = names.items.len;
             if (!try self.collectFilteredKeyofKeys(t, names) and !self.collectStringLiteralKeys(t, names)) return false;
             for (names.items[start..]) |name| {
                 try key_types.append(self.gpa, self.interner.internStringLiteral(name) catch return error.OutOfMemory);
             }
             return true;
+        }
+        if (try self.enumAsMemberUnion(t)) |members_t| {
+            if (members_t != t) return self.collectMappedLiteralKeys(members_t, names, key_types);
         }
         if (!flags.is_literal or (!flags.is_string and !flags.is_number)) return false;
         const name = (try self.propertyNameFromLiteralType(t)) orelse return false;
@@ -119462,16 +119469,47 @@ pub const Checker = struct {
         return null;
     }
 
+    /// The type of `o[e]` for a key typed as an enum or some of its members:
+    /// the union of the properties they name, when the object has them all.
+    fn enumIndexedMemberType(self: *Checker, obj_t: TypeId, idx_t: TypeId) CheckError!?TypeId {
+        if (idx_t < types.Primitive.first_dynamic or idx_t >= self.interner.pool.typeCount()) return null;
+        const keys_t = (try self.enumAsMemberUnion(idx_t)) orelse idx_t;
+        const single = [_]TypeId{keys_t};
+        const members = try self.gpa.dupe(TypeId, if (self.interner.pool.flagsOf(keys_t).is_union) self.interner.unionMembers(keys_t) else &single);
+        defer self.gpa.free(members);
+        for (members) |*member| {
+            if (keys_t == idx_t and members.len > 1) {
+                if (try self.enumAsMemberUnion(member.*)) |_| {
+                    member.* = (try self.enumIndexedMemberType(obj_t, member.*)) orelse return null;
+                    continue;
+                }
+            }
+            if (!self.interner.isEnumLiteral(member.*)) return null;
+            const name = (try self.propertyNameFromLiteralType(member.*)) orelse return null;
+            const property_t = (try self.lookupObjectMember(obj_t, name)) orelse return null;
+            member.* = try self.indexedMemberReadType(property_t, self.objectMemberAccessIsOptional(obj_t, name));
+        }
+        if (members.len == 0) return null;
+        return self.interner.internUnion(members) catch return error.OutOfMemory;
+    }
+
     fn appendNumericEnumRecordMembers(
         self: *Checker,
         enum_name: hir_mod.StringId,
         value_t: TypeId,
         out: *std.ArrayListUnmanaged(types.ObjectMember),
     ) CheckError!void {
+        var values: std.ArrayListUnmanaged(f64) = .empty;
+        defer values.deinit(self.gpa);
         var it = self.enum_member_values.iterator();
         while (it.next()) |entry| {
             if (entry.key_ptr.obj_name != enum_name) continue;
-            const value = entry.value_ptr.*;
+            try values.append(self.gpa, entry.value_ptr.*);
+        }
+        // The table has no order of its own.
+        std.mem.sort(f64, values.items, {}, std.sort.asc(f64));
+        for (values.items, 0..) |value, index| {
+            if (index > 0 and values.items[index - 1] == value) continue;
             var key_buf: [64]u8 = undefined;
             const key_text = number_literal_text.format(&key_buf, value) catch return error.OutOfMemory;
             const key_name = self.string_interner.intern(key_text) catch return error.OutOfMemory;
@@ -136561,6 +136599,9 @@ pub const Checker = struct {
                         if (try self.lookupArrayLikePrototypeMember(obj_t, key)) |member_t| {
                             break :blk try self.optionalChainResult(member_t, element_is_optional_chain);
                         }
+                    }
+                    if (try self.enumIndexedMemberType(obj_t, idx_t)) |member_t| {
+                        break :blk try self.optionalChainResult(member_t, element_is_optional_chain);
                     }
                     if (try self.patternIndexValueForIndexType(obj_t, idx_t)) |pattern_idx| {
                         break :blk try self.optionalChainResult(
@@ -213446,6 +213487,12 @@ pub const Checker = struct {
         }
         const key_param = hir_mod.typeParameterOf(self.hir, mapped.type_param);
         const props = hir_mod.objectLiteralProps(self.hir, init_node);
+        // `K` is the key itself: `1` in `{ [K in 1 | 2]: K }`, not `"1"`.
+        var key_names: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
+        defer key_names.deinit(self.gpa);
+        var key_types: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer key_types.deinit(self.gpa);
+        _ = try self.collectMappedLiteralKeys(try self.lowererLowerWithTypeParams(mapped.constraint), &key_names, &key_types);
         for (props) |prop_node| {
             if (self.hir.kindOf(prop_node) != .object_property) continue;
             const property = hir_mod.objectPropertyOf(self.hir, prop_node);
@@ -213455,7 +213502,10 @@ pub const Checker = struct {
             else
                 self.propertyNameFromKeyNode(property.key);
             const name = property_name orelse continue;
-            const key_lit = self.interner.internStringLiteral(name) catch return error.OutOfMemory;
+            const key_lit = if (std.mem.indexOfScalar(hir_mod.StringId, key_names.items, name)) |index|
+                key_types.items[index]
+            else
+                self.interner.internStringLiteral(name) catch return error.OutOfMemory;
             var target_t = try self.lowerMappedPropertyValue(
                 type_node,
                 mapped,
@@ -216660,6 +216710,9 @@ pub const Checker = struct {
         const resolved_index_t = (try self.expressionNarrowLiteralType(e.index)) orelse index_t;
         if (try self.resolveObjectIndexedAccessType(object_t, resolved_index_t)) |resolved_t| {
             if (try self.allocAssignmentDiagnosticTypeName(resolved_t)) |resolved_name| return resolved_name;
+        }
+        if (try self.enumIndexedMemberType(object_t, resolved_index_t)) |member_t| {
+            if (try self.allocAssignmentDiagnosticTypeName(member_t)) |member_name| return member_name;
         }
         const object_name = (try self.elementAccessOperandAnnotationName(e.object)) orelse
             (try self.allocAssignmentDiagnosticTypeName(object_t)) orelse
@@ -331571,6 +331624,19 @@ test "checker: a yielded literal is typed by the generator" {
     const b = try newBoundSetup(
         \\type E = { t: "a" } | { t: "b"; v: number }; function* a(): Generator<E> { yield { t: "a" }; yield { t: "b", v: 1 }; } function* b(): Iterable<"a" | "b"> { yield "a"; yield true ? "a" : "b"; } async function* c(): AsyncGenerator<E> { yield { t: "a" }; } function* d(): Generator<(n: number) => string> { yield n => n.toFixed(); } function* e(): Generator<[string, number]> { yield ["a", 1]; }
         \\function* f(): Generator<E> { yield { t: "c" }; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an enum key reads the properties it names" {
+    const b = try newBoundSetup(
+        \\enum L { A, B = 5, C } const n: Record<L, string> = { [L.A]: "", [L.B]: "", [L.C]: "" }; declare const l: L; n[l].length; const c: L = L.B; n[c].length; [L.A, L.B].map(v => n[v].length); const m: { [K in L]: K } = { 0: 0, 5: 5, 6: 6 }; const d: L.B = m[L.B]; m[l]; const p: Partial<Record<L, string>> = {}; p[l]?.length; const k: { [K in 1 | 2]: K } = { 1: 1, 2: 2 };
+        \\const x: number = n[l];
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
