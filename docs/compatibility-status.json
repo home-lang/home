@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-29 05:04 UTC",
-  "git_sha": "0f87a9d8a",
+  "generated_at": "2026-12-29 05:17 UTC",
+  "git_sha": "1fa8d12b2",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 73,
       "pass_rate_pct": 70.68,
       "coverage_pct": 66.42,
-      "elapsed_sec": 72.5,
+      "elapsed_sec": 75.3,
       "categories": {
         "(root)": {
           "passed": 15,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 18
+          "count": 19
         },
         {
           "error": "Error: Failed to spawn process: null",
@@ -1579,7 +1579,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 57.125 < 40",
+          "error": "Error: Expected 57.25 < 40",
           "count": 1
         },
         {
@@ -1591,11 +1591,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 45270630 >= 46476492",
+          "error": "Error: Expected 45377126 >= 46582988",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c0f::71', family: 6 } to equal { address: '2a00:<line>:c0f::66', family: 6 }",
+          "error": "Error: Expected { address: '2a00:<line>:c21::8b', family: 6 } to equal { address: '2a00:<line>:c21::71', family: 6 }",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2683,
+      "passed": 2684,
       "skipped": 96,
-      "failed": 39,
-      "pass_rate_pct": 98.57,
-      "coverage_pct": 95.21,
-      "elapsed_sec": 251.6,
+      "failed": 38,
+      "pass_rate_pct": 98.6,
+      "coverage_pct": 95.24,
+      "elapsed_sec": 247.4,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2601,12 +2601,12 @@
           "coverage_pct": 0.0
         },
         "worker_threads": {
-          "passed": 53,
+          "passed": 54,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 55,
-          "pass_rate_pct": 96.4,
-          "coverage_pct": 96.4
+          "pass_rate_pct": 98.2,
+          "coverage_pct": 98.2
         },
         "zlib": {
           "passed": 56,
@@ -2671,10 +2671,6 @@
           "count": 1
         },
         {
-          "error": "NOTE: The test started as a child_process using these flags: [ '--abort-on-uncaught-exception' ] Use NODE_SKIP_FLAG_CHEC",
-          "count": 1
-        },
-        {
           "error": "Uncaught uncaughtException: CompileError: WebAssembly.Module(): WebAssembly feature threads is disabled @+11",
           "count": 1
         },
@@ -2694,7 +2690,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 32.3,
+      "elapsed_sec": 31.5,
       "categories": {
         "buffer": {
           "passed": 0,
