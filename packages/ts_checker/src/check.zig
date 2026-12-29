@@ -39592,6 +39592,10 @@ pub const Checker = struct {
 
     /// `o[k]` with a generic key is called through its constraint.
     fn genericLookupCalleeType(self: *Checker, callee_t: TypeId) CheckError!TypeId {
+        if (try self.nonNullableIntersectionConstraint(callee_t)) |present_t| {
+            return if (self.interner.isSignature(present_t) or self.typeUnionAllCallable(present_t) or
+                self.objectHasCallOrConstructSignature(present_t)) present_t else callee_t;
+        }
         if (self.indexedAccessPayloadOrNull(callee_t) == null) return callee_t;
         const constraint_t = (try self.indexedAccessBaseConstraint(callee_t, 0)) orelse return callee_t;
         const present_t = try self.subtractNullUndefined(constraint_t);
@@ -110047,6 +110051,25 @@ pub const Checker = struct {
     /// and a generic `k`: the constraint of the lookup, when that is one
     /// plain object type.
     fn concreteLookupReceiver(self: *Checker, t: TypeId) CheckError!?TypeId {
+        if (t >= self.interner.pool.typeCount()) return null;
+        // `lists[k] ?? []` reads the members of each part.
+        if (self.interner.pool.flagsOf(t).is_union) {
+            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(t));
+            defer self.gpa.free(members);
+            var changed = false;
+            for (members) |*member| {
+                member.* = (try self.concreteLookupReceiver(member.*)) orelse continue;
+                changed = true;
+            }
+            if (!changed) return null;
+            return self.interner.internUnion(members) catch return error.OutOfMemory;
+        }
+        if (self.nonNullableIntersectionBase(t)) |base_t| {
+            if (self.indexedAccessPayloadOrNull(base_t) == null) return null;
+            const constraint = (try self.nonNullableBaseConstraint(base_t)) orelse return null;
+            return if (constraint < self.interner.pool.typeCount() and
+                self.interner.pool.flagsOf(constraint).is_object_type) constraint else null;
+        }
         const indexed = self.indexedAccessPayloadOrNull(t) orelse return null;
         if (self.containsFreeTypeParameter(indexed.object)) return null;
         const constraint = if (self.mapped_type_origins.get(indexed.object)) |origin_t|
@@ -110058,6 +110081,15 @@ pub const Checker = struct {
         const flags = self.interner.pool.flagsOf(constraint);
         if (!flags.is_object_type or flags.is_union or flags.is_intersection or flags.is_mapped or flags.is_signature) return null;
         return constraint;
+    }
+
+    /// `lists[k]` once it is known to be there: `NonNullable<Lists[K]>` when
+    /// the property may be missing. Null for any other type.
+    fn presentLookupType(self: *Checker, t: TypeId) CheckError!?TypeId {
+        if (!self.strict_flags.strict_null_checks or self.indexedAccessPayloadOrNull(t) == null) return null;
+        const constraint = (try self.indexedAccessBaseConstraint(t, 0)) orelse return null;
+        if (!self.typeIsPossiblyNullishStrict(constraint)) return null;
+        return try self.nonNullableIntersectionType(t);
     }
 
     /// The array behind `NonNullable<Lists[K]>`, whose methods live on the
@@ -134443,10 +134475,12 @@ pub const Checker = struct {
                         self.lookupNarrow(hir_mod.identifierOf(self.hir, a.target).name) orelse target_t
                     else
                         target_t;
+                    // `lists[key] ??= []` leaves the list that `[]` fits.
+                    const present_t = try self.presentLookupType(current_target_t);
                     assignment_result_t = try self.logicalOrNullishAssignmentResultType(
                         a.op.?,
-                        current_target_t,
-                        value_t,
+                        present_t orelse current_target_t,
+                        if (present_t != null) try self.fallbackBranchType(a.value, value_t) else value_t,
                     );
                 }
                 if (target_kind == .identifier) {
@@ -138924,7 +138958,7 @@ pub const Checker = struct {
                 // through (we don't error on a redundant assert).
                 const a = hir_mod.asExpressionOf(self.hir, node);
                 const inner = try self.checkExpression(a.expr);
-                const non_null = self.subtractNullUndefined(inner) catch inner;
+                const non_null = (try self.presentLookupType(inner)) orelse self.subtractNullUndefined(inner) catch inner;
                 // `getFlowTypeOfReference`: under `!`, a variable narrowed
                 // to only `null` or `undefined` reads as its declared type,
                 // so `x = undefined; x!.slice()` is not an access on `never`.
@@ -187926,7 +187960,7 @@ pub const Checker = struct {
             } else if (self.expressionNeverNullishForNullishDiag(l.lhs, lhs)) {
                 try self.report(l.lhs, TsCodes.nullish_rhs_unreachable, "Right operand of ?? is unreachable because the left operand is never nullish.");
             }
-            const lhs_non_null = self.subtractNullUndefined(lhs) catch lhs;
+            const lhs_non_null = (try self.presentLookupType(lhs)) orelse self.subtractNullUndefined(lhs) catch lhs;
             // The fallback branch participates in the expression as a fresh
             // literal.  Keeping that literal is what lets an optional literal
             // union stay closed: `("a" | "b" | undefined) ?? "a"` is
@@ -232350,6 +232384,7 @@ pub const Checker = struct {
             // `T extends object` has no nullish part to remove.
             return if (self.typeParameterMayBeNullish(t)) try self.nonNullableIntersectionType(t) else t;
         }
+        if (try self.presentLookupType(t)) |present_t| return present_t;
         if (t == types.Primitive.boolean_t) return types.Primitive.true_lit;
         if (!flags.is_union) return if (self.logicalTypeCanBeTruthy(t)) t else types.Primitive.never;
 
@@ -335160,4 +335195,18 @@ test "checker: an array leaves a string index parameter to its other form" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an optional keyed lookup reads as its value once it is there" {
+    const b = try newBoundSetup(
+        \\interface Lists { a?: number[]; b?: number[] } interface Calls { a?: (x: number) => void; b?: (x: number) => void } interface Opts { a?: { n: number }; b?: { n: number } } declare const lists: Lists; declare const calls: Calls; declare const opts: Opts; type Key = "a" | "b";
+        \\function f<K extends Key>(k: K) { const all: number[] = lists[k] ?? []; const sure: number[] = lists[k]!; const { n } = opts[k]!; n.toFixed(); const o: { n: number } = opts[k] ?? { n: 1 }; const l = lists[k]; if (l) { const m: number[] = l; l.push(1); const back: Lists[K] = l; } calls[k]!(1); const c = calls[k]; if (c) c(1); (lists[k] ??= []).length; (lists[k] ?? []).length; }
+        \\function g<K extends Key>(k: K) { const bad: string[] = lists[k] ?? []; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
