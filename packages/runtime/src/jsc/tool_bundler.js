@@ -1379,10 +1379,12 @@
         parts.push(emitRuntimePrelude('cjs'));
         parts.push('var __c = {};');
         parts.push('var __m = {');
-        parts.push(localIds.map(id => emitModuleFactory(modulesById[id], 'cjs', extMap, false)).join(',\n'));
+        parts.push(localIds.map(id => emitModuleFactory(modulesById[id], 'cjs', extMap, modulesById[id].topLevelAwait)).join(',\n'));
         parts.push('};');
-        parts.push(emitLoaderFunctions('cjs', false));
-        parts.push(`module.exports = __load(${entryId});`);
+        parts.push(emitLoaderFunctions('cjs', hasAsync));
+        // Nothing outside can wait for top-level await in this format, but the
+        // program itself runs, as one made by `home build --compile` must.
+        parts.push(`module.exports = ${hasAsync ? '__loadAsync' : '__load'}(${entryId});`);
       } else {
         // iife
         parts.push('(function() {');
@@ -1390,10 +1392,10 @@
         parts.push(emitRuntimePrelude('iife'));
         parts.push('var __c = {};');
         parts.push('var __m = {');
-        parts.push(localIds.map(id => emitModuleFactory(modulesById[id], 'iife', extMap, false)).join(',\n'));
+        parts.push(localIds.map(id => emitModuleFactory(modulesById[id], 'iife', extMap, modulesById[id].topLevelAwait)).join(',\n'));
         parts.push('};');
-        parts.push(emitLoaderFunctions('iife', false));
-        parts.push(`__load(${entryId});`);
+        parts.push(emitLoaderFunctions('iife', hasAsync));
+        parts.push(`${hasAsync ? '__loadAsync' : '__load'}(${entryId});`);
         parts.push('})();');
       }
 
