@@ -2619,6 +2619,12 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
     inst[isDecipher ? kDecipherivBrand : kCipherivBrand] = true;
     return inst;
   }
+  cryptoApi.Cipher = function Cipher(algorithm, password, options) {
+    return makeCipherivInstance(algorithm, password, null, options, false);
+  };
+  cryptoApi.Decipher = function Decipher(algorithm, password, options) {
+    return makeCipherivInstance(algorithm, password, null, options, true);
+  };
   cryptoApi.createCipheriv = function createCipheriv(algorithm, key, iv, options) {
     return makeCipherivInstance(algorithm, key, iv, options, false);
   };

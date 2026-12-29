@@ -1669,9 +1669,15 @@
       }
       return bufCopy;
     }
+    const _pipeAls = builtins && (builtins['node:async_hooks'] || builtins.async_hooks) && (builtins['node:async_hooks'] || builtins.async_hooks).AsyncLocalStorage;
+    const _pipeAlsSnap = (_pipeAls && typeof _pipeAls._hasActiveContext === 'function' && _pipeAls._hasActiveContext()) ? _pipeAls.snapshot() : null;
+    if (_pipeAlsSnap) {
+      const _origPipeEmit = ee.emit;
+      ee.emit = function emit(...args) { return _pipeAlsSnap.call(this, _origPipeEmit, ...args); };
+    }
     function flushQueue() {
-      if (ee._paused || ee.listenerCount('data') === 0) return;
-      while (!ee._paused && ee._queue.length > 0 && ee.listenerCount('data') > 0) {
+      if (ee._paused || ee.listenerCount('readable') > 0 || ee.listenerCount('data') === 0) return;
+      while (!ee._paused && ee.listenerCount('readable') === 0 && ee._queue.length > 0 && ee.listenerCount('data') > 0) {
         const bytes = ee._queue.shift();
         ee.emit('data', formatPipeBytes(bytes));
       }
@@ -1717,6 +1723,9 @@
           ee._queue.unshift(merged.subarray(want));
           out = formatPipeBytes(merged.subarray(0, want));
         }
+      }
+      if (out !== null && ee.listenerCount('data') > 0) {
+        ee.emit('data', out);
       }
       if (ee._ended && ee._queue.length === 0 && !ee._endEmitted) {
         ee._endEmitted = true;
@@ -1780,7 +1789,7 @@
     ee._pushBytes = function (bytes) {
       if (ee._waiters.length > 0) {
         ee._waiters.shift().resolve({ done: false, value: bytes });
-      } else if (ee._paused || ee.listenerCount('data') === 0) {
+      } else if (ee._paused || ee.listenerCount('readable') > 0 || ee.listenerCount('data') === 0) {
         ee._queue.push(bytes);
         if (ee.listenerCount('readable') > 0) ee.emit('readable');
       } else {
@@ -3897,6 +3906,12 @@
       : [String(command)].concat(rawArgs);
 
     const ee = new EventEmitter();
+    const _spawnAls = builtins && (builtins['node:async_hooks'] || builtins.async_hooks) && (builtins['node:async_hooks'] || builtins.async_hooks).AsyncLocalStorage;
+    const _spawnAlsSnap = (_spawnAls && typeof _spawnAls._hasActiveContext === 'function' && _spawnAls._hasActiveContext()) ? _spawnAls.snapshot() : null;
+    if (_spawnAlsSnap) {
+      const _origSpawnEmit = ee.emit;
+      ee.emit = function emit(...args) { return _spawnAlsSnap.call(this, _origSpawnEmit, ...args); };
+    }
     ee.spawnfile = argv[0];
     ee.spawnargs = opts.argv0 !== undefined ? [String(opts.argv0)].concat(argv.slice(1)) : argv.slice();
     ee.exitCode = null;
@@ -4484,6 +4499,8 @@
         } else {
           throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "args" argument must be an instance of Array.');
         }
+        const _efAls = builtins && (builtins['node:async_hooks'] || builtins.async_hooks) && (builtins['node:async_hooks'] || builtins.async_hooks).AsyncLocalStorage;
+        if (typeof callback === 'function' && _efAls && typeof _efAls._hasActiveContext === 'function' && _efAls._hasActiveContext()) callback = _efAls.bind(callback);
         const opts = options || {};
         const signal = opts.signal;
         if (signal !== undefined) {

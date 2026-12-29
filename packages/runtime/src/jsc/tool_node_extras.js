@@ -3203,6 +3203,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return frames;
     };
   }
+  if (typeof utilApi.getCallSite !== 'function') utilApi.getCallSite = utilApi.getCallSites;
   if (typeof utilApi.markPromiseAsHandled !== 'function') {
     utilApi.markPromiseAsHandled = function markPromiseAsHandled(promise) {
       if (promise && typeof promise.then === 'function') {
@@ -5896,15 +5897,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     isArray: Array.isArray,
     isBoolean: (v) => typeof v === 'boolean',
     isBuffer: Buffer.isBuffer,
-    isDate: (v) => v instanceof Date,
-    isError: (v) => v instanceof Error,
+    isDate: (v) => utilTypes.isDate(v),
+    isError: (v) => v instanceof Error || Object.prototype.toString.call(v) === '[object Error]',
     isFunction: (v) => typeof v === 'function',
     isNull: (v) => v === null,
     isNullOrUndefined: (v) => v === null || v === undefined,
     isNumber: (v) => typeof v === 'number',
     isObject: (v) => v !== null && typeof v === 'object',
     isPrimitive: (v) => v === null || (typeof v !== 'object' && typeof v !== 'function'),
-    isRegExp: (v) => v instanceof RegExp,
+    isRegExp: (v) => utilTypes.isRegExp(v),
     isString: (v) => typeof v === 'string',
     isSymbol: (v) => typeof v === 'symbol',
     isUndefined: (v) => v === undefined,

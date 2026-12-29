@@ -503,7 +503,7 @@ const install_glue =
     \\      }
     \\      if (origin === "unhandledRejection" && !(error instanceof Error)) {
     \\        var text;
-    \\        try { text = String(error); } catch (ignored) { text = "<unprintable rejection>"; }
+    \\        try { text = (error !== null && typeof error === "object") ? Object.prototype.toString.call(error) : String(error); } catch (ignored) { text = "<unprintable rejection>"; }
     \\        error = new Error(
     \\          "This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"" + text + "\"."
     \\        );

@@ -115,8 +115,19 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
     }
   }
 
+  let activeSyncFallback = undefined;
+  function readContext() {
+    try {
+      const c = getContext();
+      if (c !== undefined) return c;
+    } catch {
+      return activeSyncFallback;
+    }
+    return activeSyncFallback;
+  }
+
   function cloneWithEntry(owner, store, hasStore) {
-    const current = getContext();
+    const current = readContext();
     const frame = new AsyncContextFrame(fromClone, current);
     if (hasStore) frame.set(owner, store);
     else frame.delete(owner);
@@ -139,7 +150,7 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
     getStore() {
       const st = stateFor(this);
       if (st.disabled) return st.defaultValue;
-      const current = getContext();
+      const current = readContext();
       if (current && typeof current.get === 'function') {
         return current.has(this) ? current.get(this) : st.defaultValue;
       }
@@ -149,53 +160,71 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
       const st = stateFor(this);
       callable(callback);
       st.disabled = false;
-      const previous = swapContext(cloneWithEntry(this, store, true));
+      const nextFrame = cloneWithEntry(this, store, true);
+      let previous;
+      let swapped = false;
+      try { previous = swapContext(nextFrame); swapped = true; } catch {}
+      const prevSync = activeSyncFallback;
+      activeSyncFallback = nextFrame;
       try {
         return Reflect.apply(callback, undefined, args);
       }
       finally {
-        swapContext(previous);
+        activeSyncFallback = prevSync;
+        if (swapped) { try { swapContext(previous); } catch {} }
       }
     }
     enterWith(store) {
       const st = stateFor(this);
       st.disabled = false;
-      swapContext(cloneWithEntry(this, store, true));
+      const nextFrame = cloneWithEntry(this, store, true);
+      try { swapContext(nextFrame); } catch {}
     }
     exit(callback, ...args) {
       const st = stateFor(this);
       callable(callback);
       if (st.disabled) return Reflect.apply(callback, undefined, args);
-      const previous = swapContext(cloneWithEntry(this, undefined, false));
+      const nextFrame = cloneWithEntry(this, undefined, false);
+      let previous;
+      let swapped = false;
+      try { previous = swapContext(nextFrame); swapped = true; } catch {}
+      const prevSync = activeSyncFallback;
+      activeSyncFallback = nextFrame;
       try {
         return Reflect.apply(callback, undefined, args);
       }
       finally {
-        swapContext(previous);
+        activeSyncFallback = prevSync;
+        if (swapped) { try { swapContext(previous); } catch {} }
       }
     }
     disable() {
       const st = stateFor(this);
       st.disabled = true;
-      const current = getContext();
+      const current = readContext();
       if (current && typeof current.delete === 'function') {
         current.delete(this);
       }
     }
+    static _hasActiveContext() {
+      return readContext() !== undefined;
+    }
     static snapshot() {
-      let captured;
-      let hasCaptured = false;
-      try { captured = getContext(); hasCaptured = true; } catch {}
+      const captured = readContext();
+      const hasCaptured = captured !== undefined;
       return function runInSnapshot(fn, ...args) {
         callable(fn);
         if (!hasCaptured) return Reflect.apply(fn, this, args);
         let previous;
         let swapped = false;
         try { previous = swapContext(captured); swapped = true; } catch {}
+        const prevSync = activeSyncFallback;
+        activeSyncFallback = captured;
         try {
           return Reflect.apply(fn, this, args);
         }
         finally {
+          activeSyncFallback = prevSync;
           if (swapped) { try { swapContext(previous); } catch {} }
         }
       };

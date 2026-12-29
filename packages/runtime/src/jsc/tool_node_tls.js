@@ -1874,6 +1874,8 @@ globalThis.__home_tool_init_tls = function(deps) {
     }
 
     function connectTlsInternal(opts, cb, agent) {
+      const _tlsAls = builtins && (builtins['node:async_hooks'] || builtins.async_hooks) && (builtins['node:async_hooks'] || builtins.async_hooks).AsyncLocalStorage;
+      if (typeof cb === 'function' && _tlsAls && typeof _tlsAls._hasActiveContext === 'function' && _tlsAls._hasActiveContext()) cb = _tlsAls.bind(cb);
       if ('checkServerIdentity' in opts && typeof opts.checkServerIdentity !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.checkServerIdentity" property must be of type function.${tlsRecv(opts.checkServerIdentity)}`, TypeError);
       }
@@ -2975,6 +2977,13 @@ globalThis.__home_tool_init_tls = function(deps) {
       Server: TLSServer,
       SecureContext,
       createSecureContext,
+      createSecurePair(context, isServer, requestCert, rejectUnauthorized, options) {
+        const sc = context instanceof SecureContext ? context : createSecureContext(context || {});
+        const opts = Object.assign({ secureContext: sc, isServer: Boolean(isServer), requestCert: Boolean(requestCert), rejectUnauthorized: rejectUnauthorized !== false }, options || {});
+        const cleartext = new TLSSocket(null, opts);
+        const encrypted = new (netBase.Socket || EventEmitter)();
+        return { encrypted, cleartext, destroy() { try { cleartext.destroy(); } catch {} try { encrypted.destroy(); } catch {} } };
+      },
       checkServerIdentity,
       convertALPNProtocols,
       getCACertificates,

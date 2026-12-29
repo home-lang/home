@@ -299,7 +299,7 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
         F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1,
         O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 0x0200, O_EXCL: 0x0800,
         O_NOCTTY: 0x20000, O_TRUNC: 0x0400, O_APPEND: 0x0008, O_DIRECTORY: 0x100000,
-        O_NOFOLLOW: 0x0100, O_SYNC: 0x0080, O_DSYNC: 0x400000, O_SYMLINK: 0x200000, O_NONBLOCK: 0x0004,
+        O_NOFOLLOW: 0x0100, O_SYNC: 0x0080, O_DIRECT: 0x4000, O_DSYNC: 0x400000, O_SYMLINK: 0x200000, O_NONBLOCK: 0x0004,
         ...(globalThis.process && globalThis.process.platform === 'linux' ? { O_NOATIME: 0x40000 } : {}),
         S_IFMT: 0o170000, S_IFREG: 0o100000, S_IFDIR: 0o040000, S_IFCHR: 0o020000,
         S_IFBLK: 0o060000, S_IFIFO: 0o010000, S_IFLNK: 0o120000, S_IFSOCK: 0o140000,
@@ -3918,6 +3918,12 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
 
     function ReadStream(filePath, options) {
       if (!(this instanceof ReadStream)) return new ReadStream(filePath, options);
+      const _rsAls = builtins && (builtins['node:async_hooks'] || builtins.async_hooks) && (builtins['node:async_hooks'] || builtins.async_hooks).AsyncLocalStorage;
+      const _rsAlsSnap = (_rsAls && typeof _rsAls._hasActiveContext === 'function' && _rsAls._hasActiveContext()) ? _rsAls.snapshot() : null;
+      if (_rsAlsSnap) {
+        const _origRsEmit = this.emit;
+        this.emit = function emit(...args) { return _rsAlsSnap.call(this, _origRsEmit, ...args); };
+      }
       const opts = copyFsStreamOpts(options);
       if (opts.highWaterMark === undefined) opts.highWaterMark = 64 * 1024;
       validateFsStartEnd(opts.start, opts.end);
@@ -4188,6 +4194,12 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
 
     function WriteStream(filePath, options) {
       if (!(this instanceof WriteStream)) return new WriteStream(filePath, options);
+      const _wsAls = builtins && (builtins['node:async_hooks'] || builtins.async_hooks) && (builtins['node:async_hooks'] || builtins.async_hooks).AsyncLocalStorage;
+      const _wsAlsSnap = (_wsAls && typeof _wsAls._hasActiveContext === 'function' && _wsAls._hasActiveContext()) ? _wsAls.snapshot() : null;
+      if (_wsAlsSnap) {
+        const _origWsEmit = this.emit;
+        this.emit = function emit(...args) { return _wsAlsSnap.call(this, _origWsEmit, ...args); };
+      }
       const opts = copyFsStreamOpts(options);
       if (opts.highWaterMark === undefined) opts.highWaterMark = 16 * 1024;
       validateFsStartEnd(opts.start, undefined);
@@ -5548,7 +5560,7 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
       S_IRWXO: 0o7, S_IROTH: 0o4, S_IWOTH: 0o2, S_IXOTH: 0o1,
       O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 512, O_EXCL: 2048,
       O_NOCTTY: 131072, O_TRUNC: 1024, O_APPEND: 8, O_DIRECTORY: 1048576,
-      O_NOFOLLOW: 256, O_SYNC: 128, O_DSYNC: 4194304, O_SYMLINK: 2097152, O_NONBLOCK: 4,
+      O_NOFOLLOW: 256, O_SYNC: 128, O_DIRECT: 16384, O_DSYNC: 4194304, O_SYMLINK: 2097152, O_NONBLOCK: 4,
       ...(globalThis.process && globalThis.process.platform === 'linux' ? { O_NOATIME: 0x40000 } : {}),
     };
     if (!fsV.constants || Object.isFrozen(fsV.constants)) {

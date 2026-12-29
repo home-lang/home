@@ -334,6 +334,19 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   let defaultAutoSelectFamily = sharedAutoSelect.family;
   let defaultAutoSelectFamilyAttemptTimeout = sharedAutoSelect.timeout;
 
+  function _getAls() {
+    const m = builtins && (builtins['node:async_hooks'] || builtins.async_hooks);
+    return m && m.AsyncLocalStorage;
+  }
+  function _alsSnap() {
+    const a = _getAls();
+    return (a && typeof a._hasActiveContext === 'function' && a._hasActiveContext()) ? a.snapshot() : null;
+  }
+  function _alsBind(fn) {
+    if (typeof fn !== 'function') return fn;
+    const a = _getAls();
+    return (a && typeof a._hasActiveContext === 'function' && a._hasActiveContext()) ? a.bind(fn) : fn;
+  }
   class NetSocket extends Duplex {
     constructor(options) {
       const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
@@ -455,6 +468,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           }
         }
       }
+      this._alsSnap = _alsSnap();
       this._aborted = false;
       this._signal = null;
       this._onSignalAbort = null;
@@ -922,7 +936,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         throw makeNodeError('ERR_MISSING_ARGS', 'The "options" or "port" or "path" argument must be specified', TypeError);
       }
 
-      if (typeof cb === 'function') this.once('connect', cb);
+      const _cSnap = _alsSnap(); if (_cSnap) this._alsSnap = _cSnap;
+      if (typeof cb === 'function') this.once('connect', _alsBind(cb));
 
       if (this._aborted) {
         this.connecting = true;
@@ -1456,7 +1471,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return this.connecting;
     }
 
+    emit(...args) {
+      if (this._alsSnap) return this._alsSnap.call(this, super.emit, ...args);
+      return super.emit(...args);
+    }
+
     write(chunk, encoding, cb) {
+      if (typeof encoding === 'function') encoding = _alsBind(encoding);
+      else if (typeof cb === 'function') cb = _alsBind(cb);
       if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
       if (chunk === null) {
         throw makeNodeError('ERR_STREAM_NULL_VALUES', 'May not write null values to stream', TypeError);
@@ -1655,6 +1677,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     end(chunk, encoding, cb) {
+      if (typeof chunk === 'function') chunk = _alsBind(chunk);
+      else if (typeof encoding === 'function') encoding = _alsBind(encoding);
+      else if (typeof cb === 'function') cb = _alsBind(cb);
       if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
       else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
       if (typeof cb === 'function') this.once('finish', cb);
@@ -1911,7 +1936,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   class NetServer extends EventEmitter {
     constructor(options, connectionListener) {
       super();
+      this._alsSnap = _alsSnap();
       this._initNetServer(options, connectionListener);
+    }
+
+    emit(...args) {
+      if (this._alsSnap) return this._alsSnap.call(this, super.emit, ...args);
+      return super.emit(...args);
     }
 
     _initNetServer(options, connectionListener) {
@@ -2390,6 +2421,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   class DgramSocket extends EventEmitter {
     constructor(typeOrOpts, listener) {
       super();
+      this._alsSnap = _alsSnap();
+      if (typeof listener === 'function') listener = _alsBind(listener);
       let opts = {};
       if (typeof typeOrOpts === 'string') {
         opts = { type: typeOrOpts };
@@ -2651,7 +2684,17 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return this.send(buffer, offset, length, port, address, callback);
     }
 
+    emit(...args) {
+      if (this._alsSnap) return this._alsSnap.call(this, super.emit, ...args);
+      return super.emit(...args);
+    }
+
     send(msg, offset, length, port, address, cb) {
+      if (typeof offset === 'function') offset = _alsBind(offset);
+      else if (typeof length === 'function') length = _alsBind(length);
+      else if (typeof port === 'function') port = _alsBind(port);
+      else if (typeof address === 'function') address = _alsBind(address);
+      else if (typeof cb === 'function') cb = _alsBind(cb);
       if (this._closed || this._fd < 0) {
         const err = makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
         const lastArg = arguments[arguments.length - 1];

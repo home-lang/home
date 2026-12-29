@@ -625,6 +625,8 @@ globalThis.__home_tool_init_inspector_repl = function(deps) {
     }
     builtins.repl = builtins['node:repl'] = {
       REPLServer,
+      REPL_MODE_SLOPPY: Symbol('repl-sloppy'),
+      REPL_MODE_STRICT: Symbol('repl-strict'),
       start(prompt) { return new REPLServer(prompt); },
       writer: defaultWriter,
       REPL_MODE_SLOPPY,

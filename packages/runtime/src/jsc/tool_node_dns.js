@@ -762,6 +762,8 @@ globalThis.__home_tool_init_dns = function(deps) {
       _runQuery(hostname, rrtype, cb, syscallOverride, includeTtl) {
         if (typeof hostname !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hostname" argument must be of type string.', TypeError);
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        const _dnsAls = builtins && (builtins['node:async_hooks'] || builtins.async_hooks) && (builtins['node:async_hooks'] || builtins.async_hooks).AsyncLocalStorage;
+        if (_dnsAls && typeof _dnsAls._hasActiveContext === 'function' && _dnsAls._hasActiveContext()) cb = _dnsAls.bind(cb);
         const syscall = syscallOverride || querySyscallName(rrtype);
         let done = false;
         let timer = null;
