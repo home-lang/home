@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-29 18:03 UTC",
-  "git_sha": "cc9c02e91",
+  "generated_at": "2026-12-29 19:27 UTC",
+  "git_sha": "0185146a8",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 191,
+      "passed": 192,
       "skipped": 16,
-      "failed": 58,
-      "pass_rate_pct": 76.71,
-      "coverage_pct": 72.08,
-      "elapsed_sec": 74.7,
+      "failed": 57,
+      "pass_rate_pct": 77.11,
+      "coverage_pct": 72.45,
+      "elapsed_sec": 169.6,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1425,12 +1425,12 @@
           "coverage_pct": 100.0
         },
         "process": {
-          "passed": 13,
+          "passed": 12,
           "skipped": 1,
-          "failed": 3,
+          "failed": 4,
           "total": 17,
-          "pass_rate_pct": 81.2,
-          "coverage_pct": 76.5
+          "pass_rate_pct": 75.0,
+          "coverage_pct": 70.6
         },
         "promise": {
           "passed": 1,
@@ -1489,12 +1489,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 15,
+          "passed": 16,
           "skipped": 3,
-          "failed": 4,
+          "failed": 3,
           "total": 22,
-          "pass_rate_pct": 78.9,
-          "coverage_pct": 68.2
+          "pass_rate_pct": 84.2,
+          "coverage_pct": 72.7
         },
         "url": {
           "passed": 9,
@@ -1505,12 +1505,12 @@
           "coverage_pct": 52.9
         },
         "util": {
-          "passed": 13,
+          "passed": 14,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 17,
-          "pass_rate_pct": 76.5,
-          "coverage_pct": 76.5
+          "pass_rate_pct": 82.4,
+          "coverage_pct": 82.4
         },
         "v8": {
           "passed": 1,
@@ -1529,20 +1529,20 @@
           "coverage_pct": 28.6
         },
         "watch": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 1,
-          "failed": 2,
-          "total": 5,
-          "pass_rate_pct": 50.0,
-          "coverage_pct": 40.0
-        },
-        "worker_threads": {
-          "passed": 4,
-          "skipped": 0,
           "failed": 1,
           "total": 5,
-          "pass_rate_pct": 80.0,
-          "coverage_pct": 80.0
+          "pass_rate_pct": 75.0,
+          "coverage_pct": 60.0
+        },
+        "worker_threads": {
+          "passed": 3,
+          "skipped": 0,
+          "failed": 2,
+          "total": 5,
+          "pass_rate_pct": 60.0,
+          "coverage_pct": 60.0
         },
         "zlib": {
           "passed": 7,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 16
+          "count": 19
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -1571,19 +1571,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
-          "count": 1
-        },
-        {
           "error": "Error: Expected function to throw",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c17::8b', family: 6 } to equal { address: '2a00:<line>:c17::65', family: 6 }",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected thrown error (error:1E08010C:DECODER routines::unsupported) to match 'error:06000066:public key routines",
+          "error": "Error: Expected { address: '2a00:<line>:c15::71', family: 6 } to equal { address: '2a00:<line>:c15::65', family: 6 }",
           "count": 1
         },
         {
@@ -1627,11 +1619,19 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: boom\\n    at <anonymous> (/tmp/sourcemap-truncated-vlq_tB1N4A/entry.",
+          "error": "Error: Expected 30.28515625 < 25",
           "count": 1
         },
         {
-          "error": "Error: Expected 69.80859375 < 25",
+          "error": "Error: Expected 'Uncaught uncaughtException: Error: boom\\n    at <anonymous> (/tmp/sourcemap-truncated-vlq_DqHnVS/entry.",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: Module evaluation is still pending: /root/home-compat/packages/runtime/test/test/js/n",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected null to contain 'Invalid source index value'",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2690,
+      "passed": 2692,
       "skipped": 96,
-      "failed": 32,
-      "pass_rate_pct": 98.82,
-      "coverage_pct": 95.46,
-      "elapsed_sec": 273.0,
+      "failed": 30,
+      "pass_rate_pct": 98.9,
+      "coverage_pct": 95.53,
+      "elapsed_sec": 686.8,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1737,12 +1737,12 @@
           "coverage_pct": 100.0
         },
         "buffer": {
-          "passed": 53,
+          "passed": 54,
           "skipped": 7,
-          "failed": 4,
+          "failed": 3,
           "total": 64,
-          "pass_rate_pct": 93.0,
-          "coverage_pct": 82.8
+          "pass_rate_pct": 94.7,
+          "coverage_pct": 84.4
         },
         "c": {
           "passed": 1,
@@ -1785,12 +1785,12 @@
           "coverage_pct": 100.0
         },
         "common": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 4,
-          "pass_rate_pct": 50.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 75.0,
+          "coverage_pct": 75.0
         },
         "config": {
           "passed": 0,
@@ -2033,12 +2033,12 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 353,
+          "passed": 352,
           "skipped": 1,
-          "failed": 3,
+          "failed": 4,
           "total": 357,
-          "pass_rate_pct": 99.2,
-          "coverage_pct": 98.9
+          "pass_rate_pct": 98.9,
+          "coverage_pct": 98.6
         },
         "http2": {
           "passed": 268,
@@ -2049,12 +2049,12 @@
           "coverage_pct": 98.5
         },
         "https": {
-          "passed": 59,
+          "passed": 60,
           "skipped": 2,
-          "failed": 1,
+          "failed": 0,
           "total": 62,
-          "pass_rate_pct": 98.3,
-          "coverage_pct": 95.2
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 96.8
         },
         "icu": {
           "passed": 2,
@@ -2265,20 +2265,20 @@
           "coverage_pct": 100.0
         },
         "primitive": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "process": {
-          "passed": 83,
+          "passed": 82,
           "skipped": 1,
-          "failed": 0,
+          "failed": 1,
           "total": 84,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 98.8
+          "pass_rate_pct": 98.8,
+          "coverage_pct": 97.6
         },
         "promise": {
           "passed": 10,
@@ -2537,12 +2537,12 @@
           "coverage_pct": 72.7
         },
         "v8": {
-          "passed": 5,
+          "passed": 4,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 5,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 80.0,
+          "coverage_pct": 80.0
         },
         "vm": {
           "passed": 94,
@@ -2561,12 +2561,12 @@
           "coverage_pct": 100.0
         },
         "weakref": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "websocket": {
           "passed": 1,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 12
+          "count": 10
         },
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 7
+          "count": 10
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2635,23 +2635,11 @@
           "count": 1
         },
         {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-common-gc.js (0 pass, 0 skip, 0 todo)",
-          "count": 1
-        },
-        {
           "error": "Uncaught uncaughtException: Error: FIPS mode not supported",
           "count": 1
         },
         {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-server-connections-checking-leak.js (0",
-          "count": 1
-        },
-        {
           "error": "Uncaught uncaughtException: Error: Cannot find module '../common/websocket-server'",
-          "count": 1
-        },
-        {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-https-server-connections-checking-leak.js (",
           "count": 1
         },
         {
@@ -2686,7 +2674,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 30.5,
+      "elapsed_sec": 39.4,
       "categories": {
         "buffer": {
           "passed": 0,
