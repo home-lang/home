@@ -905,6 +905,19 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       (globalThis.process?.nextTick ?? queueMicrotask)(() => this._finishHungUp());
     }
 
+    /** Nothing that waits to be written will be. */
+    _queueFailed(err) {
+      const waiting = this._writeQueue.slice(this._writeQueueHead);
+      this._writeQueue.length = 0;
+      this._writeQueueHead = 0;
+      this._writeOffset = 0;
+      this._writeQueueBytes = 0;
+      for (const item of waiting) {
+        if (item && typeof item.cb === 'function') item.cb(err);
+      }
+      this._writeFailed(err);
+    }
+
     /** The peer is gone, but it may have said why, and that is still there to be read. */
     _finishHungUp() {
       // Until nothing more comes, for the reason itself is the last thing to be read.
@@ -929,16 +942,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             const n = native.writev(this._fd, q, this._writeQueueHead, this._writeOffset, batch);
             if (n === null) break;
             if (n < 0) {
-              const err = makeSysError(n, 'write');
-              const cbs = q.slice(this._writeQueueHead);
-              q.length = 0;
-              this._writeQueueHead = 0;
-              this._writeOffset = 0;
-              this._writeQueueBytes = 0;
-              for (const item of cbs) {
-                if (item && typeof item.cb === 'function') item.cb(err);
-              }
-              this.destroy(err);
+              this._queueFailed(makeSysError(n, 'write'));
               return;
             }
             if (n > 0) {
@@ -988,16 +992,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           const n = native.write(this._fd, head.buf, this._writeOffset, rem);
           if (n === null) break; // EAGAIN, wait for POLLOUT
           if (n < 0) {
-            const err = makeSysError(n, 'write');
-            const cbs = q.slice(this._writeQueueHead);
-            q.length = 0;
-            this._writeQueueHead = 0;
-            this._writeOffset = 0;
-            this._writeQueueBytes = 0;
-            for (const item of cbs) {
-              if (item && typeof item.cb === 'function') item.cb(err);
-            }
-            this._writeFailed(err);
+            this._queueFailed(makeSysError(n, 'write'));
             return;
           }
           this._bytesWritten += n;
