@@ -1472,8 +1472,18 @@ fn generatePrimeForExponent(allocator: std.mem.Allocator, bits: usize, pub_exp: 
 
     while (true) {
         try io.randomSecure(raw);
-        // Set top two bits so p*q has exact modulus bit length, and bottom bit so odd.
-        raw[0] |= 0xC0;
+        // Mask unused high bits and set top two bits so p has exact bit length, plus bottom bit odd.
+        const top_bits = bits % 8;
+        if (top_bits == 0) {
+            raw[0] |= 0xC0;
+        } else if (top_bits == 1) {
+            raw[0] = 0x01;
+            if (byte_len > 1) raw[1] |= 0x80;
+        } else {
+            const shift: u3 = @intCast(top_bits - 1);
+            const hi_mask: u8 = @as(u8, @intCast((@as(u16, 1) << @intCast(top_bits)) - 1));
+            raw[0] = (raw[0] & hi_mask) | (@as(u8, 1) << shift) | (@as(u8, 1) << (shift - 1));
+        }
         raw[byte_len - 1] |= 0x01;
         for (raw, 0..) |b, i| {
             hex_buf[i * 2] = hex_chars[b >> 4];
@@ -1508,6 +1518,7 @@ fn generatePrimeForExponent(allocator: std.mem.Allocator, bits: usize, pub_exp: 
                     try step_big.set(pending_delta);
                     try candidate.add(&candidate, &step_big);
                     pending_delta = 0;
+                    if (candidate.bitCountAbs() != bits) break;
                 }
                 if (try isProbablePrimeCore(allocator, &candidate, use_sieve)) {
                     return candidate;
@@ -1639,6 +1650,18 @@ fn cryptoRsa(
         var res = bigModPow(allocator, &base, &exp, &mod) catch return api.JSValueMakeNull(c);
         defer res.deinit();
         const hex = res.toString(allocator, 16, .lower) catch return api.JSValueMakeNull(c);
+        defer allocator.free(hex);
+        return rsaMakeJsString(c, hex);
+    }
+
+    // op 2: generatePrime(bits) -> hex
+    if (op == 2 and count >= 2) {
+        const bits_f = api.JSValueToNumber(c, args[1], null);
+        if (!std.math.isFinite(bits_f) or bits_f < 16 or bits_f > 8192) return api.JSValueMakeNull(c);
+        const bits: usize = @intFromFloat(bits_f);
+        var p = generatePrime(allocator, bits) catch return api.JSValueMakeNull(c);
+        defer p.deinit();
+        const hex = p.toString(allocator, 16, .lower) catch return api.JSValueMakeNull(c);
         defer allocator.free(hex);
         return rsaMakeJsString(c, hex);
     }

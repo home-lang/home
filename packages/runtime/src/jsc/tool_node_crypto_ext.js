@@ -5716,6 +5716,15 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
 
   function generatePrimeImpl({ size, safe, wantBigInt, add, rem }) {
     const byteLen = Math.ceil(size / 8);
+    if (!safe && add === null && size >= 64 && size <= 8192 && typeof nativeRsa === 'function') {
+      const hex = nativeRsa(2, size);
+      if (typeof hex === 'string' && hex.length > 0) {
+        if (wantBigInt) return BigInt('0x' + hex);
+        const padded = hex.length < byteLen * 2 ? hex.padStart(byteLen * 2, '0') : hex;
+        const buf = Buffer.from(padded, 'hex');
+        return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+      }
+    }
     const topBit = 1n << BigInt(size - 1);
     const topTwoBits = size >= 2 ? (topBit | (topBit >> 1n)) : topBit;
     const mask = (1n << BigInt(size)) - 1n;
