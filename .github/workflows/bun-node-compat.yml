@@ -78,6 +78,11 @@ jobs:
           restore-keys: |
             pantry-runtime-${{ runner.os }}-
 
+      - name: Set up Pantry
+        uses: pantry-pm/pantry/packages/action@main
+        with:
+          install: 'false'
+
       - name: Install toolchain and zig-js via Pantry
         run: ./scripts/setup-toolchain.sh
 
@@ -88,6 +93,13 @@ jobs:
         env:
           HOME_RUN_MAX_MB: '3840'
         run: perl scripts/run-bounded.pl 1200 ./pantry/.bin/zig build home -Doptimize=ReleaseSafe -j2 --summary all
+
+      - name: Keep the home binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: home-runtime-${{ runner.os }}-${{ runner.arch }}
+          path: zig-out/bin/home
+          retention-days: 7
 
       - name: Run home unified JS/TS runtime & AOT smoke suites
         env:
