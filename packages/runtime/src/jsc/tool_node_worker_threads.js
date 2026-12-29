@@ -443,8 +443,13 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
           : (!isEval && typeof filename === 'string' && filename.startsWith('file://') ? urlApi.fileURLToPath(filename) : String(filename));
         const workerArgv = Array.isArray(options.argv) ? options.argv.map(String) : [];
         const execArgv = Array.isArray(options.execArgv) ? options.execArgv.map(String) : [];
-        const childArgs = isEval ? [...execArgv, '-e', target, ...workerArgv] : [...execArgv, 'run', target, ...workerArgv];
-        const env = Object.assign({}, globalThis.process.env, options.env && options.env !== SHARE_ENV ? options.env : {});
+        // This process has already read the .env files, and a worker with its own `env` must not see them.
+        const childArgs = ['--no-env-file', ...execArgv, ...(isEval ? ['-e'] : ['run']), target, ...workerArgv];
+        // An `env` of its own replaces the parent's. Adding to it would hand the
+        // worker every variable the caller meant to keep from it.
+        const givenEnv = options.env && options.env !== SHARE_ENV ? options.env : globalThis.process.env;
+        const env = {};
+        for (const name of Object.keys(givenEnv)) env[name] = String(givenEnv[name]);
         env.HOME_WORKER_THREAD_ID = String(this.threadId);
         if (options.name !== undefined) env.HOME_WORKER_NAME = String(options.name);
         if (options.workerData !== undefined) {
