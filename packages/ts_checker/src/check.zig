@@ -108205,6 +108205,8 @@ pub const Checker = struct {
             }
         }
         if (try self.classStaticSatisfiesConstructorObjectConstraint(source_t, target_t)) return true;
+        if (self.classPrivateStructuralMismatch(target_t, source_t) or
+            self.classProtectedStructuralMismatch(target_t, source_t)) return false;
         if (self.engine.isAssignableTo(source_t, target_t) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => false,
@@ -129014,7 +129016,8 @@ pub const Checker = struct {
             (result_flags.is_object_type or result_flags.is_mapped) and args.len > 0)
             try self.registerResolvedGenericDisplayName(result, definition.name, args);
         if (self.program_definition_classes.get(reference.origin)) |class| {
-            try self.synthetic_program_class_origins.put(self.gpa, result, class.origin);
+            if (!self.programOriginIsInThisFile(class.origin))
+                try self.synthetic_program_class_origins.put(self.gpa, result, class.origin);
             try self.class_name_by_instance.put(self.gpa, result, class.name);
             try self.program_class_declarations.put(self.gpa, result, class.declaration);
             if (args.len > 0) try self.alias_type_args.put(self.gpa, result, try self.diag_arena.allocator().dupe(TypeId, args));
@@ -129230,6 +129233,26 @@ pub const Checker = struct {
             try self.checkTypeArgSatisfiesConstraintImpl(arg_nodes[i], parameter, args[i], !self.typeNodeHasResolutionError(arg_nodes[i]));
         }
         return self.interner.internInstantiation(definition, args);
+    }
+
+    fn programOriginIsInThisFile(self: *Checker, origin: hir_mod.StringId) bool {
+        var buffer: [32]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&buffer, "decl:{d}:", .{self.importer_path.len}) catch return false;
+        const text = self.string_interner.get(origin);
+        return std.mem.startsWith(u8, text, prefix) and
+            std.mem.startsWith(u8, text[prefix.len..], self.importer_path) and
+            std.mem.startsWith(u8, text[prefix.len + self.importer_path.len ..], ":");
+    }
+
+    /// The declaration a private or protected member belongs to. Members of a
+    /// class in this file keep none: the checker's own copies have none either.
+    fn programSchemaMemberOrigin(
+        self: *Checker,
+        declaration: *const ProgramClassSchema.Declaration,
+        visibility: types.MemberVisibility,
+    ) CheckError!hir_mod.StringId {
+        if (visibility == .public or std.mem.eql(u8, declaration.path, self.importer_path)) return 0;
+        return self.programSchemaDeclarationOrigin(declaration);
     }
 
     fn programSchemaDeclarationOrigin(self: *Checker, declaration: *const ProgramClassSchema.Declaration) CheckError!hir_mod.StringId {
@@ -129582,7 +129605,7 @@ pub const Checker = struct {
             .is_readonly = member.readonly,
             .is_method = member.method,
             .visibility = member.visibility,
-            .declaration_origin = if (member.visibility == .public) 0 else try self.programSchemaDeclarationOrigin(declaration),
+            .declaration_origin = try self.programSchemaMemberOrigin(declaration, member.visibility),
         };
         return result;
     }
@@ -130566,7 +130589,7 @@ pub const Checker = struct {
                 .is_readonly = member.readonly,
                 .is_method = member.method,
                 .visibility = member.visibility,
-                .declaration_origin = if (member.visibility == .public) 0 else try self.programSchemaDeclarationOrigin(declaration),
+                .declaration_origin = try self.programSchemaMemberOrigin(declaration, member.visibility),
             };
         }
         return null;
@@ -130632,7 +130655,7 @@ pub const Checker = struct {
                     .is_readonly = member.readonly,
                     .is_method = member.method,
                     .visibility = member.visibility,
-                    .declaration_origin = if (member.visibility == .public) 0 else try self.programSchemaDeclarationOrigin(base),
+                    .declaration_origin = try self.programSchemaMemberOrigin(base, member.visibility),
                 });
             }
             try self.appendProgramClassInheritedMembers(base, base_args, members, depth + 1);
@@ -332209,5 +332232,18 @@ test "checker: Awaited of a type parameter resolves with its argument" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a subclass with protected members satisfies its base as a constraint" {
+    const b = try newBoundSetup(
+        \\class M<A> { constructor(protected a: A, private b: A) {} } class U extends M<number> { hi() { return "a"; } } declare function f<T extends M<any>>(c: T): T; declare function g<T extends M<number>>(c: T): T; declare const u: U; f(u).hi().length; g(u).hi(); type X = U extends M<any> ? 1 : 0; const x: X = 1;
+        \\f({ a: 1, b: 1 });
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
