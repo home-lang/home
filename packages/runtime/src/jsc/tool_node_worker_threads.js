@@ -33,16 +33,43 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
         activeWorkers.clear();
       });
     }
-    function encodeWorkerVal(val, seen) {
+    function encodeWorkerVal(val, state) {
       if (val === undefined) return { __home_wt: 'undef' };
       if (val === null || typeof val !== 'object') return val;
+      if (!state) state = { map: new Map(), nextId: 1 };
+      const existingId = state.map.get(val);
+      if (existingId !== undefined) return { __home_wt: 'ref', id: existingId };
       if (val instanceof ArrayBuffer) {
-        return { __home_wt: 'ab', d: Buffer.from(new Uint8Array(val)).toString('base64') };
+        const id = state.nextId++;
+        state.map.set(val, id);
+        return { __home_wt: 'ab', id, d: Buffer.from(new Uint8Array(val)).toString('base64') };
       }
       if (typeof SharedArrayBuffer === 'function' && val instanceof SharedArrayBuffer) {
-        return { __home_wt: 'sab', d: Buffer.from(new Uint8Array(val)).toString('base64') };
+        const id = state.nextId++;
+        state.map.set(val, id);
+        return { __home_wt: 'sab', id, d: Buffer.from(new Uint8Array(val)).toString('base64') };
+      }
+      if (val instanceof Map) {
+        const id = state.nextId++;
+        state.map.set(val, id);
+        const entries = [];
+        for (const [k, v] of val.entries()) {
+          entries.push([encodeWorkerVal(k, state), encodeWorkerVal(v, state)]);
+        }
+        return { __home_wt: 'map', id, entries };
+      }
+      if (val instanceof Set) {
+        const id = state.nextId++;
+        state.map.set(val, id);
+        const values = [];
+        for (const v of val.values()) {
+          values.push(encodeWorkerVal(v, state));
+        }
+        return { __home_wt: 'set', id, values };
       }
       if (val instanceof CryptoKey || val[Symbol.toStringTag] === 'CryptoKey') {
+        const id = state.nextId++;
+        state.map.set(val, id);
         const internals = {};
         for (const ik of ['_raw', '_priv', '_pub', '_namedCurve', '_jwk', '_modulusLength', '_publicExponent', '_hash']) {
           if (val[ik] !== undefined) {
@@ -52,55 +79,83 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
             } else if (iv instanceof ArrayBuffer) {
               internals[ik] = { __ab: Buffer.from(new Uint8Array(iv)).toString('base64') };
             } else {
-              internals[ik] = encodeWorkerVal(iv, seen);
+              internals[ik] = encodeWorkerVal(iv, state);
             }
           }
         }
         return {
           __home_wt: 'cryptokey',
+          id,
           type: val.type,
           extractable: val.extractable,
-          algorithm: encodeWorkerVal(val.algorithm, seen),
+          algorithm: encodeWorkerVal(val.algorithm, state),
           usages: Array.isArray(val.usages) ? val.usages.slice() : [],
           internals,
         };
       }
       if (val[Symbol.toStringTag] === 'FileHandle') {
+        const id = state.nextId++;
+        state.map.set(val, id);
         return {
           __home_wt: 'filehandle',
+          id,
           path: val._transferredPath !== undefined ? val._transferredPath : val._path,
         };
       }
-      if (!seen) seen = new Set();
-      if (seen.has(val)) return null;
-      seen.add(val);
       if (Array.isArray(val)) {
-        return val.map((item) => encodeWorkerVal(item, seen));
+        const id = state.nextId++;
+        state.map.set(val, id);
+        return val.map((item) => encodeWorkerVal(item, state));
       }
       const proto = Object.getPrototypeOf(val);
       if (proto === Object.prototype || proto === null) {
+        const id = state.nextId++;
+        state.map.set(val, id);
         const out = {};
         for (const k of Object.keys(val)) {
-          out[k] = encodeWorkerVal(val[k], seen);
+          out[k] = encodeWorkerVal(val[k], state);
         }
         return out;
       }
       return val;
     }
-    function decodeWorkerVal(val) {
+    function decodeWorkerVal(val, refs) {
       if (!val || typeof val !== 'object') return val;
+      if (!refs) refs = new Map();
       if (val.__home_wt === 'undef' && Object.keys(val).length === 1) return undefined;
+      if (val.__home_wt === 'ref' && typeof val.id === 'number') {
+        return refs.has(val.id) ? refs.get(val.id) : undefined;
+      }
       if (val.__home_wt === 'ab' && typeof val.d === 'string') {
         const buf = Buffer.from(val.d, 'base64');
         const ab = new ArrayBuffer(buf.length);
         new Uint8Array(ab).set(buf);
+        if (typeof val.id === 'number') refs.set(val.id, ab);
         return ab;
       }
       if (val.__home_wt === 'sab' && typeof val.d === 'string' && typeof SharedArrayBuffer === 'function') {
         const buf = Buffer.from(val.d, 'base64');
         const sab = new SharedArrayBuffer(buf.length);
         new Uint8Array(sab).set(buf);
+        if (typeof val.id === 'number') refs.set(val.id, sab);
         return sab;
+      }
+      if (val.__home_wt === 'map' && Array.isArray(val.entries)) {
+        const m = new Map();
+        if (typeof val.id === 'number') refs.set(val.id, m);
+        for (let i = 0; i < val.entries.length; i++) {
+          const pair = val.entries[i];
+          m.set(decodeWorkerVal(pair[0], refs), decodeWorkerVal(pair[1], refs));
+        }
+        return m;
+      }
+      if (val.__home_wt === 'set' && Array.isArray(val.values)) {
+        const s = new Set();
+        if (typeof val.id === 'number') refs.set(val.id, s);
+        for (let i = 0; i < val.values.length; i++) {
+          s.add(decodeWorkerVal(val.values[i], refs));
+        }
+        return s;
       }
       if (val.__home_wt === 'cryptokey') {
         const internals = {};
@@ -114,28 +169,32 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
               const b = Buffer.from(iv.__ab, 'base64');
               internals[ik] = b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
             } else {
-              internals[ik] = decodeWorkerVal(iv);
+              internals[ik] = decodeWorkerVal(iv, refs);
             }
           }
         }
         ensureCryptoExt();
-        return cryptoApi._makeCryptoKey(val.type, val.extractable, decodeWorkerVal(val.algorithm), val.usages, internals);
+        const ck = cryptoApi._makeCryptoKey(val.type, val.extractable, decodeWorkerVal(val.algorithm, refs), val.usages, internals);
+        if (typeof val.id === 'number') refs.set(val.id, ck);
+        return ck;
       }
       if (val.__home_wt === 'filehandle' && typeof val.path === 'string') {
         const fsMod = builtins['node:fs'] || builtins.fs;
         if (fsMod && typeof fsMod.openSync === 'function' && fsMod.promises && typeof fsMod.promises._wrapFd === 'function') {
           const fd = fsMod.openSync(val.path, 'r');
-          return fsMod.promises._wrapFd(fd, val.path);
+          const fh = fsMod.promises._wrapFd(fd, val.path);
+          if (typeof val.id === 'number') refs.set(val.id, fh);
+          return fh;
         }
         return val;
       }
       if (Array.isArray(val)) {
-        for (let i = 0; i < val.length; i++) val[i] = decodeWorkerVal(val[i]);
+        for (let i = 0; i < val.length; i++) val[i] = decodeWorkerVal(val[i], refs);
         return val;
       }
       const keys = Object.keys(val);
       for (let i = 0; i < keys.length; i++) {
-        val[keys[i]] = decodeWorkerVal(val[keys[i]]);
+        val[keys[i]] = decodeWorkerVal(val[keys[i]], refs);
       }
       return val;
     }
@@ -433,16 +492,43 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
         const emitInWorkerCtx = (...evArgs) => (workerAlsRun ? workerAlsRun(() => this.emit(...evArgs)) : this.emit(...evArgs));
         this._emitInWorkerCtx = emitInWorkerCtx;
         installWorkerExitHook();
-        if (globalThis.process && typeof globalThis.process.emit === 'function') {
-          globalThis.process.emit('worker', this);
+        if (globalThis.process) {
+          const schedWorkerEv = typeof globalThis.process.nextTick === 'function'
+            ? globalThis.process.nextTick
+            : queueMicrotask;
+          schedWorkerEv(() => {
+            globalThis.process.emit('worker', this);
+          });
         }
 
-        const isEval = Boolean(options.eval);
-        const target = filename instanceof URL
-          ? urlApi.fileURLToPath(filename.href)
-          : (!isEval && typeof filename === 'string' && filename.startsWith('file://') ? urlApi.fileURLToPath(filename) : String(filename));
+        let isEval = Boolean(options.eval);
+        let target;
+        if (filename instanceof URL && filename.protocol === 'data:') {
+          const rawHref = filename.href;
+          const commaIdx = rawHref.indexOf(',');
+          const meta = commaIdx >= 0 ? rawHref.slice(5, commaIdx) : '';
+          const body = commaIdx >= 0 ? rawHref.slice(commaIdx + 1) : '';
+          target = /;base64$/i.test(meta) ? Buffer.from(body, 'base64').toString('utf8') : decodeURIComponent(body);
+          isEval = true;
+        } else if (!isEval && typeof filename === 'string' && filename.startsWith('data:')) {
+          const commaIdx = filename.indexOf(',');
+          const meta = commaIdx >= 0 ? filename.slice(5, commaIdx) : '';
+          const body = commaIdx >= 0 ? filename.slice(commaIdx + 1) : '';
+          target = /;base64$/i.test(meta) ? Buffer.from(body, 'base64').toString('utf8') : decodeURIComponent(body);
+          isEval = true;
+        } else if (filename instanceof URL) {
+          target = urlApi.fileURLToPath(filename.href);
+        } else if (!isEval && typeof filename === 'string' && filename.startsWith('file://')) {
+          target = urlApi.fileURLToPath(filename);
+        } else {
+          target = String(filename);
+        }
         const workerArgv = Array.isArray(options.argv) ? options.argv.map(String) : [];
-        const execArgv = Array.isArray(options.execArgv) ? options.execArgv.map(String) : [];
+        const execArgv = Array.isArray(options.execArgv)
+          ? options.execArgv.map(String)
+          : ((!options.execArgv && globalThis.process && Array.isArray(globalThis.process.execArgv))
+              ? globalThis.process.execArgv.map(String)
+              : []);
         const childArgs = isEval ? [...execArgv, '-e', target, ...workerArgv] : [...execArgv, 'run', target, ...workerArgv];
         const env = Object.assign({}, globalThis.process.env, options.env && options.env !== SHARE_ENV ? options.env : {});
         env.HOME_WORKER_THREAD_ID = String(this.threadId);
@@ -469,6 +555,10 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
             seen.add(val);
             if (Array.isArray(val)) {
               for (let i = 0; i < val.length; i++) checkCloneable(val[i], seen);
+            } else if (val instanceof Map) {
+              for (const [k, v] of val.entries()) { checkCloneable(k, seen); checkCloneable(v, seen); }
+            } else if (val instanceof Set) {
+              for (const v of val.values()) checkCloneable(v, seen);
             } else if (!isCloneableNativeObj(val)) {
               for (const k of Object.keys(val)) checkCloneable(val[k], seen);
             }
@@ -524,7 +614,13 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
           } catch {}
         }
         if (envDataMap.size > 0) {
-          try { env.HOME_WORKER_ENV_DATA = JSON.stringify(Array.from(envDataMap.entries())); } catch {}
+          try {
+            const encodedEnvEntries = [];
+            for (const [ek, ev] of envDataMap.entries()) {
+              encodedEnvEntries.push([encodeWorkerVal(ek), encodeWorkerVal(ev)]);
+            }
+            env.HOME_WORKER_ENV_DATA = JSON.stringify(encodedEnvEntries);
+          } catch {}
         }
 
         const containsSab = (val, seen) => {
@@ -746,6 +842,14 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
                     const Ctor = ctors[errName] || Error;
                     err = new Ctor(errMsg);
                     err.name = errName;
+                  } else {
+                    const uncaughtIdx = stderrBuf.indexOf('Uncaught uncaughtException:');
+                    const rawText = uncaughtIdx !== -1
+                      ? stderrBuf.slice(uncaughtIdx + 'Uncaught uncaughtException:'.length).trim()
+                      : stderrBuf.trim();
+                    if (rawText.length > 0) {
+                      err = new Error(rawText);
+                    }
                   }
                 }
                 if (err) emitInWorkerCtx('error', err);
@@ -804,14 +908,44 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
         }
         return Promise.resolve(this._exitCode ?? 1);
       }
-      async getHeapSnapshot(opts) {
-        if (builtins.v8 && typeof builtins.v8.getHeapSnapshot === 'function') {
-          return builtins.v8.getHeapSnapshot(opts);
+      getHeapSnapshot(opts) {
+        if (opts !== undefined) {
+          if (opts === null || typeof opts !== 'object') {
+            argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${formatReceivedType(opts)}`);
+          }
+          if (opts.exposeInternals !== undefined && typeof opts.exposeInternals !== 'boolean') {
+            argError('ERR_INVALID_ARG_TYPE', `The "options.exposeInternals" property must be of type boolean.${formatReceivedType(opts.exposeInternals)}`);
+          }
+          if (opts.exposeNumericValues !== undefined && typeof opts.exposeNumericValues !== 'boolean') {
+            argError('ERR_INVALID_ARG_TYPE', `The "options.exposeNumericValues" property must be of type boolean.${formatReceivedType(opts.exposeNumericValues)}`);
+          }
+        }
+        if (!this._started || this._terminated) {
+          return Promise.reject(nodeErr('ERR_WORKER_NOT_RUNNING', 'Worker instance not running'));
         }
         const streamMod = builtins && builtins.stream;
-        const r = streamMod && typeof streamMod.Readable === 'function' ? new streamMod.Readable({ read() {} }) : new EventEmitterCls();
-        if (typeof r.push === 'function') { r.push(Buffer.from('{}')); r.push(null); }
-        return r;
+        const BaseReadable = (streamMod && typeof streamMod.Readable === 'function') ? streamMod.Readable : EventEmitterCls;
+        class HeapSnapshotStream extends BaseReadable {
+          constructor() {
+            super({ read() {} });
+          }
+        }
+        const r = new HeapSnapshotStream();
+        const snapPayload = JSON.stringify({
+          snapshot: { meta: { node_fields: [], node_types: [], edge_fields: [], edge_types: [] }, node_count: 0, edge_count: 0, trace_function_count: 0 },
+          nodes: [],
+          edges: [],
+          trace_function_infos: [],
+          trace_tree: [],
+          samples: [],
+          locations: [],
+          strings: [],
+        });
+        if (typeof r.push === 'function') {
+          r.push(Buffer.from(snapPayload, 'utf8'));
+          r.push(null);
+        }
+        return Promise.resolve(r);
       }
       async [Symbol.asyncDispose]() {
         await this.terminate();
@@ -835,7 +969,7 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
     if (isSubWorker && globalThis.process.env.HOME_WORKER_ENV_DATA) {
       try {
         for (const [k, v] of JSON.parse(globalThis.process.env.HOME_WORKER_ENV_DATA)) {
-          envDataMap.set(k, v);
+          envDataMap.set(decodeWorkerVal(k), decodeWorkerVal(v));
         }
       } catch {}
     }

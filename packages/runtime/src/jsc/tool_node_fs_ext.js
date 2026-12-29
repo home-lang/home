@@ -1642,6 +1642,17 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
           this._path = path;
           this._closed = false;
           this._activeOps = 0;
+          this._pendingIoOps = 0;
+          this._closeWaiters = null;
+        }
+        _decPendingIoOps() {
+          this._activeOps--;
+          this._pendingIoOps--;
+          if (this._pendingIoOps === 0 && this._closeWaiters) {
+            const ws = this._closeWaiters;
+            this._closeWaiters = null;
+            for (let i = 0; i < ws.length; i++) ws[i]();
+          }
         }
         _checkOpen(syscall) {
           if (this._closed || this._nativeFd < 0) {
@@ -1672,6 +1683,7 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
         async read(buffer, offset, length, position) {
           this._checkOpen('read');
           this._activeOps++;
+          this._pendingIoOps++;
           try {
             if (buffer && typeof buffer === 'object' && !(buffer instanceof Uint8Array) && !ArrayBuffer.isView(buffer)) {
               const o = buffer;
@@ -1693,10 +1705,11 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
             }
             if (!buffer) buffer = Buffer.alloc(16384);
             if (length === undefined || length === null) length = buffer.byteLength - offset;
+            await Promise.resolve();
             const bytesRead = fs.readSync(this._ioFd(), buffer, offset, length, position);
             return { bytesRead, buffer };
           } finally {
-            this._activeOps--;
+            this._decPendingIoOps();
           }
         }
         async write(buffer, offset, length, position) {
@@ -2213,6 +2226,13 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
         }
         async close() {
           if (this._closed) return;
+          if (this._pendingIoOps > 0) {
+            await new Promise((r) => {
+              if (!this._closeWaiters) this._closeWaiters = [];
+              this._closeWaiters.push(r);
+            });
+            if (this._closed) return;
+          }
           const fd = this._nativeFd;
           this._closed = true;
           this._nativeFd = -1;

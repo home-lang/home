@@ -610,8 +610,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.socket = null;
       this.connection = null;
       this._hdrMap = new Map(); // lower -> { name, value }
-      this._removedHeaders = new Set();
-      this._trailers = [];
+      this._removedHeaders = null;
+      this._trailers = null;
       this.headersSent = false;
       this._headSentToSocket = false;
       this._corked = 0;
@@ -785,7 +785,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       validateHeaderName(name);
       validateHeaderValue(name, value);
       const lower = name.toLowerCase();
-      this._removedHeaders.delete(lower);
+      if (this._removedHeaders) this._removedHeaders.delete(lower);
       this._hdrMap.set(lower, { name, value });
       return this;
     }
@@ -855,6 +855,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       validateHeaderName(name);
       const lower = name.toLowerCase();
       this._hdrMap.delete(lower);
+      if (!this._removedHeaders) this._removedHeaders = new Set();
       this._removedHeaders.add(lower);
     }
 
@@ -866,6 +867,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         for (let i = 0; i + 1 < headers.length; i += 2) {
           validateHeaderName(headers[i], 'Trailer');
           validateHeaderValue(headers[i], headers[i + 1], 'trailer');
+          if (!this._trailers) this._trailers = [];
           this._trailers.push([headers[i], String(headers[i + 1])]);
         }
         return;
@@ -874,6 +876,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         for (const [k, v] of headers.entries()) {
           validateHeaderName(k, 'Trailer');
           validateHeaderValue(k, v, 'trailer');
+          if (!this._trailers) this._trailers = [];
           this._trailers.push([k, String(v)]);
         }
         return;
@@ -881,6 +884,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       for (const [k, v] of Object.entries(headers)) {
         validateHeaderName(k, 'Trailer');
         validateHeaderValue(k, v, 'trailer');
+        if (!this._trailers) this._trailers = [];
         this._trailers.push([k, String(v)]);
       }
     }
@@ -1208,7 +1212,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       const sm = this._lockedStatusCode !== undefined ? this._lockedStatusMessage : this.statusMessage;
       const msg = sm !== undefined ? sm : (STATUS_CODES[sc] || 'unknown');
       if (sc === 200 && msg === 'OK' && typeof knownLength === 'number' && !this._explicitWriteHead &&
-          this._hdrMap.size === 0 && this._removedHeaders.size === 0 && this._method !== 'HEAD') {
+          this._hdrMap.size === 0 && (!this._removedHeaders || this._removedHeaders.size === 0) && this._method !== 'HEAD') {
         this._headSentToSocket = true;
         this.headersSent = true;
         this.chunkedEncoding = false;
@@ -1232,16 +1236,17 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       this._headSentToSocket = true;
       this.headersSent = true;
-      if (this.sendDate && !this.hasHeader('date') && !this._removedHeaders.has('date')) {
+      const removed = this._removedHeaders;
+      if (this.sendDate && !this.hasHeader('date') && (!removed || !removed.has('date'))) {
         this._hdrMap.set('date', { name: 'Date', value: getHttpDateHeader() });
       }
       const connHeader = this.getHeader('connection');
       if (connHeader !== undefined) {
         this.shouldKeepAlive = String(connHeader).toLowerCase() !== 'close';
-      } else if (!this._removedHeaders.has('connection')) {
+      } else if (!removed || !removed.has('connection')) {
         this._hdrMap.set('connection', { name: 'Connection', value: this.shouldKeepAlive ? 'keep-alive' : 'close' });
       }
-      if (this.shouldKeepAlive && !this.hasHeader('keep-alive') && !this._removedHeaders.has('keep-alive')) {
+      if (this.shouldKeepAlive && !this.hasHeader('keep-alive') && (!removed || !removed.has('keep-alive'))) {
         const srv = this._server || (this.socket && this.socket.server);
         const kaMs = srv && typeof srv.keepAliveTimeout === 'number' ? srv.keepAliveTimeout : 0;
         const kaSec = Math.trunc(kaMs / 1000);
@@ -1255,17 +1260,17 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       const teReq = this.req && this.req.headers ? this.req.headers.te : '';
       const clientAcceptsChunked = Boolean(teReq && String(teReq).toLowerCase().includes('chunked'));
       if (hasBody && !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) {
-        if (typeof knownLength === 'number' && !this._explicitWriteHead && !this._removedHeaders.has('content-length')) {
+        if (typeof knownLength === 'number' && !this._explicitWriteHead && (!removed || !removed.has('content-length'))) {
           this._hdrMap.set('content-length', { name: 'Content-Length', value: String(knownLength) });
           this.chunkedEncoding = false;
-        } else if ((this._httpVersionMinor >= 1 || clientAcceptsChunked) && !this._removedHeaders.has('transfer-encoding')) {
+        } else if ((this._httpVersionMinor >= 1 || clientAcceptsChunked) && (!removed || !removed.has('transfer-encoding'))) {
           this._hdrMap.set('transfer-encoding', { name: 'Transfer-Encoding', value: 'chunked' });
           this.chunkedEncoding = true;
         } else {
           // No Content-Length and no Transfer-Encoding: must close on EOF.
           this.chunkedEncoding = false;
           this.shouldKeepAlive = false;
-          if (!this._removedHeaders.has('connection')) {
+          if (!removed || !removed.has('connection')) {
             this._hdrMap.set('connection', { name: 'Connection', value: 'close' });
           }
           this._hdrMap.delete('keep-alive');
@@ -1497,12 +1502,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (typeof cb === 'function') this.once('finish', cb);
       if (this._queued) {
         this.writableEnded = true;
-        if (chunkByteLen > 0 && this._hasBody()) this._bytesWritten += chunkByteLen;
+        if (chunkByteLen > 0 && hasBody) this._bytesWritten += chunkByteLen;
         if (!this._headSentToSocket) {
           const head = this._buildHead(chunkByteLen);
-          this._enqueueOutput(/^[\x00-\x7f]*$/.test(head) ? head : toBuf(head, 'latin1'));
+          this._enqueueOutput(this._lastHeadWasAscii || /^[\x00-\x7f]*$/.test(head) ? head : toBuf(head, 'latin1'));
         }
-        if (this._hasBody()) {
+        if (hasBody) {
           const bodyBuf = isUtf8StringChunk ? toBuf(chunk, 'utf8') : buf;
           if (bodyBuf && bodyBuf.byteLength > 0) {
             if (this.chunkedEncoding) {
@@ -1515,7 +1520,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
           if (this.chunkedEncoding) {
             let tail = '0\r\n';
-            for (const [k, v] of this._trailers) tail += `${k}: ${v}\r\n`;
+            if (this._trailers) {
+              for (const [k, v] of this._trailers) tail += `${k}: ${v}\r\n`;
+            }
             tail += '\r\n';
             this._enqueueOutput(tail);
           }
@@ -1525,16 +1532,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       const sockAlreadyClosed = Boolean(this.socket && (this.socket.destroyed || this.socket.writableEnded));
       this.writableEnded = true;
-      if (chunkByteLen > 0 && this._hasBody()) this._bytesWritten += chunkByteLen;
+      if (chunkByteLen > 0 && hasBody) this._bytesWritten += chunkByteLen;
       if (!this._headSentToSocket) {
         this._lastHeadWasAscii = false;
         const head = this._buildHead(chunkByteLen);
         const headIsAscii = this._lastHeadWasAscii || /^[\x00-\x7f]*$/.test(head);
         if (this.socket && !this.socket.destroyed && !sockAlreadyClosed) {
-          if (this._hasBody() && !this.chunkedEncoding && isUtf8StringChunk && headIsAscii) {
+          if (hasBody && !this.chunkedEncoding && isUtf8StringChunk && headIsAscii) {
             // Single UTF-8 encode + single send() syscall for ASCII-header string responses.
             this.socket.write(head + chunk);
-          } else if (this._hasBody() && !this.chunkedEncoding && (isUtf8StringChunk || (buf && buf.byteLength > 0))) {
+          } else if (hasBody && !this.chunkedEncoding && (isUtf8StringChunk || (buf && buf.byteLength > 0))) {
             // Coalesce latin1 response headers + small body into one socket write;
             // avoid copying large bodies (>= 4 KB) on every pipelined response.
             const bodyBytes = isUtf8StringChunk ? toBuf(chunk, 'utf8') : buf;
@@ -1550,7 +1557,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
           } else {
             this.socket.write(headIsAscii ? head : toBuf(head, 'latin1'));
-            if (this._hasBody()) {
+            if (hasBody) {
               const bodyBuf = isUtf8StringChunk ? toBuf(chunk, 'utf8') : buf;
               if (bodyBuf && bodyBuf.byteLength > 0) {
                 if (this.chunkedEncoding) {
@@ -1563,7 +1570,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               }
               if (this.chunkedEncoding) {
                 let tail = '0\r\n';
-                for (const [k, v] of this._trailers) tail += `${k}: ${v}\r\n`;
+                if (this._trailers) {
+                  for (const [k, v] of this._trailers) tail += `${k}: ${v}\r\n`;
+                }
                 tail += '\r\n';
                 this.socket.write(tail);
               }
@@ -1573,7 +1582,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             this.socket.write(Buffer.alloc(0));
           }
         }
-      } else if (this._hasBody() && this.socket && !this.socket.destroyed && !sockAlreadyClosed) {
+      } else if (hasBody && this.socket && !this.socket.destroyed && !sockAlreadyClosed) {
         const bodyBuf = isUtf8StringChunk ? toBuf(chunk, 'utf8') : buf;
         if (bodyBuf && bodyBuf.byteLength > 0) {
           if (this.chunkedEncoding) {
@@ -1586,7 +1595,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
         if (this.chunkedEncoding) {
           let tail = '0\r\n';
-          for (const [k, v] of this._trailers) tail += `${k}: ${v}\r\n`;
+          if (this._trailers) {
+            for (const [k, v] of this._trailers) tail += `${k}: ${v}\r\n`;
+          }
           tail += '\r\n';
           this.socket.write(tail);
         }
@@ -2133,7 +2144,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             rawBuf = rawBuf.byteLength === 2 ? EMPTY_BUF : rawBuf.subarray(2);
           }
           if (rawBuf.byteLength === 0) break;
-          if (rawBuf.byteLength >= 24 && rawBuf.subarray(0, 24).toString('latin1') === 'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n') {
+          if (rawBuf.byteLength >= 24 && rawBuf[0] === 0x50 && rawBuf[1] === 0x52 && rawBuf[2] === 0x49 && rawBuf[3] === 0x20 && rawBuf.subarray(0, 24).toString('latin1') === 'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n') {
             const h2Err = makeErr('HPE_PAUSED_H2_UPGRADE', 'Parse Error: Pause on PRI/Upgrade');
             h2Err.bytesParsed = 24;
             h2Err.rawPacket = rawBuf;
@@ -2256,9 +2267,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
           }
 
-          this._idleSockets.delete(socket);
-          clearTimers();
-          if (typeof socket.ref === 'function') socket.ref();
+          if (this._idleSockets.delete(socket)) {
+            if (typeof socket.ref === 'function') socket.ref();
+          }
+          if (idleTimer || headersTimer || requestTimer) clearTimers();
           socketReqCount++;
           if (this.maxRequestsPerSocket > 0 && socketReqCount > this.maxRequestsPerSocket) {
             const dropReq = new this._IncomingMessage(socket);
@@ -2319,7 +2331,6 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             activeRes = res;
             responsePending = true;
             keepAliveAfter = res.shouldKeepAlive;
-            armRequestTimer();
           }
 
           let mode = 'none';
@@ -2367,7 +2378,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               activeRes = nextItem.res;
               responsePending = true;
               keepAliveAfter = nextItem.res.shouldKeepAlive;
+              const wasQueuedFinished = nextItem.res._queuedFinished;
               nextItem.res._flushQueued(socket);
+              if (!wasQueuedFinished && responsePending) armRequestTimer();
               return;
             }
             if (!keepAliveAfter || !this.listening) {
@@ -2383,24 +2396,23 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
                   }
                 }
               }
-            } else {
+            } else if (rawBuf.byteLength > 0) {
+              if (socket._writeQueue && socket._writeQueue.length > 0 && !socket.destroyed) {
+                if (!waitingDrain) {
+                  waitingDrain = true;
+                  socket._needDrain = true;
+                  socket.once('drain', () => {
+                    waitingDrain = false;
+                    processBuffer();
+                  });
+                }
+              } else if (!inProcessBuffer) {
+                queueMicrotask(processBuffer);
+              }
+            } else if (!inProcessBuffer) {
               this._idleSockets.add(socket);
               if (this._unrefed && typeof socket.unref === 'function') socket.unref();
               armKeepAliveTimer();
-              if (rawBuf.byteLength > 0) {
-                if (socket._writeQueue && socket._writeQueue.length > 0 && !socket.destroyed) {
-                  if (!waitingDrain) {
-                    waitingDrain = true;
-                    socket._needDrain = true;
-                    socket.once('drain', () => {
-                      waitingDrain = false;
-                      processBuffer();
-                    });
-                  }
-                } else if (!inProcessBuffer) {
-                  queueMicrotask(processBuffer);
-                }
-              }
             }
           };
 
@@ -2468,6 +2480,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
 
           if (responsePending) {
+            if (!requestTimer && activeRes === res) armRequestTimer();
             if (!activeDecoder && rawBuf.byteLength > 0) {
               while (rawBuf.byteLength >= 2 && rawBuf[0] === 0x0d && rawBuf[1] === 0x0a) {
                 rawBuf = rawBuf.byteLength === 2 ? EMPTY_BUF : rawBuf.subarray(2);
@@ -2502,6 +2515,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
         } finally {
           inProcessBuffer = false;
+          if (!detached && !socket.destroyed && !responsePending && !activeDecoder && !waitingDrain && rawBuf.byteLength === 0 && keepAliveAfter && this.listening) {
+            this._idleSockets.add(socket);
+            if (this._unrefed && typeof socket.unref === 'function') socket.unref();
+            armKeepAliveTimer();
+          }
         }
       };
 
@@ -4076,7 +4094,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
         }
       }
-      if (this._defaultConnectionHeader && !this.hasHeader('connection') && !this._removedHeaders.has('connection') && !(this._rawArrayHeaders && this._rawArrayHeaders.some(([k]) => k.toLowerCase() === 'connection'))) {
+      if (this._defaultConnectionHeader && !this.hasHeader('connection') && (!this._removedHeaders || !this._removedHeaders.has('connection')) && !(this._rawArrayHeaders && this._rawArrayHeaders.some(([k]) => k.toLowerCase() === 'connection'))) {
         head += `Connection: ${this._defaultConnectionHeader}\r\n`;
       }
       head += '\r\n';
@@ -4161,7 +4179,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       if (this.chunkedEncoding) {
         let tail = '0\r\n';
-        for (const [k, v] of this._trailers) tail += `${k}: ${v}\r\n`;
+        if (this._trailers) {
+          for (const [k, v] of this._trailers) tail += `${k}: ${v}\r\n`;
+        }
         tail += '\r\n';
         this._writeRaw(tail);
       }
