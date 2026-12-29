@@ -180,6 +180,22 @@ sub disk_free_mb {
     return $lowest;
 }
 
+sub read_proc {
+    my ($name) = @_;
+    open(my $input, '<', "/proc/$name") or return undef;
+    local $/;
+    return scalar <$input>;
+}
+
+sub linux_available_percent {
+    my ($meminfo) = @_;
+    return undef unless defined $meminfo;
+    my ($total) = $meminfo =~ /^MemTotal:\s+(\d+) kB$/m;
+    my ($available) = $meminfo =~ /^MemAvailable:\s+(\d+) kB$/m;
+    return undef unless $total && defined $available;
+    return int(100 * $available / $total);
+}
+
 sub sysctl_num {
     my ($name) = @_;
     my $out = capture_probe('/usr/sbin/sysctl', '-n', $name);
@@ -191,13 +207,17 @@ sub sysctl_num {
 # kern.memorystatus_level is the kernel's own "percent of RAM that is neither
 # wired nor held by the compressor" -- the same figure it uses to decide when to
 # start killing things. vm_pressure_level is 1 normal / 2 warn / 4 critical.
+# Linux reports the closest equivalent as MemAvailable; it has no pressure level.
 sub host_state {
+    return (linux_available_percent(read_proc('meminfo')), undef) if $^O eq 'linux';
     return (sysctl_num('kern.memorystatus_level'),
             sysctl_num('kern.memorystatus_vm_pressure_level'));
 }
 
 # ------------------------------------------------------------------ the lock
 
+# A fresh account has no ~/.cache yet. A failure here is reported by sysopen.
+eval { make_path(dirname($lock_path)) };
 sysopen(my $lock, $lock_path, O_RDWR | O_CREAT, 0644)
     or die "run-bounded: cannot open $lock_path: $!\n";
 
@@ -340,6 +360,43 @@ sub footprint_mb {
     return $number * $mult{$unit};
 }
 
+# Linux has no phys_footprint. Its nearest equivalent is private and shared
+# anonymous memory plus swap: like the macOS ledger, it does not fall when pages
+# are swapped out, and it leaves out clean file cache. /proc/PID/status counts
+# shared pages once per process; smaps_rollup divides them between sharers.
+# Returns undef when a field is missing, as for a process that has exited.
+sub linux_memory_mb {
+    my ($report, @fields) = @_;
+    return undef unless defined $report;
+    my $kb = 0;
+    for my $field (@fields) {
+        return undef unless $report =~ /^$field:\s+(\d+) kB$/m;
+        $kb += $1;
+    }
+    return $kb / 1024;
+}
+
+sub linux_process_mb {
+    my ($pid) = @_;
+    return linux_memory_mb(read_proc("$pid/status"), qw(RssAnon RssShmem VmSwap));
+}
+
+sub linux_unique_tree_mb {
+    my (@pids) = @_;
+    my ($total, $found) = (0, 0);
+    for my $pid (@pids) {
+        my $mb = linux_memory_mb(read_proc("$pid/smaps_rollup"), qw(Pss_Anon Pss_Shmem SwapPss));
+        if (!defined $mb) {
+            # Skip a process that has exited; a live one must be measurable.
+            return undef if defined linux_process_mb($pid);
+            next;
+        }
+        $total += $mb;
+        $found++;
+    }
+    return $found ? $total : undef;
+}
+
 # The fast libproc probe below counts shared dirty pages once per process.
 # When that conservative sum crosses the ceiling, footprint(1)'s Summary
 # Footprint is the kernel's de-duplicated total for the same process set.
@@ -347,6 +404,7 @@ sub footprint_mb {
 sub unique_tree_footprint_mb {
     my (@pids) = @_;
     return undef unless @pids;
+    return linux_unique_tree_mb(@pids) if $^O eq 'linux';
     my @args = map { ('-p', $_) } @pids;
     my $snapshot = capture_probe({allow_nonzero => 1}, '/usr/bin/footprint', '--noCategories', @args);
     return undef unless defined $snapshot;
@@ -375,6 +433,17 @@ sub tree_footprint_mb {
     my (@pids) = @_;
     %last_footprint_by_pid = ();
     if (!@pids) { $probe_failure ||= "empty process tree"; return undef }
+    if ($^O eq 'linux') {
+        for my $pid (@pids) {
+            my $mb = linux_process_mb($pid);
+            $last_footprint_by_pid{$pid} = $mb if defined $mb;
+        }
+        $probe_failure = %last_footprint_by_pid ? undef : "no process memory records";
+        return undef if $probe_failure;
+        my $sum = 0;
+        $sum += $_ for values %last_footprint_by_pid;
+        return $sum;
+    }
     my @args = map { ('-p', $_) } @pids;
     # A pid that exits between the ps snapshot and this call makes footprint
     # print to stderr; that is expected churn in a live tree, not a problem, so
