@@ -2454,6 +2454,11 @@
         Object.defineProperty(builtins, 'bun:test', { value: fullBunTest, writable: true, enumerable: true, configurable: true });
         Object.defineProperty(builtins, 'node:test', { value: nodeTestApi, writable: true, enumerable: true, configurable: true });
         Object.defineProperty(builtins, 'test', { value: nodeTestApi, writable: true, enumerable: true, configurable: true });
+        const bunTestGlobals = ['describe', 'xdescribe', 'test', 'xtest', 'it', 'xit', 'expect', 'beforeAll', 'afterAll', 'beforeEach', 'afterEach', 'jest', 'vi', 'setDefaultTimeout'];
+        for (let i = 0; i < bunTestGlobals.length; i++) {
+          const k = bunTestGlobals[i];
+          if (globalThis[k] === undefined) globalThis[k] = fullBunTest[k];
+        }
       }
       return fullBunTest;
     };
@@ -2467,6 +2472,7 @@
     globalThis.__home_tool_discover_bunfig_preloads = function discoverBunfigLazy(...args) {
       ensureBunTest();
       const fn = globalThis.__home_tool_discover_bunfig_preloads;
+      delete globalThis.__home_tool_discover_bunfig_preloads;
       return typeof fn === 'function' && fn !== discoverBunfigLazy ? fn(...args) : [];
     };
     if (builtins['node:worker_threads'] === undefined) {
@@ -3335,11 +3341,6 @@
       default: {},
     };
     builtins['bun:internal-for-testing'] = bunInternalTesting;
-    if (fullBunTest) {
-      for (const k of ['describe', 'xdescribe', 'test', 'xtest', 'it', 'xit', 'expect', 'beforeAll', 'afterAll', 'beforeEach', 'afterEach', 'jest', 'vi', 'setDefaultTimeout']) {
-        if (globalThis[k] === undefined) globalThis[k] = fullBunTest[k];
-      }
-    }
   }
   if (isTestMode || isAppMode) {
     const savedChildSpawnSync = childProcess.spawnSync;
