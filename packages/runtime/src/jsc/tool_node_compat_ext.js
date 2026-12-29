@@ -3748,7 +3748,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       urlMod.Url = Url;
     }
     if (typeof urlMod.domainToASCII !== 'function') {
+      let idnaLoaded = false;
       const loadIdna = () => {
+        if (idnaLoaded) return;
+        idnaLoaded = true;
         delete urlMod.domainToASCII;
         delete urlMod.domainToUnicode;
         if (builtins['node:url']) {
@@ -15485,7 +15488,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const origDateParse = OrigDate.parse;
     const MONTHS_3 = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
     const TZ_MAP = { ut: 0, utc: 0, gmt: 0, est: -300, edt: -240, cst: -360, cdt: -300, mst: -420, mdt: -360, pst: -480, pdt: -420 };
-    const SHORT_YEAR_OFFSET_RE = /\b\d{1,2}\s+[a-zA-Z]{3,}\s+\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?\s+[+-]\d{2}:?\d{2}\s*$/;
+    const SHORT_YEAR_OFFSET_RE = /(?:\b\d{1,2}\s+[a-zA-Z]{3,}\s+\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?\s+[+-]\d{2}:?\d{2}\s*$)|(?:^|[\s)])(?:EST|EDT|CST|CDT|MST|MDT|PST|PDT)(?:$|[\s(])/i;
     const parseV8DateFallback = function parseV8DateFallback(str) {
       if (typeof str !== 'string') return NaN;
       const s0 = str.trim();
