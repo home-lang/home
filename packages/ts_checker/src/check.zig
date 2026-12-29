@@ -40967,6 +40967,16 @@ pub const Checker = struct {
         try self.collectMemberReturnTypes(branch, class_node, class_key, static_this_t, out);
     }
 
+    /// The generator a class member without a return type creates, before the
+    /// class type exists. Null while a yielded value has no type of its own.
+    fn inferredMemberGeneratorType(self: *Checker, fn_node: NodeId, function: hir_mod.FnDeclPayload) CheckError!?TypeId {
+        if (!try self.checkMemberYields(function.body)) return null;
+        const generator_t = try self.inferredGeneratorTypeForFunction(fn_node, function, false);
+        const info = self.generator_type_info.get(generator_t) orelse return null;
+        if (self.unionContainsAny(info.yield_type) or self.unionContainsAny(info.return_type)) return null;
+        return generator_t;
+    }
+
     /// `for (const x of this.items) if (x.id === id) return x;` returns an item.
     /// The loop itself is only checked once the class type exists.
     fn recordMemberLoopVariable(self: *Checker, loop_node: NodeId) CheckError!void {
@@ -40994,6 +41004,59 @@ pub const Checker = struct {
         }
     }
 
+    /// Types every value a member's statements yield or return, for
+    /// `collectYieldTypes` to read. False when one of them cannot be typed yet.
+    fn checkMemberYields(self: *Checker, node: NodeId) CheckError!bool {
+        if (node == hir_mod.none_node_id) return true;
+        switch (self.hir.kindOf(node)) {
+            .fn_decl, .fn_expr, .arrow_fn => return true,
+            .yield_expr => {
+                const operand = hir_mod.yieldExprOf(self.hir, node).expr;
+                if (operand == hir_mod.none_node_id) return true;
+                const operand_t = try self.checkExpression(operand);
+                return operand_t != types.Primitive.none and !self.unionContainsAny(operand_t);
+            },
+            .return_stmt => {
+                const value = hir_mod.returnOf(self.hir, node).value;
+                if (value == hir_mod.none_node_id) return true;
+                const value_t = try self.checkExpression(value);
+                return value_t != types.Primitive.none and !self.unionContainsAny(value_t);
+            },
+            .block_stmt => {
+                for (hir_mod.blockStmts(self.hir, node)) |statement| if (!try self.checkMemberYields(statement)) return false;
+                return true;
+            },
+            .if_stmt => {
+                const branches = hir_mod.ifOf(self.hir, node);
+                return try self.checkMemberYields(branches.then_branch) and try self.checkMemberYields(branches.else_branch);
+            },
+            .try_stmt => {
+                const parts = hir_mod.tryOf(self.hir, node);
+                return try self.checkMemberYields(parts.block) and try self.checkMemberYields(parts.catch_block) and
+                    try self.checkMemberYields(parts.finally_block);
+            },
+            .while_stmt => return self.checkMemberYields(hir_mod.whileOf(self.hir, node).body),
+            .labeled_stmt => return self.checkMemberYields(hir_mod.labeledStmtOf(self.hir, node).body),
+            .do_while_stmt => return self.checkMemberYields(hir_mod.doWhileOf(self.hir, node).body),
+            .for_stmt => return self.checkMemberYields(hir_mod.forStmtOf(self.hir, node).body),
+            .for_in_stmt, .for_of_stmt => {
+                try self.pushNarrowScope();
+                defer self.popNarrowScope();
+                try self.recordMemberLoopVariable(node);
+                return self.checkMemberYields(hir_mod.forInOf(self.hir, node).body);
+            },
+            .switch_stmt => {
+                for (hir_mod.switchCases(self.hir, node)) |case| if (!try self.checkMemberYields(case)) return false;
+                return true;
+            },
+            .switch_case => {
+                for (hir_mod.switchCaseStmts(self.hir, node)) |statement| if (!try self.checkMemberYields(statement)) return false;
+                return true;
+            },
+            else => return true,
+        }
+    }
+
     /// The type a class member body returns before the class type exists:
     /// the union of all its `return` values, or null when it returns nothing.
     fn inferredMemberReturnType(
@@ -41003,6 +41066,14 @@ pub const Checker = struct {
         class_key: ?hir_mod.StringId,
         static_this_t: TypeId,
     ) CheckError!?TypeId {
+        const owner = self.hir.parentOf(body);
+        if (owner != hir_mod.none_node_id) switch (self.hir.kindOf(owner)) {
+            .fn_decl, .fn_expr => {
+                const function = hir_mod.fnDeclOf(self.hir, owner);
+                if (function.flags.is_generator) return self.inferredMemberGeneratorType(owner, function);
+            },
+            else => {},
+        };
         var returns: std.ArrayListUnmanaged(TypeId) = .empty;
         defer returns.deinit(self.gpa);
         try self.collectMemberReturnTypes(body, class_node, class_key, static_this_t, &returns);
@@ -50481,9 +50552,7 @@ pub const Checker = struct {
                             parent_instance_t,
                             parent_static_t,
                         );
-                        if (fn_p.flags.is_generator) {
-                            inferred_return = null;
-                        } else {
+                        if (!fn_p.flags.is_generator) {
                             if (inferred_return == null) {
                                 inferred_return = if (self.statementDefinitelyExits(fn_p.body))
                                     types.Primitive.never
@@ -335650,5 +335719,18 @@ test "checker: a class with an array parameter property infers its methods" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: generator methods of a class yield their inferred type" {
+    const b = try newBoundSetup(
+        \\class Q<T> { xs: T[] = []; *it() { yield* this.xs; } *[Symbol.iterator]() { for (const x of this.xs) yield x; } self(): Q<T> { return this; } arr() { return [...this.it()]; } } declare const q: Q<number>; const a: number[] = [...q.it()]; const b: number[] = [...q]; for (const x of q.self().it()) x.toFixed(); q.arr()[0].toFixed();
+        \\const bad: string[] = q.arr();
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
