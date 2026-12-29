@@ -810,13 +810,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
               if (this._peerReset) {
                 this.destroy(makeSysError('ECONNRESET', 'read'));
               } else {
-                this._readableEnded = true;
-                this.emit('end');
-                if (this._writableFinished) {
-                  const closeFn = () => { if (!this._destroyed) this._closeNative(false); };
-                  if (typeof setImmediate === 'function') setImmediate(closeFn);
-                  else queueMicrotask(closeFn);
-                }
+                hostFdsDirty = true;
+                this._finishReading();
               }
             } else {
               this.destroy(makeSysError(d, 'read'));
@@ -2002,12 +1997,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       super.resume();
       syncTimerRef();
       if (this._readChunks.length > 0) {
-        if (this.listenerCount('data') > 0) {
-          queueMicrotask(() => this._drainReadChunksToData());
-        } else if (this.listenerCount('readable') === 0) {
-          this._readChunks.length = 0;
-          this._readByteLen = 0;
-        }
+        if (this.listenerCount('data') > 0) queueMicrotask(() => this._drainReadChunksToData());
+        // With nobody to take it, what waits is dropped, so that the end behind it gets through.
+        else (globalThis.process?.nextTick ?? queueMicrotask)(() => {
+          if (this.listenerCount('readable') === 0) this._drainReadChunksToData();
+        });
       }
       scheduleBurst();
       return this;
