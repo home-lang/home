@@ -3748,16 +3748,45 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       urlMod.Url = Url;
     }
     if (typeof urlMod.domainToASCII !== 'function') {
-      urlMod.domainToASCII = function domainToASCII(domain) {
-        const s = String(domain);
-        if (!s || s.includes(':')) return '';
-        try { return builtins.punycode.toASCII(s); } catch { return ''; }
+      const loadIdna = () => {
+        delete urlMod.domainToASCII;
+        delete urlMod.domainToUnicode;
+        if (builtins['node:url']) {
+          delete builtins['node:url'].domainToASCII;
+          delete builtins['node:url'].domainToUnicode;
+        }
+        void builtins.punycode;
+        const origA = urlMod.domainToASCII;
+        const origU = urlMod.domainToUnicode;
+        if (typeof origA === 'function') {
+          urlMod.domainToASCII = function domainToASCII(domain) {
+            if (arguments.length >= 1 && typeof domain === 'string' && domain.includes(':')) return '';
+            return origA.apply(this, arguments);
+          };
+        }
+        if (typeof origU === 'function') {
+          urlMod.domainToUnicode = function domainToUnicode(domain) {
+            if (arguments.length >= 1 && typeof domain === 'string' && domain.includes(':')) return '';
+            return origU.apply(this, arguments);
+          };
+        }
+        if (builtins['node:url']) {
+          builtins['node:url'].domainToASCII = urlMod.domainToASCII;
+          builtins['node:url'].domainToUnicode = urlMod.domainToUnicode;
+        }
       };
-      urlMod.domainToUnicode = function domainToUnicode(domain) {
-        const s = String(domain);
-        if (!s || s.includes(':')) return '';
-        try { return builtins.punycode.toUnicode(s); } catch { return ''; }
+      urlMod.domainToASCII = function domainToASCII() {
+        loadIdna();
+        return urlMod.domainToASCII.apply(this, arguments);
       };
+      urlMod.domainToUnicode = function domainToUnicode() {
+        loadIdna();
+        return urlMod.domainToUnicode.apply(this, arguments);
+      };
+      if (builtins['node:url']) {
+        builtins['node:url'].domainToASCII = urlMod.domainToASCII;
+        builtins['node:url'].domainToUnicode = urlMod.domainToUnicode;
+      }
     } else if (typeof urlMod.domainToASCII === 'function') {
       const origToASCII = urlMod.domainToASCII;
       const origToUnicode = urlMod.domainToUnicode;
@@ -15450,15 +15479,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     Object.defineProperty(Date.prototype, '__home_tz_locale_wrapped', { value: true });
   }
 
-  // V8/Node Date.parse compatibility fallback (ES5 short ISO, comments, legacy V8 formats)
+  // V8/Node Date.parse & new Date(str) compatibility fallback (ES5 short ISO, 6-digit years, comments, legacy V8 formats)
   if (typeof Date.parse === 'function' && !Date.parse.__home_v8_parse_wrapped) {
-    const origDateParse = Date.parse;
+    const OrigDate = globalThis.Date;
+    const origDateParse = OrigDate.parse;
     const MONTHS_3 = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
     const TZ_MAP = { ut: 0, utc: 0, gmt: 0, est: -300, edt: -240, cst: -360, cdt: -300, mst: -420, mdt: -360, pst: -480, pdt: -420 };
+    const SHORT_YEAR_OFFSET_RE = /\b\d{1,2}\s+[a-zA-Z]{3,}\s+\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?\s+[+-]\d{2}:?\d{2}\s*$/;
     const parseV8DateFallback = function parseV8DateFallback(str) {
       if (typeof str !== 'string') return NaN;
       const s0 = str.trim();
       if (!s0) return NaN;
+      const isoDateOnly = /^([+-]?\d{6})-(\d{2})-(\d{2})$/.exec(s0);
+      if (isoDateOnly) {
+        const y = Number(isoDateOnly[1]);
+        const mo = Number(isoDateOnly[2]);
+        const d = Number(isoDateOnly[3]);
+        if (mo < 1 || mo > 12 || d < 1 || d > 31) return NaN;
+        const dt = new OrigDate(0);
+        dt.setUTCFullYear(y, mo - 1, d);
+        dt.setUTCHours(0, 0, 0, 0);
+        return dt.getTime();
+      }
       const isoM = /^([+-]\d{6}|\d{4})(?:-(\d{2})(?:-(\d{2}))?)?T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(s0);
       if (isoM) {
         const y = Number(isoM[1]);
@@ -15479,12 +15521,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (oh > 23 || om > 59) return NaN;
             offMin = sign * (oh * 60 + om);
           }
-          const dt = new Date(0);
+          const dt = new OrigDate(0);
           dt.setUTCFullYear(y, mo - 1, d);
           dt.setUTCHours(h, mi, sc, ms);
           return dt.getTime() - offMin * 60000;
         }
-        const dt = new Date(0);
+        const dt = new OrigDate(0);
         dt.setFullYear(y, mo - 1, d);
         dt.setHours(h, mi, sc, ms);
         return dt.getTime();
@@ -15495,7 +15537,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const ms = spIso[7] ? Number(spIso[7].slice(0, 3).padEnd(3, '0')) : 0;
         const sign = spIso[8] === '+' ? -1 : 1;
         const offMs = sign * (Number(spIso[9]) * 60 + Number(spIso[10])) * 60000;
-        return Date.UTC(Number(spIso[1]), Number(spIso[2]) - 1, Number(spIso[3]), Number(spIso[4]), Number(spIso[5]), Number(spIso[6] || 0), ms) + offMs;
+        return OrigDate.UTC(Number(spIso[1]), Number(spIso[2]) - 1, Number(spIso[3]), Number(spIso[4]), Number(spIso[5]), Number(spIso[6] || 0), ms) + offMs;
       }
       let cleaned = '';
       let depth = 0;
@@ -15614,7 +15656,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (ampm === 'pm' && h < 12) h += 12;
       else if (ampm === 'am' && h === 12) h = 0;
       if (h > 24 || mi > 59 || sc > 59 || (h === 24 && (mi || sc || ms))) return NaN;
-      const dt = new Date(0);
+      const dt = new OrigDate(0);
       if (tzMin !== null) {
         dt.setUTCFullYear(y, mo, d);
         dt.setUTCHours(h, mi, sc, ms);
@@ -15625,13 +15667,44 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return dt.getTime();
     };
     const wrappedDateParse = function parse(str) {
-      const res = origDateParse.call(this, str);
+      if (typeof str === 'string' && SHORT_YEAR_OFFSET_RE.test(str)) {
+        const fb = parseV8DateFallback(str);
+        if (!Number.isNaN(fb)) return fb;
+      }
+      const res = origDateParse.call(OrigDate, str);
       if (!Number.isNaN(res)) return res;
       return parseV8DateFallback(str);
     };
     Object.defineProperty(wrappedDateParse, '__home_v8_parse_wrapped', { value: true });
     Object.defineProperty(wrappedDateParse, '__home_v8_date_wrapped', { value: true });
-    Date.parse = wrappedDateParse;
+    OrigDate.parse = wrappedDateParse;
+
+    function CompatDate(y, m, d, h, mi, s, ms) {
+      if (!new.target) return OrigDate();
+      if (arguments.length === 1 && typeof y === 'string') {
+        const inst = Reflect.construct(OrigDate, [y], new.target);
+        const t = OrigDate.prototype.getTime.call(inst);
+        if (Number.isNaN(t) || SHORT_YEAR_OFFSET_RE.test(y)) {
+          const fb = wrappedDateParse(y);
+          if (!Number.isNaN(fb)) OrigDate.prototype.setTime.call(inst, fb);
+        }
+        return inst;
+      }
+      return Reflect.construct(OrigDate, arguments, new.target);
+    }
+    Object.defineProperty(CompatDate, 'name', { value: 'Date', configurable: true });
+    CompatDate.prototype = OrigDate.prototype;
+    Object.setPrototypeOf(CompatDate, OrigDate);
+    Object.defineProperty(OrigDate.prototype, 'constructor', {
+      value: CompatDate,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    CompatDate.parse = wrappedDateParse;
+    CompatDate.now = OrigDate.now;
+    CompatDate.UTC = OrigDate.UTC;
+    globalThis.Date = CompatDate;
   }
 
   // Ensure all WHATWG Streams classes exist as globals with exact Symbol.toStringTag descriptors

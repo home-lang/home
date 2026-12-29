@@ -5600,7 +5600,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const initFn = globalThis.__home_tool_init_worker_threads;
         delete globalThis.__home_tool_init_worker_threads;
         wtMod = typeof initFn === 'function'
-          ? initFn({ builtins, Buffer, eventsApi, argError, urlApi, childProcess, cryptoApi })
+          ? initFn({ builtins, Buffer, eventsApi, argError, urlApi, childProcess, cryptoApi, formatReceivedType, ensureCryptoExt })
           : { isMainThread: true, threadId: 0, workerData: null, resourceLimits: {}, parentPort: null };
         builtins.worker_threads = wtMod;
         builtins['node:worker_threads'] = wtMod;

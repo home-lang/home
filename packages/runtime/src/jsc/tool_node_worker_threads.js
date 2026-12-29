@@ -1,7 +1,7 @@
 // Lazy-loaded node:worker_threads (Worker, MessageChannel, MessagePort, locks, envData).
 globalThis.__home_tool_init_worker_threads = function(deps) {
   'use strict';
-  const { builtins, Buffer, eventsApi, argError, urlApi, childProcess, cryptoApi } = deps;
+  const { builtins, Buffer, eventsApi, argError, urlApi, childProcess, cryptoApi, formatReceivedType, ensureCryptoExt } = deps;
   const nodeErr = (code, msg, Ctor = Error) => {
     const e = new Ctor(msg);
     e.code = code;
