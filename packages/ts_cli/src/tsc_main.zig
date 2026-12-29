@@ -8244,7 +8244,12 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
         // before printing sorted diagnostics.
         const check_start_ns = monotonicNowNanos();
         if (!opts.watch) {
-            program.compileAllParallel(compile_opts, null) catch |err| {
+            var check_opts = compile_opts;
+            // Declaration files and the `--diagnostics` counts read types later.
+            check_opts.release_checked_types = !show_diagnostics and !show_extended_diagnostics and
+                !compile_opts.declaration_emit and opts.declaration != true and
+                (if (loaded_cfg) |c| c.compiler_options.declaration != true and c.compiler_options.composite != true else true);
+            program.compileAllParallel(check_opts, null) catch |err| {
                 std.debug.print("compile error: {s}\n", .{@errorName(err)});
                 std.process.exit(1);
             };
