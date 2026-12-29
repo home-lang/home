@@ -1,5 +1,6 @@
 //! `Bun.hash` for programs that Home runs, and the Blob bytes it reads.
 const std = @import("std");
+const options = @import("build_options");
 const api = @import("extern_fns.zig");
 const types = @import("opaques.zig");
 const callback = @import("callback.zig");
@@ -61,5 +62,6 @@ fn word(ctx: *types.JSContextRef, value: ?*types.JSValue) u32 {
 
 pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_bun_hash", hashNative);
-    callback.registerCallback(ctx, global, "__home_tool_blob_bytes", blobBytesNative);
+    // Only zig-js has the call for it.
+    if (comptime options.use_zig_js) callback.registerCallback(ctx, global, "__home_tool_blob_bytes", blobBytesNative);
 }
