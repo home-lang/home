@@ -1251,6 +1251,200 @@ fn raiseNofileLimit() void {
     }
 }
 
+fn isTestFileBasename(base: []const u8) bool {
+    return std.mem.endsWith(u8, base, ".test.ts") or
+        std.mem.endsWith(u8, base, ".test.tsx") or
+        std.mem.endsWith(u8, base, ".test.js") or
+        std.mem.endsWith(u8, base, ".test.jsx") or
+        std.mem.endsWith(u8, base, ".test.mts") or
+        std.mem.endsWith(u8, base, ".test.mjs") or
+        std.mem.endsWith(u8, base, ".test.cts") or
+        std.mem.endsWith(u8, base, ".test.cjs") or
+        std.mem.endsWith(u8, base, ".spec.ts") or
+        std.mem.endsWith(u8, base, ".spec.tsx") or
+        std.mem.endsWith(u8, base, ".spec.js") or
+        std.mem.endsWith(u8, base, ".spec.jsx") or
+        std.mem.endsWith(u8, base, ".spec.mts") or
+        std.mem.endsWith(u8, base, ".spec.mjs") or
+        std.mem.endsWith(u8, base, ".spec.cts") or
+        std.mem.endsWith(u8, base, ".spec.cjs");
+}
+
+fn discoverTestFilesInDir(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    out: *std.ArrayListUnmanaged([]u8),
+) !void {
+    var dir = std.Io.Dir.cwd().openDir(g_io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(g_io);
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(g_io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (std.mem.indexOf(u8, entry.path, "node_modules") != null or std.mem.indexOf(u8, entry.path, ".git") != null) continue;
+        if (isTestFileBasename(entry.basename)) {
+            const full = try std.fs.path.join(allocator, &.{ dir_path, entry.path });
+            try out.append(allocator, full);
+        }
+    }
+}
+
+fn containsPathCaseInsensitive(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    const limit = haystack.len - needle.len;
+    while (i <= limit) : (i += 1) {
+        var j: usize = 0;
+        while (j < needle.len) : (j += 1) {
+            const hc = if (haystack[i + j] == '\\') '/' else std.ascii.toLower(haystack[i + j]);
+            const nc = if (needle[j] == '\\') '/' else std.ascii.toLower(needle[j]);
+            if (hc != nc) break;
+        }
+        if (j == needle.len) return true;
+    }
+    return false;
+}
+
+fn matchesTestPathFilter(cwd: []const u8, file_path: []const u8, raw_filter: []const u8) bool {
+    var filter = raw_filter;
+    while (std.mem.startsWith(u8, filter, "./") or std.mem.startsWith(u8, filter, ".\\")) {
+        filter = filter[2..];
+    }
+    if (filter.len == 0) return true;
+    var rel = file_path;
+    if (std.mem.startsWith(u8, file_path, cwd)) {
+        rel = file_path[cwd.len..];
+        if (rel.len > 0 and (rel[0] == '/' or rel[0] == '\\')) rel = rel[1..];
+    }
+    return containsPathCaseInsensitive(rel, filter) or containsPathCaseInsensitive(file_path, filter);
+}
+
+fn spawnIsolatedTestFile(
+    allocator: std.mem.Allocator,
+    exe_path: []const u8,
+    env_map: *const std.process.Environ.Map,
+    conditions: []const []const u8,
+    exec_argv: []const []const u8,
+    tsconfig_override: ?[]const u8,
+    bail: bool,
+    only_failures: bool,
+    run_todo: bool,
+    pass_with_no_tests: bool,
+    test_no_env_file: bool,
+    env_files: []const []const u8,
+    no_config: bool,
+    config_path: ?[]const u8,
+    timeout_ms: u64,
+    rerun_each: u32,
+    name_pattern: ?[]const u8,
+    reporter: ?[]const u8,
+    reporter_outfile: ?[]const u8,
+    outcome_file: ?[]const u8,
+    preloads: []const []const u8,
+    entry_path: []const u8,
+) !u8 {
+    var child_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer child_argv.deinit(allocator);
+
+    try child_argv.append(allocator, exe_path);
+    for (conditions) |cond| {
+        try child_argv.append(allocator, "--conditions");
+        try child_argv.append(allocator, cond);
+    }
+    if (tsconfig_override) |ts| {
+        try child_argv.append(allocator, "--tsconfig-override");
+        try child_argv.append(allocator, ts);
+    }
+    var ea_idx: usize = 0;
+    while (ea_idx < exec_argv.len) : (ea_idx += 1) {
+        const ea = exec_argv[ea_idx];
+        if (std.mem.eql(u8, ea, "--env-file")) {
+            ea_idx += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, ea, "--env-file=")) continue;
+        try child_argv.append(allocator, ea);
+    }
+    try child_argv.append(allocator, "test");
+    if (bail) try child_argv.append(allocator, "--bail");
+    if (only_failures) try child_argv.append(allocator, "--only-failures");
+    if (run_todo) try child_argv.append(allocator, "--todo");
+    if (pass_with_no_tests) try child_argv.append(allocator, "--pass-with-no-tests");
+    if (test_no_env_file) try child_argv.append(allocator, "--no-env-file");
+    for (env_files) |ef| {
+        try child_argv.append(allocator, "--env-file");
+        try child_argv.append(allocator, ef);
+    }
+    if (no_config) try child_argv.append(allocator, "--no-config");
+    if (config_path) |cp| {
+        try child_argv.append(allocator, "--config");
+        try child_argv.append(allocator, cp);
+    }
+    var timeout_buf: [32]u8 = undefined;
+    if (timeout_ms > 0) {
+        try child_argv.append(allocator, "--timeout");
+        try child_argv.append(allocator, try std.fmt.bufPrint(&timeout_buf, "{d}", .{timeout_ms}));
+    }
+    var rerun_buf: [16]u8 = undefined;
+    if (rerun_each > 1) {
+        try child_argv.append(allocator, "--rerun-each");
+        try child_argv.append(allocator, try std.fmt.bufPrint(&rerun_buf, "{d}", .{rerun_each}));
+    }
+    if (name_pattern) |np| {
+        try child_argv.append(allocator, "--test-name-pattern");
+        try child_argv.append(allocator, np);
+    }
+    if (reporter) |rep| {
+        try child_argv.append(allocator, "--reporter");
+        try child_argv.append(allocator, rep);
+    }
+    if (reporter_outfile) |ro| {
+        try child_argv.append(allocator, "--reporter-outfile");
+        try child_argv.append(allocator, ro);
+    }
+    if (outcome_file) |of| {
+        try child_argv.append(allocator, "--outcome-file");
+        try child_argv.append(allocator, of);
+    }
+    for (preloads) |pre| {
+        try child_argv.append(allocator, "--preload");
+        try child_argv.append(allocator, pre);
+    }
+    try child_argv.append(allocator, entry_path);
+
+    // The global single-threaded Io singleton has no process-spawn arena and
+    // reports OutOfMemory from spawnPosix; use a scoped Threaded instance.
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const spawn_io = threaded.io();
+
+    var child = if (comptime @hasField(std.process.SpawnOptions, "exe"))
+        try std.process.spawn(spawn_io, .{
+            .exe = .{ .explicit = .{ .dir = .cwd(), .path = exe_path } },
+            .argv = child_argv.items,
+            .cwd = .inherit,
+            .environ_map = env_map,
+            .stdin = .inherit,
+            .stdout = .inherit,
+            .stderr = .inherit,
+        })
+    else
+        try std.process.spawn(spawn_io, .{
+            .argv = child_argv.items,
+            .cwd = .inherit,
+            .environ_map = env_map,
+            .stdin = .inherit,
+            .stdout = .inherit,
+            .stderr = .inherit,
+        });
+    const term = try child.wait(spawn_io);
+    return switch (term) {
+        .exited => |code| code,
+        else => 1,
+    };
+}
+
 pub fn runUnifiedCli(init: std.process.Init) !void {
     raiseNofileLimit();
     const allocator = std.heap.smp_allocator;
@@ -2228,47 +2422,44 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         if (test_files.items.len == 0) {
             try test_files.append(allocator, ".");
         }
-        // Recursive native test file discovery when a directory target is passed (#703, #202)
+        // Recursive native test file discovery when a directory target is passed (#703, #202),
+        // with Bun-compatible case-insensitive substring path filtering when positional targets
+        // are not existing files or directories.
         var discovered: std.ArrayListUnmanaged([]u8) = .empty;
         defer {
             for (discovered.items) |p| allocator.free(p);
             discovered.deinit(allocator);
         }
+        var path_filters: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer path_filters.deinit(allocator);
         for (test_files.items) |target| {
             const resolved = try std.fs.path.resolve(allocator, &.{ cwd, target });
             if (std.Io.Dir.cwd().openDir(g_io, resolved, .{ .iterate = true })) |dir_handle| {
                 var dir = dir_handle;
-                defer dir.close(g_io);
-                var walker = try dir.walk(allocator);
-                defer walker.deinit();
-                while (try walker.next(g_io)) |entry| {
-                    if (entry.kind != .file) continue;
-                    if (std.mem.indexOf(u8, entry.path, "node_modules") != null or std.mem.indexOf(u8, entry.path, ".git") != null) continue;
-                    const base = entry.basename;
-                    const is_test = std.mem.endsWith(u8, base, ".test.ts") or
-                        std.mem.endsWith(u8, base, ".test.tsx") or
-                        std.mem.endsWith(u8, base, ".test.js") or
-                        std.mem.endsWith(u8, base, ".test.jsx") or
-                        std.mem.endsWith(u8, base, ".test.mts") or
-                        std.mem.endsWith(u8, base, ".test.mjs") or
-                        std.mem.endsWith(u8, base, ".test.cts") or
-                        std.mem.endsWith(u8, base, ".test.cjs") or
-                        std.mem.endsWith(u8, base, ".spec.ts") or
-                        std.mem.endsWith(u8, base, ".spec.tsx") or
-                        std.mem.endsWith(u8, base, ".spec.js") or
-                        std.mem.endsWith(u8, base, ".spec.jsx") or
-                        std.mem.endsWith(u8, base, ".spec.mts") or
-                        std.mem.endsWith(u8, base, ".spec.mjs") or
-                        std.mem.endsWith(u8, base, ".spec.cts") or
-                        std.mem.endsWith(u8, base, ".spec.cjs");
-                    if (is_test) {
-                        const full = try std.fs.path.join(allocator, &.{ resolved, entry.path });
-                        try discovered.append(allocator, full);
+                dir.close(g_io);
+                try discoverTestFilesInDir(allocator, resolved, &discovered);
+                allocator.free(resolved);
+            } else |_| if (std.Io.Dir.cwd().statFile(g_io, resolved, .{})) |_| {
+                try discovered.append(allocator, resolved);
+            } else |_| {
+                allocator.free(resolved);
+                try path_filters.append(allocator, target);
+            }
+        }
+        if (path_filters.items.len > 0) {
+            var all_tests: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (all_tests.items) |p| allocator.free(p);
+                all_tests.deinit(allocator);
+            }
+            try discoverTestFilesInDir(allocator, cwd, &all_tests);
+            for (all_tests.items) |cand| {
+                for (path_filters.items) |flt| {
+                    if (matchesTestPathFilter(cwd, cand, flt)) {
+                        try discovered.append(allocator, try allocator.dupe(u8, cand));
+                        break;
                     }
                 }
-                allocator.free(resolved);
-            } else |_| {
-                try discovered.append(allocator, resolved);
             }
         }
         std.mem.sort([]u8, discovered.items, {}, struct {
@@ -2276,9 +2467,72 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 return std.mem.order(u8, a, b) == .lt;
             }
         }.lt);
+        if (discovered.items.len > 1) {
+            var write_idx: usize = 1;
+            var read_idx: usize = 1;
+            while (read_idx < discovered.items.len) : (read_idx += 1) {
+                if (std.mem.eql(u8, discovered.items[write_idx - 1], discovered.items[read_idx])) {
+                    allocator.free(discovered.items[read_idx]);
+                } else {
+                    discovered.items[write_idx] = discovered.items[read_idx];
+                    write_idx += 1;
+                }
+            }
+            discovered.items.len = write_idx;
+        }
         if (discovered.items.len == 0) {
             if (pass_with_no_tests) return;
+            if (path_filters.items.len > 0) {
+                std.debug.print("home test: no test files matched\n", .{});
+                std.process.exit(1);
+            }
             usage();
+        }
+
+        // Isolate multi-file test suites into sequential per-file child processes so
+        // the OS reclaims each file's allocator/MALLOC_LARGE memory and resets cwd/env/FDs.
+        const force_in_process = if (std.c.getenv("HOME_TEST_IN_PROCESS")) |v|
+            std.mem.eql(u8, std.mem.span(v), "1")
+        else
+            false;
+        if (discovered.items.len > 1 and !force_in_process) {
+            var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (std.process.executablePath(g_io, &exe_buf)) |exe_len| {
+                const exe_path = exe_buf[0..exe_len];
+                var any_failed = false;
+                for (discovered.items) |entry_path| {
+                    const code = try spawnIsolatedTestFile(
+                        allocator,
+                        exe_path,
+                        init.environ_map,
+                        conditions.items,
+                        exec_argv.items,
+                        g_tsconfig_override,
+                        bail,
+                        only_failures,
+                        run_todo,
+                        pass_with_no_tests,
+                        test_no_env_file,
+                        env_files.items,
+                        no_config,
+                        config_path,
+                        timeout_ms,
+                        rerun_each,
+                        name_pattern,
+                        reporter,
+                        reporter_outfile,
+                        outcome_file,
+                        preloads.items,
+                        entry_path,
+                    );
+                    if (code != 0) {
+                        any_failed = true;
+                        if (bail) break;
+                    }
+                }
+                if (any_failed) std.process.exit(1);
+                return;
+            } else |_| {}
         }
 
         // Build per-run JSON options passed to __home_tool_test_options (#876, #901, #722)

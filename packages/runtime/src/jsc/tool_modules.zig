@@ -673,6 +673,58 @@ fn transpileBundleModuleNative(
 const install_glue = @embedFile("tool_modules.js");
 const bundler_glue = @embedFile("tool_bundler.js");
 
+fn loadBundlerNative(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    _: usize,
+    _: [*c]const ?*JSValue,
+    exception: extern_fns.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const c = ctx orelse return null;
+    const res = evaluate.evaluateUtf8Detailed(std.heap.page_allocator, c, bundler_glue, "home:tool-bundler-install", 1) catch {
+        return extern_fns.JSValueMakeBoolean(c, false);
+    };
+    defer res.deinit(std.heap.page_allocator);
+    if (res.exception) |exc| {
+        if (exception != null) exception.* = exc;
+        return null;
+    }
+    return extern_fns.JSValueMakeBoolean(c, true);
+}
+
+const lazy_bundler_stub =
+    \\(function() {
+    \\  'use strict';
+    \\  const rawResolve = globalThis.__home_tool_resolve_module;
+    \\  const rawTranspile = globalThis.__home_tool_bundle_transpile;
+    \\  const loadBundler = globalThis.__home_tool_load_bundler;
+    \\  delete globalThis.__home_tool_resolve_module;
+    \\  delete globalThis.__home_tool_bundle_transpile;
+    \\  delete globalThis.__home_tool_load_bundler;
+    \\  if (!globalThis.Bun || typeof rawResolve !== 'function' || typeof rawTranspile !== 'function' || typeof loadBundler !== 'function') return;
+    \\  let realBuild = null;
+    \\  globalThis.Bun.build = function bunBuild(options) {
+    \\    if (realBuild === null) {
+    \\      globalThis.__home_tool_resolve_module = rawResolve;
+    \\      globalThis.__home_tool_bundle_transpile = rawTranspile;
+    \\      try {
+    \\        loadBundler();
+    \\      } finally {
+    \\        delete globalThis.__home_tool_resolve_module;
+    \\        delete globalThis.__home_tool_bundle_transpile;
+    \\      }
+    \\      if (typeof globalThis.Bun.build === 'function' && globalThis.Bun.build !== bunBuild) {
+    \\        realBuild = globalThis.Bun.build;
+    \\      } else {
+    \\        throw new Error('Failed to initialize Bun.build');
+    \\      }
+    \\    }
+    \\    return realBuild.apply(this, arguments);
+    \\  };
+    \\})();
+;
+
 pub fn install(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlobalObject) void {
     installWithOptions(allocator, ctx, global, &.{}, null);
 }
@@ -695,10 +747,11 @@ pub fn installWithOptions(allocator: std.mem.Allocator, ctx: *JSContextRef, glob
     callback.registerCallback(ctx, global, "__home_tool_resolve_module", resolveModuleNative);
     callback.registerCallback(ctx, global, "__home_tool_transpile_virtual_module", transpileVirtualModuleNative);
     callback.registerCallback(ctx, global, "__home_tool_bundle_transpile", transpileBundleModuleNative);
+    callback.registerCallback(ctx, global, "__home_tool_load_bundler", loadBundlerNative);
     if (comptime !@import("build_options").use_zig_js)
         callback.registerCallback(ctx, global, "__home_tool_evaluate_module", evaluateModuleNative);
     const result = evaluate.evaluateUtf8Detailed(allocator, ctx, install_glue, "home:tool-module-install", 1) catch return;
     result.deinit(allocator);
-    const bundler_res = evaluate.evaluateUtf8Detailed(allocator, ctx, bundler_glue, "home:tool-bundler-install", 1) catch return;
+    const bundler_res = evaluate.evaluateUtf8Detailed(allocator, ctx, lazy_bundler_stub, null, 1) catch return;
     bundler_res.deinit(allocator);
 }

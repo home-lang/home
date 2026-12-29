@@ -1069,7 +1069,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     const rerunEach = typeof opts.rerunEach === 'number' && opts.rerunEach > 1 ? Math.floor(opts.rerunEach) : 1;
     const runTodo = Boolean(opts.todo);
 
-    const runStart = Date.now();
+    const nowReal = () => (realTimers && realTimers.Date ? realTimers.Date.now() : Date.now());
+    const runStart = nowReal();
     const stats = { pass: 0, fail: 0, skip: 0, todo: 0, filtered: 0, bailed: false, durationMs: 0, failures: [], cases: [] };
     currentTestFilePath = (globalThis.process && Array.isArray(globalThis.process.argv) && globalThis.process.argv[1]) || '';
     snapCounters.clear();
@@ -1083,18 +1084,21 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       if (!(res && typeof res.then === 'function')) return res;
       const effectiveMs = perTestTimeout !== undefined ? perTestTimeout : timeoutMs;
       if (effectiveMs <= 0) return res;
+      const setTimer = (realTimers && typeof realTimers.setTimeout === 'function') ? realTimers.setTimeout : setTimeout;
+      const clearTimer = (realTimers && typeof realTimers.clearTimeout === 'function') ? realTimers.clearTimeout : clearTimeout;
       let timer;
       return Promise.race([
         res,
         new Promise((_, reject) => {
-          timer = setTimeout(() => {
+          timer = setTimer.call(globalThis, () => {
             const err = new Error(`Test timed out after ${effectiveMs}ms`);
             err.code = 'ERR_TEST_TIMEOUT';
             reject(err);
           }, effectiveMs);
+          if (timer && typeof timer.unref === 'function') timer.unref();
         }),
       ]).finally(() => {
-        if (timer !== undefined) clearTimeout(timer);
+        if (timer !== undefined) clearTimer.call(globalThis, timer);
       });
     }
 
@@ -1118,7 +1122,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         const label = fullPrefix ? `${fullPrefix} > ${t.name}` : t.name;
         for (let runIdx = 0; runIdx < rerunEach; runIdx++) {
           if (stats.bailed) break;
-          const caseStart = Date.now();
+          const caseStart = nowReal();
           try {
             for (let hi = 0; hi < myBeforeEach.length; hi++) await invokeHookOrTest(myBeforeEach[hi]);
             assertionCount = 0;
@@ -1147,16 +1151,16 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
               for (let hi = 0; hi < myAfterEach.length; hi++) await invokeHookOrTest(myAfterEach[hi]);
             }
             stats.pass++;
-            stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: Date.now() - caseStart });
+            stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: nowReal() - caseStart });
           } catch (err) {
             if (t.failing) {
               stats.pass++;
-              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: Date.now() - caseStart });
+              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: nowReal() - caseStart });
             } else {
               stats.fail++;
               const msg = err && err.stack ? err.stack : String(err);
               stats.failures.push({ label, error: msg });
-              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'fail', durationMs: Date.now() - caseStart, error: msg });
+              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'fail', durationMs: nowReal() - caseStart, error: msg });
               if (bailLimit > 0 && stats.fail >= bailLimit) stats.bailed = true;
               console.error(`FAIL ${label}\n  ${msg}`);
             }
@@ -1236,7 +1240,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     }
 
     await runSuite(rootSuite, '', '', [], [], false, false);
-    stats.durationMs = Date.now() - runStart;
+    stats.durationMs = nowReal() - runStart;
     stats.formatJunitXml = (filePath) => formatJunitXml(filePath, stats);
     return stats;
   }
