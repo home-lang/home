@@ -1829,6 +1829,41 @@ fn cryptoX25519(
     return api.JSValueMakeNull(c);
 }
 
+/// Verify encoded Argon2 PHC cost parameters are within safe ceilings before
+/// allocating or running the KDF (matching Bun's WeakParameters guard).
+fn argon2PhcParamsWithinLimits(hash: []const u8) bool {
+    if (!std.mem.startsWith(u8, hash, "$argon2")) return true;
+    var it = std.mem.splitScalar(u8, hash[1..], '$');
+    _ = it.next() orelse return true; // algorithm id
+    var params_seg = it.next() orelse return true;
+    if (std.mem.startsWith(u8, params_seg, "v=")) {
+        params_seg = it.next() orelse return true;
+    }
+    var pit = std.mem.splitScalar(u8, params_seg, ',');
+    while (pit.next()) |kv| {
+        if (std.mem.startsWith(u8, kv, "m=")) {
+            const m = std.fmt.parseInt(u64, kv[2..], 10) catch |err| {
+                if (err == error.Overflow) return false;
+                continue;
+            };
+            if (m == 0 or m > 4_194_304) return false;
+        } else if (std.mem.startsWith(u8, kv, "t=")) {
+            const t = std.fmt.parseInt(u64, kv[2..], 10) catch |err| {
+                if (err == error.Overflow) return false;
+                continue;
+            };
+            if (t == 0 or t > 65_536) return false;
+        } else if (std.mem.startsWith(u8, kv, "p=")) {
+            const p = std.fmt.parseInt(u64, kv[2..], 10) catch |err| {
+                if (err == error.Overflow) return false;
+                continue;
+            };
+            if (p == 0 or p > 64) return false;
+        }
+    }
+    return true;
+}
+
 /// `__home_tool_crypto_password_hash(passwordBytes, algoId, p1, p2)` -> string | null
 /// algoId: 0=argon2i, 1=argon2d, 2=argon2id, 3=bcrypt
 fn cryptoPasswordHash(
@@ -1873,8 +1908,16 @@ fn cryptoPasswordHash(
             return rsaMakeJsString(c, out);
         },
         3 => {
+            // Bcrypt truncates inputs at 72 bytes; pre-hash longer passwords with raw
+            // 64-byte SHA-512 to match Bun's cross-version bcrypt compatibility.
+            var sha_buf: [std.crypto.hash.sha2.Sha512.digest_length]u8 = undefined;
+            var password_to_use = password;
+            if (password.len > 72) {
+                std.crypto.hash.sha2.Sha512.hash(password, &sha_buf, .{});
+                password_to_use = sha_buf[0..];
+            }
             const cost: u6 = @intCast(@min(@as(u32, 31), @max(@as(u32, 4), if (p1 == 0) @as(u32, 10) else p1)));
-            const out = std.crypto.pwhash.bcrypt.strHash(password, .{
+            const out = std.crypto.pwhash.bcrypt.strHash(password_to_use, .{
                 .params = .{ .rounds_log = cost, .silently_truncate_password = true },
                 .encoding = .crypt,
             }, &outbuf, io) catch return api.JSValueMakeNull(c);
@@ -1884,7 +1927,8 @@ fn cryptoPasswordHash(
     }
 }
 
-/// `__home_tool_crypto_password_verify(passwordBytes, hashBytes)` -> 1 (ok) | 0 (mismatch) | -1 (unsupported)
+/// `__home_tool_crypto_password_verify(passwordBytes, hashBytes)` ->
+/// 1 (ok) | 0 (mismatch) | -1 (unsupported algo) | -2 (weak parameters) | -3 (invalid encoding)
 fn cryptoPasswordVerify(
     ctx: ?*types.JSContextRef,
     _: ?*types.JSObject,
@@ -1897,22 +1941,31 @@ fn cryptoPasswordVerify(
     if (count < 2 or args[0] == null or args[1] == null) return api.JSValueMakeNumber(c, 0);
     const password = sliceFromUint8Array(c, args[0], exception) orelse return api.JSValueMakeNumber(c, 0);
     const hash = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeNumber(c, 0);
-    if (hash.len == 0) return api.JSValueMakeNumber(c, 0);
+    if (hash.len == 0 or password.len == 0) return api.JSValueMakeNumber(c, 0);
 
     const allocator = std.heap.smp_allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
 
     if (std.mem.startsWith(u8, hash, "$argon2")) {
+        if (!argon2PhcParamsWithinLimits(hash)) return api.JSValueMakeNumber(c, -2);
         std.crypto.pwhash.argon2.strVerify(hash, password, .{ .allocator = allocator }, io) catch |err| {
             if (err == error.PasswordVerificationFailed) return api.JSValueMakeNumber(c, 0);
-            return api.JSValueMakeNumber(c, -1);
+            if (err == error.WeakParameters) return api.JSValueMakeNumber(c, -2);
+            return api.JSValueMakeNumber(c, -3);
         };
         return api.JSValueMakeNumber(c, 1);
     }
     if (std.mem.startsWith(u8, hash, "$2")) {
-        std.crypto.pwhash.bcrypt.strVerify(hash, password, .{ .silently_truncate_password = true }) catch |err| {
+        var sha_buf: [std.crypto.hash.sha2.Sha512.digest_length]u8 = undefined;
+        var password_to_use = password;
+        if (password.len > 72) {
+            std.crypto.hash.sha2.Sha512.hash(password, &sha_buf, .{});
+            password_to_use = sha_buf[0..];
+        }
+        std.crypto.pwhash.bcrypt.strVerify(hash, password_to_use, .{ .silently_truncate_password = true }) catch |err| {
             if (err == error.PasswordVerificationFailed) return api.JSValueMakeNumber(c, 0);
-            return api.JSValueMakeNumber(c, -1);
+            if (err == error.WeakParameters) return api.JSValueMakeNumber(c, -2);
+            return api.JSValueMakeNumber(c, -3);
         };
         return api.JSValueMakeNumber(c, 1);
     }

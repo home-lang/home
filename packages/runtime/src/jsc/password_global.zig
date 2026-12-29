@@ -119,9 +119,41 @@ fn passwordHashNative(ctx: ?*JSContextRef, function: ?*JSObject, this_object: ?*
     }
 }
 
+fn argon2PhcParamsWithinLimits(hash: []const u8) bool {
+    if (!std.mem.startsWith(u8, hash, "$argon2")) return true;
+    var it = std.mem.splitScalar(u8, hash[1..], '$');
+    _ = it.next() orelse return true;
+    var params_seg = it.next() orelse return true;
+    if (std.mem.startsWith(u8, params_seg, "v=")) {
+        params_seg = it.next() orelse return true;
+    }
+    var pit = std.mem.splitScalar(u8, params_seg, ',');
+    while (pit.next()) |kv| {
+        if (std.mem.startsWith(u8, kv, "m=")) {
+            const m = std.fmt.parseInt(u64, kv[2..], 10) catch |err| {
+                if (err == error.Overflow) return false;
+                continue;
+            };
+            if (m == 0 or m > 4_194_304) return false;
+        } else if (std.mem.startsWith(u8, kv, "t=")) {
+            const t = std.fmt.parseInt(u64, kv[2..], 10) catch |err| {
+                if (err == error.Overflow) return false;
+                continue;
+            };
+            if (t == 0 or t > 65_536) return false;
+        } else if (std.mem.startsWith(u8, kv, "p=")) {
+            const p = std.fmt.parseInt(u64, kv[2..], 10) catch |err| {
+                if (err == error.Overflow) return false;
+                continue;
+            };
+            if (p == 0 or p > 64) return false;
+        }
+    }
+    return true;
+}
+
 /// `__home_password_verify(passwordBytes, hashBytes)` -> 1 (ok) / 0 (mismatch) /
-/// -1 (unsupported algorithm). The algorithm is auto-detected from the encoded
-/// hash prefix (the PHC/crypt string already pins which KDF produced it).
+/// -1 (unsupported algorithm) / -2 (weak parameters) / -3 (invalid encoding).
 fn passwordVerifyNative(ctx: ?*JSContextRef, function: ?*JSObject, this_object: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, exception: extern_fns.ExceptionRef) callconv(.c) ?*JSValue {
     _ = function;
     _ = this_object;
@@ -137,9 +169,11 @@ fn passwordVerifyNative(ctx: ?*JSContextRef, function: ?*JSObject, this_object: 
     const allocator = std.heap.page_allocator;
 
     if (std.mem.startsWith(u8, hash, "$argon2")) {
+        if (!argon2PhcParamsWithinLimits(hash)) return extern_fns.JSValueMakeNumber(c, -2);
         pwhash.argon2.strVerify(hash, password, .{ .allocator = allocator }, io()) catch |err| {
             if (err == error.PasswordVerificationFailed) return extern_fns.JSValueMakeNumber(c, 0);
-            return extern_fns.JSValueMakeNumber(c, -1);
+            if (err == error.WeakParameters) return extern_fns.JSValueMakeNumber(c, -2);
+            return extern_fns.JSValueMakeNumber(c, -3);
         };
         return extern_fns.JSValueMakeNumber(c, 1);
     }
@@ -153,7 +187,8 @@ fn passwordVerifyNative(ctx: ?*JSContextRef, function: ?*JSObject, this_object: 
         }
         pwhash.bcrypt.strVerify(hash, password_to_use, .{ .silently_truncate_password = true }) catch |err| {
             if (err == error.PasswordVerificationFailed) return extern_fns.JSValueMakeNumber(c, 0);
-            return extern_fns.JSValueMakeNumber(c, -1);
+            if (err == error.WeakParameters) return extern_fns.JSValueMakeNumber(c, -2);
+            return extern_fns.JSValueMakeNumber(c, -3);
         };
         return extern_fns.JSValueMakeNumber(c, 1);
     }
@@ -243,7 +278,9 @@ const install_glue =
     \\    var pb = toBytes(password);
     \\    if (pb.length === 0) return false;
     \\    var r = verifyFn(pb, hb);
-    \\    if (r < 0) throw new Error("Unsupported algorithm or malformed hash");
+    \\    if (r === -2) { var e2 = new Error('Password verification failed with error "WeakParameters"'); e2.code = "PASSWORD_WEAK_PARAMETERS"; throw e2; }
+    \\    if (r === -3) { var e3 = new Error('Password verification failed with error "InvalidEncoding"'); e3.code = "PASSWORD_INVALID_ENCODING"; throw e3; }
+    \\    if (r < 0) { var e1 = new Error('Password verification failed with error "UnsupportedAlgorithm"'); e1.code = "PASSWORD_UNSUPPORTED_ALGORITHM"; throw e1; }
     \\    return r === 1;
     \\  }
     \\  var password = {

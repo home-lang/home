@@ -3231,68 +3231,124 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   bunApi.Image = BunImage;
 
   if (typeof nativePasswordHash === 'function' && typeof nativePasswordVerify === 'function') {
-    function encodePwBytes(input) {
+    function pwTypeErr(message) {
+      const err = new TypeError(message);
+      err.code = 'ERR_INVALID_ARG_TYPE';
+      return err;
+    }
+    function pwVerifyErr(code, tag) {
+      const err = new Error(`Password verification failed with error "${tag}"`);
+      err.code = code;
+      return err;
+    }
+    function encodePwBytes(input, label, fnName) {
       if (typeof input === 'string') return new Uint8Array(Buffer.from(input, 'utf8'));
       if (input instanceof ArrayBuffer) return new Uint8Array(input);
       if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-      throw new TypeError('Password must be a string or BufferSource');
+      throw pwTypeErr(`Expected ${label} to be a string or TypedArray for '${fnName}'.`);
+    }
+    function parsePasswordAlgoName(name) {
+      if (name === 'argon2i') return 0;
+      if (name === 'argon2d') return 1;
+      if (name === 'argon2id') return 2;
+      if (name === 'bcrypt') return 3;
+      throw pwTypeErr(`Algorithm '${name}' is not supported. Supported: argon2id, argon2d, argon2i, bcrypt`);
     }
     function parsePasswordOpts(algorithmOrOpts) {
       if (algorithmOrOpts === undefined || algorithmOrOpts === null) {
         return { algoId: 2, p1: 2, p2: 65536 }; // default argon2id
       }
       if (typeof algorithmOrOpts === 'string') {
-        const a = algorithmOrOpts.toLowerCase();
-        if (a === 'argon2i') return { algoId: 0, p1: 2, p2: 65536 };
-        if (a === 'argon2d') return { algoId: 1, p1: 2, p2: 65536 };
-        if (a === 'argon2id') return { algoId: 2, p1: 2, p2: 65536 };
-        if (a === 'bcrypt') return { algoId: 3, p1: 10, p2: 0 };
-        throw new TypeError(`Unsupported password algorithm: ${algorithmOrOpts}`);
+        const algoId = parsePasswordAlgoName(algorithmOrOpts);
+        return algoId === 3 ? { algoId: 3, p1: 10, p2: 0 } : { algoId, p1: 2, p2: 65536 };
       }
       if (typeof algorithmOrOpts !== 'object') {
-        throw new TypeError('Password options must be an algorithm string or options object');
+        throw pwTypeErr("Expected options to be a string or an object for 'hash'.");
       }
-      const a = String(algorithmOrOpts.algorithm || 'argon2id').toLowerCase();
-      if (a === 'bcrypt') {
-        const cost = algorithmOrOpts.cost !== undefined ? Number(algorithmOrOpts.cost) : 10;
-        if (!Number.isInteger(cost) || cost < 4 || cost > 31) {
-          throw new RangeError('bcrypt cost must be an integer between 4 and 31');
+      if (typeof algorithmOrOpts.algorithm !== 'string') {
+        throw pwTypeErr("Expected options.algorithm to be a string for 'hash'.");
+      }
+      const algoId = parsePasswordAlgoName(algorithmOrOpts.algorithm);
+      if (algoId === 3) {
+        const cost = algorithmOrOpts.cost !== undefined ? algorithmOrOpts.cost : 10;
+        if (typeof cost !== 'number' || !Number.isInteger(cost) || cost < 4 || cost > 31) {
+          throw pwTypeErr('Rounds must be an integer between 4 and 31');
         }
         return { algoId: 3, p1: cost, p2: 0 };
       }
-      const algoId = a === 'argon2i' ? 0 : (a === 'argon2d' ? 1 : (a === 'argon2id' ? 2 : -1));
-      if (algoId === -1) throw new TypeError(`Unsupported password algorithm: ${a}`);
-      const timeCost = algorithmOrOpts.timeCost !== undefined ? Number(algorithmOrOpts.timeCost) : 2;
-      const memoryCost = algorithmOrOpts.memoryCost !== undefined ? Number(algorithmOrOpts.memoryCost) : 65536;
-      if (!Number.isInteger(timeCost) || timeCost < 1) throw new RangeError('argon2 timeCost must be a positive integer');
-      if (!Number.isInteger(memoryCost) || memoryCost < 8) throw new RangeError('argon2 memoryCost must be an integer >= 8');
+      const timeCost = algorithmOrOpts.timeCost !== undefined ? algorithmOrOpts.timeCost : 2;
+      const memoryCost = algorithmOrOpts.memoryCost !== undefined ? algorithmOrOpts.memoryCost : 65536;
+      if (typeof timeCost !== 'number' || !Number.isInteger(timeCost) || timeCost < 1 || timeCost > 65536) {
+        throw new RangeError('Time cost must be between 1 and 65536');
+      }
+      if (typeof memoryCost !== 'number' || !Number.isInteger(memoryCost) || memoryCost < 8) {
+        throw new RangeError('Memory cost must be at least 8');
+      }
+      if (memoryCost > 4194304) {
+        throw new RangeError('Memory cost must be at most 4194304');
+      }
       return { algoId, p1: timeCost, p2: memoryCost };
+    }
+    function validateVerifyAlgorithm(algorithm) {
+      if (algorithm === undefined || algorithm === null) return null;
+      if (typeof algorithm !== 'string') {
+        throw pwTypeErr("Expected algorithm to be a string for 'verify'.");
+      }
+      parsePasswordAlgoName(algorithm);
+      return algorithm;
+    }
+    function runVerifyNative(pwBytes, hashBytes, explicitAlgo) {
+      if (pwBytes.byteLength === 0 || hashBytes.byteLength === 0) return false;
+      if (explicitAlgo !== null) {
+        const hStr = Buffer.from(hashBytes).toString('utf8');
+        if (explicitAlgo === 'bcrypt') {
+          if (hStr.startsWith('$argon2')) return false;
+          if (!hStr.startsWith('$2')) throw pwVerifyErr('PASSWORD_INVALID_ENCODING', 'InvalidEncoding');
+        } else {
+          if (!hStr.startsWith('$argon2')) throw pwVerifyErr('PASSWORD_INVALID_ENCODING', 'InvalidEncoding');
+        }
+      }
+      const rc = nativePasswordVerify(pwBytes, hashBytes);
+      if (rc === 1) return true;
+      if (rc === 0) return false;
+      if (rc === -2) throw pwVerifyErr('PASSWORD_WEAK_PARAMETERS', 'WeakParameters');
+      if (rc === -3) throw pwVerifyErr('PASSWORD_INVALID_ENCODING', 'InvalidEncoding');
+      throw pwVerifyErr('PASSWORD_UNSUPPORTED_ALGORITHM', 'UnsupportedAlgorithm');
     }
     const passwordApi = {
       hashSync(password, algorithm) {
-        const pwBytes = encodePwBytes(password);
+        if (arguments.length < 1) throw pwTypeErr('password is required');
+        const pwBytes = encodePwBytes(password, 'password', 'hash');
+        if (pwBytes.byteLength === 0) throw pwTypeErr('password must not be empty');
         const { algoId, p1, p2 } = parsePasswordOpts(algorithm);
         const res = nativePasswordHash(pwBytes, algoId, p1, p2);
         if (typeof res !== 'string') throw new Error('Password hashing failed');
         return res;
       },
       verifySync(password, hash, algorithm) {
-        const pwBytes = encodePwBytes(password);
-        const hashBytes = encodePwBytes(hash);
-        if (algorithm !== undefined) {
-          const a = String(algorithm).toLowerCase();
-          const hStr = Buffer.from(hashBytes).toString('utf8');
-          if (a === 'bcrypt' && !hStr.startsWith('$2')) return false;
-          if ((a === 'argon2id' || a === 'argon2i' || a === 'argon2d') && !hStr.startsWith(`$${a}$`)) return false;
-        }
-        const rc = nativePasswordVerify(pwBytes, hashBytes);
-        return rc === 1;
+        if (arguments.length < 2) throw pwTypeErr('password and hash are required');
+        const explicitAlgo = validateVerifyAlgorithm(algorithm);
+        const pwBytes = encodePwBytes(password, 'password', 'verify');
+        const hashBytes = encodePwBytes(hash, 'hash', 'verify');
+        return runVerifyNative(pwBytes, hashBytes, explicitAlgo);
       },
-      async hash(password, algorithm) {
-        return passwordApi.hashSync(password, algorithm);
+      hash(password, algorithm) {
+        if (arguments.length < 1) throw pwTypeErr('password is required');
+        const pwBytes = encodePwBytes(password, 'password', 'hash');
+        if (pwBytes.byteLength === 0) throw pwTypeErr('password must not be empty');
+        const { algoId, p1, p2 } = parsePasswordOpts(algorithm);
+        return Promise.resolve().then(() => {
+          const res = nativePasswordHash(pwBytes, algoId, p1, p2);
+          if (typeof res !== 'string') throw new Error('Password hashing failed');
+          return res;
+        });
       },
-      async verify(password, hash, algorithm) {
-        return passwordApi.verifySync(password, hash, algorithm);
+      verify(password, hash, algorithm) {
+        if (arguments.length < 2) throw pwTypeErr('password and hash are required');
+        const explicitAlgo = validateVerifyAlgorithm(algorithm);
+        const pwBytes = encodePwBytes(password, 'password', 'verify');
+        const hashBytes = encodePwBytes(hash, 'hash', 'verify');
+        return Promise.resolve().then(() => runVerifyNative(pwBytes, hashBytes, explicitAlgo));
       },
     };
     bunApi.password = passwordApi;
