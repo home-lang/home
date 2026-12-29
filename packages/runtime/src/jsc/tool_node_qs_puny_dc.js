@@ -2,6 +2,7 @@
 globalThis.__home_tool_init_qs_puny_dc = function(deps) {
   'use strict';
   const { builtins, Buffer, argError } = deps;
+  const urlApi = builtins.url;
   const nodeErr = (code, msg, Ctor = Error) => {
     const e = new Ctor(msg);
     e.code = code;

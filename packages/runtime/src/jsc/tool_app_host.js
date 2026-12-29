@@ -5549,15 +5549,15 @@
       builtins['bun:ffi'] = ffiStub;
     }
 
-    if (builtins['node:http'] === undefined) {
+    if (!Object.getOwnPropertyDescriptor(builtins, 'node:http')) {
       builtins['node:http'] = builtins.http = {
         STATUS_CODES: { 200: 'OK', 201: 'Created', 204: 'No Content', 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 500: 'Internal Server Error' },
       };
     }
-    if (builtins['node:https'] === undefined) {
+    if (!Object.getOwnPropertyDescriptor(builtins, 'node:https')) {
       builtins['node:https'] = builtins.https = builtins['node:http'];
     }
-    if (builtins['node:tls'] === undefined) {
+    if (!Object.getOwnPropertyDescriptor(builtins, 'node:tls')) {
       const tlsStub = {
         TLSSocket: class TLSSocket {},
         connect() { throw new Error('node:tls.connect is not available in slim home-app runtime; use fetch()'); },
@@ -5789,7 +5789,7 @@
       };
     }
     const ensureBuiltin = (name, mod) => {
-      if (builtins['node:' + name] === undefined && builtins[name] === undefined) {
+      if (!Object.getOwnPropertyDescriptor(builtins, 'node:' + name) && !Object.getOwnPropertyDescriptor(builtins, name)) {
         builtins['node:' + name] = builtins[name] = mod;
       }
     };
@@ -5849,10 +5849,7 @@
     ensureBuiltin('vm', { runInNewContext: () => undefined, runInThisContext: () => undefined, createContext: (x) => x || {} });
     ensureBuiltin('inspector', { url: () => undefined, open() {}, close() {}, Session: class {} });
     // OS-native DNS resolution (dscacheutil on macOS, getent on Linux)
-    const netMod = builtins['node:net'] || builtins.net;
-    const isIpFn = netMod && typeof netMod.isIP === 'function'
-      ? netMod.isIP
-      : (s) => (/^(\d{1,3}\.){3}\d{1,3}$/.test(String(s)) ? 4 : String(s).includes(':') ? 6 : 0);
+    const isIpFn = (s) => (/^(\d{1,3}\.){3}\d{1,3}$/.test(String(s)) ? 4 : String(s).includes(':') ? 6 : 0);
     const osDnsLookup = async (host, opts) => {
       const all = Boolean(opts && typeof opts === 'object' && opts.all);
       const clean = String(host || '').replace(/^\[|\]$/g, '');
