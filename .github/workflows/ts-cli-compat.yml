@@ -60,6 +60,11 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      # The ReleaseFast compile of home-tsc peaks just above 3840 MB. The macOS
+      # runner has 7 GB, so this leaves it about 2 GB; the guard also stops a run
+      # when the host itself runs low.
+      HOME_RUN_MAX_MB: '5120'
     steps:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
@@ -75,13 +80,11 @@ jobs:
           fi
       - name: Test local project inventory coverage
         run: python3 scripts/tests/test-ts-project-inventory.py
+      - name: Test the run guard on this platform
+        run: python3 scripts/tests/test-run-bounded-linux.py
       - name: Build the production TypeScript CLI
-        env:
-          HOME_RUN_MAX_MB: '3840'
         run: perl scripts/run-bounded.pl 1800 zig build home-tsc -Doptimize=ReleaseFast -Dhome-tsc-strip=true -Denable_jsc=false -j1 --summary all
       - name: Test compiler modules and CLI stream contracts
-        env:
-          HOME_RUN_MAX_MB: '3840'
         run: |
           perl scripts/run-bounded.pl 1200 zig build test-tsc-streams -Doptimize=ReleaseFast -Dhome-tsc-strip=true -Denable_jsc=false -j1 --summary all
           perl scripts/run-bounded.pl 600 zig build test -Dfilter=ts_cli -Denable_jsc=false -j1 --summary all
@@ -101,8 +104,6 @@ jobs:
             (cd "$RUNNER_TEMP/home-ts-reference" && bun install --ignore-scripts)
           fi
       - name: Run all 30 TypeScript CLI compatibility suites
-        env:
-          HOME_RUN_MAX_MB: '3840'
         run: |
           perl scripts/run-bounded.pl 1500 python3 scripts/run-ts-cli-compat.py \
             --home zig-out/bin/home-tsc \
