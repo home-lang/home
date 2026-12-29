@@ -258,6 +258,27 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
       }
       return bi;
     };
+    // Ends an error's stack with the frames where `caller` was made. A missing
+    // file is often expected, so nothing is worked out until the stack is read.
+    const addCallers = (err, caller) => {
+      if (!err || typeof err !== 'object') return err;
+      const own = Object.getOwnPropertyDescriptor(err, 'stack');
+      const keep = value => Object.defineProperty(err, 'stack', { value, writable: true, enumerable: false, configurable: true });
+      if (own && !own.configurable) return err;
+      Object.defineProperty(err, 'stack', {
+        enumerable: false,
+        configurable: true,
+        get() {
+          const read = own ? (own.get ? own.get.call(err) : own.value) : Reflect.get(Object.getPrototypeOf(err), 'stack', err);
+          const current = typeof read === 'string' ? read : `${err.name || 'Error'}: ${err.message || ''}`;
+          const frames = String(caller.stack || '').split('\n').slice(1);
+          keep(frames.length === 0 || current.includes(frames[0]) ? current : `${current}\n${frames.join('\n')}`);
+          return err.stack;
+        },
+        set: keep,
+      });
+      return err;
+    };
     const preserveProps = (wrapped, orig) => {
       Object.assign(wrapped, orig);
       for (const sym of Object.getOwnPropertySymbols(orig)) wrapped[sym] = orig[sym];
@@ -342,18 +363,7 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
         try {
           raw = origReadFileSync.call(this, pathStr, rest);
         } catch (err) {
-          if (err && typeof err === 'object') {
-            const callerStack = new Error().stack;
-            if (typeof callerStack === 'string') {
-              const frames = callerStack.split('\n').slice(1).join('\n');
-              if (frames) {
-                const cur = typeof err.stack === 'string' ? err.stack : `${err.name || 'Error'}: ${err.message || ''}`;
-                if (!cur.includes(frames.split('\n')[0])) {
-                  try { err.stack = cur + '\n' + frames; } catch {}
-                }
-              }
-            }
-          }
+          addCallers(err, new Error());
           throw err;
         }
         if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return Buffer.from(raw).toString(enc);
@@ -403,22 +413,10 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
           });
           return;
         }
-        const callerStack = new Error().stack;
-        const attachCallerStack = (err) => {
-          if (err && typeof err === 'object' && typeof callerStack === 'string') {
-            const frames = callerStack.split('\n').slice(1).join('\n');
-            if (frames) {
-              const cur = typeof err.stack === 'string' ? err.stack : `${err.name || 'Error'}: ${err.message || ''}`;
-              if (!cur.includes(frames.split('\n')[0])) {
-                try { err.stack = cur + '\n' + frames; } catch {}
-              }
-            }
-          }
-          return err;
-        };
+        const caller = new Error();
         return origReadFile.call(this, pathStr, rest, (err, data) => {
           if (signal && signal.aborted) return cb(makeFsAbortError(signal));
-          if (err) return cb(attachCallerStack(err));
+          if (err) return cb(addCallers(err, caller));
           if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return cb(null, Buffer.from(data).toString(enc));
           cb(null, data);
         });
