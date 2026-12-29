@@ -85,6 +85,260 @@ globalThis.__home_tool_init_tls = function(deps) {
       throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "ALPNProtocols" option must be an Array, TypedArray, or DataView.', TypeError);
     }
 
+
+    const X509_V_ERR_MAP = {
+      10: ['CERT_HAS_EXPIRED', 'certificate has expired'],
+      18: ['DEPTH_ZERO_SELF_SIGNED_CERT', 'self-signed certificate'],
+      19: ['SELF_SIGNED_CERT_IN_CHAIN', 'self-signed certificate in certificate chain'],
+      20: ['UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'unable to get local issuer certificate'],
+      21: ['UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'unable to verify the first certificate'],
+      26: ['INVALID_PURPOSE', 'unsupported certificate purpose'],
+      27: ['CERT_UNTRUSTED', 'certificate not trusted'],
+    };
+
+    function encodeAlpnWire(protos) {
+      if (!Array.isArray(protos) || protos.length === 0) return null;
+      let total = 0;
+      const bufs = [];
+      for (let i = 0; i < protos.length; i++) {
+        const b = Buffer.from(String(protos[i]), 'utf8');
+        if (b.length > 0 && b.length < 256) { bufs.push(b); total += 1 + b.length; }
+      }
+      if (total === 0) return null;
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (let i = 0; i < bufs.length; i++) {
+        out[off++] = bufs[i].length;
+        out.set(bufs[i], off);
+        off += bufs[i].length;
+      }
+      return out;
+    }
+
+    function joinPemList(list) {
+      if (!list) return undefined;
+      const arr = Array.isArray(list) ? list : [list];
+      const parts = [];
+      for (let i = 0; i < arr.length; i++) {
+        const item = arr[i];
+        if (typeof item === 'string') parts.push(item);
+        else if (Buffer.isBuffer(item) || ArrayBuffer.isView(item)) {
+          parts.push(Buffer.from(item.buffer, item.byteOffset, item.byteLength).toString('utf8'));
+        }
+      }
+      return parts.length > 0 ? parts.join('\n') : undefined;
+    }
+
+    function createNativeTlsStream(rawSock, opts) {
+      const tlsNative = globalThis.__home_tool_tls_native;
+      if (!tlsNative || typeof tlsNative.isAvailable !== 'function' || !tlsNative.isAvailable()) return null;
+      const isServer = Boolean(opts.isServer);
+      let handle = null;
+      let closed = false;
+      let handshakeDone = false;
+      let pendingWrites = [];
+      let protoStr = 'TLSv1.3';
+      let cipherStr = 'TLS_AES_256_GCM_SHA384';
+
+      const streamSock = new Duplex({
+        read() {},
+        write(chunk, encoding, cb) {
+          if (closed || handle === null) {
+            if (typeof cb === 'function') cb(new Error('TLS socket is closed'));
+            return;
+          }
+          const bytes = Buffer.isBuffer(chunk)
+            ? chunk
+            : (ArrayBuffer.isView(chunk) ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(String(chunk), encoding || 'utf8'));
+          if (!handshakeDone) {
+            pendingWrites.push({ bytes, cb });
+            return;
+          }
+          const wres = tlsNative.write(handle, bytes);
+          if (wres && wres.ciphertext && wres.ciphertext.byteLength > 0 && !rawSock.destroyed) {
+            rawSock.write(Buffer.from(wres.ciphertext.buffer, wres.ciphertext.byteOffset, wres.ciphertext.byteLength), cb);
+            return;
+          }
+          if (wres && wres.error) {
+            if (typeof cb === 'function') cb(new Error(wres.error));
+            return;
+          }
+          if (typeof cb === 'function') cb(null);
+        },
+        final(cb) {
+          if (handle !== null && !closed) {
+            const shut = tlsNative.shutdown(handle);
+            if (shut && shut.byteLength > 0 && !rawSock.destroyed) {
+              rawSock.write(Buffer.from(shut.buffer, shut.byteOffset, shut.byteLength));
+            }
+          }
+          if (!rawSock.destroyed) rawSock.end(cb);
+          else if (typeof cb === 'function') cb();
+        },
+        destroy(err, cb) {
+          closed = true;
+          if (handle !== null) {
+            const h = handle;
+            handle = null;
+            tlsNative.destroy(h);
+          }
+          if (!rawSock.destroyed) rawSock.destroy();
+          if (typeof cb === 'function') cb(err);
+        },
+      });
+
+      streamSock.encrypted = true;
+      streamSock._isServer = isServer;
+      streamSock._isTlsWrapped = true;
+      streamSock._isNativeWireTls = true;
+      streamSock._underlying = rawSock;
+      streamSock.authorized = false;
+      streamSock.authorizationError = null;
+      streamSock.alpnProtocol = false;
+      streamSock.servername = opts.servername || null;
+      streamSock.secureContext = opts.secureContext || null;
+      streamSock._secureEstablished = false;
+      streamSock.connecting = Boolean(rawSock.connecting);
+      streamSock.getProtocol = () => (streamSock.destroyed || closed) ? null : protoStr;
+      streamSock.getCipher = () => ({ name: cipherStr, standardName: tlsCipherStdName(cipherStr), version: protoStr });
+      streamSock.getCertificate = () => (opts.secureContext && opts.secureContext.cert && opts.secureContext.cert.length > 0 ? extractCertInfo(opts.secureContext.cert[0]) : {});
+      let cachedNativePeerCert = null;
+      streamSock.getPeerCertificate = () => {
+        if (cachedNativePeerCert !== null) return cachedNativePeerCert;
+        if (handle !== null && typeof tlsNative.getPeerCertDer === 'function') {
+          const der = tlsNative.getPeerCertDer(handle);
+          if (der && der.byteLength > 0) {
+            const b64 = Buffer.from(der.buffer, der.byteOffset, der.byteLength).toString('base64');
+            const lines = [];
+            for (let i = 0; i < b64.length; i += 64) lines.push(b64.slice(i, i + 64));
+            const pem = `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----\n`;
+            cachedNativePeerCert = extractCertInfo(pem);
+            return cachedNativePeerCert;
+          }
+        }
+        return {};
+      };
+      streamSock.getSession = () => null;
+      streamSock.isSessionReused = () => false;
+      streamSock.setNoDelay = (v) => { if (typeof rawSock.setNoDelay === 'function') rawSock.setNoDelay(v); return streamSock; };
+      streamSock.setKeepAlive = (e, d) => { if (typeof rawSock.setKeepAlive === 'function') rawSock.setKeepAlive(e, d); return streamSock; };
+      streamSock.setTimeout = (ms, fn) => {
+        if (typeof fn === 'function') streamSock.once('timeout', fn);
+        if (typeof rawSock.setTimeout === 'function') rawSock.setTimeout(ms, () => streamSock.emit('timeout'));
+        return streamSock;
+      };
+      streamSock.ref = () => { if (typeof rawSock.ref === 'function') rawSock.ref(); return streamSock; };
+      streamSock.unref = () => { if (typeof rawSock.unref === 'function') rawSock.unref(); return streamSock; };
+      streamSock.address = () => (typeof rawSock.address === 'function' ? rawSock.address() : {});
+      if (opts.timeout !== undefined) streamSock.timeout = opts.timeout;
+      else Object.defineProperty(streamSock, 'timeout', { get() { return rawSock.timeout; }, set(v) { rawSock.timeout = v; }, configurable: true });
+      for (const prop of ['remoteAddress', 'remotePort', 'remoteFamily', 'localAddress', 'localPort', 'bytesRead', 'bytesWritten']) {
+        Object.defineProperty(streamSock, prop, { get() { return rawSock[prop]; }, configurable: true });
+      }
+
+      const nativeOpts = {
+        isServer,
+        rejectUnauthorized: opts.rejectUnauthorized !== false,
+        servername: opts.servername || undefined,
+        ciphers: opts.ciphers || undefined,
+        certPem: joinPemList(opts.cert || (opts.secureContext && opts.secureContext.cert)),
+        keyPem: joinPemList(opts.key || (opts.secureContext && opts.secureContext.key)),
+        caPem: joinPemList(opts.ca || (opts.secureContext && opts.secureContext.ca)),
+        alpnWire: encodeAlpnWire(opts.alpnProtocols),
+        pskIdentityHint: opts.pskIdentityHint || undefined,
+        pskCallback: typeof opts.pskCallback === 'function' ? opts.pskCallback : undefined,
+        tlsSocket: streamSock,
+      };
+      handle = tlsNative.create(nativeOpts);
+      if (handle === null || handle === undefined) return null;
+
+      const pump = () => {
+        if (closed || handle === null) return;
+        const r = tlsNative.step(handle);
+        if (!r) return;
+        if (r.ciphertext && r.ciphertext.byteLength > 0 && !rawSock.destroyed) {
+          rawSock.write(Buffer.from(r.ciphertext.buffer, r.ciphertext.byteOffset, r.ciphertext.byteLength));
+        }
+        if (r.error) {
+          const vc = r.verifyCode || 0;
+          const mapped = (!isServer && vc !== 0 && X509_V_ERR_MAP[vc]) ? X509_V_ERR_MAP[vc] : null;
+          const err = new Error(mapped ? mapped[1] : r.error);
+          if (mapped) err.code = mapped[0];
+          if (isServer && opts.onServerError) {
+            opts.onServerError(err, streamSock);
+          } else {
+            streamSock.destroy(err);
+          }
+          return;
+        }
+        if (r.handshakeDone && !handshakeDone) {
+          handshakeDone = true;
+          streamSock._secureEstablished = true;
+          if (r.protocol) protoStr = r.protocol;
+          if (r.cipher) cipherStr = r.cipher;
+          streamSock.alpnProtocol = r.alpn || false;
+          const vc = r.verifyCode || 0;
+          streamSock.authorized = isServer ? true : (vc === 0);
+          if (!isServer && vc !== 0) {
+            const mapped = X509_V_ERR_MAP[vc];
+            streamSock.authorizationError = mapped ? mapped[0] : ('VERIFY_ERROR_' + vc);
+          }
+          // Flush any writes queued before handshake finished
+          if (pendingWrites.length > 0) {
+            const queued = pendingWrites;
+            pendingWrites = [];
+            for (let i = 0; i < queued.length; i++) {
+              const item = queued[i];
+              if (closed || handle === null) break;
+              const wres = tlsNative.write(handle, item.bytes);
+              if (wres && wres.ciphertext && wres.ciphertext.byteLength > 0 && !rawSock.destroyed) {
+                rawSock.write(Buffer.from(wres.ciphertext.buffer, wres.ciphertext.byteOffset, wres.ciphertext.byteLength), item.cb);
+              } else if (typeof item.cb === 'function') {
+                item.cb(wres && wres.error ? new Error(wres.error) : null);
+              }
+            }
+          }
+          if (opts.onHandshake) opts.onHandshake(streamSock);
+          else {
+            streamSock.emit('secure');
+            if (!isServer) streamSock.emit('secureConnect');
+          }
+        }
+        if (r.plaintext && r.plaintext.byteLength > 0) {
+          streamSock.push(Buffer.from(r.plaintext.buffer, r.plaintext.byteOffset, r.plaintext.byteLength));
+        }
+        if (r.eof) {
+          streamSock.push(null);
+        }
+      };
+
+      rawSock.on('data', (chunk) => {
+        if (closed || handle === null) return;
+        const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        tlsNative.feed(handle, b);
+        pump();
+      });
+      rawSock.on('end', () => { if (!closed) streamSock.push(null); });
+      rawSock.on('error', (err) => { if (!closed) streamSock.destroy(err); });
+      rawSock.on('close', () => { if (!closed) streamSock.destroy(); });
+
+      streamSock._nativeFeedAndPump = (firstBuf) => {
+        if (closed || handle === null) return;
+        if (firstBuf && firstBuf.byteLength > 0) tlsNative.feed(handle, firstBuf);
+        pump();
+      };
+      if (!isServer) {
+        const startClient = () => {
+          streamSock.connecting = false;
+          streamSock.emit('connect');
+          pump();
+        };
+        if (rawSock.connecting) rawSock.once('connect', startClient);
+        else queueMicrotask(startClient);
+      }
+      return streamSock;
+    }
+
     function negotiateAlpn(serverProtos, clientProtos) {
       if (!serverProtos.length || !clientProtos.length) return false;
       for (const sp of serverProtos) {
@@ -1755,6 +2009,34 @@ globalThis.__home_tool_init_tls = function(deps) {
                 emitClientErrorAndClose(protoErr);
                 return;
               }
+              if (!isKnownPlainNetClient() && buf.length >= 5 && buf[0] === 0x16 && buf[1] === 0x03) {
+                const nativeTls = createNativeTlsStream(rawSock, {
+                  isServer: true,
+                  secureContext: activeCtx,
+                  ciphers: this._tlsOptions.ciphers,
+                  alpnProtocols: this._alpnProtocols,
+                  pskIdentityHint: this._tlsOptions.pskIdentityHint,
+                  pskCallback: this._tlsOptions.pskCallback,
+                  rejectUnauthorized: this._tlsOptions.rejectUnauthorized !== false,
+                  onHandshake: (ts) => {
+                    finishPreHandshake();
+                    this.emit('secureConnection', ts);
+                  },
+                  onServerError: (err, ts) => {
+                    emitClientErrorAndClose(err);
+                    if (!ts.destroyed) ts.destroy();
+                  },
+                });
+                if (nativeTls) {
+                  settled = true;
+                  clearTimeout(timer);
+                  rawSock.removeListener('close', emitEarlyReset);
+                  rawSock.removeListener('end', emitEarlyReset);
+                  rawSock.removeListener('data', onFirstData);
+                  nativeTls._nativeFeedAndPump(buf);
+                  return;
+                }
+              }
               if (typeof rawSock.unshift === 'function') rawSock.unshift(chunk);
               finishSecure();
             };
@@ -1949,6 +2231,43 @@ globalThis.__home_tool_init_tls = function(deps) {
         }
       }
       let selectedPeerCerts = null;
+      const isLocalNetPort = Boolean(isLocal && port > 0 && builtins._localListeningPorts && builtins._localListeningPorts.has(port));
+      if (!peerMeta && !effectiveServerCtx && !isPlainLocalHttp && !isLocalNetPort && !opts.socket && !opts.path && port > 0 && typeof netBase.connect === 'function') {
+        const netOpts = { port, host: opts.host || opts.hostname || 'localhost' };
+        if (opts.localAddress !== undefined) netOpts.localAddress = opts.localAddress;
+        if (opts.localPort !== undefined) netOpts.localPort = opts.localPort;
+        if (opts.family !== undefined) netOpts.family = opts.family;
+        if (opts.lookup !== undefined) netOpts.lookup = opts.lookup;
+        if (opts.hints !== undefined) netOpts.hints = opts.hints;
+        if (opts.autoSelectFamily !== undefined) netOpts.autoSelectFamily = opts.autoSelectFamily;
+        if (opts.autoSelectFamilyAttemptTimeout !== undefined) netOpts.autoSelectFamilyAttemptTimeout = opts.autoSelectFamilyAttemptTimeout;
+        if (opts.noDelay !== undefined) netOpts.noDelay = opts.noDelay;
+        if (opts.timeout !== undefined) netOpts.timeout = opts.timeout;
+        const rawExtSock = netBase.connect(netOpts);
+        const rejectUnauth = opts.rejectUnauthorized !== undefined
+          ? Boolean(opts.rejectUnauthorized)
+          : (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' ? false : true);
+        const sniHost = opts.servername !== undefined
+          ? opts.servername
+          : ((typeof netBase.isIP === 'function' && netBase.isIP(netOpts.host) === 0) ? netOpts.host : '');
+        const extTls = createNativeTlsStream(rawExtSock, {
+          isServer: false,
+          secureContext: sc,
+          servername: sniHost || undefined,
+          alpnProtocols: clientAlpn,
+          ciphers: opts.ciphers,
+          rejectUnauthorized: rejectUnauth,
+          timeout: opts.timeout,
+          ca: opts.ca,
+          cert: opts.cert,
+          key: opts.key,
+        });
+        if (extTls) {
+          if (typeof cb === 'function') extTls.once('secureConnect', cb);
+          return extTls;
+        }
+        rawExtSock.destroy();
+      }
       if (isPlainLocalHttp) {
         verifyErr = new Error('write EPROTO: wrong version number');
         verifyErr.code = 'ERR_SSL_WRONG_VERSION_NUMBER';

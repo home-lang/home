@@ -2309,6 +2309,12 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         opts.signal.addEventListener('abort', onAbort, { once: true });
       }
 
+      if (this._address && typeof this._address.port === 'number' && this._address.port > 0) {
+        if (!builtins._localListeningPorts) builtins._localListeningPorts = new Set();
+        builtins._localListeningPorts.add(this._address.port);
+        const _lp = this._address.port;
+        this.once('close', () => { if (builtins._localListeningPorts) builtins._localListeningPorts.delete(_lp); });
+      }
       const emitListening = () => {
         if (this.listening) {
           this.emit('listening');

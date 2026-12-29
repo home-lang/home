@@ -932,6 +932,7 @@ fn runSourceImpl(
     tool_runtime.yaml.install(allocator, ctx, global);
     tool_runtime.tty.install(ctx, global);
     tool_runtime.buffer_native.install(ctx, global);
+    tool_runtime.tls_native.install(ctx, global);
     tool_runtime.crypto.install(ctx, global);
     tool_runtime.gzip.install(ctx, global);
     tool_runtime.glob.install(ctx, global);

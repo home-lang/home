@@ -17,6 +17,7 @@ pub const process = if (is_windows) struct {} else @import("process.zig");
 pub const tty = if (is_windows) struct {} else @import("tool_tty.zig");
 pub const crypto = @import("tool_crypto.zig");
 pub const buffer_native = if (is_windows) struct {} else @import("tool_buffer_native.zig");
+pub const tls_native = if (is_windows) struct {} else @import("tool_tls_native.zig");
 pub const gzip = @import("tool_gzip.zig");
 pub const performance = if (is_windows) struct {} else @import("tool_performance.zig");
 pub const timers = if (is_windows) struct {} else @import("tool_timers.zig");
