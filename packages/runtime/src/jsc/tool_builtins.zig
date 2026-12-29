@@ -41,6 +41,20 @@ fn evalLazyBuiltin(
         minified_js.tool_node_dns
     else if (std.mem.eql(u8, name, "node_cluster"))
         minified_js.tool_node_cluster
+    else if (std.mem.eql(u8, name, "net_dgram"))
+        minified_js.tool_net_dgram
+    else if (std.mem.eql(u8, name, "http_wire"))
+        minified_js.tool_http_wire
+    else if (std.mem.eql(u8, name, "node_zlib_ext"))
+        minified_js.tool_node_zlib_ext
+    else if (std.mem.eql(u8, name, "node_inspector_repl"))
+        minified_js.tool_node_inspector_repl
+    else if (std.mem.eql(u8, name, "node_ws"))
+        minified_js.tool_node_ws
+    else if (std.mem.eql(u8, name, "node_urlpattern"))
+        minified_js.tool_node_urlpattern
+    else if (std.mem.eql(u8, name, "node_worker_threads"))
+        minified_js.tool_node_worker_threads
     else
         null;
     if (src) |s| {
@@ -100,8 +114,6 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
             callback.registerCallback(ctx, @ptrCast(g), "__home_tool_eval_lazy", evalLazyBuiltin);
         }
         const compat_bundle = core_prefix ++
-            minified_js.tool_net_dgram ++ "\n;\n" ++
-            minified_js.tool_http_wire ++ "\n;\n" ++
             minified_js.tool_node_compat_ext ++ "\n;\n" ++
             minified_js.tool_builtins;
         _ = evalBuiltin(allocator, ctx, compat_bundle, "home:tool-builtins-compat-bundle");

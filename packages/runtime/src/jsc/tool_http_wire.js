@@ -4427,7 +4427,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     },
   };
   if (builtins.http && typeof builtins.http === 'object') {
-    for (const k of Object.keys(builtins.http)) {
+    const prevKeys = Object.keys(builtins.http);
+    for (let i = 0; i < prevKeys.length; i++) {
+      const k = prevKeys[i];
       if (!(k in httpMod)) httpMod[k] = builtins.http[k];
     }
   }

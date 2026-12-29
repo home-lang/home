@@ -318,7 +318,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   let defaultAutoSelectFamily = true;
   let defaultAutoSelectFamilyAttemptTimeout = 500;
   if (globalThis.process && Array.isArray(globalThis.process.execArgv)) {
-    for (const arg of globalThis.process.execArgv) {
+    const ea = globalThis.process.execArgv;
+    for (let i = 0; i < ea.length; i++) {
+      const arg = ea[i];
       if (arg === '--no-network-family-autoselection') defaultAutoSelectFamily = false;
       else if (arg === '--network-family-autoselection') defaultAutoSelectFamily = true;
       else if (arg.startsWith('--network-family-autoselection-attempt-timeout=')) {
@@ -3522,7 +3524,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       LOADIPHLPAPI: 'ELOADIPHLPAPI', ADDRGETNETWORKPARAMS: 'EADDRGETNETWORKPARAMS',
       CANCELLED: 'ECANCELLED',
     };
-    for (const [k, v] of Object.entries(dnsConst)) {
+    const dnsKeys = Object.keys(dnsConst);
+    for (let i = 0; i < dnsKeys.length; i++) {
+      const k = dnsKeys[i];
+      const v = dnsConst[k];
       if (builtins.dns[k] === undefined) builtins.dns[k] = v;
       if (builtins['node:dns'] && builtins['node:dns'][k] === undefined) builtins['node:dns'][k] = v;
     }

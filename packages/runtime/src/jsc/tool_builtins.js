@@ -2339,6 +2339,33 @@
     const rawStderr = globalThis.console.error;
     inspectMod.installGlobalConsole(globalThis.console, rawStdout, rawStderr);
   }
+  const kLazyHooks = Symbol.for('home.lazyHooks');
+  const lazyHooks = {
+    netDgramLoaded: false,
+    httpWireLoaded: false,
+    wtLoaded: false,
+    netDgram: [],
+    httpWire: [],
+    workerThreads: [],
+    onNetDgram(fn) {
+      if (this.netDgramLoaded) fn(builtins);
+      else this.netDgram.push(fn);
+    },
+    onHttpWire(fn) {
+      if (this.httpWireLoaded) fn(builtins);
+      else this.httpWire.push(fn);
+    },
+    onWorkerThreads(fn) {
+      if (this.wtLoaded) fn(builtins.worker_threads);
+      else this.workerThreads.push(fn);
+    },
+  };
+  Object.defineProperty(builtins, kLazyHooks, {
+    value: lazyHooks,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
   const nodeExtrasFactory = globalThis.__home_tool_node_extras_factory;
   delete globalThis.__home_tool_node_extras_factory;
   const nodeExtras = nodeExtrasFactory({
@@ -2465,17 +2492,17 @@
     Object.defineProperty(builtins, 'bun:test', { get: ensureBunTest, set(v) { fullBunTest = v; Object.defineProperty(builtins, 'bun:test', { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
     Object.defineProperty(builtins, 'node:test', { get() { ensureBunTest(); return nodeTestApi; }, set(v) { nodeTestApi = v; Object.defineProperty(builtins, 'node:test', { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
     Object.defineProperty(builtins, 'test', { get() { ensureBunTest(); return nodeTestApi; }, set(v) { nodeTestApi = v; Object.defineProperty(builtins, 'test', { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
-    runTestsFn = function runBunTestsLazy(...args) {
+    runTestsFn = function runBunTestsLazy() {
       ensureBunTest();
-      return typeof runTestsFn === 'function' && runTestsFn !== runBunTestsLazy ? runTestsFn(...args) : undefined;
+      return typeof runTestsFn === 'function' && runTestsFn !== runBunTestsLazy ? runTestsFn.apply(this, arguments) : undefined;
     };
-    globalThis.__home_tool_discover_bunfig_preloads = function discoverBunfigLazy(...args) {
+    globalThis.__home_tool_discover_bunfig_preloads = function discoverBunfigLazy() {
       ensureBunTest();
       const fn = globalThis.__home_tool_discover_bunfig_preloads;
       delete globalThis.__home_tool_discover_bunfig_preloads;
-      return typeof fn === 'function' && fn !== discoverBunfigLazy ? fn(...args) : [];
+      return typeof fn === 'function' && fn !== discoverBunfigLazy ? fn.apply(this, arguments) : [];
     };
-    if (builtins['node:worker_threads'] === undefined) {
+    if (Object.getOwnPropertyDescriptor(builtins, 'node:worker_threads') === undefined) {
       const wt = { isMainThread: true, threadId: 0, workerData: null, resourceLimits: {}, parentPort: null };
       builtins['node:worker_threads'] = wt;
       builtins.worker_threads = wt;
@@ -3384,9 +3411,10 @@
         };
       }
       // Full node:http createServer / Server / IncomingMessage / ServerResponse / request / get
-      // backed by native app_host Bun.serve + fetch.
-      const httpMod = builtins['node:http'] || builtins.http || {};
-      if (typeof httpMod.createServer !== 'function' && typeof bunApi.serve === 'function') {
+      // backed by native app_host Bun.serve + fetch (app-only fallback; compat mode lazy-loads http_wire).
+      const useLazyCompat = typeof globalThis.__home_tool_eval_lazy === 'function';
+      const httpMod = useLazyCompat ? {} : (builtins['node:http'] || builtins.http || {});
+      if (!useLazyCompat && typeof httpMod.createServer !== 'function' && typeof bunApi.serve === 'function') {
         const STATUS_CODES = {
           100: 'Continue', 101: 'Switching Protocols', 200: 'OK', 201: 'Created', 202: 'Accepted',
           204: 'No Content', 206: 'Partial Content', 301: 'Moved Permanently', 302: 'Found',
@@ -3979,15 +4007,122 @@
         builtins._http_outgoing = builtins['node:_http_outgoing'] = { OutgoingMessage: ServerResponse, validateHeaderName: httpMod.validateHeaderName, validateHeaderValue: httpMod.validateHeaderValue };
         builtins._http_server = builtins['node:_http_server'] = { Server: HttpServer, ServerResponse, STATUS_CODES };
       }
-      if (typeof globalThis.__home_tool_install_net_dgram === 'function') {
-        const installNetDgram = globalThis.__home_tool_install_net_dgram;
-        delete globalThis.__home_tool_install_net_dgram;
-        installNetDgram(builtins);
-      }
-      if (typeof globalThis.__home_tool_install_http_wire === 'function') {
-        const installHttpWire = globalThis.__home_tool_install_http_wire;
-        delete globalThis.__home_tool_install_http_wire;
-        installHttpWire(builtins);
+      if (useLazyCompat) {
+        // Validate --max-http-header-size in execArgv eagerly (matches Node startup exit code 9).
+        const ea = globalThis.process && Array.isArray(globalThis.process.execArgv) ? globalThis.process.execArgv : null;
+        if (ea && ea.length > 0) {
+          for (let i = 0; i < ea.length; i++) {
+            const a = ea[i];
+            if (typeof a === 'string' && a.startsWith('--max-http-header-size=')) {
+              const rawVal = a.slice('--max-http-header-size='.length);
+              const v = Number(rawVal);
+              if (!Number.isFinite(v) || v < 0 || rawVal.trim().length === 0) {
+                try { globalThis.process.stderr.write(`bad option: ${a}\n`); } catch {}
+                if (typeof globalThis.process.exit === 'function') globalThis.process.exit(9);
+              }
+            } else if (a === '--max-http-header-size' && i + 1 < ea.length) {
+              const rawVal = String(ea[i + 1]);
+              const v = Number(rawVal);
+              if (!Number.isFinite(v) || v < 0 || rawVal.trim().length === 0) {
+                try { globalThis.process.stderr.write(`bad option: --max-http-header-size=${rawVal}\n`); } catch {}
+                if (typeof globalThis.process.exit === 'function') globalThis.process.exit(9);
+              }
+            }
+          }
+        }
+        const baseNetApi = builtins.net || {};
+        const baseDgramApi = builtins.dgram;
+        const ensureNetDgram = () => {
+          if (!lazyHooks.netDgramLoaded) {
+            lazyHooks.netDgramLoaded = true;
+            Object.defineProperty(builtins, 'net', { value: baseNetApi, writable: true, enumerable: true, configurable: true });
+            Object.defineProperty(builtins, 'node:net', { value: baseNetApi, writable: true, enumerable: true, configurable: true });
+            Object.defineProperty(builtins, 'dgram', { value: baseDgramApi, writable: true, enumerable: true, configurable: true });
+            Object.defineProperty(builtins, 'node:dgram', { value: baseDgramApi, writable: true, enumerable: true, configurable: true });
+            globalThis.__home_tool_eval_lazy('net_dgram');
+            if (typeof globalThis.__home_tool_install_net_dgram === 'function') {
+              const installNetDgram = globalThis.__home_tool_install_net_dgram;
+              delete globalThis.__home_tool_install_net_dgram;
+              installNetDgram(builtins);
+            }
+            for (let i = 0; i < lazyHooks.netDgram.length; i++) {
+              lazyHooks.netDgram[i](builtins);
+            }
+            lazyHooks.netDgram.length = 0;
+          }
+        };
+        const netNames = ['net', 'node:net', 'dgram', 'node:dgram'];
+        for (let i = 0; i < netNames.length; i++) {
+          const nn = netNames[i];
+          Object.defineProperty(builtins, nn, {
+            get() { ensureNetDgram(); return builtins[nn]; },
+            set(v) { Object.defineProperty(builtins, nn, { value: v, writable: true, enumerable: true, configurable: true }); },
+            enumerable: true,
+            configurable: true,
+          });
+        }
+        const origAppListen = bunApi.listen;
+        const origAppConnect = bunApi.connect;
+        const origAppUdp = bunApi.udpSocket;
+        bunApi.listen = function bunListenLazy() {
+          ensureNetDgram();
+          return (bunApi.listen !== bunListenLazy ? bunApi.listen : origAppListen).apply(this, arguments);
+        };
+        bunApi.connect = function bunConnectLazy() {
+          ensureNetDgram();
+          return (bunApi.connect !== bunConnectLazy ? bunApi.connect : origAppConnect).apply(this, arguments);
+        };
+        bunApi.udpSocket = function bunUdpSocketLazy() {
+          ensureNetDgram();
+          return (bunApi.udpSocket !== bunUdpSocketLazy ? bunApi.udpSocket : origAppUdp).apply(this, arguments);
+        };
+
+        const httpNames = [
+          'http', 'node:http',
+          '_http_agent', 'node:_http_agent',
+          '_http_common', 'node:_http_common',
+          '_http_client', 'node:_http_client',
+          '_http_incoming', 'node:_http_incoming',
+          '_http_outgoing', 'node:_http_outgoing',
+          '_http_server', 'node:_http_server',
+        ];
+        const ensureHttpWire = () => {
+          if (!lazyHooks.httpWireLoaded) {
+            lazyHooks.httpWireLoaded = true;
+            ensureNetDgram();
+            for (let i = 0; i < httpNames.length; i++) delete builtins[httpNames[i]];
+            globalThis.__home_tool_eval_lazy('http_wire');
+            if (typeof globalThis.__home_tool_install_http_wire === 'function') {
+              const installHttpWire = globalThis.__home_tool_install_http_wire;
+              delete globalThis.__home_tool_install_http_wire;
+              installHttpWire(builtins);
+            }
+            for (let i = 0; i < lazyHooks.httpWire.length; i++) {
+              lazyHooks.httpWire[i](builtins);
+            }
+            lazyHooks.httpWire.length = 0;
+          }
+        };
+        for (let i = 0; i < httpNames.length; i++) {
+          const hn = httpNames[i];
+          Object.defineProperty(builtins, hn, {
+            get() { ensureHttpWire(); return builtins[hn]; },
+            set(v) { Object.defineProperty(builtins, hn, { value: v, writable: true, enumerable: true, configurable: true }); },
+            enumerable: true,
+            configurable: true,
+          });
+        }
+      } else {
+        if (typeof globalThis.__home_tool_install_net_dgram === 'function') {
+          const installNetDgram = globalThis.__home_tool_install_net_dgram;
+          delete globalThis.__home_tool_install_net_dgram;
+          installNetDgram(builtins);
+        }
+        if (typeof globalThis.__home_tool_install_http_wire === 'function') {
+          const installHttpWire = globalThis.__home_tool_install_http_wire;
+          delete globalThis.__home_tool_install_http_wire;
+          installHttpWire(builtins);
+        }
       }
       if (typeof globalThis.__home_tool_install_compat_ext === 'function') {
         const installCompatExt = globalThis.__home_tool_install_compat_ext;
