@@ -142947,6 +142947,14 @@ pub const Checker = struct {
             }
             if (pp.name == hir_mod.none_node_id) continue;
             if (self.hir.kindOf(pp.name) == .object_pattern or self.hir.kindOf(pp.name) == .array_pattern) {
+                // The bindings read their types from the parameter.
+                if (pp.type_annotation != hir_mod.none_node_id) {
+                    effective_param_t = self.lowererLowerWithTypeParams(pp.type_annotation) catch effective_param_t;
+                } else if (pp.default_value != hir_mod.none_node_id) {
+                    effective_param_t = self.subtractType(effective_param_t, types.Primitive.undefined_t) catch effective_param_t;
+                }
+                self.hir.setType(params[i], effective_param_t);
+                self.hir.setType(pp.name, effective_param_t);
                 try self.recordDependentBindings(pp.name, effective_param_t);
                 continue;
             }
@@ -332083,6 +332091,19 @@ test "checker: a function called before its declaration has its own result" {
     const b = try newBoundSetup(
         \\const x = async () => { const v = await two(); const s: string = v.x; const [p] = await Promise.all([two()]); const q: string = p.x; }; async function two() { return { x: "a" }; } function k() { const r = four(); return r.y; } const y: number = k(); function four() { return { y: 1 }; }
         \\const w = () => { const n: number = five(); }; function five() { return "a"; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a destructured callback parameter has the type of its context" {
+    const b = try newBoundSetup(
+        \\interface P { s(o: { a?: number }): void } const p: P = { s({ a = 2 }) { const n: number = a; } }; const q: P = { s: ({ a = 2, ...r }) => { const n: number = a; } }; const f: (o: [string, number?]) => void = ([a, b = 1]) => { const n: number = b; const s: string = a; };
+        \\const r: P = { s({ a = 2 }) { const s: string = a; } };
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
