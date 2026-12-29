@@ -25576,6 +25576,8 @@ pub const Checker = struct {
                 const fr = hir_mod.forStmtOf(self.hir, node);
                 return self.fnBodyHasReturn(fr.body);
             },
+            .for_in_stmt, .for_of_stmt => return self.fnBodyHasReturn(hir_mod.forInOf(self.hir, node).body),
+            .labeled_stmt => return self.fnBodyHasReturn(hir_mod.labeledStmtOf(self.hir, node).body),
             .try_stmt => {
                 const ts = hir_mod.tryOf(self.hir, node);
                 return self.fnBodyHasReturn(ts.block) or
@@ -25618,6 +25620,7 @@ pub const Checker = struct {
             .do_while_stmt => self.fnBodyHasBareReturn(hir_mod.doWhileOf(self.hir, node).body),
             .for_stmt => self.fnBodyHasBareReturn(hir_mod.forStmtOf(self.hir, node).body),
             .for_in_stmt, .for_of_stmt => self.fnBodyHasBareReturn(hir_mod.forInOf(self.hir, node).body),
+            .labeled_stmt => self.fnBodyHasBareReturn(hir_mod.labeledStmtOf(self.hir, node).body),
             .try_stmt => blk: {
                 const statement = hir_mod.tryOf(self.hir, node);
                 break :blk self.fnBodyHasBareReturn(statement.block) or
@@ -40923,8 +40926,14 @@ pub const Checker = struct {
             },
             .while_stmt => try self.collectMemberReturnTypes(hir_mod.whileOf(self.hir, node).body, class_node, class_key, static_this_t, out),
             .do_while_stmt => try self.collectMemberReturnTypes(hir_mod.doWhileOf(self.hir, node).body, class_node, class_key, static_this_t, out),
+            .labeled_stmt => try self.collectMemberReturnTypes(hir_mod.labeledStmtOf(self.hir, node).body, class_node, class_key, static_this_t, out),
             .for_stmt => try self.collectMemberReturnTypes(hir_mod.forStmtOf(self.hir, node).body, class_node, class_key, static_this_t, out),
-            .for_in_stmt, .for_of_stmt => try self.collectMemberReturnTypes(hir_mod.forInOf(self.hir, node).body, class_node, class_key, static_this_t, out),
+            .for_in_stmt, .for_of_stmt => {
+                try self.pushNarrowScope();
+                defer self.popNarrowScope();
+                try self.recordMemberLoopVariable(node);
+                try self.collectMemberReturnTypes(hir_mod.forInOf(self.hir, node).body, class_node, class_key, static_this_t, out);
+            },
             .switch_stmt => for (hir_mod.switchCases(self.hir, node)) |case| {
                 try self.collectMemberReturnTypes(case, class_node, class_key, static_this_t, out);
             },
@@ -40950,6 +40959,33 @@ pub const Checker = struct {
         defer self.popNarrowScope();
         try self.applyTypeGuard(cond, when_true);
         try self.collectMemberReturnTypes(branch, class_node, class_key, static_this_t, out);
+    }
+
+    /// `for (const x of this.items) if (x.id === id) return x;` returns an item.
+    /// The loop itself is only checked once the class type exists.
+    fn recordMemberLoopVariable(self: *Checker, loop_node: NodeId) CheckError!void {
+        const loop = hir_mod.forInOf(self.hir, loop_node);
+        if (loop.target == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(loop.target)) {
+            .var_decl, .let_decl, .const_decl => {},
+            else => return,
+        }
+        const variable = hir_mod.varDeclOf(self.hir, loop.target);
+        if (variable.name == hir_mod.none_node_id) return;
+        const variable_t = if (self.hir.kindOf(loop_node) == .for_in_stmt)
+            types.Primitive.string_t
+        else blk: {
+            const source_t = try self.checkExpression(loop.source);
+            if (source_t == types.Primitive.none or self.unionContainsAny(source_t)) return;
+            const element_t = try self.iterableElementType(source_t);
+            break :blk if (loop.is_await) self.evalAwaited(element_t) else element_t;
+        };
+        if (variable_t == types.Primitive.none or variable_t == types.Primitive.any or variable_t == types.Primitive.unknown) return;
+        switch (self.hir.kindOf(variable.name)) {
+            .identifier => try self.recordNarrow(hir_mod.identifierOf(self.hir, variable.name).name, variable_t),
+            .array_pattern, .object_pattern => try self.recordBindingPatternFlowFromSource(variable.name, hir_mod.none_node_id, variable_t),
+            else => {},
+        }
     }
 
     /// The type a class member body returns before the class type exists:
@@ -41101,6 +41137,8 @@ pub const Checker = struct {
                 const fr = hir_mod.forStmtOf(self.hir, node);
                 try self.collectReturnTypes(fr.body, out);
             },
+            .for_in_stmt, .for_of_stmt => try self.collectReturnTypes(hir_mod.forInOf(self.hir, node).body, out),
+            .labeled_stmt => try self.collectReturnTypes(hir_mod.labeledStmtOf(self.hir, node).body, out),
             .try_stmt => {
                 const ts = hir_mod.tryOf(self.hir, node);
                 try self.collectReturnTypes(ts.block, out);
@@ -41237,6 +41275,7 @@ pub const Checker = struct {
                 const fr = hir_mod.forInOf(self.hir, node);
                 try self.collectYieldTypes(fr.body, yield_types, next_types, is_async_generator);
             },
+            .labeled_stmt => try self.collectYieldTypes(hir_mod.labeledStmtOf(self.hir, node).body, yield_types, next_types, is_async_generator),
             .try_stmt => {
                 const ts = hir_mod.tryOf(self.hir, node);
                 try self.collectYieldTypes(ts.block, yield_types, next_types, is_async_generator);
@@ -335464,4 +335503,18 @@ test "checker: a function with extra members checks its calls" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a return inside a for...of loop is a return" {
+    const b = try newBoundSetup(
+        \\function f(xs: number[]) { for (const x of xs) { if (x > 1) return x; } return null; } const a: number | null = f([]); function g(o: { a: 1 }) { for (const k in o) return k; return ""; } g({ a: 1 }).length; const h = (xs: number[]) => { outer: for (const x of xs) { for (const y of xs) { if (x < y) return [x]; continue outer; } } return []; }; const hs: number[] = h([]);
+        \\class L<T extends { id: number }> { xs: T[] = []; find(id: number) { for (const x of this.xs) if (x.id === id) return x; return null; } two(xs: { v: string }[]) { for (const { v } of xs) return v; return ""; } } declare const l: L<{ id: number; n: string }>; const found = l.find(1); if (found) found.n.length; l.two([]).length;
+        \\const bad: string = f([]);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
