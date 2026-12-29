@@ -6556,6 +6556,10 @@ pub const Checker = struct {
     /// Nested predicate inferences, bounded because a guard may call the
     /// function whose predicate is being inferred.
     inferred_predicate_depth: u8 = 0,
+    /// Functions and variables whose type was needed before their statement
+    /// was checked, or whose own check has started.
+    early_declarations: std.AutoHashMapUnmanaged(NodeId, EarlyDeclaration) = .empty,
+    early_declaration_depth: u8 = 0,
     generic_expansion_active: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
     local_alias_definitions: std.AutoHashMapUnmanaged(NodeId, LocalAliasDefinition) = .empty,
     generic_container_aliases_active: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
@@ -7925,6 +7929,7 @@ pub const Checker = struct {
         self.contextual_expression_this_types.deinit(self.gpa);
         self.contextual_expression_this_type_nodes.deinit(self.gpa);
         self.contextual_function_this_types.deinit(self.gpa);
+        self.early_declarations.deinit(self.gpa);
         self.contextual_function_member_decls.deinit(self.gpa);
         self.program_qualified_interface_decl.deinit(self.gpa);
         self.no_infer_types.deinit(self.gpa);
@@ -21326,6 +21331,7 @@ pub const Checker = struct {
     }
 
     fn checkNamespaceFnBodyAfterSignature(self: *Checker, node: NodeId) CheckError!void {
+        try self.beginDeclarationCheck(node, hir_mod.fnDeclOf(self.hir, node).name);
         const type_params = hir_mod.fnTypeParams(self.hir, node);
         if (type_params.len > 0) {
             try self.pushNarrowScope();
@@ -22818,6 +22824,9 @@ pub const Checker = struct {
     /// store it on the fn_decl node. Walks the body so nested
     /// expressions get typed too.
     fn checkFnDecl(self: *Checker, node: NodeId) CheckError!void {
+        if (self.hir.kindOf(node) == .fn_decl) {
+            try self.beginDeclarationCheck(node, hir_mod.fnDeclOf(self.hir, node).name);
+        }
         const outer_cond_aliases = self.cond_aliases;
         const outer_disc_aliases = self.disc_aliases;
         self.cond_aliases = .empty;
@@ -24934,6 +24943,143 @@ pub const Checker = struct {
             .labeled_stmt => self.nodeBreaksOut(hir_mod.labeledStmtOf(self.hir, node).body, nested),
             else => false,
         };
+    }
+
+    const EarlyDeclaration = struct {
+        /// What the declaration's node held before its body was read early.
+        original_t: TypeId,
+        state: enum { inferring, inferred, checked },
+    };
+
+    /// The checker state an early look at a declaration must not see or change.
+    const EarlyCheckScope = struct {
+        diagnostics: @FieldType(Checker, "diagnostics"),
+        narrow_scopes: @FieldType(Checker, "narrow_scopes"),
+        member_narrow_scopes: @FieldType(Checker, "member_narrow_scopes"),
+        flow_containers: @FieldType(Checker, "flow_containers"),
+        narrow_lookup_floor: @FieldType(Checker, "narrow_lookup_floor"),
+        function_body_depth: u32,
+        declared_identifier_lookup: bool,
+        in_computed_property_name: bool,
+        is_top_level: bool,
+    };
+
+    /// Reads a declaration out of order. Its errors are dropped, since its own
+    /// statement is still to be checked, and it sees no narrowing at the use.
+    fn enterEarlyCheck(self: *Checker, decl: NodeId) CheckError!EarlyCheckScope {
+        const scope: EarlyCheckScope = .{
+            .diagnostics = self.diagnostics,
+            .narrow_scopes = self.narrow_scopes,
+            .member_narrow_scopes = self.member_narrow_scopes,
+            .flow_containers = self.flow_containers,
+            .narrow_lookup_floor = self.narrow_lookup_floor,
+            .function_body_depth = self.function_body_depth,
+            .declared_identifier_lookup = self.declared_identifier_lookup,
+            .in_computed_property_name = self.in_computed_property_name,
+            .is_top_level = !self.fnDeclHasEnclosingFunctionOrClass(decl),
+        };
+        self.diagnostics = .empty;
+        self.declared_identifier_lookup = false;
+        self.in_computed_property_name = false;
+        self.early_declaration_depth += 1;
+        if (scope.is_top_level) {
+            self.narrow_scopes = .empty;
+            self.member_narrow_scopes = .empty;
+            self.flow_containers = .empty;
+            self.narrow_lookup_floor = 0;
+            self.function_body_depth = 0;
+        } else {
+            self.narrow_lookup_floor = self.narrow_scopes.items.len;
+        }
+        errdefer self.leaveEarlyCheck(scope);
+        try self.pushNarrowScope();
+        return scope;
+    }
+
+    fn leaveEarlyCheck(self: *Checker, scope: EarlyCheckScope) void {
+        if (self.narrow_scopes.items.len > self.narrow_lookup_floor) self.popNarrowScope();
+        self.early_declaration_depth -= 1;
+        self.diagnostics.deinit(self.gpa);
+        self.diagnostics = scope.diagnostics;
+        self.declared_identifier_lookup = scope.declared_identifier_lookup;
+        self.in_computed_property_name = scope.in_computed_property_name;
+        self.narrow_lookup_floor = scope.narrow_lookup_floor;
+        self.function_body_depth = scope.function_body_depth;
+        if (!scope.is_top_level) return;
+        for (self.narrow_scopes.items) |*narrows| narrows.deinit(self.gpa);
+        self.narrow_scopes.deinit(self.gpa);
+        for (self.member_narrow_scopes.items) |*narrows| narrows.deinit(self.gpa);
+        self.member_narrow_scopes.deinit(self.gpa);
+        self.flow_containers.deinit(self.gpa);
+        self.narrow_scopes = scope.narrow_scopes;
+        self.member_narrow_scopes = scope.member_narrow_scopes;
+        self.flow_containers = scope.flow_containers;
+    }
+
+    /// The declaration's own check starts from what it was before an early look.
+    fn beginDeclarationCheck(self: *Checker, decl: NodeId, name: NodeId) CheckError!void {
+        const entry = try self.early_declarations.getOrPut(self.gpa, decl);
+        if (entry.found_existing) {
+            if (entry.value_ptr.state == .inferring) return;
+            if (entry.value_ptr.state == .inferred) {
+                self.hir.setType(decl, entry.value_ptr.original_t);
+                if (name != hir_mod.none_node_id) self.hir.setType(name, entry.value_ptr.original_t);
+            }
+        }
+        entry.value_ptr.* = .{ .original_t = types.Primitive.none, .state = .checked };
+    }
+
+    /// `sig`, the signature of the function declaration `decl`, with the return
+    /// type its body implies when `decl` comes after the use.
+    fn functionDeclarationSignature(self: *Checker, decl: NodeId, sig: TypeId) CheckError!TypeId {
+        if (self.hir.kindOf(decl) != .fn_decl or self.early_declarations.contains(decl) or
+            self.early_declaration_depth >= 12) return sig;
+        const f = hir_mod.fnDeclOf(self.hir, decl);
+        if (f.body == hir_mod.none_node_id or f.return_type != hir_mod.none_node_id or
+            f.flags.is_method or f.flags.is_constructor or f.flags.is_getter or f.flags.is_setter or
+            self.virtualSectionIsJsLike(decl)) return sig;
+        if (sig >= self.interner.pool.typeCount() or !self.interner.isSignature(sig) or
+            self.interner.signatureReturn(sig) != types.Primitive.any) return sig;
+        try self.early_declarations.put(self.gpa, decl, .{ .original_t = sig, .state = .inferring });
+        if (!f.flags.is_generator and !self.fnBodyHasReturnValueSyntax(f.body)) {
+            const return_t = self.valuelessBlockBodyReturnType(f.body);
+            try self.refineSignatureReturn(decl, if (f.flags.is_async) try self.buildStructuralPromise(return_t) else return_t);
+        } else {
+            const scope = try self.enterEarlyCheck(decl);
+            defer self.leaveEarlyCheck(scope);
+            try self.checkFnDeclWithFlowBoundary(decl);
+        }
+        self.early_declarations.getPtr(decl).?.state = .inferred;
+        return self.hir.typeOf(decl);
+    }
+
+    /// The type of a `const` or `let` that a function uses before the
+    /// declaration is checked.
+    fn laterVariableType(self: *Checker, decl: NodeId) CheckError!?TypeId {
+        const kind = self.hir.kindOf(decl);
+        if (kind != .const_decl and kind != .let_decl) return null;
+        const v = hir_mod.varDeclOf(self.hir, decl);
+        if (v.init == hir_mod.none_node_id or v.is_ambient or self.virtualSectionIsJsLike(decl)) return null;
+        if (self.early_declarations.contains(decl)) {
+            // Inside its own initializer, a function with a written return
+            // type is already known: `const walk = (n: N): R => walk(n.next)`.
+            switch (self.hir.kindOf(v.init)) {
+                .fn_decl, .fn_expr, .arrow_fn => {},
+                else => return null,
+            }
+            if (hir_mod.fnDeclOf(self.hir, v.init).return_type == hir_mod.none_node_id) return null;
+            return self.firstSignatureType(self.hir.typeOf(v.init));
+        }
+        if (self.early_declaration_depth >= 12) return null;
+        try self.early_declarations.put(self.gpa, decl, .{ .original_t = self.hir.typeOf(decl), .state = .inferring });
+        {
+            const scope = try self.enterEarlyCheck(decl);
+            defer self.leaveEarlyCheck(scope);
+            try self.checkVarDecl(decl);
+        }
+        self.early_declarations.getPtr(decl).?.state = .inferred;
+        const t = self.hir.typeOf(decl);
+        return if (t == types.Primitive.none) null else t;
     }
 
     fn precheckFunctionSignatures(self: *Checker, stmts: []const NodeId) CheckError!void {
@@ -103712,6 +103858,7 @@ pub const Checker = struct {
     }
 
     fn checkVarDecl(self: *Checker, node: NodeId) CheckError!void {
+        try self.beginDeclarationCheck(node, hir_mod.varDeclOf(self.hir, node).name);
         const v = hir_mod.varDeclOf(self.hir, node);
 
         try self.checkJsTypeOnlyRequireBinding(node, v);
@@ -159736,7 +159883,7 @@ pub const Checker = struct {
                     // Its initializer will be checked in declaration order;
                     // use `any` provisionally instead of misreporting TS2304.
                     if (self.enclosingFunctionLike(node) != self.enclosingFunctionLike(decl)) {
-                        return types.Primitive.any;
+                        return try self.laterVariableType(decl) orelse types.Primitive.any;
                     }
                 }
             } else if (v.name != hir_mod.none_node_id) {
@@ -159779,9 +159926,11 @@ pub const Checker = struct {
                         return try self.expandoAugmentedFunctionValueType(id.name, node, overload_t);
                     }
                     const t = self.hir.typeOf(decl);
-                    if (t != types.Primitive.none) return try self.expandoAugmentedFunctionValueType(id.name, node, t);
+                    if (t != types.Primitive.none) {
+                        return try self.expandoAugmentedFunctionValueType(id.name, node, try self.functionDeclarationSignature(decl, t));
+                    }
                     if (try self.ensurePlainFunctionSignature(decl)) |sig| {
-                        return try self.expandoAugmentedFunctionValueType(id.name, node, sig);
+                        return try self.expandoAugmentedFunctionValueType(id.name, node, try self.functionDeclarationSignature(decl, sig));
                     }
                     // The name IS declared by a sibling function in this
                     // block scope, but its signature type hasn't been
@@ -161013,8 +161162,12 @@ pub const Checker = struct {
                             if (fid.name == id.name) {
                                 if (self.overloadedFunctionValueType(id.name) catch null) |overload_t| return overload_t;
                                 const t = self.hir.typeOf(s);
-                                if (t != types.Primitive.none) return self.expandoAugmentedFunctionValueType(id.name, node, t) catch t;
-                                if (self.ensurePlainFunctionSignature(s) catch null) |sig| {
+                                if (t != types.Primitive.none) {
+                                    const declared_sig = self.functionDeclarationSignature(s, t) catch t;
+                                    return self.expandoAugmentedFunctionValueType(id.name, node, declared_sig) catch declared_sig;
+                                }
+                                if (self.ensurePlainFunctionSignature(s) catch null) |plain_sig| {
+                                    const sig = self.functionDeclarationSignature(s, plain_sig) catch plain_sig;
                                     return self.expandoAugmentedFunctionValueType(id.name, node, sig) catch sig;
                                 }
                                 _ = self.reportReturnTypeAnnotationCircularIfActive(s);
@@ -161369,7 +161522,8 @@ pub const Checker = struct {
                             }
                         }
                         if (dk == .fn_decl or dk == .fn_expr) {
-                            return self.expandoAugmentedFunctionValueType(id.name, node, t) catch t;
+                            const declared_sig = self.functionDeclarationSignature(decl, t) catch t;
+                            return self.expandoAugmentedFunctionValueType(id.name, node, declared_sig) catch declared_sig;
                         }
                         return t;
                     }
@@ -331916,6 +332070,19 @@ test "checker: object literal members read each other through this" {
     const b = try newBoundSetup(
         \\const t = { n: "x", get up() { return this.n; }, m() { return this.up; } }; const a: string = t.up; const b: string = t.m(); const c = { n: 1, inc() { this.n++; return this.n; }, twice() { return this.inc() + this.inc(); } }; const d: number = c.twice();
         \\const e: number = t.m();
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a function called before its declaration has its own result" {
+    const b = try newBoundSetup(
+        \\const x = async () => { const v = await two(); const s: string = v.x; const [p] = await Promise.all([two()]); const q: string = p.x; }; async function two() { return { x: "a" }; } function k() { const r = four(); return r.y; } const y: number = k(); function four() { return { y: 1 }; }
+        \\const w = () => { const n: number = five(); }; function five() { return "a"; }
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
