@@ -18,7 +18,7 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
   const mapHas = Map.prototype.has, mapGet = Map.prototype.get, mapSet = Map.prototype.set;
   const setAdd = Set.prototype.add;
   const arrayFrom = Array.from, isArray = Array.isArray;
-  const bufferFrom = Buffer.from, isBuffer = Buffer.isBuffer;
+  const bufferFrom = Buffer.from, bufferAllocUnsafe = Buffer.allocUnsafe, isBuffer = Buffer.isBuffer;
   const Bytes = Uint8Array;
   const View = DataView;
   const writeDouble = View.prototype.setFloat64, readDouble = View.prototype.getFloat64;
@@ -124,6 +124,41 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
     return apply(objToString, v, []) === '[object Error]';
   }
   function serialize(value) {
+    if (value === undefined) {
+      const b = apply(bufferAllocUnsafe, Buffer, [3]);
+      b[0] = 255; b[1] = 15; b[2] = 95;
+      return b;
+    }
+    if (value === null) {
+      const b = apply(bufferAllocUnsafe, Buffer, [3]);
+      b[0] = 255; b[1] = 15; b[2] = 48;
+      return b;
+    }
+    if (typeof value === 'boolean') {
+      const b = apply(bufferAllocUnsafe, Buffer, [3]);
+      b[0] = 255; b[1] = 15; b[2] = value ? 84 : 70;
+      return b;
+    }
+    if (typeof value === 'string') {
+      const len = value.length;
+      if (len === 0) {
+        const b = apply(bufferAllocUnsafe, Buffer, [4]);
+        b[0] = 255; b[1] = 15; b[2] = 34; b[3] = 0;
+        return b;
+      }
+      if (len <= 127) {
+        let wide = false;
+        for (let i = 0; i < len; ++i) {
+          if (value.charCodeAt(i) > 255) { wide = true; break; }
+        }
+        if (!wide) {
+          const b = apply(bufferAllocUnsafe, Buffer, [4 + len]);
+          b[0] = 255; b[1] = 15; b[2] = 34; b[3] = len;
+          for (let i = 0; i < len; ++i) b[4 + i] = value.charCodeAt(i);
+          return b;
+        }
+      }
+    }
     let bytes = new Bytes(128), used = 0;
     const refs = new NativeMap();
     function reserve(count) {

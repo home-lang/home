@@ -1408,10 +1408,21 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
     }
     if (typeof fs.mkdtempSync === 'function') {
       const origMkdtempSync2 = fs.mkdtempSync;
+      const mkdtempErrnoMap = { ENOENT: -2, EACCES: -13, EEXIST: -17, ENOTDIR: -20, EISDIR: -21, EINVAL: -22, EROFS: -30, ENAMETOOLONG: -36, ELOOP: -40 };
       fs.mkdtempSync = preserveProps(function mkdtempSync(prefix, opts) {
         const p = toPath(prefix);
         stripNonUtf8Opt(opts);
-        return opts === undefined ? origMkdtempSync2.call(this, p) : origMkdtempSync2.call(this, p, opts);
+        try {
+          return opts === undefined ? origMkdtempSync2.call(this, p) : origMkdtempSync2.call(this, p, opts);
+        } catch (err) {
+          if (err && typeof err === 'object') {
+            if (!err.syscall) err.syscall = 'mkdtemp';
+            if (err.errno === undefined && typeof err.code === 'string' && mkdtempErrnoMap[err.code] !== undefined) {
+              err.errno = mkdtempErrnoMap[err.code];
+            }
+          }
+          throw err;
+        }
       }, origMkdtempSync2);
     }
     const _arr27 = [
@@ -3571,9 +3582,11 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
         if (effOffset < 0 || effOffset > buffer.byteLength) {
           throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 and <= ${buffer.byteLength}. Received ${effOffset}`, RangeError);
         }
-        if (effLen === undefined) effLen = buffer.byteLength - effOffset;
-        if (typeof effLen !== 'number') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
+        if (arguments.length <= 3) {
+          if (effLen === undefined) effLen = buffer.byteLength - effOffset;
+          else effLen = effLen | 0;
+        } else {
+          effLen = effLen | 0;
         }
         if (buffer.byteLength === 0) {
           if (effLen > 0) {
@@ -3581,7 +3594,10 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
           }
           return 0;
         }
-        if (!Number.isInteger(effLen) || effLen < 0 || effLen > buffer.byteLength - effOffset) {
+        if (effOffset > buffer.byteLength) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 and <= ${buffer.byteLength}. Received ${effOffset}`, RangeError);
+        }
+        if (effLen < 0 || effLen > buffer.byteLength - effOffset) {
           throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. Received ${effLen}`, RangeError);
         }
         const validatedPos = validateFsReadPosition(effPos, effLen);
@@ -3788,7 +3804,7 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
 
     function copyFsStreamOpts(options) {
       let out;
-      if (options === undefined || options === null) out = {};
+      if (options === undefined || options === null || typeof options === 'function') out = {};
       else if (typeof options === 'string') out = { encoding: options };
       else if (typeof options !== 'object' || Array.isArray(options)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type string or an instance of Object.', TypeError);

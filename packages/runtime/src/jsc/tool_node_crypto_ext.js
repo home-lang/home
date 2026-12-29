@@ -5239,10 +5239,7 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
   }
   if (typeof cryptoApi.setFips !== 'function') {
     cryptoApi.setFips = function setFips(val) {
-      if (typeof val !== 'boolean') {
-        argError('ERR_INVALID_ARG_TYPE', `The "val" argument must be of type boolean.${cryptoRecv(val)}`);
-      }
-      if (val) {
+      if (Boolean(val)) {
         const e = new Error('FIPS mode not supported');
         e.code = 'ERR_CRYPTO_FIPS_UNAVAILABLE';
         throw e;
@@ -5867,6 +5864,9 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
         });
       }
       generateKeys(encoding) {
+        if (this._priv === null && this._privBuf !== null) {
+          this._priv = bytesToBigInt(this._privBuf);
+        }
         if (this._priv !== null && this._pubBuf !== null && !this._pubDirty) {
           return fmtDhOut(this._pubBuf, encoding);
         }
@@ -5884,6 +5884,9 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
         return fmtDhOut(this._pubBuf, encoding);
       }
       computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
+        if (this._priv === null && this._privBuf !== null) {
+          this._priv = bytesToBigInt(this._privBuf);
+        }
         if (this._priv === null) throw Object.assign(new Error('Private key is not set'), { code: 'ERR_CRYPTO_INVALID_STATE' });
         const otherBuf = toDhBuf(otherPublicKey, inputEncoding);
         const otherPub = bytesToBigInt(otherBuf);
@@ -5906,13 +5909,13 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       }
       setPublicKey(key, encoding) {
         this._pubBuf = toDhBuf(key, encoding);
-        this._pub = bytesToBigInt(this._pubBuf);
+        this._pub = null;
         this._pubDirty = false;
         return this;
       }
       setPrivateKey(key, encoding) {
         this._privBuf = toDhBuf(key, encoding);
-        this._priv = bytesToBigInt(this._privBuf);
+        this._priv = null;
         this._pubDirty = true;
         return this;
       }
