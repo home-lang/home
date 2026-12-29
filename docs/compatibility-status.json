@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-29 05:51 UTC",
-  "git_sha": "7e508a13a",
+  "generated_at": "2026-12-29 06:47 UTC",
+  "git_sha": "484686659",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 176,
+      "passed": 177,
       "skipped": 16,
-      "failed": 73,
-      "pass_rate_pct": 70.68,
-      "coverage_pct": 66.42,
-      "elapsed_sec": 72.2,
+      "failed": 72,
+      "pass_rate_pct": 71.08,
+      "coverage_pct": 66.79,
+      "elapsed_sec": 71.4,
       "categories": {
         "(root)": {
           "passed": 15,
@@ -1425,12 +1425,12 @@
           "coverage_pct": 100.0
         },
         "process": {
-          "passed": 11,
+          "passed": 12,
           "skipped": 1,
-          "failed": 5,
+          "failed": 4,
           "total": 17,
-          "pass_rate_pct": 68.8,
-          "coverage_pct": 64.7
+          "pass_rate_pct": 75.0,
+          "coverage_pct": 70.6
         },
         "promise": {
           "passed": 0,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 19
+          "count": 18
         },
         {
           "error": "Error: Failed to spawn process: null",
@@ -1591,11 +1591,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 44736512 >= 45889945",
+          "error": "Error: Expected 44669337 >= 45822771",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c0f::8b', family: 6 } to equal { address: '2a00:<line>:c0f::66', family: 6 }",
+          "error": "Error: Expected { address: '2a00:<line>:c17::64', family: 6 } to equal { address: '2a00:<line>:c17::65', family: 6 }",
           "count": 1
         },
         {
@@ -1623,11 +1623,11 @@
           "count": 1
         },
         {
-          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
+          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
+          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
         },
         {
@@ -1646,7 +1646,7 @@
       "failed": 37,
       "pass_rate_pct": 98.64,
       "coverage_pct": 95.28,
-      "elapsed_sec": 240.9,
+      "elapsed_sec": 237.6,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 316,
+          "passed": 315,
           "skipped": 11,
-          "failed": 1,
+          "failed": 2,
           "total": 328,
-          "pass_rate_pct": 99.7,
-          "coverage_pct": 96.3
+          "pass_rate_pct": 99.4,
+          "coverage_pct": 96.0
         },
         "global": {
           "passed": 4,
@@ -2273,12 +2273,12 @@
           "coverage_pct": 0.0
         },
         "process": {
-          "passed": 82,
+          "passed": 83,
           "skipped": 1,
-          "failed": 1,
+          "failed": 0,
           "total": 84,
-          "pass_rate_pct": 98.8,
-          "coverage_pct": 97.6
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 98.8
         },
         "promise": {
           "passed": 10,
@@ -2686,7 +2686,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 31.6,
+      "elapsed_sec": 30.7,
       "categories": {
         "buffer": {
           "passed": 0,
