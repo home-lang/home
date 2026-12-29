@@ -137314,7 +137314,8 @@ pub const Checker = struct {
                     break :blk try self.optionalChainResult(t, member_is_optional_chain);
                 }
                 if (self.unconstrainedTypeParameter(obj_t)) {
-                    if (!self.strict_flags.strict_null_checks) {
+                    // `x?.m` reads from `T & {}`, which has the members of `Object`.
+                    if (!self.strict_flags.strict_null_checks or member_has_optional_syntax) {
                         if (try self.broadObjectPrototypeMember(m.name)) |t| {
                             break :blk try self.optionalChainResult(t, member_is_optional_chain);
                         }
@@ -137375,6 +137376,13 @@ pub const Checker = struct {
                         }
                         if (try self.primitivePrototypeMember(access_obj_t, m.name)) |t| {
                             break :blk try self.optionalChainResult(t, member_is_optional_chain);
+                        }
+                        // In `string | { a: number }` the object member
+                        // inherits what `Object` declares.
+                        if (access_obj_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(access_obj_t).is_union) {
+                            if (try self.broadObjectPrototypeMember(m.name)) |t| {
+                                break :blk try self.optionalChainResult(t, member_is_optional_chain);
+                            }
                         }
                         try self.reportPropertyDoesNotExistOnType(node, m.name, missing_access_obj_t);
                         break :blk types.Primitive.any;
@@ -335009,6 +335017,19 @@ test "checker: an object literal narrows the union it is assigned to" {
     const b = try newBoundSetup(
         \\type S = { k: "a"; x: number } | { k: "b"; y: string }; const s: S = { k: "a", x: 1 }; s.x.toFixed(); let t: S = { k: "a", x: 1 }; t.x; t = { k: "b", y: "q" }; t.y.length; declare const on: boolean; function f() { let v: S = { k: "a", x: 1 }; if (on) v = { k: "a", x: 2 }; return v.x; }
         \\t.x;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: unions with a primitive and type parameters have the members of Object" {
+    const b = try newBoundSetup(
+        \\interface Object { toString(): string; valueOf(): Object; hasOwnProperty(v: string): boolean } interface String { toString(): string } declare const a: string | { a: number }; const b: string = a.toString(); function f<T>(x: T) { return x?.toString(); } const c: string | undefined = f(1);
+        \\a.nope;
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
