@@ -39453,6 +39453,9 @@ pub const Checker = struct {
                 defer sigs.deinit(self.gpa);
                 try self.collectCallSignatures(member, &sigs);
                 if (sigs.items.len == 0) continue;
+                // `(() => void) | ((e: E) => void)`: a member that takes
+                // fewer parameters than the function gives it no context.
+                if (try self.functionExceedsContextualSignatureArity(fn_node, member)) continue;
                 if (sigs.items.len > 1) return null;
                 const candidate = (try self.contextualParameterTypeForSignature(sigs.items[0], param_index, source_is_rest)) orelse return null;
                 if (!try self.mergeContextualParameterType(&found, candidate)) return null;
@@ -335396,6 +335399,19 @@ test "checker: a function assigned to a property has the object as this" {
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .no_implicit_this = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a union member that takes too few parameters gives a callback no context" {
+    const b = try newBoundSetup(
+        \\type Handler = (() => void) | ((e: { x: number }) => void); const a: Handler = e => { e.x.toFixed(); }; const b: Handler = () => {}; declare function listen(h: Handler): void; listen(e => { e.x.toFixed(); }); interface Props { onChange?: (() => void) | ((v: string) => void) } const p: Props = { onChange: v => { v.length; } };
+        \\listen(e => { e.nope; });
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
