@@ -39602,6 +39602,18 @@ pub const Checker = struct {
             (self.typeIsAnyLike(receiver_t) or (try self.lookupObjectMember(receiver_t, member.name)) == null);
     }
 
+    /// The signature that `((a: A) => R) & { clear(): void }` is called
+    /// through. Null when several parts are callable: those are overloads.
+    fn onlyIntersectionCallSignature(self: *Checker, callee_t: TypeId) CheckError!?TypeId {
+        if (callee_t >= self.interner.pool.typeCount()) return null;
+        const flags = self.interner.pool.flagsOf(callee_t);
+        if (!flags.is_intersection or flags.is_union or self.intersectionHasDisjointSharedProperty(callee_t)) return null;
+        var signatures: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer signatures.deinit(self.gpa);
+        try self.collectCallSignatures(callee_t, &signatures);
+        return if (signatures.items.len == 1) signatures.items[0] else null;
+    }
+
     /// `o[k]` with a generic key is called through its constraint.
     fn genericLookupCalleeType(self: *Checker, callee_t: TypeId) CheckError!TypeId {
         if (try self.nonNullableIntersectionConstraint(callee_t)) |present_t| {
@@ -135937,6 +135949,7 @@ pub const Checker = struct {
                         if (self.interner.isSignature(constraint)) effective_callee_t = constraint;
                     }
                 }
+                if (try self.onlyIntersectionCallSignature(effective_callee_t)) |sig| effective_callee_t = sig;
                 var recovered_declared_signature = false;
                 if (type_arg_nodes.len > 0) {
                     if (self.localFunctionValueSignatureForCall(c.callee)) |sig| {
@@ -335437,5 +335450,18 @@ test "checker: earlier arguments pick the branch of a conditional callback type"
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a function with extra members checks its calls" {
+    const b = try newBoundSetup(
+        \\declare function memo<A extends unknown[], R>(f: (...a: A) => R): ((...a: A) => R) & { clear(): void }; const add = memo((a: number, b: number) => a + b); add(1, 2).toFixed(); add.clear(); declare const f: ((x: string) => number) & { n: number }; const r: number = f("a"); declare const over: ((x: string) => "s") & ((x: number) => "n"); const s: "s" = over("a"); const n: "n" = over(1);
+        \\add(1, "a");
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
