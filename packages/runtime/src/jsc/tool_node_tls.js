@@ -2162,6 +2162,20 @@ globalThis.__home_tool_init_tls = function(deps) {
       return { opts, cb };
     }
 
+    // This module acts out the handshake and sends what is written as it is,
+    // which only works between programs on one computer. Until it encrypts, a
+    // connection to any other is refused before its first byte.
+    function refuseUnencrypted(sock) {
+      const check = () => {
+        const remote = sock.remoteAddress;
+        if (typeof remote !== 'string' || remote === '' || remote === sock.localAddress) return;
+        if (/^(::ffff:)?127\./i.test(remote) || remote === '::1' || remote === 'localhost') return;
+        sock.destroy(nodeErr('ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', `node:tls cannot encrypt a connection to ${remote} yet, so nothing was sent. Use fetch() for https: addresses.`));
+      };
+      if (sock.connecting) sock.prependOnceListener('connect', check);
+      else check();
+    }
+
     function connectTlsInternal(opts, cb, agent) {
       const _tlsAls = builtins && (builtins['node:async_hooks'] || builtins.async_hooks) && (builtins['node:async_hooks'] || builtins.async_hooks).AsyncLocalStorage;
       if (typeof cb === 'function' && _tlsAls && typeof _tlsAls._hasActiveContext === 'function' && _tlsAls._hasActiveContext()) cb = _tlsAls.bind(cb);
@@ -2783,6 +2797,8 @@ globalThis.__home_tool_init_tls = function(deps) {
           sock.setTimeout(opts.timeout);
         }
       }
+
+      refuseUnencrypted(sock);
 
       if (opts.signal) {
         const onAbort = () => { sock._hadError = true; sock.destroy(makeTlsSignalAbortErr(opts.signal)); };
