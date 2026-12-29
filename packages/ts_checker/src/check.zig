@@ -106059,7 +106059,13 @@ pub const Checker = struct {
                 contextual_array_flow_t == null and
                 self.hir.kindOf(node) == .const_decl and
                 v.type_annotation != hir_mod.none_node_id;
-            const record_t = if (straight_line_decl or annotated_const_decl)
+            const object_flow_t = if ((straight_line_decl or annotated_const_decl) and decl_assign_ok)
+                try self.objectLiteralAssignedFlow(v.name, v.init, final_type)
+            else
+                null;
+            const record_t = if (object_flow_t) |object_t|
+                object_t
+            else if (straight_line_decl or annotated_const_decl)
                 try self.reduceAssignedFlow(v.name, final_type, flow_t)
             else if (mutable_unannotated_decl)
                 final_type
@@ -106083,7 +106089,7 @@ pub const Checker = struct {
                 final_type != types.Primitive.unknown and
                 records)
             {
-                const flow_ok = flow_t == final_type or
+                const flow_ok = flow_t == final_type or object_flow_t != null or
                     (decl_assign_ok and flow_t == init_type) or
                     (try self.literalExpressionAssignableToTarget(v.init, final_type)) or
                     (self.engine.isAssignableTo(flow_t, final_type) catch true);
@@ -133725,7 +133731,10 @@ pub const Checker = struct {
                     // earlier narrow. A write that leaves the declared type
                     // takes the existing path.
                     const straight_line_narrow_t: ?TypeId = if (straight_line_slot_t) |slot_t| blk_reduce: {
-                        const reduced = try self.reduceAssignedFlow(a.target, slot_t, assignment_result_t);
+                        const reduced = (if (a.op == null and !self.assignmentWasRejected(node))
+                            try self.objectLiteralAssignedFlow(a.target, a.value, slot_t)
+                        else
+                            null) orelse try self.reduceAssignedFlow(a.target, slot_t, assignment_result_t);
                         if (reduced == slot_t and !has_active_target_narrow) break :blk_reduce null;
                         break :blk_reduce reduced;
                     } else null;
@@ -155974,6 +155983,9 @@ pub const Checker = struct {
             // branch reachable.
             return if (declared_t != types.Primitive.none) declared_t else raw_flow;
         }
+        if (assignment.op == null) {
+            if (try self.objectLiteralAssignedFlow(assignment.target, assignment.value, declared_t)) |object_t| return object_t;
+        }
         const preserve_contextual_constructor = self.hir.kindOf(assignment.value) == .new_expr and
             self.typeIsPossiblyNullishStrict(declared_t);
         if (declared_t != types.Primitive.none and
@@ -155992,6 +156004,51 @@ pub const Checker = struct {
             }
         }
         return try self.reduceAssignedFlow(assignment.target, declared_t, raw_flow);
+    }
+
+    /// `getAssignmentReducedType` for an object literal, whose own type has
+    /// lost its literals: `{ kind: "a", x: 1 }` leaves the members of the
+    /// declared union that accept it and declare all its properties. Null
+    /// when the literal does not narrow the union.
+    fn objectLiteralAssignedFlow(self: *Checker, target: NodeId, value: NodeId, declared_t: TypeId) CheckError!?TypeId {
+        if (value == hir_mod.none_node_id or self.hir.kindOf(value) != .object_literal or
+            declared_t < types.Primitive.first_dynamic or declared_t >= self.interner.pool.typeCount()) return null;
+        const union_t = try self.resolveGenericType(declared_t);
+        if (union_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(union_t).is_union or
+            !try self.assignedIdentifierIsRead(target)) return null;
+        const value_t = self.hir.typeOf(value);
+        if (value_t == types.Primitive.none) return null;
+        const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(union_t));
+        defer self.gpa.free(members);
+        var kept: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer kept.deinit(self.gpa);
+        for (members) |member| {
+            const resolved = try self.resolveGenericType(member);
+            if (resolved < types.Primitive.first_dynamic or resolved >= self.interner.pool.typeCount()) continue;
+            if (!try self.objectLiteralPropertiesDeclaredBy(value, resolved)) continue;
+            const accepted = (self.objectLiteralAssignableToTargetInner(value, value_t, resolved, false) catch return error.OutOfMemory) or
+                try self.checkerAssignableTo(value_t, resolved);
+            if (accepted) try kept.append(self.gpa, member);
+        }
+        if (kept.items.len == 0 or kept.items.len == members.len) return null;
+        if (kept.items.len == 1) return kept.items[0];
+        return self.interner.internUnion(kept.items) catch return error.OutOfMemory;
+    }
+
+    /// Whether `target` has every property written in `literal`. A literal
+    /// with a spread is not fresh, so its extra properties do not count.
+    fn objectLiteralPropertiesDeclaredBy(self: *Checker, literal: NodeId, target: TypeId) CheckError!bool {
+        const props = hir_mod.objectLiteralProps(self.hir, literal);
+        for (props) |prop| if (self.hir.kindOf(prop) != .object_property) return true;
+        for (props) |prop| {
+            const op = hir_mod.objectPropertyOf(self.hir, prop);
+            const name = if (self.hir.kindOf(op.key) == .identifier and !op.is_computed)
+                hir_mod.identifierOf(self.hir, op.key).name
+            else
+                (try self.classMemberNameFromPropertyKey(op.key, op.is_computed)) orelse continue;
+            if ((try self.excessPropertyTargetMemberType(target, name)) == null) return false;
+        }
+        return true;
     }
 
     /// The declared type of an assignment target. Inside a loop,
@@ -334945,5 +335002,18 @@ test "checker: an annotated constant narrows to its initial value" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an object literal narrows the union it is assigned to" {
+    const b = try newBoundSetup(
+        \\type S = { k: "a"; x: number } | { k: "b"; y: string }; const s: S = { k: "a", x: 1 }; s.x.toFixed(); let t: S = { k: "a", x: 1 }; t.x; t = { k: "b", y: "q" }; t.y.length; declare const on: boolean; function f() { let v: S = { k: "a", x: 1 }; if (on) v = { k: "a", x: 2 }; return v.x; }
+        \\t.x;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
