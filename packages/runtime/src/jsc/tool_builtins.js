@@ -2418,7 +2418,7 @@
   const inspectFactory = globalThis.__home_tool_inspect_factory;
   delete globalThis.__home_tool_inspect_factory;
   const inspectMod = typeof inspectFactory === 'function'
-    ? inspectFactory({ Buffer: bufferApi.Buffer, nativeIsPromise, nativeIsProxy })
+    ? inspectFactory({ Buffer: bufferApi.Buffer, nativeIsPromise, nativeIsProxy, nativeDecodeSourceMap })
     : null;
   if (inspectMod && globalThis.console) {
     const rawStdout = globalThis.console.log;

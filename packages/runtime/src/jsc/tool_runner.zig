@@ -934,6 +934,7 @@ fn runSourceImpl(
     tool_runtime.buffer_native.install(ctx, global);
     tool_runtime.crypto.install(ctx, global);
     tool_runtime.bun_hash.install(ctx, global);
+    tool_runtime.source_map.install(ctx, global);
     tool_runtime.gzip.install(ctx, global);
     tool_runtime.glob.install(ctx, global);
     tool_runtime.markdown.install(ctx, global);
@@ -1151,6 +1152,7 @@ fn runSourceWindows(
 
     tool_runtime.crypto.install(ctx, global);
     tool_runtime.bun_hash.install(ctx, global);
+    tool_runtime.source_map.install(ctx, global);
     tool_runtime.gzip.install(ctx, global);
     tool_runtime.glob.install(ctx, global);
     tool_runtime.markdown.install(ctx, global);
