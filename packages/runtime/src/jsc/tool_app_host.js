@@ -141,6 +141,14 @@
     if (decoder) return decoder.decode(bytes);
     return BufferCtor.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
   }
+  function decodeUtf8StripBom(bytes) {
+    if (!bytes || bytes.byteLength === 0) return '';
+    let view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (view.byteLength >= 3 && view[0] === 0xef && view[1] === 0xbb && view[2] === 0xbf) {
+      view = view.subarray(3);
+    }
+    return decodeUtf8(view);
+  }
 
   const APP_ERRNO_DESC = {
     ENOENT: 'no such file or directory',
@@ -597,6 +605,12 @@
     keys() { return this._pairs().map(p => p[0])[Symbol.iterator](); }
     values() { return this._pairs().map(p => p[1])[Symbol.iterator](); }
     [Symbol.iterator]() { return this.entries(); }
+    toJSON() {
+      const out = {};
+      this._map.forEach((v, k) => { out[k] = v; });
+      if (this._cookies.length > 0) out['set-cookie'] = this._cookies.slice();
+      return out;
+    }
   }
   if (typeof globalThis.Headers !== 'function') {
     globalThis.Headers = HomeHeaders;
@@ -611,6 +625,26 @@
       return origAppend.call(this, name, value);
     };
     Object.defineProperty(OrigHeaders.prototype, '__homeCookieAppendWrapped', { value: true, configurable: true });
+    if (typeof OrigHeaders.prototype.toJSON !== 'function') {
+      Object.defineProperty(OrigHeaders.prototype, 'toJSON', {
+        value: function toJSON() {
+          const out = {};
+          this.forEach((v, k) => {
+            const lk = String(k).toLowerCase();
+            if (lk === 'set-cookie') return;
+            out[lk] = v;
+          });
+          if (typeof this.getSetCookie === 'function') {
+            const sc = this.getSetCookie();
+            if (sc && sc.length > 0) out['set-cookie'] = sc;
+          }
+          return out;
+        },
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
     const WrappedHeaders = function Headers(init) {
       if (!new.target) throw new TypeError("Class constructor Headers cannot be invoked without 'new'");
       if (Array.isArray(init)) {
@@ -1089,17 +1123,39 @@
     });
   }
 
+  function extractMultipartBoundary(ct) {
+    const m = /(?:^|;)\s*boundary\s*=\s*/i.exec(ct);
+    if (!m) return null;
+    const rest = ct.slice(m.index + m[0].length);
+    if (rest.length === 0) return null;
+    if (rest.charCodeAt(0) === 34) {
+      const endQuote = rest.indexOf('"', 1);
+      if (endQuote <= 1) return null;
+      return rest.slice(1, endQuote);
+    }
+    let end = rest.search(/[;\s]/);
+    if (end === -1) end = rest.length;
+    const token = rest.slice(0, end);
+    if (!token || token.includes('"')) return null;
+    return token;
+  }
+
   function parseFormDataBytes(bytes, contentType) {
     const fd = new globalThis.FormData();
     const ct = String(contentType || '');
-    if (ct.toLowerCase().includes('application/x-www-form-urlencoded')) {
-      const params = new URLSearchParams(decodeUtf8(bytes));
+    const ctLower = ct.toLowerCase();
+    if (ctLower.includes('application/x-www-form-urlencoded')) {
+      const params = new URLSearchParams(decodeUtf8StripBom(bytes));
       for (const [k, v] of params.entries()) fd.append(k, v);
       return fd;
     }
-    const bMatch = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(ct);
-    if (!bMatch) return fd;
-    const boundary = bMatch[1] || bMatch[2];
+    if (!ctLower.includes('multipart/form-data')) {
+      throw new TypeError(`Invalid FormData Content-Type: ${ct || '(empty)'}`);
+    }
+    const boundary = extractMultipartBoundary(ct);
+    if (!boundary) {
+      throw new TypeError('Invalid multipart/form-data boundary');
+    }
     const delim = encodeUtf8('--' + boundary);
     const buf = BufferCtor.from(bytes);
     let pos = buf.indexOf(delim);
@@ -1152,7 +1208,9 @@
         this.type = opts && opts.type ? String(opts.type).toLowerCase() : '';
       }
       get size() { return this._bytes.byteLength; }
-      async text() { return decodeUtf8(this._bytes); }
+      async text() { return decodeUtf8StripBom(this._bytes); }
+      async json() { return JSON.parse(await this.text()); }
+      async formData() { return parseFormDataBytes(this._bytes, this.type || 'application/x-www-form-urlencoded'); }
       async bytes() { return this._bytes.slice(); }
       async arrayBuffer() { return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength); }
       stream() { return makeByteStream(this._bytes); }
@@ -1311,7 +1369,7 @@
       return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
     }
     async bytes() { return this._consumeBytes(); }
-    async text() { return decodeUtf8(await this._consumeBytes()); }
+    async text() { return decodeUtf8StripBom(await this._consumeBytes()); }
     async json() { return JSON.parse(await this.text()); }
     async blob() { return new globalThis.Blob([await this.bytes()], { type: this.headers.get('content-type') || '' }); }
     async formData() { return parseFormDataBytes(await this.bytes(), this.headers.get('content-type') || ''); }
@@ -1474,7 +1532,7 @@
       const b = await this._consumeBytes();
       return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
     }
-    async text() { return decodeUtf8(await this._consumeBytes()); }
+    async text() { return decodeUtf8StripBom(await this._consumeBytes()); }
     async json() { return JSON.parse(await this.text()); }
     async blob() {
       const s = getRespState(this);
@@ -2758,11 +2816,15 @@
           const respStatusText = res.statusText !== undefined && res.statusText !== ''
             ? String(res.statusText)
             : ((builtins.http && builtins.http.STATUS_CODES && builtins.http.STATUS_CODES[respStatus]) || (respStatus === 200 ? 'OK' : ''));
+          let respUrl = res.url || f.url || '';
+          if (respUrl) {
+            try { respUrl = new globalThis.URL(respUrl).href; } catch {}
+          }
           const resp = new HomeResponse(finalBody, {
             status: respStatus,
             statusText: respStatusText,
             headers: hdrs,
-            url: res.url || f.url || '',
+            url: respUrl,
           });
           if (res.bodyFile) {
             const rs = getRespState(resp);
@@ -5323,6 +5385,17 @@
       }
       if (typeof globalThis.Blob.prototype.stat !== 'function') {
         globalThis.Blob.prototype.stat = async function stat() { return undefined; };
+      }
+      if (typeof globalThis.Blob.prototype.json !== 'function') {
+        globalThis.Blob.prototype.json = async function json() {
+          return JSON.parse(await this.text());
+        };
+      }
+      if (typeof globalThis.Blob.prototype.formData !== 'function') {
+        globalThis.Blob.prototype.formData = async function formData() {
+          const ab = await this.arrayBuffer();
+          return parseFormDataBytes(new Uint8Array(ab), this.type || 'application/x-www-form-urlencoded');
+        };
       }
     }
     BunFile.prototype.stream = function stream() {

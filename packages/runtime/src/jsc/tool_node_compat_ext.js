@@ -11117,7 +11117,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (!obj || typeof obj !== 'object') return obj;
     if (typeof obj.bytes !== 'function') obj.bytes = function bytes() { return consumeStreamBytes(this); };
     if (typeof obj.arrayBuffer !== 'function') obj.arrayBuffer = async function arrayBuffer() { return (await consumeStreamBytes(this)).buffer; };
-    if (typeof obj.text !== 'function') obj.text = async function text() { return Buffer.from(await consumeStreamBytes(this)).toString('utf8'); };
+    if (typeof obj.text !== 'function') obj.text = async function text() {
+      const bytes = await consumeStreamBytes(this);
+      const view = bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+        ? bytes.subarray(3)
+        : bytes;
+      return Buffer.from(view.buffer, view.byteOffset, view.byteLength).toString('utf8');
+    };
     if (typeof obj.json !== 'function') obj.json = async function json() { return JSON.parse(await this.text()); };
     if (typeof obj.blob !== 'function') obj.blob = async function blob() { return new globalThis.Blob([await consumeStreamBytes(this)]); };
     return obj;

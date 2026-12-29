@@ -999,7 +999,10 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   };
   bunApi.readableStreamToText = async function readableStreamToText(stream) {
     const bytes = await bunApi.readableStreamToBytes(stream);
-    return Buffer.from(bytes).toString('utf8');
+    const view = bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+      ? bytes.subarray(3)
+      : bytes;
+    return Buffer.from(view.buffer, view.byteOffset, view.byteLength).toString('utf8');
   };
   bunApi.readableStreamToJSON = async function readableStreamToJSON(stream) {
     return JSON.parse(await bunApi.readableStreamToText(stream));
