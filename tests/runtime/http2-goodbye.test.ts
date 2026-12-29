@@ -1,8 +1,8 @@
 // How HTTP/2 connections end. Also holds on Node.
 import { expect, test } from 'bun:test'
 import * as http2 from 'node:http2'
-import type { AddressInfo } from 'node:net'
-import { connect } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
+import { connect, createServer } from 'node:net'
 
 const listening = (server: http2.Http2Server) =>
   new Promise<number>(resolve => server.listen(0, '127.0.0.1', () => resolve((server.address() as AddressInfo).port)))
@@ -37,6 +37,22 @@ test('a request ends when its server says goodbye without an answer', async () =
   const events: string[] = []
   const request = client.request()
   request.resume().on('end', () => events.push('end')).on('error', error => events.push(error.message))
+  await new Promise(resolve => request.on('close', resolve))
+  client.destroy()
+  server.close()
+  expect(events).toEqual(['end'])
+})
+
+test('a request also ends when the connection breaks after the goodbye', async () => {
+  const sockets: Socket[] = []
+  const server = createServer(socket => sockets.push(socket.on('error', () => {})))
+  const port = await new Promise<number>(resolve => server.listen(0, '127.0.0.1', () => resolve((server.address() as AddressInfo).port)))
+  const client = http2.connect(`http://127.0.0.1:${port}`)
+  const events: string[] = []
+  client.on('goaway', () => sockets[0].resetAndDestroy()).on('error', error => events.push(`session ${error.message}`))
+  const request = client.request()
+  request.resume().on('end', () => events.push('end')).on('error', error => events.push(error.message))
+  client.on('connect', () => sockets[0].write(Buffer.concat([frame(4, []), goaway(1)])))
   await new Promise(resolve => request.on('close', resolve))
   client.destroy()
   server.close()
