@@ -53,6 +53,8 @@ pub extern "c" fn JSGlobalContextRetain(ctx: ?*JSContextRef) ?*JSContextRef;
 pub extern "c" fn JSContextGetGlobalObject(ctx: ?*JSContextRef) ?*JSObject;
 pub extern "c" fn JSEvaluateScript(ctx: ?*JSContextRef, script: ?*JSString, this_object: ?*JSObject, source_url: ?*JSString, starting_line_number: c_int, exception: ExceptionRef) ?*JSValue;
 pub extern "c" fn ZJSEvaluateScriptUTF8(ctx: ?*JSContextRef, utf8: [*c]const u8, length: usize, this_object: ?*JSObject, source_url: ?*JSString, starting_line_number: c_int, exception: ExceptionRef) ?*JSValue;
+pub extern "c" fn ZJSContextSetImportHandler(ctx: ?*JSContextRef, handler: ?*JSObject) bool;
+pub extern "c" fn ZJSContextSetStepBudget(ctx: ?*JSContextRef, steps: u64) bool;
 pub extern "c" fn ZJSContextSetScriptCacheDirectory(ctx: ?*JSContextRef, path: [*c]const u8) bool;
 
 // ---- JSValue inspection ------------------------------------------------

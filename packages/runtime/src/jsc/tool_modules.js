@@ -5,6 +5,8 @@
   const rawEvaluate = globalThis.__home_tool_evaluate_module;
   const rawTranspileVirtual = globalThis.__home_tool_transpile_virtual_module;
   delete globalThis.__home_tool_evaluate_module;
+  const setImportHandler = globalThis.__home_tool_set_import_handler;
+  delete globalThis.__home_tool_set_import_handler;
   delete globalThis.__home_tool_transpile_virtual_module;
   const conditions = globalThis.__home_tool_conditions;
   delete globalThis.__home_tool_conditions;
@@ -1992,5 +1994,11 @@
       return evaluateAsync(root, false, [], null);
     }).then(namespaceFor);
   };
+  if (typeof setImportHandler === 'function') {
+    const importModule = globalThis.__home_dynamic_import;
+    setImportHandler(function(specifier, referrer, type) {
+      return importModule(specifier, referrer, type === undefined ? undefined : { with: { type } });
+    });
+  }
   globalThis.require = Home.require;
 })();
