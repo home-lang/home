@@ -136,7 +136,11 @@
     return name.startsWith('node:');
   }).map(function(name) {
     const bare = name.slice(5);
-    return isBuiltin(bare) && builtins[bare] === builtins[name] ? bare : name;
+    if (!isBuiltin(bare)) return name;
+    const dBare = Object.getOwnPropertyDescriptor(builtins, bare);
+    const dName = Object.getOwnPropertyDescriptor(builtins, name);
+    if ((dBare && dBare.get) || (dName && dName.get)) return bare;
+    return builtins[bare] === builtins[name] ? bare : name;
   }).sort());
   // Report the Node namespaces actually registered in this host. Missing
   // modules stay absent; Bun-only namespaces are not Node builtins.
