@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-29 09:57 UTC",
-  "git_sha": "64c529218",
+  "generated_at": "2026-12-29 17:08 UTC",
+  "git_sha": "08ddb2272",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 184,
+      "passed": 185,
       "skipped": 16,
-      "failed": 65,
-      "pass_rate_pct": 73.9,
-      "coverage_pct": 69.43,
-      "elapsed_sec": 67.4,
+      "failed": 64,
+      "pass_rate_pct": 74.3,
+      "coverage_pct": 69.81,
+      "elapsed_sec": 73.8,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1329,12 +1329,12 @@
           "coverage_pct": 100.0
         },
         "diagnostics_channel": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "dns": {
           "passed": 2,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 13
+          "count": 15
         },
         {
           "error": "Error: Failed to spawn process: null",
@@ -1587,15 +1587,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 44713574 >= 45919436",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected { address: '2a00:<line>:c0f::8b', family: 6 } to equal { address: '2a00:<line>:c0f::8a', family: 6 }",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected thrown error (error:1E08010C:DECODER routines::unsupported) to match 'error:06000066:public key routines",
+          "error": "Error: Expected { address: '2a00:<line>:c0f::71', family: 6 } to equal { address: '2a00:<line>:c0f::8b', family: 6 }",
           "count": 1
         },
         {
@@ -1611,11 +1603,11 @@
           "count": 1
         },
         {
-          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
+          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
+          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
         },
         {
@@ -1633,6 +1625,14 @@
         {
           "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '/root/home-compat/packages/runtime/test/test/js/node/h",
           "count": 1
+        },
+        {
+          "error": "TypeError: The \"path\" argument must be of type string.",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 69.76171875 < 25",
+          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2689,
+      "passed": 2690,
       "skipped": 96,
-      "failed": 33,
-      "pass_rate_pct": 98.79,
-      "coverage_pct": 95.42,
-      "elapsed_sec": 274.1,
+      "failed": 32,
+      "pass_rate_pct": 98.82,
+      "coverage_pct": 95.46,
+      "elapsed_sec": 271.9,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2033,12 +2033,12 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 352,
+          "passed": 353,
           "skipped": 1,
-          "failed": 4,
+          "failed": 3,
           "total": 357,
-          "pass_rate_pct": 98.9,
-          "coverage_pct": 98.6
+          "pass_rate_pct": 99.2,
+          "coverage_pct": 98.9
         },
         "http2": {
           "passed": 268,
@@ -2624,7 +2624,7 @@
         },
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 8
+          "count": 7
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2686,7 +2686,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 29.4,
+      "elapsed_sec": 28.6,
       "categories": {
         "buffer": {
           "passed": 0,
