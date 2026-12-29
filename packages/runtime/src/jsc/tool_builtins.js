@@ -105,6 +105,10 @@
   }
   const nativeSha256 = globalThis.__home_tool_sha256;
   delete globalThis.__home_tool_sha256;
+  const nativeBunHash = globalThis.__home_tool_bun_hash;
+  delete globalThis.__home_tool_bun_hash;
+  const nativeDecodeSourceMap = globalThis.__home_tool_source_map_decode;
+  delete globalThis.__home_tool_source_map_decode;
   const nativeCryptoHash = globalThis.__home_tool_crypto_hash;
   const nativeCryptoHmac = globalThis.__home_tool_crypto_hmac;
   const nativeCryptoPbkdf2 = globalThis.__home_tool_crypto_pbkdf2;
@@ -2557,6 +2561,7 @@
         sqliteApi: builtins['bun:sqlite'],
         nativePasswordHash: nativeCryptoPasswordHash,
         nativePasswordVerify: nativeCryptoPasswordVerify,
+        nativeBunHash,
       });
     }
     rawBunExtrasSpawn = bunApi.spawn;
