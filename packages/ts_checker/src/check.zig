@@ -212265,7 +212265,7 @@ pub const Checker = struct {
         {
             return true;
         }
-        return self.engine.isAssignableTo(expr_t, target_t) catch false;
+        return (self.engine.isAssignableTo(expr_t, target_t) catch false) or try self.checkerAssignableTo(expr_t, target_t);
     }
 
     fn satisfiesResultType(self: *Checker, expr: NodeId, expr_t: TypeId, target_t: TypeId) CheckError!TypeId {
@@ -331683,5 +331683,18 @@ test "checker: an assertion to a type parameter compares with its constraint" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.conversion_may_be_mistake, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: satisfies matches a constant literal with a template" {
+    const b = try newBoundSetup(
+        \\const r = { h: "/", u: "/u" } as const satisfies Record<string, `/${string}`>; const h: "/" = r.h;
+        \\const q: "/u" = r.h;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
