@@ -1140,6 +1140,9 @@ pub fn readonlyArrayProto(
     return proto;
 }
 
+/// The only member of the marker that `thisTypeMarker` makes.
+pub const this_type_marker_name = "__home_this_type";
+
 /// Build (or fetch from cache) the `Object` global — the namespace
 /// shape carrying `keys / values / entries / assign / create` plus
 /// `Object.prototype` for common borrowed-method patterns such as
@@ -1153,7 +1156,7 @@ pub fn thisTypeMarker(
     this_t: TypeId,
 ) !TypeId {
     return ti.internObjectType(&[_]types.ObjectMember{.{
-        .name = try sint.intern("__home_this_type"),
+        .name = try sint.intern(this_type_marker_name),
         .type = this_t,
         .is_optional = true,
         .is_readonly = true,

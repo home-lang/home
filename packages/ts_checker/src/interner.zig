@@ -669,6 +669,9 @@ pub const Interner = struct {
             const a = members[0];
             const b = members[1];
             if (a == b) return a;
+            // `never` has no values to add to a union.
+            if (a == Primitive.never) return b;
+            if (b == Primitive.never) return a;
             const fa = self.pool.flagsOf(a);
             const fb = self.pool.flagsOf(b);
             if (!fa.is_union and !fb.is_union) {
@@ -701,26 +704,28 @@ pub const Interner = struct {
                 const nested = self.unionMembers(m);
                 @memcpy(scratch[offset..][0..nested.len], nested);
                 offset += nested.len;
-            } else {
+            } else if (m != Primitive.never) {
                 scratch[offset] = m;
                 offset += 1;
             }
         }
+        if (offset == 0) return Primitive.never;
+        const present = scratch[0..offset];
         var has_boolean = false;
-        for (scratch) |member| {
+        for (present) |member| {
             if (member == Primitive.boolean_t) {
                 has_boolean = true;
                 break;
             }
         }
-        var active = scratch;
+        var active = present;
         if (has_boolean) {
             // A broad boolean absorbs either literal. Keep a union of only
             // `true` and `false` here: its literal constituents are needed
             // by contextual checks such as JSX discriminant props (#1025).
             // Canonicalize in-place without extra allocation.
             var retained: usize = 0;
-            for (scratch) |member| {
+            for (present) |member| {
                 if (member == Primitive.boolean_t or member == Primitive.true_lit or member == Primitive.false_lit) continue;
                 scratch[retained] = member;
                 retained += 1;
@@ -1373,11 +1378,25 @@ pub const Interner = struct {
         number_index_type: TypeId,
         symbol_index_type: TypeId,
     ) !void {
+        std.debug.assert(self.pool.object_type_payloads.items[self.pool.payloadOf(id)].members_len == 0);
+        return self.replaceObjectShape(id, members, string_index_type, number_index_type, symbol_index_type);
+    }
+
+    /// Give an object type its final members while every reference to it
+    /// stays valid. Only for a declaration published before its bases were
+    /// complete; relations already computed from the old shape are stale.
+    pub fn replaceObjectShape(
+        self: *Interner,
+        id: TypeId,
+        members: []const types.ObjectMember,
+        string_index_type: TypeId,
+        number_index_type: TypeId,
+        symbol_index_type: TypeId,
+    ) !void {
         self.lockPool();
         defer self.unlockPool();
         std.debug.assert(self.pool.flagsOf(id).is_object_type);
         const index = self.pool.payloadOf(id);
-        std.debug.assert(self.pool.object_type_payloads.items[index].members_len == 0);
         const borrowed = self.objectMembersBorrowedFromPool(members);
         const stable_members = if (borrowed) try self.gpa.dupe(types.ObjectMember, members) else members;
         defer if (borrowed) self.gpa.free(stable_members);
@@ -1963,6 +1982,16 @@ pub const Interner = struct {
         return self.pool.conditional_payloads.items[idx];
     }
 
+    pub fn indexedAccessPayloadOrNull(self: *const Interner, id: TypeId) ?types.IndexedAccessPayload {
+        if (id >= self.pool.typeCount()) return null;
+        const flags = self.pool.flagsOf(id);
+        // A union aggregates constituent flags but owns a union payload.
+        if (!flags.is_indexed_access or flags.is_union or flags.is_intersection) return null;
+        const idx: usize = self.pool.payloadOf(id);
+        if (idx >= self.pool.indexed_access_payloads.items.len) return null;
+        return self.pool.indexed_access_payloads.items[idx];
+    }
+
     pub fn mappedPayload(self: *const Interner, id: TypeId) types.MappedPayload {
         const flags = self.pool.flagsOf(id);
         std.debug.assert(flags.is_mapped and !flags.is_union and !flags.is_intersection);
@@ -1979,15 +2008,6 @@ pub const Interner = struct {
         const idx: usize = self.pool.payloadOf(id);
         if (idx >= self.pool.mapped_payloads.items.len) return null;
         return self.pool.mapped_payloads.items[idx];
-    }
-
-    pub fn indexedAccessPayloadOrNull(self: *const Interner, id: TypeId) ?types.IndexedAccessPayload {
-        if (id >= self.pool.typeCount()) return null;
-        const flags = self.pool.flagsOf(id);
-        if (!flags.is_indexed_access or flags.is_union or flags.is_intersection) return null;
-        const idx: usize = self.pool.payloadOf(id);
-        if (idx >= self.pool.indexed_access_payloads.items.len) return null;
-        return self.pool.indexed_access_payloads.items[idx];
     }
 
     pub fn keyofPayloadOrNull(self: *const Interner, id: TypeId) ?types.KeyofPayload {

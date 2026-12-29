@@ -10,6 +10,12 @@ const driver = @import("ts_driver");
 const jsdoc_types = @import("jsdoc_types.zig");
 
 const schema = driver.ProgramClassSchema;
+/// Names the checker gives to shapes of its own that a program without
+/// library files has no declaration for.
+const modelled_only_names = std.StaticStringMap(void).initComptime(.{
+    .{"Function"}, .{"Object"}, .{"String"}, .{"Symbol"}, .{"IArguments"}, .{"Window & typeof globalThis"},
+});
+
 const builtin_object_type_name_set = blk: {
     var entries: [schema.builtin_object_type_names.len]struct { []const u8 } = undefined;
     for (schema.builtin_object_type_names, 0..) |name, i| entries[i] = .{name};
@@ -766,8 +772,17 @@ const Builder = struct {
         if (flags.is_object_type and !flags.is_union and !flags.is_intersection and
             interner.objectMembers(typ).len != 0)
         {
-            if (self.compilation.checked_types.builtin_object_names.get(typ)) |name| {
-                if (builtin_object_type_name_set.has(name)) return self.expression(.{ .builtin_object = name });
+            if (self.compilation.checked_types.builtin_object_names.get(typ)) |held| {
+                // The description can outlive this file's checked types.
+                const name = try self.arena.dupe(u8, held);
+                const checked = &self.compilation.checked_types;
+                if (checked.substituted_interface_display_args.get(typ) orelse checked.alias_type_args.get(typ)) |source| {
+                    // `ReadableStream<string>`
+                    const arguments = try self.arena.alloc(*const schema.Expression, source.len);
+                    for (source, arguments) |argument, *out| out.* = try self.lower(argument);
+                    if (arguments.len != 0) return self.expression(.{ .builtin_reference = .{ .name = name, .arguments = arguments } });
+                }
+                if (builtin_object_type_name_set.has(name) or !modelled_only_names.has(name)) return self.expression(.{ .builtin_object = name });
             }
         }
         if (flags.is_union) return self.typeList(interner.unionMembers(typ), true);

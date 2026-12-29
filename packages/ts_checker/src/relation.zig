@@ -325,6 +325,10 @@ pub const TwoLevelCache = struct {
     /// Non-evictable set of in-flight `.pending` cycle markers so deep
     /// recursive type graphs can never lose an active cycle marker to L1 FIFO eviction.
     active_pending: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Pairs that hold if the comparisons around them do, in the order they
+    /// were found. They stay in `active_pending`, so that a cyclic graph is
+    /// walked once. TypeScript keeps the same stack as `maybeKeys`.
+    provisional: std.ArrayListUnmanaged(u64) = .empty,
     /// Counts L1 inserts; promotes to L2 when `% stride == 0`.
     promotion_counter: u32 = 0,
     promotion_stride: u32 = L2_PROMOTION_STRIDE,
@@ -347,6 +351,7 @@ pub const TwoLevelCache = struct {
 
     pub fn deinit(self: *TwoLevelCache) void {
         self.active_pending.deinit(self.l1.gpa);
+        self.provisional.deinit(self.l1.gpa);
         self.l1.deinit();
         self.l2.deinit();
     }
@@ -384,8 +389,44 @@ pub const TwoLevelCache = struct {
         }
     }
 
+    /// The pair holds as long as a comparison still in progress does.
+    pub fn keepProvisional(self: *TwoLevelCache, rel: Relation, src: TypeId, tgt: TypeId) !void {
+        try self.provisional.append(self.l1.gpa, packKey(rel, src, tgt));
+    }
+
+    /// The comparison that started at `start` failed, and with it what the
+    /// later pairs rest on.
+    pub fn dropProvisional(self: *TwoLevelCache, start: usize) void {
+        if (start >= self.provisional.items.len) return;
+        for (self.provisional.items[start..]) |key| _ = self.active_pending.remove(key);
+        self.provisional.shrinkRetainingCapacity(start);
+    }
+
+    /// The outermost comparison, which started at `start`, succeeded, so every
+    /// pair that rests on it holds.
+    pub fn commitProvisional(self: *TwoLevelCache, start: usize) !void {
+        defer self.dropProvisional(start);
+        if (start >= self.provisional.items.len) return;
+        for (self.provisional.items[start..]) |key| try self.l1.insert(key, .yes);
+    }
+
+    /// Drop every finished answer, after a type it may rest on changed shape.
+    /// Relations still being computed keep their cycle markers.
+    pub fn forgetResults(self: *TwoLevelCache) void {
+        self.dropProvisional(0);
+        self.l1.table.clearRetainingCapacity();
+        self.l1.ring_head = 0;
+        self.l1.ring_len = 0;
+        self.l2.mu.lock();
+        defer self.l2.mu.unlock();
+        self.l2.table.clearRetainingCapacity();
+        self.l2.ring_head = 0;
+        self.l2.ring_len = 0;
+    }
+
     pub fn clear(self: *TwoLevelCache) void {
         self.active_pending.clearRetainingCapacity();
+        self.provisional.clearRetainingCapacity();
         self.l1.clear();
         self.l2.clear();
         self.promotion_counter = 0;
@@ -403,6 +444,9 @@ pub const TwoLevelCache = struct {
 /// is now a two-level cache transparently — single-Engine consumers
 /// see no behavioural change beyond cache eviction at large sizes.
 pub const RelationCache = TwoLevelCache;
+
+/// The type parameter `Awaited` infers, in every checker.
+pub const awaited_parameter_name = "__home_awaited";
 
 /// Relation engine. Wraps the interner + cache and exposes the
 /// `assignable`, `subtype`, `identity`, `comparable` queries.
@@ -1273,11 +1317,16 @@ pub const Engine = struct {
     /// The `T` of an unresolved `Awaited<T>`. The checker reads `await x` of a
     /// `T` as `T`, so the two compare as one type.
     pub fn awaitedOperand(self: *Engine, t: TypeId) ?TypeId {
-        if (self.awaited_pattern == Primitive.none or t >= self.pool().typeCount()) return null;
+        if (t >= self.pool().typeCount()) return null;
         const flags = self.pool().flagsOf(t);
         if (!flags.is_conditional or flags.is_union or flags.is_intersection) return null;
         const conditional = self.interner.conditionalPayload(t);
-        return if (conditional.extends_type == self.awaited_pattern) conditional.check_type else null;
+        if (conditional.extends_type == self.awaited_pattern) return conditional.check_type;
+        // Copied from another checker, whose pattern has another id.
+        const names = self.string_interner orelse return null;
+        if (!self.interner.isDirectTypeParameter(conditional.true_branch)) return null;
+        const name = names.getOptional(self.interner.typeParameterName(conditional.true_branch) orelse return null) orelse return null;
+        return if (std.mem.eql(u8, name, awaited_parameter_name)) conditional.check_type else null;
     }
 
     fn isRelatedTo(self: *Engine, rel: Relation, source: TypeId, target: TypeId) anyerror!bool {
@@ -1381,6 +1430,8 @@ pub const Engine = struct {
 
         const outermost = self.relate_depth == 0;
         const cycles_before = self.relate_cycle_events;
+        const provisional_start = self.cache.provisional.items.len;
+        errdefer self.cache.dropProvisional(provisional_start);
         try self.cache.put(rel, source, target, .pending);
         errdefer _ = self.cache.active_pending.remove(packKey(rel, source, target));
         try self.source_stack.append(self.gpa, source);
@@ -1399,11 +1450,7 @@ pub const Engine = struct {
             const key = (@as(u64, source) << 32) | @as(u64, target);
             try self.sound_violations.put(self.gpa, key, self.sound_violation);
         }
-        if (outermost or !result or cycles_before == self.relate_cycle_events) {
-            try self.cache.put(rel, source, target, if (result) .yes else .no);
-        } else {
-            _ = self.cache.active_pending.remove(packKey(rel, source, target));
-        }
+        try self.finishRelation(rel, source, target, result, outermost, cycles_before, provisional_start);
         return result;
     }
 
@@ -1637,6 +1684,28 @@ pub const Engine = struct {
         return self.interner.isDirectTypeParameter(indexed.index);
     }
 
+    fn finishRelation(
+        self: *Engine,
+        rel: Relation,
+        source: TypeId,
+        target: TypeId,
+        result: bool,
+        outermost: bool,
+        cycles_before: u64,
+        provisional_start: usize,
+    ) !void {
+        if (!result) {
+            self.cache.dropProvisional(provisional_start);
+            return self.cache.put(rel, source, target, .no);
+        }
+        if (outermost) {
+            try self.cache.commitProvisional(provisional_start);
+            return self.cache.put(rel, source, target, .yes);
+        }
+        if (cycles_before == self.relate_cycle_events) return self.cache.put(rel, source, target, .yes);
+        try self.cache.keepProvisional(rel, source, target);
+    }
+
     fn isDeeplyNestedPair(self: *Engine, source: TypeId, target: TypeId) bool {
         return self.isDeeplyNestedType(source, self.source_stack.items, 3) and
             self.isDeeplyNestedType(target, self.target_stack.items, 3);
@@ -1683,6 +1752,12 @@ pub const Engine = struct {
         const flags = self.pool().flagsOf(reference);
         if (!flags.is_instantiation or flags.is_union or flags.is_intersection) return;
         const identity = self.recursionIdentity(reference) orelse return;
+        // For `this`, an instance also has a definition of its own, newer than
+        // that of the declaration it instantiates. The declaration is what
+        // repeats when an instance leads to a deeper one.
+        if (self.recursionIdentity(surface)) |known| {
+            if (known & 1 == 1 and known <= identity) return;
+        }
         try self.surface_origins.put(self.gpa, surface, identity);
     }
 
@@ -1770,6 +1845,17 @@ pub const Engine = struct {
                 }
             }
         }
+        // `Wide[K]` relates to `Narrow[K]` when `Wide` relates to `Narrow`, as
+        // for the event maps of `HTMLElement` and its base interfaces.
+        if (sf.is_indexed_access and tf.is_indexed_access) related: {
+            const from = self.interner.indexedAccessPayloadOrNull(source) orelse break :related;
+            const to = self.interner.indexedAccessPayloadOrNull(target) orelse break :related;
+            if (from.index != to.index) break :related;
+            const from_object = try self.resolveRelationSurface(from.object);
+            const to_object = try self.resolveRelationSurface(to.object);
+            if (self.hasOnlyClosedMembers(from_object) and self.hasOnlyClosedMembers(to_object) and
+                try self.isAssignableTo(from_object, to_object)) return true;
+        }
         // Union on the target: source must assign to *some* member.
         if (tf.is_union) {
             if (source == Primitive.boolean_t and self.unionContainsBooleanLiterals(target)) return true;
@@ -1793,6 +1879,16 @@ pub const Engine = struct {
                     continue;
                 }
                 if (try self.isRelated(source, m)) return true;
+            }
+            // `keyof T` is always a `string | number | symbol`.
+            if (sf.is_keyof and !sf.is_union and !sf.is_intersection) {
+                var domains: u3 = 0;
+                for (snapshot) |m| {
+                    if (m == Primitive.string_t) domains |= 1;
+                    if (m == Primitive.number_t) domains |= 2;
+                    if (m == Primitive.symbol_t) domains |= 4;
+                }
+                if (domains == 7) return true;
             }
             // A type parameter relates to the whole union through its
             // constraint (`T extends "a" | "b"` to `"a" | "b"`), which no
@@ -2146,6 +2242,18 @@ pub const Engine = struct {
 
         // Primitive-vs-primitive: only identity matches at this layer.
         return false;
+    }
+
+    /// A declared object whose members are not themselves type parameters,
+    /// which this engine accepts too readily as targets.
+    fn hasOnlyClosedMembers(self: *Engine, t: TypeId) bool {
+        if (t >= self.pool().typeCount()) return false;
+        const flags = self.pool().flagsOf(t);
+        if (!flags.is_object_type or flags.is_mapped or flags.is_union or flags.is_intersection) return false;
+        for (self.interner.objectMembers(t)) |member| {
+            if (member.type >= self.pool().typeCount() or self.pool().flagsOf(member.type).is_type_parameter) return false;
+        }
+        return true;
     }
 
     fn isPlainObjectType(self: *Engine, t: TypeId) bool {
@@ -2506,9 +2614,18 @@ pub const Engine = struct {
         return (had_props or had_signature) and !had_common;
     }
 
+    /// Whether an indexed target leaves `length` out or only reads it.
+    fn lengthIsReadonly(self: *Engine, target: TypeId) bool {
+        const names = self.string_interner orelse return false;
+        for (self.interner.objectMembers(target)) |member| {
+            const name = names.getOptional(member.name) orelse continue;
+            if (std.mem.eql(u8, name, "length")) return member.is_readonly;
+        }
+        return true;
+    }
+
     fn primitiveApparentAssignableToObject(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
         if (self.interner.objectStringIndex(target) != Primitive.none) return false;
-        if (self.interner.objectNumberIndex(target) != Primitive.none) return false;
         if (self.interner.objectSymbolIndex(target) != Primitive.none) return false;
         const sf = self.pool().flagsOf(source);
         if (sf.is_union or sf.is_intersection) return false;
@@ -2523,6 +2640,15 @@ pub const Engine = struct {
         const is_symbol = source == Primitive.symbol_t or sf.is_unique_symbol;
         const is_bigint = source == Primitive.bigint_t or (sf.is_literal and sf.is_bigint);
         if (!is_string and !is_number and !is_boolean and !is_symbol and !is_bigint) return false;
+        // Of the wrappers only `String` declares an index: `[index: number]: string`.
+        const element = self.interner.objectNumberIndex(target);
+        if (element != Primitive.none) {
+            // Home keeps only `length` and the index of an array and of
+            // `IArguments`, whose other members a string lacks. `ArrayLike`
+            // has no others, and its index is readonly.
+            if (!is_string or self.interner.objectIsArrayType(target) or !self.lengthIsReadonly(target)) return false;
+            if (!try self.isAssignableTo(Primitive.string_t, element)) return false;
+        }
 
         // When the checker supplies the apparent prototype object type, relate
         // structurally so both member presence AND member types are verified
@@ -3110,6 +3236,18 @@ pub const Engine = struct {
         return self.isRelated(constraint, target);
     }
 
+    /// The `T` of an optional parameter's type, `T | undefined`.
+    fn optionalTypeParameter(self: *Engine, t: TypeId) ?TypeId {
+        if (t < Primitive.first_dynamic or t >= self.pool().typeCount() or !self.pool().flagsOf(t).is_union) return null;
+        var parameter: ?TypeId = null;
+        for (self.interner.unionMembers(t)) |member| {
+            if (member == Primitive.undefined_t) continue;
+            if (parameter != null or !self.interner.isDirectTypeParameter(member)) return null;
+            parameter = member;
+        }
+        return parameter;
+    }
+
     fn mappedTp(t: TypeId, map: []const TpPair) ?TypeId {
         for (map) |pair| {
             if (pair.from == t) return pair.to;
@@ -3480,6 +3618,15 @@ pub const Engine = struct {
                 } else {
                     std.debug.assert(source_context_len < source_context_buf.len);
                     source_context_buf[source_context_len] = .{ .from = s_param, .to = t_param };
+                    source_context_len += 1;
+                }
+            } else if (self.optionalTypeParameter(s_param)) |parameter| {
+                // `Boolean` as a callback: `<T>(value?: T) => boolean`.
+                if (std.mem.indexOfScalar(TypeId, source_binders, parameter) != null and !self.interner.isDirectTypeParameter(t_param) and
+                    mappedTp(parameter, source_context_buf[0..source_context_len]) == null)
+                {
+                    std.debug.assert(source_context_len < source_context_buf.len);
+                    source_context_buf[source_context_len] = .{ .from = parameter, .to = t_param };
                     source_context_len += 1;
                 }
             }
@@ -4117,7 +4264,14 @@ pub const Engine = struct {
                                 }
                             }
                         }
-                        if (!try self.isRelated(sm.type, target_str_idx)) return false;
+                        // An optional property may be missing, which a
+                        // dictionary allows, even when its type spells out
+                        // `undefined` (`{ ...(on && { a: 'x' }) }`).
+                        const present_t = if (sm.is_optional and sm.type != Primitive.undefined_t)
+                            try self.withoutUndefined(sm.type)
+                        else
+                            sm.type;
+                        if (!try self.isRelated(present_t, target_str_idx)) return false;
                     }
                 }
             }
@@ -4153,7 +4307,9 @@ pub const Engine = struct {
                         const sm_eff = try self.effectiveOptionalMemberType(sm);
                         if (!try self.isRelated(sm_eff, target_num_idx)) return false;
                     }
-                    if (!saw_numeric_member) return false;
+                    // A source that satisfies the string indexer has an
+                    // implicit index signature, which covers no such member.
+                    if (!saw_numeric_member and (target_str_idx == Primitive.none or target_has_any_string_index)) return false;
                 }
             }
             if (target_sym_idx != Primitive.none) {
@@ -4168,7 +4324,7 @@ pub const Engine = struct {
                         saw_symbol_member = true;
                         if (!try self.isRelated(sm.type, target_sym_idx)) return false;
                     }
-                    if (!saw_symbol_member) return false;
+                    if (!saw_symbol_member and (target_str_idx == Primitive.none or target_has_any_string_index)) return false;
                 } else {
                     return false;
                 }
@@ -4704,6 +4860,19 @@ pub const Engine = struct {
         return self.substituteTpDeep(signature, pairs);
     }
 
+    fn withoutUndefined(self: *Engine, t: TypeId) !TypeId {
+        if (t >= self.pool().typeCount() or !self.pool().flagsOf(t).is_union) return t;
+        const members = try self.interner.gpa.dupe(TypeId, self.interner.unionMembers(t));
+        defer self.interner.gpa.free(members);
+        var kept: usize = 0;
+        for (members) |member| {
+            if (member == Primitive.undefined_t) continue;
+            members[kept] = member;
+            kept += 1;
+        }
+        return if (kept == members.len) t else try self.interner.internUnion(members[0..kept]);
+    }
+
     fn typeIncludesUndefined(self: *Engine, t: TypeId) bool {
         if (t == Primitive.undefined_t) return true;
         if (t < Primitive.first_dynamic or t >= self.pool().typeCount()) return false;
@@ -4766,10 +4935,12 @@ pub const Engine = struct {
         var target_member = declared_target;
         var effective_target: ?TypeId = null;
         var saw_name = false;
+        var overloads: usize = 0;
         for (source_members) |declared_source| {
             var sm = declared_source;
             if (!memberKeysEqual(sm, target_member)) continue;
             saw_name = true;
+            if (self.interner.isSignature(sm.type)) overloads += 1;
             if (!memberOriginsCompatible(sm, target_member)) return .matched_incompatible;
             if (!target_member.is_optional and sm.is_optional) return .matched_incompatible;
             // readonly on target is fine even if source is mutable
@@ -4796,32 +4967,11 @@ pub const Engine = struct {
                     }
                     continue;
                 }
-                const bivariant_ok = if (self.active_relation == .subtype)
-                    try self.computeSignatureAssignableWithMode(sm.type, target_member.type, .{ .bivariant_params = true })
-                else switch (self.cache.lookup(.bivariant_signature, sm.type, target_member.type)) {
-                    .yes => true,
-                    .pending => blk_pend: {
-                        self.relate_cycle_events += 1;
-                        break :blk_pend true;
-                    },
-                    .no => false,
-                    .miss => blk_biv: {
-                        const outermost = self.relate_depth == 0;
-                        const cycles_before = self.relate_cycle_events;
-                        try self.cache.put(.bivariant_signature, sm.type, target_member.type, .pending);
-                        errdefer _ = self.cache.active_pending.remove(packKey(.bivariant_signature, sm.type, target_member.type));
-                        const ok = try self.computeSignatureAssignableWithMode(sm.type, target_member.type, .{ .bivariant_params = true });
-                        if (outermost or !ok or cycles_before == self.relate_cycle_events) {
-                            try self.cache.put(.bivariant_signature, sm.type, target_member.type, if (ok) .yes else .no);
-                        } else {
-                            _ = self.cache.active_pending.remove(packKey(.bivariant_signature, sm.type, target_member.type));
-                        }
-                        break :blk_biv ok;
-                    },
-                };
-                if (bivariant_ok) return .matched_ok;
+                if (try self.methodSignatureAssignable(sm.type, target_member.type)) return .matched_ok;
                 continue;
             }
+            if (target_member.is_method and !self.sound_mode and
+                try self.methodOverloadsAssignable(sm.type, target_member.type)) return .matched_ok;
             const eff = effective_target orelse blk: {
                 const computed = try self.effectiveOptionalMemberType(target_member);
                 effective_target = computed;
@@ -4829,7 +4979,85 @@ pub const Engine = struct {
             };
             if (try self.isRelated(sm.type, eff)) return .matched_ok;
         }
+        if (overloads > 1 and try self.overloadedMembersAssignable(source_members, target_member)) return .matched_ok;
         return if (saw_name) .matched_incompatible else .not_found;
+    }
+
+    /// Methods compare their parameters in either direction.
+    fn methodSignatureAssignable(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
+        if (self.active_relation == .subtype)
+            return self.computeSignatureAssignableWithMode(source, target, .{ .bivariant_params = true });
+        switch (self.cache.lookup(.bivariant_signature, source, target)) {
+            .yes => return true,
+            .pending => {
+                self.relate_cycle_events += 1;
+                return true;
+            },
+            .no => return false,
+            .miss => {},
+        }
+        const outermost = self.relate_depth == 0;
+        const cycles_before = self.relate_cycle_events;
+        const provisional_start = self.cache.provisional.items.len;
+        errdefer self.cache.dropProvisional(provisional_start);
+        try self.cache.put(.bivariant_signature, source, target, .pending);
+        errdefer _ = self.cache.active_pending.remove(packKey(.bivariant_signature, source, target));
+        const ok = try self.computeSignatureAssignableWithMode(source, target, .{ .bivariant_params = true });
+        try self.finishRelation(.bivariant_signature, source, target, ok, outermost, cycles_before, provisional_start);
+        return ok;
+    }
+
+    /// The overloads of an inherited method are held together as an
+    /// intersection of signatures. Every signature of the target needs one
+    /// overload of the source that satisfies it.
+    fn methodOverloadsAssignable(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
+        const source_overloaded = self.isOverloadIntersection(source);
+        const target_overloaded = self.isOverloadIntersection(target);
+        if (!source_overloaded and !target_overloaded) return false;
+        if (!source_overloaded and !self.interner.isSignature(source)) return false;
+        if (!target_overloaded and !self.interner.isSignature(target)) return false;
+        const sources = try self.gpa.dupe(TypeId, if (source_overloaded) self.interner.intersectionMembers(source) else &.{source});
+        defer self.gpa.free(sources);
+        const targets = try self.gpa.dupe(TypeId, if (target_overloaded) self.interner.intersectionMembers(target) else &.{target});
+        defer self.gpa.free(targets);
+        for (targets) |wanted| {
+            for (sources) |overload| {
+                if (overload == wanted or try self.methodSignatureAssignable(overload, wanted)) break;
+            } else return false;
+        }
+        return true;
+    }
+
+    fn isOverloadIntersection(self: *Engine, t: TypeId) bool {
+        if (t < Primitive.first_dynamic or t >= self.pool().typeCount()) return false;
+        if (!self.pool().flagsOf(t).is_intersection) return false;
+        const members = self.interner.intersectionMembers(t);
+        for (members) |member| if (!self.interner.isSignature(member)) return false;
+        return members.len != 0;
+    }
+
+    /// A declaration keeps each overload of a method as its own member, while
+    /// a type read from it, such as `Element["scroll"]`, holds them together.
+    /// Every signature of the target needs one overload that satisfies it.
+    fn overloadedMembersAssignable(self: *Engine, source_members: []const types.ObjectMember, target_member: types.ObjectMember) anyerror!bool {
+        if (self.sound_mode or target_member.type >= self.pool().typeCount()) return false;
+        const flags = self.pool().flagsOf(target_member.type);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection) return false;
+        const target_signatures = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(target_member.type));
+        defer self.gpa.free(target_signatures);
+        if (target_signatures.len == 0) return false;
+        for (target_signatures) |signature| {
+            if (!self.isCallOrConstructMember(signature.name) or !self.interner.isSignature(signature.type)) return false;
+            const target = try self.eraseSignatureTypeParameters(signature.type);
+            for (source_members) |sm| {
+                if (sm.name != target_member.name or !self.interner.isSignature(sm.type)) continue;
+                const source = try self.eraseSignatureTypeParameters(sm.type);
+                if (source == target) break;
+                const mode: SignatureMode = if (sm.is_method) .{ .bivariant_params = true } else .{ .strict_params = true };
+                if (try self.computeSignatureAssignableWithMode(source, target, mode)) break;
+            } else return false;
+        }
+        return true;
     }
 
     fn memberOriginsCompatible(left: types.ObjectMember, right: types.ObjectMember) bool {
@@ -4864,7 +5092,7 @@ pub const Engine = struct {
     /// True iff every byte of `s` is an ASCII digit (0-9). Mirrors
     /// the TS rule that `"12"` is a numeric property name but
     /// `"12abc"` is not.
-    fn isNumericName(s: []const u8) bool {
+    pub fn isNumericName(s: []const u8) bool {
         if (s.len == 0) return false;
         for (s) |c| {
             if (c < '0' or c > '9') return false;
@@ -4899,6 +5127,35 @@ pub const Engine = struct {
 // =============================================================================
 
 const T = std.testing;
+
+test "RelationCache: tentative pairs hold until the comparison around them ends" {
+    var cache = try RelationCache.initLocal(T.allocator);
+    defer cache.deinit();
+    const outer = cache.provisional.items.len;
+    try cache.put(.assignable, 100, 200, .pending);
+    try cache.put(.assignable, 101, 201, .pending);
+    try cache.keepProvisional(.assignable, 101, 201);
+    try T.expectEqual(Result.pending, cache.lookup(.assignable, 101, 201));
+
+    // A failed inner comparison takes only what was found inside it along.
+    const inner = cache.provisional.items.len;
+    try cache.put(.assignable, 102, 202, .pending);
+    try cache.keepProvisional(.assignable, 102, 202);
+    cache.dropProvisional(inner);
+    try T.expectEqual(Result.miss, cache.lookup(.assignable, 102, 202));
+    try T.expectEqual(Result.pending, cache.lookup(.assignable, 101, 201));
+
+    try cache.commitProvisional(outer);
+    try T.expectEqual(Result.yes, cache.lookup(.assignable, 101, 201));
+    try T.expectEqual(Result.pending, cache.lookup(.assignable, 100, 200));
+
+    // A changed type drops the tentative pairs with the finished ones.
+    try cache.put(.assignable, 103, 203, .pending);
+    try cache.keepProvisional(.assignable, 103, 203);
+    cache.forgetResults();
+    try T.expectEqual(Result.miss, cache.lookup(.assignable, 103, 203));
+    try T.expectEqual(Result.miss, cache.lookup(.assignable, 101, 201));
+}
 
 test "Engine: unique symbols are nominal values of broad symbol" {
     var ti = try Interner.init(T.allocator);

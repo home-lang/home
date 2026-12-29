@@ -290,6 +290,9 @@ pub const FileSystem = struct {
     /// Compiler-host filename identity, independent of the data volume's
     /// physical case sensitivity and realpath/symlink behavior.
     use_case_sensitive_file_names: bool = true,
+    /// Directory of the standard libraries this host brings along, for
+    /// projects without a usable TypeScript. Empty when it has none.
+    library_directory: []const u8 = "",
     /// Function-pointer interface so the FS can be polymorphic.
     ptr: *anyopaque,
     vtable: *const VTable,

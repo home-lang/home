@@ -2048,6 +2048,8 @@ pub const Emitter = struct {
             return self.importedReference(checked, self.interner.get(name));
         }
         if (!ti.pool.flagsOf(id).is_object_type or ti.objectMembers(id).len == 0) return null;
+        // `ReadableStream<string>` needs its arguments.
+        if (checked.substituted_interface_display_args.contains(id) or checked.alias_type_args.contains(id)) return null;
         return self.libraryReference(checked.builtin_object_names.get(id) orelse return null);
     }
 

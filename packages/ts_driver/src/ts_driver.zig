@@ -39,6 +39,7 @@ pub const effectiveJsxRuntime = ts_emit.effectiveJsxRuntime;
 pub const ScriptObjectExpando = ts_checker.ScriptObjectExpando;
 pub const interface_merge = ts_checker.interface_merge;
 pub const ProgramGlobalBinding = ts_checker.ProgramGlobalBinding;
+pub const withDeclaredGlobalType = ts_checker.withDeclaredGlobalType;
 pub const LibrarySelection = ts_checker.LibrarySelection;
 pub const render = ts_checker.render;
 pub const ModuleInterfaceAugmentation = ts_checker.ModuleInterfaceAugmentation;
@@ -282,6 +283,8 @@ pub const Compilation = struct {
     /// inference under noCheck. Bind-only, JS-only unchecked and early
     /// scanner-recovery results are not typed source owners.
     checked_types_ready: bool = false,
+    /// `releaseCheckedTypes` has freed the interner, engine and metadata.
+    types_released: bool = false,
     /// The mode the file was checked in; inferred declarations depend on it.
     strict_null_checks: bool = true,
     /// Preparation owns all parser state needed by the later checker. The
@@ -315,12 +318,21 @@ pub const Compilation = struct {
         self.jsx_comma_recovery_spans.deinit(self.gpa);
         self.module.deinit();
         self.gpa.destroy(self.module);
-        self.type_engine.deinit();
-        self.checked_types.deinit(self.gpa);
-        self.type_interner.deinit();
+        self.releaseCheckedTypes();
         self.tokens.deinit(self.gpa);
         self.hir.deinit();
         self.interner.deinit();
+    }
+
+    /// Free everything that is only needed while types are read. Its source
+    /// owner must be unregistered first; diagnostics, HIR and JS stay valid.
+    pub fn releaseCheckedTypes(self: *Compilation) void {
+        if (self.types_released) return;
+        self.type_engine.deinit();
+        self.checked_types.deinit(self.gpa);
+        self.type_interner.deinit();
+        self.types_released = true;
+        self.checked_types_ready = false;
     }
 
     /// Look up a symbol by name in the module-level scope. Returns
@@ -443,6 +455,10 @@ pub const CompileOptions = struct {
     /// compiler host's default-library directory. Unlike `skip_lib_check`,
     /// fixture and package declaration files remain checked.
     skip_default_lib_check: bool = false,
+    /// Free a module's types once its diagnostics and exports are known. Not
+    /// for callers that read types afterwards, as declaration emit does.
+    /// Each file holds its own copy of the library types it touches.
+    release_checked_types: bool = false,
     /// Canonical directory exposed by the compiler host for bundled
     /// `lib.*.d.ts` files. Empty lets Program discover project-installed
     /// TypeScript libraries, with local ancestor lookup for standalone fixtures.
@@ -3472,6 +3488,7 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     sortDiagnosticsBySourceOrder(c.diagnostics.items);
     deduplicateSortedDiagnostics(gpa, &c.diagnostics);
 
+    try checker.nameProgramGlobalTypes(options.program_checked_types);
     try checker.takeCheckedTypes(&c.checked_types);
     c.checked_types_ready = c.root != hir_mod.none_node_id;
     c.check_state = if (options.no_check) .unchecked else .checked;

@@ -183,6 +183,8 @@ pub const Expression = union(enum) {
     polymorphic_this,
     this_type: *const Expression,
     typeof_class: *const Declaration,
+    /// `typeof HTMLElement`: the type of a variable of the global scope.
+    global_value: []const u8,
     unsupported,
 };
 
@@ -198,6 +200,8 @@ pub const Declaration = struct {
     constructors: ?*const Expression = null,
     is_abstract_class: bool = false,
     is_interface: bool = false,
+    /// An interface of the global scope. The program has one type for it.
+    is_global: bool = false,
     is_type_alias: bool = false,
     /// Own members remain distinct from heritage when collecting overloads.
     /// This expression is also reachable through `body`.
@@ -431,7 +435,7 @@ pub const Schema = struct {
             switch (expr.*) {
                 .unsupported => if (!allow_opaque) return false,
                 .opaque_leaf => if (!allow_opaque) return false,
-                .primitive, .builtin_object, .parameter, .string, .number, .bigint, .boolean, .unique_symbol, .polymorphic_this => {},
+                .primitive, .builtin_object, .parameter, .string, .number, .bigint, .boolean, .unique_symbol, .polymorphic_this, .global_value => {},
                 .builtin_reference => |reference| try pending.appendSlice(gpa, reference.arguments),
                 .array, .readonly_array, .keyof, .this_type => |element| try pending.append(gpa, element),
                 .object => |members| for (members) |member| {
@@ -490,6 +494,14 @@ pub const Schema = struct {
                         continue;
                     }
                     if (ref.projection_only and !allow_opaque) return false;
+                    // The importer has the program's own type for a global
+                    // interface, so what `HTMLElement` leads to (all of the
+                    // DOM) does not decide whether a type that mentions it
+                    // can be instantiated.
+                    if (ref.declaration.is_global) {
+                        try pending.appendSlice(gpa, ref.arguments);
+                        continue;
+                    }
                     if (!allow_opaque and !allow_readonly_record) {
                         if (cache) |memo| {
                             if (!ref.declaration.contextual_only and !ref.declaration.is_function) {

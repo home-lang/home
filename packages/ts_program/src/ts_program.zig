@@ -51,6 +51,7 @@ test {
 const class_declarations = @import("class_declarations.zig");
 const declaration_graph = @import("declaration_graph.zig");
 const checked_schema = @import("checked_schema.zig");
+const GlobalInterfaceUses = @import("global_interface_uses.zig").GlobalInterfaceUses;
 const jsdoc_types = @import("jsdoc_types.zig");
 
 const program_source_markers = &[_][]const u8{
@@ -878,13 +879,16 @@ const GlobalReferenceNames = struct {
             while (node < hir.nodeCount()) : (node += 1) {
                 switch (hir.kindOf(node)) {
                     .identifier => if (Program.identifierIsValueReference(hir, node)) {
-                        try result.add(gpa, hir_mod_ns.identifierOf(hir, node).name, value_mask | namespace_mask);
+                        const name = hir_mod_ns.identifierOf(hir, node).name;
+                        const mask = if (namesOneGlobal(compilation, node, name)) value_mask else value_mask | namespace_mask;
+                        try result.add(gpa, name, mask);
                     },
                     .type_ref => {
                         try result.add(gpa, hir_mod_ns.typeRefOf(hir, node).name, type_mask | namespace_mask);
                         const qualifiers = hir_mod_ns.typeRefQualifier(hir, node);
                         if (qualifiers.len != 0 and hir.kindOf(qualifiers[0]) == .identifier) {
-                            try result.add(gpa, hir_mod_ns.identifierOf(hir, qualifiers[0]).name, namespace_mask);
+                            const root = hir_mod_ns.identifierOf(hir, qualifiers[0]).name;
+                            if (!namesOneGlobal(compilation, qualifiers[0], root)) try result.add(gpa, root, namespace_mask);
                         }
                     },
                     .member_access => {
@@ -892,7 +896,7 @@ const GlobalReferenceNames = struct {
                         if (hir.kindOf(member.object) != .identifier) continue;
                         const object_name = hir_mod_ns.identifierOf(hir, member.object).name;
                         if (std.mem.eql(u8, compilation.interner.get(object_name), "globalThis")) {
-                            try result.add(gpa, member.name, value_mask);
+                            try result.add(gpa, member.name, value_mask | namespace_mask);
                         }
                     },
                     else => {},
@@ -901,6 +905,26 @@ const GlobalReferenceNames = struct {
         }
         result.complete = true;
         return result;
+    }
+
+    /// `globalThis.name` and `globalThis as any` do not look at the global
+    /// object as a whole, so the file needs no other global for them.
+    fn namesOneGlobal(compilation: *const ts_driver.Compilation, node: hir_mod_ns.NodeId, name: hir_mod_ns.StringId) bool {
+        if (!std.mem.eql(u8, compilation.interner.get(name), "globalThis")) return false;
+        const hir = &compilation.hir;
+        const parent = hir.parentOf(node);
+        if (parent == hir_mod_ns.none_node_id) return false;
+        return switch (hir.kindOf(parent)) {
+            .member_access => hir_mod_ns.memberOf(hir, parent).object == node,
+            // The qualifier of `globalThis.X` in a type.
+            .type_ref => true,
+            .as_expr, .type_assertion => blk: {
+                const target = hir_mod_ns.asExpressionOf(hir, parent).type_node;
+                break :blk target != hir_mod_ns.none_node_id and hir.kindOf(target) == .type_ref and
+                    std.mem.eql(u8, compilation.interner.get(hir_mod_ns.typeRefOf(hir, target).name), "any");
+            },
+            else => false,
+        };
     }
 
     fn contains(self: *const GlobalReferenceNames, file: *const File, key: BoundGlobals.Key) bool {
@@ -1007,6 +1031,9 @@ pub const Program = struct {
     /// Parallel checking publishes completed owners concurrently. The
     /// registry's append-only identity tables require exclusive mutation.
     owners_mutex: OwnerMutex = .{},
+    /// Set while files are being checked.
+    global_interface_uses: ?*GlobalInterfaceUses = null,
+    global_interface_uses_mutex: OwnerMutex = .{},
     files: std.ArrayListUnmanaged(*File),
     file_name_context: ts_resolver.FileNameContext,
     by_path: std.HashMapUnmanaged([]const u8, FileId, ts_resolver.FileNameContext, 80),
@@ -1778,23 +1805,35 @@ pub const Program = struct {
         return f.owner;
     }
 
+    /// Forget the identities of a file's type pool, before it is freed.
+    fn unregisterOwner(self: *Program, f: *File) void {
+        self.owners_mutex.lock();
+        defer self.owners_mutex.unlock();
+        if (f.owner != .none) {
+            self.owners.unregister(f.owner) catch unreachable;
+            f.owner = .none;
+        }
+        // Imports can populate provenance before the checked source has a
+        // registered owner. Clear that pool's identities on failed builds
+        // as well as normal source invalidation.
+        if (f.compilation) |compilation| self.owners.forgetTarget(&compilation.type_interner);
+    }
+
+    /// Free the types of a checked module that no other file imports from.
+    /// Files that contribute globals are the owners of what others import.
+    fn releaseCheckedFile(self: *Program, f: *File, options: ts_driver.CompileOptions, globals: ?*const BoundGlobals) void {
+        if (!options.release_checked_types) return;
+        const index = globals orelse return;
+        const c = f.compilation orelse return;
+        if (!c.checked_types_ready or c.is_declaration_file or fileContributesGlobals(index, f)) return;
+        self.unregisterOwner(f);
+        c.releaseCheckedTypes();
+    }
+
     fn dropCompilation(self: *Program, f: *File) void {
         f.source_markers = null;
-        {
-            self.owners_mutex.lock();
-            defer self.owners_mutex.unlock();
-            if (f.owner != .none) {
-                self.owners.unregister(f.owner) catch unreachable;
-                f.owner = .none;
-            }
-        }
+        self.unregisterOwner(f);
         if (f.compilation) |compilation| {
-            // Imports can populate provenance before the checked source has a
-            // registered owner. Clear that pool's identities on failed builds
-            // as well as normal source invalidation.
-            self.owners_mutex.lock();
-            self.owners.forgetTarget(&compilation.type_interner);
-            self.owners_mutex.unlock();
             compilation.deinit();
             self.gpa.destroy(compilation);
             f.compilation = null;
@@ -1939,10 +1978,11 @@ pub const Program = struct {
             switch (compilation.hir.kindOf(node)) {
                 .identifier => if (key.space != .type and
                     hir_mod_ns.identifierOf(&compilation.hir, node).name == key.name and
-                    identifierIsValueReference(&compilation.hir, node)) return true,
+                    identifierIsValueReference(&compilation.hir, node) and
+                    !(key.space == .namespace and GlobalReferenceNames.namesOneGlobal(compilation, node, key.name))) return true,
                 .type_ref => if (key.space != .value and
                     hir_mod_ns.typeRefOf(&compilation.hir, node).name == key.name) return true,
-                .member_access => if (key.space == .value) {
+                .member_access => if (key.space != .type) {
                     const member = hir_mod_ns.memberOf(&compilation.hir, node);
                     if (member.name != key.name or compilation.hir.kindOf(member.object) != .identifier) continue;
                     const object_name = hir_mod_ns.identifierOf(&compilation.hir, member.object).name;
@@ -2193,6 +2233,21 @@ pub const Program = struct {
         return order.toOwnedSlice(self.gpa);
     }
 
+    const PublishedGenericAlias = struct { params: []const ts_driver.TypeId, body: ts_driver.TypeId };
+
+    fn publishedGenericAlias(
+        provider: *const ts_driver.Compilation,
+        declaration: hir_mod_ns.NodeId,
+        parameter_count: usize,
+    ) ?PublishedGenericAlias {
+        const alias = hir_mod_ns.typeAliasOf(&provider.hir, declaration);
+        if (alias.name == hir_mod_ns.none_node_id or provider.hir.kindOf(alias.name) != .identifier) return null;
+        const name = hir_mod_ns.identifierOf(&provider.hir, alias.name).name;
+        const info = provider.checked_types.generic_aliases.get(name) orelse return null;
+        if (info.body_node != alias.aliased or info.params.len != parameter_count) return null;
+        return .{ .params = info.params, .body = info.body };
+    }
+
     fn importedBoundGlobalType(
         imported: *const source_owners.Imported,
         owner: BoundGlobal,
@@ -2373,6 +2428,17 @@ pub const Program = struct {
         return true;
     }
 
+    /// The `Window` of `declare var window: Window & typeof globalThis`.
+    fn globalThisIntersectionType(compilation: *const ts_driver.Compilation, annotation: hir_mod_ns.NodeId) ?hir_mod_ns.NodeId {
+        if (compilation.hir.kindOf(annotation) != .intersection_type) return null;
+        const members = hir_mod_ns.intersectionTypeMembers(&compilation.hir, annotation);
+        if (members.len != 2 or compilation.hir.kindOf(members[1]) != .typeof_type) return null;
+        const operand = hir_mod_ns.typeofTypeOf(&compilation.hir, members[1]).operand;
+        if (compilation.hir.kindOf(operand) != .identifier) return null;
+        const name = compilation.interner.get(hir_mod_ns.identifierOf(&compilation.hir, operand).name);
+        return if (std.mem.eql(u8, name, "globalThis")) members[0] else null;
+    }
+
     fn boundGlobalDeclaredTypeName(owner: BoundGlobal) ?hir_mod_ns.StringId {
         const compilation = owner.file.compilation orelse return null;
         for (owner.symbol.decls.items) |decl| {
@@ -2391,9 +2457,10 @@ pub const Program = struct {
             }
             if (kind != .var_decl and kind != .let_decl and kind != .const_decl) continue;
             const variable = hir_mod_ns.varDeclOf(&compilation.hir, decl);
-            if (variable.type_annotation == hir_mod_ns.none_node_id or
-                compilation.hir.kindOf(variable.type_annotation) != .type_ref) continue;
-            const reference = hir_mod_ns.typeRefOf(&compilation.hir, variable.type_annotation);
+            if (variable.type_annotation == hir_mod_ns.none_node_id) continue;
+            const annotation = globalThisIntersectionType(compilation, variable.type_annotation) orelse variable.type_annotation;
+            if (compilation.hir.kindOf(annotation) != .type_ref) continue;
+            const reference = hir_mod_ns.typeRefOf(&compilation.hir, annotation);
             if (reference.qualifier_len == 0 and reference.args_len == 0 and
                 !globalDependencyIsModuleLocal(compilation, decl, reference.name)) return reference.name;
         }
@@ -2500,6 +2567,36 @@ pub const Program = struct {
         }
     };
 
+    fn requireInterfacesOfImports(
+        self: *Program,
+        file: *const File,
+        external: *const std.AutoHashMapUnmanaged(BoundGlobals.Key, void),
+        required: *std.AutoArrayHashMapUnmanaged(BoundGlobals.Key, void),
+    ) ProgramError!void {
+        const uses = self.global_interface_uses orelse return;
+        if (file.imports.items.len == 0) return;
+        var visited: std.AutoHashMapUnmanaged(*const ts_driver.ProgramClassSchema.Declaration, void) = .empty;
+        defer visited.deinit(self.gpa);
+        var names: GlobalInterfaceUses.Names = .empty;
+        defer names.deinit(self.gpa);
+        var values: GlobalInterfaceUses.Names = .empty;
+        defer values.deinit(self.gpa);
+        {
+            self.global_interface_uses_mutex.lock();
+            defer self.global_interface_uses_mutex.unlock();
+            for (file.imports.items) |dependency| try uses.collect(self.files.items[dependency].path, &visited, &names, &values);
+        }
+        const interner = &file.compilation.?.interner;
+        for (names.keys()) |name| {
+            const key: BoundGlobals.Key = .{ .name = interner.lookup(name) orelse continue, .space = .type };
+            if (external.contains(key)) try required.put(self.gpa, key, {});
+        }
+        for (values.keys()) |name| {
+            const key: BoundGlobals.Key = .{ .name = interner.lookup(name) orelse continue, .space = .value };
+            if (external.contains(key)) try required.put(self.gpa, key, {});
+        }
+    }
+
     fn importProgramGlobals(self: *Program, file: *File, globals: *const BoundGlobals) ProgramError!ImportedProgramGlobals {
         var result: ImportedProgramGlobals = .{ .gpa = self.gpa, .metadata_arena = std.heap.ArenaAllocator.init(self.gpa) };
         errdefer result.deinit();
@@ -2541,6 +2638,7 @@ pub const Program = struct {
                 try required.put(self.gpa, key, {});
             }
         }
+        try self.requireInterfacesOfImports(file, &external_global_keys, &required);
         if (required.count() == 0) return result;
         // Variables and named aliases can refer to an augmented declaration
         // in another owner. That declaration is a dependency even when the
@@ -2549,6 +2647,12 @@ pub const Program = struct {
         while (req_cursor < required.count()) : (req_cursor += 1) {
             const key = required.keys()[req_cursor];
             const owners = globals.entries.get(key) orelse continue;
+            // `new ReadableStream()` makes the interface of the same name,
+            // which other files may add members to.
+            if (key.space == .value) {
+                const instance: BoundGlobals.Key = .{ .name = key.name, .space = .type };
+                if (external_global_keys.contains(instance)) try required.put(self.gpa, instance, {});
+            }
             for (owners.items) |owner| {
                 if (boundGlobalDeclaredTypeName(owner)) |name| {
                     const dependency: BoundGlobals.Key = .{ .name = name, .space = .type };
@@ -2738,7 +2842,7 @@ pub const Program = struct {
                             target.* = imported.types.ids.typeId(raw) catch return error.EmitError;
                         }
                         const body = imported.types.ids.typeId(provider.hir.typeOf(decl)) catch return error.EmitError;
-                        try generic_declarations.append(self.gpa, .{ .parameters = parameters, .defaults = defaults, .body = body });
+                        try generic_declarations.append(self.gpa, .{ .parameters = parameters, .defaults = defaults, .body = body, .is_interface = true });
                         break;
                     }
                     const nodes = switch (kind) {
@@ -2754,14 +2858,21 @@ pub const Program = struct {
                     };
                     if (nodes.len == 0) continue;
                     const parameters = try result.metadata_arena.allocator().alloc(ts_driver.TypeId, nodes.len);
-                    for (nodes, parameters) |parameter, *target| target.* = imported.types.ids.typeId(provider.hir.typeOf(parameter)) catch return error.EmitError;
+                    // An alias that names itself is lowered more than once,
+                    // each time with new parameters. The nodes keep the last
+                    // ones, so take the ones its published body mentions.
+                    const alias = if (kind == .type_alias_decl) publishedGenericAlias(provider, decl, nodes.len) else null;
+                    for (nodes, parameters, 0..) |parameter, *target, i| {
+                        const typ = if (alias) |info| info.params[i] else provider.hir.typeOf(parameter);
+                        target.* = imported.types.ids.typeId(typ) catch return error.EmitError;
+                    }
                     const defaults = try result.metadata_arena.allocator().alloc(ts_driver.TypeId, nodes.len);
-                    for (nodes, defaults) |parameter, *target| {
-                        const typ = provider.hir.typeOf(parameter);
+                    for (nodes, defaults, 0..) |parameter, *target, i| {
+                        const typ = if (alias) |info| info.params[i] else provider.hir.typeOf(parameter);
                         const raw = provider.type_interner.pool.type_parameter_payloads.items[provider.type_interner.pool.payloadOf(typ)].default;
                         target.* = imported.types.ids.typeId(raw) catch return error.EmitError;
                     }
-                    const body = imported.types.ids.typeId(provider.hir.typeOf(decl)) catch return error.EmitError;
+                    const body = imported.types.ids.typeId(if (alias) |info| info.body else provider.hir.typeOf(decl)) catch return error.EmitError;
                     try generic_declarations.append(self.gpa, .{ .parameters = parameters, .defaults = defaults, .body = body, .is_type_alias = kind == .type_alias_decl });
                     break;
                 }
@@ -2790,7 +2901,8 @@ pub const Program = struct {
             const declared_name = binding.declared_type_name orelse continue;
             for (result.types.items) |type_binding| {
                 if (type_binding.name == declared_name) {
-                    binding.type = type_binding.type;
+                    binding.type = ts_driver.withDeclaredGlobalType(&compilation.type_interner, &compilation.interner, binding.type, type_binding.type) catch
+                        return error.OutOfMemory;
                     break;
                 }
             }
@@ -2916,7 +3028,14 @@ pub const Program = struct {
         return !rootBindsValueName(c, "module");
     }
 
+    /// The libraries of the host or of an installed compiler are a released,
+    /// checked set, so an error in one is never the project's.
     fn skipDeclarationDiagnostics(self: *const Program, file: *const File, options: ts_driver.CompileOptions) bool {
+        const host_libraries = self.resolver.fs.library_directory;
+        if (file.is_declaration and host_libraries.len != 0) {
+            if (pathIsInsideDirectory(file.path, host_libraries)) return true;
+            if (self.installed_library_path) |installed| if (pathIsInsideDirectory(file.path, installed)) return true;
+        }
         return file.is_declaration and (options.skip_lib_check or
             (options.skip_default_lib_check and pathIsInsideDirectory(file.path, if (options.default_library_path.len != 0)
                 options.default_library_path
@@ -3034,6 +3153,12 @@ pub const Program = struct {
         shared_options.use_case_sensitive_file_names = self.resolver.config.use_case_sensitive_file_names;
 
         try self.awaitInferredMembers(shared_options, &declarations, program_exported_classes);
+        var interface_uses = try GlobalInterfaceUses.init(self.gpa, &shared_options);
+        self.global_interface_uses = &interface_uses;
+        defer {
+            self.global_interface_uses = null;
+            interface_uses.deinit();
+        }
         const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports);
         defer self.gpa.free(provider_order);
         for (provider_order) |file_index| {
@@ -3429,6 +3554,12 @@ pub const Program = struct {
         shared_options.compiler_type_reference_names = &.{};
         shared_options.use_case_sensitive_file_names = self.resolver.config.use_case_sensitive_file_names;
         try self.awaitInferredMembers(shared_options, &declarations, program_exported_classes);
+        var interface_uses = try GlobalInterfaceUses.init(self.gpa, &shared_options);
+        self.global_interface_uses = &interface_uses;
+        defer {
+            self.global_interface_uses = null;
+            interface_uses.deinit();
+        }
         const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports);
         defer self.gpa.free(provider_order);
         for (provider_order) |file_index| {
@@ -5985,6 +6116,12 @@ pub const Program = struct {
         shared_options.compiler_type_reference_names = &.{};
         shared_options.use_case_sensitive_file_names = self.resolver.config.use_case_sensitive_file_names;
         try self.awaitInferredMembers(shared_options, &declarations, program_exported_classes);
+        var interface_uses = try GlobalInterfaceUses.init(self.gpa, &shared_options);
+        self.global_interface_uses = &interface_uses;
+        defer {
+            self.global_interface_uses = null;
+            interface_uses.deinit();
+        }
         const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports);
         defer self.gpa.free(provider_order);
         if (provider_order.len >= 4) {
@@ -6122,41 +6259,43 @@ pub const Program = struct {
 
         const dependency_order = try self.dependencyOrder();
         defer self.gpa.free(dependency_order);
+        const rank = try self.gpa.alloc(usize, self.files.items.len);
+        defer self.gpa.free(rank);
+        @memset(rank, 0);
+        for (dependency_order, 0..) |index, position| rank[index] = position;
         var ready: std.ArrayListUnmanaged(usize) = .empty;
         defer ready.deinit(self.gpa);
         while (remaining > 0) {
             ready.clearRetainingCapacity();
+            // An import that comes later in dependency order closes a cycle.
+            // One side of a cycle has to go first, and not waiting for such
+            // imports lets the rest of a large cycle be checked in parallel.
+            // The first remaining file never waits, so this always advances.
             for (self.files.items, 0..) |file, index| {
                 if (completed[index]) continue;
                 for (file.imports.items) |dependency| {
-                    if (dependency < completed.len and !completed[dependency]) break;
+                    if (dependency < completed.len and !completed[dependency] and rank[dependency] < rank[index]) break;
                 } else {
                     try ready.append(self.gpa, index);
                 }
             }
-            // Cyclic components have no dependency-free member. Break one
-            // cycle edge, then resume ordinary ready-set scheduling for the
-            // remaining files. In dependency order the first of them belongs
-            // to a cycle, and does not merely import one.
-            if (ready.items.len == 0) {
-                for (dependency_order) |index| {
-                    if (!completed[index]) {
-                        try ready.append(self.gpa, index);
-                        break;
-                    }
-                }
-            }
 
-            try self.compileFileIndicesParallel(options, workers, ready.items, globals);
-            for (ready.items) |index| {
-                completed[index] = true;
-                remaining -= 1;
-                try self.populateProgramCommonJsExportSchemas(
-                    self.files.items[index],
-                    program_commonjs_exports,
-                );
-                try self.populateCheckedExportSchemas(self.files.items[index], declarations, options.program_exported_classes);
-                try self.populateCheckedJavaScriptClassMethods(self.files.items[index], options.program_exported_classes);
+            // Exports are read after the workers join, so a batch also bounds
+            // how many files hold their types at once.
+            const batch_len = if (options.release_checked_types) 16 else ready.items.len;
+            var start: usize = 0;
+            while (start < ready.items.len) : (start += batch_len) {
+                const batch = ready.items[start..@min(ready.items.len, start + batch_len)];
+                try self.compileFileIndicesParallel(options, workers, batch, globals);
+                for (batch) |index| {
+                    completed[index] = true;
+                    remaining -= 1;
+                    const file = self.files.items[index];
+                    try self.populateProgramCommonJsExportSchemas(file, program_commonjs_exports);
+                    try self.populateCheckedExportSchemas(file, declarations, options.program_exported_classes);
+                    try self.populateCheckedJavaScriptClassMethods(file, options.program_exported_classes);
+                    self.releaseCheckedFile(file, options, globals);
+                }
             }
         }
     }
@@ -6182,7 +6321,7 @@ pub const Program = struct {
         for (self.files.items, 0..) |f, idx| {
             if (needsCompilation(f, options)) try pending.append(self.gpa, idx);
         }
-        try self.compileFileIndicesParallel(options, workers, pending.items, globals);
+        try self.compileFileIndicesParallelReleasing(options, workers, pending.items, globals, true);
     }
 
     fn compileFileIndicesParallel(
@@ -6191,6 +6330,18 @@ pub const Program = struct {
         workers: ?usize,
         pending: []const usize,
         globals: ?*const BoundGlobals,
+    ) ProgramError!void {
+        return self.compileFileIndicesParallelReleasing(options, workers, pending, globals, false);
+    }
+
+    /// `release`: nothing reads the exports of these files afterwards.
+    fn compileFileIndicesParallelReleasing(
+        self: *Program,
+        options: ts_driver.CompileOptions,
+        workers: ?usize,
+        pending: []const usize,
+        globals: ?*const BoundGlobals,
+        release: bool,
     ) ProgramError!void {
         if (pending.len == 0) return;
         const cpu_count = std.Thread.getCpuCount() catch 1;
@@ -6258,6 +6409,7 @@ pub const Program = struct {
                             recordError(err_slot, fail, err);
                             continue;
                         };
+                    prog.releaseCheckedFile(f, opts, global_index);
                 }
             }
         };
@@ -6351,6 +6503,7 @@ pub const Program = struct {
         var locked_res: LockedResolver = undefined;
         var locked_vtable: ExtRes.VTable = undefined;
         var effective_options = options;
+        effective_options.release_checked_types = release and options.release_checked_types;
         if (worker_count > 1) {
             if (options.external_resolver) |er| {
                 locked_res = .{ .inner = er };
@@ -7585,6 +7738,11 @@ pub const Program = struct {
             else
                 "";
             self.installed_library_path = try self.findInstalledLibraryDirectory(containing_file);
+            if (self.resolver.fs.library_directory.len != 0 and !try self.installedLibrariesSuffice(options)) {
+                if (self.installed_library_path) |path| self.gpa.free(path);
+                self.installed_library_path = null;
+                self.installed_library_path = try self.gpa.dupe(u8, self.resolver.fs.library_directory);
+            }
         }
         const had_checked_sources = for (self.files.items) |f| {
             if (f.compilation) |c| {
@@ -8290,11 +8448,41 @@ pub const Program = struct {
         return file_name;
     }
 
+    /// Whether the installed compiler has every library the options select. An
+    /// older release lacks some, such as the default library of this target;
+    /// the host's own set then replaces it as a whole.
+    fn installedLibrariesSuffice(self: *Program, options: ts_driver.CompileOptions) error{OutOfMemory}!bool {
+        const directory = self.installed_library_path orelse return false;
+        const compiler_options = if (options.pub_tsconfig) |cfg| cfg.compiler_options else tsconfig_mod.CompilerOptions{};
+        if (compiler_options.lib) |libs| {
+            for (libs) |name| {
+                if (ts_driver.LibrarySelection.fileNameForOption(name)) |file_name| {
+                    if (!try self.directoryHasFile(directory, file_name)) return false;
+                }
+            }
+            return true;
+        }
+        return self.directoryHasFile(directory, defaultLibNameForTarget(compiler_options.target).file_name);
+    }
+
+    fn directoryHasFile(self: *Program, directory: []const u8, file_name: []const u8) error{OutOfMemory}!bool {
+        const path = try std.fs.path.join(self.gpa, &.{ directory, file_name });
+        defer self.gpa.free(path);
+        return self.resolver.fs.fileExists(path);
+    }
+
     /// Select the nearest installed compiler, never individual files from a
     /// mixture of compiler versions. Resolve through real paths so symlinked
     /// Bun/pnpm installations find their own optional platform dependency.
     fn findInstalledLibraryDirectory(self: *Program, containing_file: []const u8) error{OutOfMemory}!?[]const u8 {
         var dir = std.fs.path.dirname(containing_file) orelse "";
+        // `cd packages/app && home tsc` names files relative to a directory
+        // whose parents may hold the installation.
+        const real_dir = if (std.fs.path.isAbsolute(dir)) null else self.resolver.fs.realpath(self.gpa, if (dir.len == 0) "." else dir) catch null;
+        defer if (real_dir) |owned| self.gpa.free(owned);
+        if (real_dir) |real| {
+            if (std.fs.path.isAbsolute(real)) dir = real;
+        }
         while (true) {
             const package = try std.fs.path.join(self.gpa, &.{ dir, "node_modules/typescript/package.json" });
             defer self.gpa.free(package);
@@ -8348,7 +8536,8 @@ pub const Program = struct {
                 // A broken nearest installation must not borrow a parent's libs.
                 return null;
             }
-            const parent = std.fs.path.dirname(dir) orelse "";
+            // Only a relative path continues into the current directory.
+            const parent = std.fs.path.dirname(dir) orelse if (std.fs.path.isAbsolute(dir)) break else "";
             if (dir.len == 0 or std.mem.eql(u8, parent, dir)) break;
             dir = parent;
         }
@@ -17115,6 +17304,348 @@ test "Program: native compiler libraries follow symlinked package dependencies" 
     try T.expectEqualStrings("/platform/lib", directory);
 }
 
+test "Program: the host's libraries replace a missing or incomplete installation" {
+    const installed = "/proj/node_modules/typescript/lib/";
+    const cases = [_]struct { config: []const u8, has_typescript: bool, expected: []const u8 }{
+        .{ .config = "{}", .has_typescript = false, .expected = "/host/lib.es2025.full.d.ts" },
+        // The installed release predates the default target's library.
+        .{ .config = "{}", .has_typescript = true, .expected = "/host/lib.es2025.full.d.ts" },
+        .{ .config = "{\"target\":\"es2022\"}", .has_typescript = true, .expected = installed ++ "lib.es2022.full.d.ts" },
+        .{ .config = "{\"lib\":[\"dom\"]}", .has_typescript = true, .expected = installed ++ "lib.dom.d.ts" },
+        .{ .config = "{\"lib\":[\"dom\",\"es2025\"]}", .has_typescript = true, .expected = "/host/lib.dom.d.ts" },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        const json = try std.fmt.allocPrint(arena.allocator(), "{{\"compilerOptions\":{s}}}", .{case.config});
+        var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), json);
+        cfg.file_path = "/proj/tsconfig.json";
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        if (case.has_typescript) {
+            try vfs.addFile("/proj/node_modules/typescript/package.json", "{}");
+            for ([_][]const u8{ "lib.d.ts", "lib.dom.d.ts", "lib.es2022.full.d.ts" }) |name| {
+                try vfs.addFile(try std.mem.concat(arena.allocator(), u8, &.{ installed, name }), "interface Installed {}\n");
+            }
+        }
+        for ([_][]const u8{ "lib.dom.d.ts", "lib.es2025.d.ts", "lib.es2025.full.d.ts" }) |name| {
+            try vfs.addFile(try std.mem.concat(arena.allocator(), u8, &.{ "/host/", name }), "interface Host {}\n");
+        }
+        var fs = vfs.fs();
+        fs.library_directory = "/host";
+        var resolver = ts_resolver.Resolver.init(T.allocator, fs, .{});
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        _ = try program.add("/proj/main.ts", "export {};\n");
+        _ = try program.loadImportClosure(ts_driver.optionsFromConfig(&cfg));
+        try T.expect(program.lookupPath(case.expected) != null);
+        const other = if (std.mem.startsWith(u8, case.expected, "/host/")) installed else "/host/";
+        for (program.files.items) |file| try T.expect(!std.mem.startsWith(u8, file.path, other));
+    }
+}
+
+test "Program: an absolute project never borrows the current directory's TypeScript" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("node_modules/typescript/package.json", "{}");
+    try vfs.addFile("node_modules/typescript/lib/lib.d.ts", "");
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    try T.expect(try program.findInstalledLibraryDirectory("/proj/tsconfig.json") == null);
+    const relative = (try program.findInstalledLibraryDirectory("src/main.ts")).?;
+    defer T.allocator.free(relative);
+    try T.expectEqualStrings("node_modules/typescript/lib", relative);
+
+    // The current directory is itself inside a workspace that has one.
+    try vfs.addRealPath("packages/app", "/work/packages/app");
+    try vfs.addFile("/work/node_modules/typescript/package.json", "{}");
+    try vfs.addFile("/work/node_modules/typescript/lib/lib.d.ts", "");
+    const workspace = (try program.findInstalledLibraryDirectory("packages/app/tsconfig.json")).?;
+    defer T.allocator.free(workspace);
+    try T.expectEqualStrings("/work/node_modules/typescript/lib", workspace);
+}
+
+test "Program: for await finds an iterator that another global file declares" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    // The constructor reaches `Stream` through its parameters as well.
+    _ = try program.add("/stream.d.ts",
+        \\interface Source<R = any> { start?: (stream: Stream<R>) => any }
+        \\interface Bytes { type: "bytes" }
+        \\interface Stream<R = any> { read(): R }
+        \\declare var Stream: { prototype: Stream; new (source: Bytes): Stream<number>; new <R = any>(source?: Source<R>): Stream<R> };
+    );
+    _ = try program.add("/iterate.d.ts",
+        \\interface StreamIterator<T> { next(): Promise<{ done: boolean; value: T }>; [Symbol.asyncIterator](): StreamIterator<T> }
+        \\interface Stream<R = any> { [Symbol.asyncIterator](options?: { keep?: boolean }): StreamIterator<R> }
+    );
+    const main = try program.add("/main.ts",
+        \\const stream = new Stream<string>();
+        \\export async function read() { for await (const text of stream) { const wrong: number = text; void wrong; } }
+    );
+    try program.compileAll(.{ .strict = true, .no_emit = true });
+    const diagnostics = program.fileById(main).compilation.?.diagnostics.items;
+    try T.expectEqual(@as(usize, 1), diagnostics.len);
+    try T.expectEqual(@as(u32, 2322), diagnostics[0].code);
+}
+
+test "Program: mistakes in the default libraries are not the project's" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"target\":\"es2015\"}}");
+    const installed = "/proj/node_modules/typescript/lib";
+    for ([_][]const u8{ "/host", installed }) |directory| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        const library = try std.fmt.allocPrint(arena.allocator(), "{s}/lib.es6.d.ts", .{directory});
+        try vfs.addFile(library, "declare const broken: Missing;");
+        try vfs.addFile("/proj/node_modules/typescript/package.json", "{}");
+        try vfs.addFile(installed ++ "/lib.d.ts", "");
+        var fs = vfs.fs();
+        fs.library_directory = "/host";
+        var resolver = ts_resolver.Resolver.init(T.allocator, fs, .{});
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const main = try program.add("/proj/main.ts", "export const own: AlsoMissing = 1;");
+        const options = ts_driver.optionsFromConfig(&cfg);
+        _ = try program.loadImportClosure(options);
+        try program.compileAll(options);
+        try T.expectEqual(@as(usize, 0), program.fileById(program.lookupPath(library).?).compilation.?.diagnostics.items.len);
+        try T.expectEqual(@as(usize, 1), program.fileById(main).compilation.?.diagnostics.items.len);
+    }
+}
+
+test "Program: the browser library replaces the built-in models" {
+    const dom =
+        \\interface EventTarget { addEventListener(type: string, listener: (event: Event) => void): void; }
+        \\interface Event { readonly target: EventTarget | null; preventDefault(): void; }
+        \\interface MouseEvent extends Event { readonly x: number; }
+        \\interface GlobalEventMap { click: MouseEvent; }
+        \\interface ElementEventMap extends GlobalEventMap { change: Event; }
+        \\interface GlobalHandlers { on<K extends keyof GlobalEventMap>(type: K, listener: (this: GlobalHandlers, event: GlobalEventMap[K]) => any): void; }
+        \\interface HTMLCollectionOf<T extends Element> { item(index: number): T | null; readonly length: number; [index: number]: T; }
+        \\interface Node extends EventTarget { readonly ownerDocument: Document | null; appendChild<T extends Node>(node: T): T; }
+        \\interface Element extends Node { id: string; getElementsByTagName(name: string): HTMLCollectionOf<Element>; closest<E extends Element = Element>(selector: string): E | null; }
+        \\interface HTMLElement extends Element, GlobalHandlers { title: string; on<K extends keyof ElementEventMap>(type: K, listener: (this: HTMLElement, event: ElementEventMap[K]) => any): void; }
+        \\declare var HTMLElement: { prototype: HTMLElement; new(): HTMLElement };
+        \\interface HTMLDivElement extends HTMLElement { align: string; }
+        \\interface Document extends Node { readonly body: HTMLElement; createElement(tag: "div"): HTMLDivElement; createElement(tag: string): HTMLElement; }
+        \\declare var document: Document;
+        \\// A library's own mistake is not the project's.
+        \\declare const broken: Missing;
+    ;
+    const app =
+        \\export class View {
+        \\    el: HTMLElement | null = null;
+        \\    render(page: Document): string {
+        \\        this.el = document.createElement("div");
+        \\        this.el.id = "view";
+        \\        this.el.appendChild(page.createElement("p")).title = "text";
+        \\        this.el.addEventListener("click", (event) => event.preventDefault());
+        \\        return this.el.getElementsByTagName("p")[0].id;
+        \\    }
+        \\}
+        \\export class Widget extends HTMLElement {
+        \\    start(): HTMLElement { this.title = "widget"; this.on("click", (event) => event.x); return this; }
+        \\}
+        \\export const handlers: GlobalHandlers = document.body;
+        \\export const wrong: number = document.body;
+    ;
+    for ([_]bool{ false, true }) |parallel| {
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"strict\":true,\"lib\":[\"dom\"]}}");
+        cfg.file_path = "/proj/tsconfig.json";
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        try vfs.addFile("/host/lib.dom.d.ts", dom);
+        var fs = vfs.fs();
+        fs.library_directory = "/host";
+        var resolver = ts_resolver.Resolver.init(T.allocator, fs, .{});
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const main = try program.add("/proj/main.ts", app);
+        var options = ts_driver.optionsFromConfig(&cfg);
+        options.no_emit = true;
+        _ = try program.loadImportClosure(options);
+        if (parallel) try program.compileAllParallel(options, 2) else try program.compileAll(options);
+        try T.expectEqual(@as(usize, 0), program.fileById(program.lookupPath("/host/lib.dom.d.ts").?).compilation.?.diagnostics.items.len);
+        const diagnostics = program.fileById(main).compilation.?.diagnostics.items;
+        try T.expectEqual(@as(usize, 1), diagnostics.len);
+        try T.expectEqual(@as(u32, 2322), diagnostics[0].code);
+    }
+}
+
+test "Program: checked modules can release their types before their importers are checked" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/globals.d.ts", "interface Shape { size: number }");
+    // `user` infers its type from `base`, so it is checked in a later batch.
+    try vfs.addFile("/base.js", "exports.made = { size: 1 };\n/** @type {string} */ const wrong = 1;");
+    try vfs.addFile("/user.ts", "import { made } from './base.js'; export const shape: Shape = made; export const wrong: string = made.size;");
+    try vfs.addFile("/last.ts", "import { shape } from './user'; export const wrong: string = shape.size;");
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var external = NamespaceImportTestResolver{ .resolver = &resolver, .admitted_javascript = true };
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    const globals = try program.add("/globals.d.ts", vfs.files.get("/globals.d.ts").?);
+    const base = try program.add("/base.js", vfs.files.get("/base.js").?);
+    const user = try program.add("/user.ts", vfs.files.get("/user.ts").?);
+    const last = try program.add("/last.ts", vfs.files.get("/last.ts").?);
+    var options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .allow_js = true, .check_js = true };
+    options.external_resolver = .{ .ptr = &external, .vtable = &NamespaceImportTestResolver.vtable };
+    options.release_checked_types = true;
+    _ = try program.loadImportClosure(blk: {
+        var bind = options;
+        bind.bind_only = true;
+        break :blk bind;
+    });
+    try program.compileAllParallel(options, 2);
+    try T.expect(!program.fileById(globals).compilation.?.types_released);
+    for ([_]FileId{ base, user, last }) |id| {
+        const file = program.fileById(id);
+        try T.expect(file.compilation.?.types_released);
+        try T.expect(file.owner == .none);
+        try T.expectEqual(@as(usize, 1), file.compilation.?.diagnostics.items.len);
+        try T.expectEqual(@as(u32, 2322), file.compilation.?.diagnostics.items[0].code);
+    }
+}
+
+test "Program: a class method keeps an inferring conditional over its type parameters" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"strict\":true}}");
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    const main = try program.add("/proj/main.ts",
+        \\type Params<T extends (...args: any) => any> = T extends (...args: infer P) => any ? P : never;
+        \\type Result<T> = T extends { value: infer V } ? V : never;
+        \\interface Events { play: () => void; time: (t: number) => void; }
+        \\export declare class Emitter<T extends { [K in keyof T]: (...args: any[]) => void }> {
+        \\    emit<K extends keyof T>(event: K, ...args: Params<T[K]>): void;
+        \\    params<K extends keyof T>(event: K): Params<T[K]>;
+        \\    result<K extends keyof T>(event: K): Result<{ value: T[K] }>;
+        \\    list<K extends keyof T>(event: K, values: Params<T[K]>): void;
+        \\}
+        \\declare const emitter: Emitter<Events>;
+        \\emitter.emit("play");
+        \\emitter.emit("time", 1);
+        \\emitter.list("time", [1]);
+        \\export const args: [t: number] = emitter.params("time");
+        \\export const play: () => void = emitter.result("play");
+        \\emitter.emit("time", "bad");
+        \\export const wrong: [t: string] = emitter.params("time");
+        \\emitter.emit("play", 1);
+        \\emitter.list("time", ["bad"]);
+    );
+    var options = ts_driver.optionsFromConfig(&cfg);
+    options.no_emit = true;
+    try program.compileAll(options);
+    const diagnostics = program.fileById(main).compilation.?.diagnostics.items;
+    const expected = [_]u32{ 2345, 2322, 2554, 2322 };
+    try T.expectEqual(expected.len, diagnostics.len);
+    for (expected, diagnostics) |code, diagnostic| try T.expectEqual(code, diagnostic.code);
+}
+
+test "Program: declare global adds to a global interface that uses typeof" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"strict\":true}}");
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/proj/page.d.ts",
+        \\declare var settings: { dark: boolean };
+        \\interface PageBase { id: string; }
+        \\interface PageWindow extends PageBase { self: PageWindow & typeof settings; get title(): string; set title(value: string | null); scrollTo(left: number, top: number): void; }
+    );
+    const main = try program.add("/proj/main.ts",
+        \\declare global { interface PageWindow { myApp: number } }
+        \\export function use(page: PageWindow): number {
+        \\    page.scrollTo(0, 0);
+        \\    page.title = null;
+        \\    return page.myApp + page.id.length + page.title.length;
+        \\}
+        \\export const wrong = (page: PageWindow) => page.missing;
+    );
+    var options = ts_driver.optionsFromConfig(&cfg);
+    options.no_emit = true;
+    try program.compileAll(options);
+    const diagnostics = program.fileById(main).compilation.?.diagnostics.items;
+    try T.expectEqual(@as(usize, 1), diagnostics.len);
+    try T.expectEqual(@as(u32, 2339), diagnostics[0].code);
+}
+
+test "Program: an imported class shares the program's global interfaces" {
+    for ([_]bool{ false, true }) |parallel| {
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"strict\":true}}");
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var checker_resolver = NamespaceImportTestResolver{ .resolver = &resolver };
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        _ = try program.add("/proj/page.d.ts",
+            \\interface PageTags { box: PageBox; }
+            \\interface PageNode { readonly owner: Page | null; append<N extends PageNode>(node: N): N; }
+            \\interface PageList<N extends PageNode> { readonly length: number; item(index: number): N; each(run: (node: N, list: PageList<N>) => void): void; }
+            \\interface PageElement extends PageNode { id: string; scroll(left?: number): void; scroll(left: number, top: number): void; find<K extends keyof PageTags>(name: K): PageList<PageTags[K]>; find<E extends PageElement = PageElement>(name: string): PageList<E>; readonly kids: PageList<PageElement>; }
+            \\interface PageBox extends PageElement { align: string; }
+            \\interface Page extends PageNode { create(name: "box"): PageBox; }
+            \\declare var PageElement: { prototype: PageElement; new(): PageElement };
+            \\type Chosen<T, K extends keyof T> = { [P in K]: T[P] };
+        );
+        const widget_source =
+            \\export class Widget extends PageElement { label = "a"; box: PageBox | null = null; make(page: Page): PageElement { return page.create("box"); } }
+            \\export function find(widget: Widget): PageBox | null { return widget.box; }
+        ;
+        try vfs.addFile("/proj/widget.ts", widget_source);
+        const widget = try program.add("/proj/widget.ts", widget_source);
+        const main = try program.add("/proj/main.ts",
+            \\import { Widget, find } from "./widget";
+            \\export function use(widget: Widget, page: Page): PageElement {
+            \\    widget.box = page.create("box");
+            \\    widget.make(page).id;
+            \\    find(widget)!.align;
+            \\    return widget;
+            \\}
+            \\declare const element: PageElement;
+            \\export const scroll: { scroll: PageElement["scroll"] } = element;
+            \\export const picked: Chosen<PageElement, "kids" | "find"> = element;
+            \\export const wrong: { scroll(left: string): void } = element;
+        );
+        var options = ts_driver.optionsFromConfig(&cfg);
+        options.no_emit = true;
+        options.external_resolver = .{ .ptr = &checker_resolver, .vtable = &NamespaceImportTestResolver.vtable };
+        _ = try program.loadImportClosure(options);
+        if (parallel) try program.compileAllParallel(options, 2) else try program.compileAll(options);
+        try T.expectEqual(@as(usize, 0), program.fileById(widget).compilation.?.diagnostics.items.len);
+        const diagnostics = program.fileById(main).compilation.?.diagnostics.items;
+        try T.expectEqual(@as(usize, 1), diagnostics.len);
+        try T.expectEqual(@as(u32, 2322), diagnostics[0].code);
+    }
+}
+
 test "Program: installed library selection never borrows missing files from a parent" {
     var vfs = ts_resolver.VirtualFs.init(T.allocator);
     defer vfs.deinit();
@@ -17851,7 +18382,9 @@ test "Program: per-pass global references match every scanner key and space" {
         .{ .name = "shortHand", .mask = 0b101 },
         .{ .name = "defaultValue", .mask = 0b101 },
         .{ .name = "TypeOnly", .mask = 0b110 },
-        .{ .name = "memberOnly", .mask = 0b001 },
+        .{ .name = "memberOnly", .mask = 0b101 },
+        // Naming one member does not look at the global object as a whole.
+        .{ .name = "globalThis", .mask = 0b001 },
         .{ .name = "MergeName", .mask = 0b111 },
     }) |case| {
         const name = compilation.interner.lookup(case.name) orelse return error.TestUnexpectedResult;

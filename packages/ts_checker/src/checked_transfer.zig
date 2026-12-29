@@ -175,6 +175,7 @@ fn tableShape(comptime field: std.meta.FieldEnum(check.CheckedTypes)) MapShape {
         .string_named_export_types,
         .unknown_empty_object_types,
         .polymorphic_this_boundaries,
+        .closed_interface_types,
         .generic_polymorphic_this_types,
         .implicit_index_excluded_types,
         .tuple_origin_types,

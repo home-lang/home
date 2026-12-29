@@ -50,6 +50,7 @@ pub const StrictFlags = check.StrictFlags;
 pub const ExternalResolver = check.ExternalResolver;
 pub const ScriptObjectExpando = check.ScriptObjectExpando;
 pub const ProgramGlobalBinding = check.ProgramGlobalBinding;
+pub const withDeclaredGlobalType = check.withDeclaredGlobalType;
 pub const LibrarySelection = @import("library_selection.zig").Selection;
 pub const ModuleInterfaceAugmentation = check.ModuleInterfaceAugmentation;
 pub const ProgramExportedClass = check.ProgramExportedClass;

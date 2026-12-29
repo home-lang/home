@@ -461,6 +461,34 @@ pub const Builder = struct {
         };
     }
 
+    /// Whether `pattern`, the extends side of a conditional, declares
+    /// `parameter` with `infer`.
+    fn infersParameter(pattern: *const schema.Expression, parameter: *const schema.Parameter) bool {
+        return switch (pattern.*) {
+            .infer => |inferred| inferred == parameter,
+            .array, .readonly_array, .keyof => |element| infersParameter(element, parameter),
+            .tuple, .readonly_tuple => |elements| for (elements) |element| {
+                if (infersParameter(element.type, parameter)) break true;
+            } else false,
+            .union_type, .intersection => |members| for (members) |member| {
+                if (infersParameter(member, parameter)) break true;
+            } else false,
+            .object => |members| for (members) |member| {
+                if (infersParameter(member.type, parameter)) break true;
+            } else false,
+            .function => |function| for (function.parameters) |element| {
+                if (infersParameter(element.type, parameter)) break true;
+            } else infersParameter(function.result, parameter),
+            .reference => |reference| for (reference.arguments) |argument| {
+                if (infersParameter(argument, parameter)) break true;
+            } else false,
+            .builtin_reference => |reference| for (reference.arguments) |argument| {
+                if (infersParameter(argument, parameter)) break true;
+            } else false,
+            else => false,
+        };
+    }
+
     fn contextualReadCoverage(
         self: *Builder,
         expr: *const schema.Expression,
@@ -502,6 +530,10 @@ pub const Builder = struct {
                     return coverage;
                 }
                 if (conditional.false_branch.* == .primitive and conditional.false_branch.primitive == Primitive.never) {
+                    // `T extends (...args: infer P) => any ? P : never` yields
+                    // a part of its source, not a read of the source itself.
+                    if (conditional.true_branch.* == .parameter and
+                        infersParameter(conditional.extends_type, conditional.true_branch.parameter)) return null;
                     var coverage = (try self.contextualReadCoverage(conditional.true_branch, bindings, active)) orelse return null;
                     coverage.transformed = true;
                     coverage.deferred = true;
@@ -717,7 +749,7 @@ pub const Builder = struct {
             const entry = try visited.getOrPut(self.gpa, expr);
             if (entry.found_existing) continue;
             switch (expr.*) {
-                .primitive, .builtin_object, .parameter, .string, .number, .bigint, .boolean, .unique_symbol, .polymorphic_this => {},
+                .primitive, .builtin_object, .parameter, .string, .number, .bigint, .boolean, .unique_symbol, .polymorphic_this, .global_value => {},
                 .array, .readonly_array, .keyof, .this_type => |element| try pending.append(self.gpa, element),
                 .object => |members| for (members) |member| {
                     if (member.key) |key| try pending.append(self.gpa, key);
@@ -1015,6 +1047,7 @@ pub const Builder = struct {
             },
         };
         if (info.name != 0 and c.hir.kindOf(info.name) == .identifier) def.name = c.interner.get(hir.identifierOf(&c.hir, info.name).name);
+        def.is_global = def.is_interface and self.globalFragments(key).len != 0;
         var overload_declarations: ?[]const hir.NodeId = null;
         if ((kind == .fn_decl or kind == .interface_decl) and info.name != 0 and c.hir.kindOf(info.name) == .identifier) {
             const name = hir.identifierOf(&c.hir, info.name).name;
@@ -1192,6 +1225,7 @@ pub const Builder = struct {
             }
         }
         def.name = c.interner.get(hir.identifierOf(&c.hir, hir.interfaceOf(&c.hir, first.node).name).name);
+        def.is_global = self.globalFragments(first).len != 0;
         def.parameters = try self.arena.alloc(schema.Parameter, max_parameters);
         const template_source = self.sources[template.source].compilation;
         const template_info = hir.interfaceOf(&template_source.hir, template.node);
@@ -2105,8 +2139,64 @@ pub const Builder = struct {
             .missing => if (builtin_object_type_name_set.has(c.interner.get(name)))
                 self.expression(.{ .builtin_object = c.interner.get(name) })
             else
-                self.expression(.unsupported),
-            .external, .unsupported => self.expression(.unsupported),
+                self.variableHeritage(context.source, node),
+            .external, .unsupported => self.variableHeritage(context.source, node),
+        };
+    }
+
+    /// `class A extends Base`, where `Base` is a variable. One declared as
+    /// `typeof X` constructs an `X`. The type of any other is not known here:
+    /// the class then has `[x: string]: any`, as with a base of type `any`.
+    fn variableHeritage(self: *Builder, source: usize, node: hir.NodeId) !*const schema.Expression {
+        const variable = try self.variableDeclaration(source, node) orelse return self.expression(.unsupported);
+        const owner = self.sources[variable.source].compilation;
+        const annotation = hir.varDeclOf(&owner.hir, variable.node).type_annotation;
+        if (annotation != hir.none_node_id and owner.hir.kindOf(annotation) == .typeof_type) {
+            const operand = hir.typeofTypeOf(&owner.hir, annotation).operand;
+            if (owner.hir.kindOf(operand) == .identifier) switch (try self.resolve(variable.source, operand, hir.identifierOf(&owner.hir, operand).name)) {
+                .declaration => |key| {
+                    const target = try self.declaration(key);
+                    if (target.parameters.len == 0 and (target.is_class or target.is_global))
+                        return self.expression(.{ .reference = .{ .declaration = target, .arguments = &.{} } });
+                },
+                else => {},
+            };
+        }
+        const any = try self.expression(.{ .primitive = Primitive.any });
+        const indices = try self.arena.alloc(schema.IndexSignature, 1);
+        indices[0] = .{ .name = "x", .key = try self.expression(.{ .primitive = Primitive.string_t }), .value = any, .readonly = false };
+        return self.expression(.{ .indexed_object = .{ .members = &.{}, .indices = indices } });
+    }
+
+    fn variableDeclaration(self: *Builder, source: usize, node: hir.NodeId) !?Key {
+        const c = self.sources[source].compilation;
+        const bound = self.scopedValueSymbol(source, node, hir.identifierOf(&c.hir, node).name) orelse return null;
+        if (bound.flags.is_import) {
+            const imported = importForSymbol(c, bound) orelse return null;
+            if (imported.namespace or imported.is_type_only) return null;
+            return switch (try self.resolveImportedValue(source, c.interner.get(hir.importOf(&c.hir, imported.node).module), imported.name)) {
+                .declaration => |key| key,
+                else => null,
+            };
+        }
+        for (bound.decls.items) |decl| switch (c.hir.kindOf(decl)) {
+            .const_decl, .let_decl, .var_decl => return .{ .source = source, .node = decl },
+            else => {},
+        };
+        return null;
+    }
+
+    /// Whether a value name leads past every scope of its module.
+    fn namesGlobalValue(self: *Builder, source: usize, node: hir.NodeId, name: hir.StringId) !bool {
+        const c = self.sources[source].compilation;
+        if (self.scopedValueSymbol(source, node, name) != null) return false;
+        if (self.scopedNamespaceSymbol(source, node, name) != null) return false;
+        const text = c.interner.get(name);
+        if (std.mem.eql(u8, text, "undefined") or std.mem.eql(u8, text, "globalThis") or std.mem.eql(u8, text, "this")) return false;
+        return switch (try self.resolve(source, node, name)) {
+            .declaration => |key| !(try self.declaration(key)).is_class,
+            .missing => true,
+            .external, .unsupported => false,
         };
     }
 
@@ -2114,6 +2204,7 @@ pub const Builder = struct {
         const c = self.sources[context.source].compilation;
         var members: std.ArrayListUnmanaged(schema.Member) = .empty;
         var indices: std.ArrayListUnmanaged(schema.IndexSignature) = .empty;
+        var accessors: std.StringHashMapUnmanaged(struct { index: usize, is_getter: bool }) = .empty;
         for (nodes) |node| {
             switch (c.hir.kindOf(node)) {
                 .interface_member => {
@@ -2131,7 +2222,23 @@ pub const Builder = struct {
                         }
                         break :key try self.checkedUniqueSymbolExpression(c, c.hir.typeOf(key_expr));
                     } else null;
-                    try members.append(self.arena, .{ .name = c.interner.get(member.name), .key = unique_key, .type = try self.lower(context, member.type_node), .optional = member.is_optional, .readonly = member.is_readonly, .method = member.is_method });
+                    const member_type = try self.lower(context, member.type_node);
+                    if (hir.interfaceMemberAccessor(&c.hir, node)) |accessor| {
+                        const name = c.interner.get(member.name);
+                        const half = try accessors.getOrPut(self.arena, name);
+                        if (half.found_existing and half.value_ptr.is_getter != accessor.is_getter) {
+                            // Both halves of a pair are one property.
+                            const pair = &members.items[half.value_ptr.index];
+                            if (accessor.is_getter) {
+                                pair.write_type = pair.type;
+                                pair.type = member_type;
+                            } else pair.write_type = member_type;
+                            pair.readonly = false;
+                            continue;
+                        }
+                        half.value_ptr.* = .{ .index = members.items.len, .is_getter = accessor.is_getter };
+                    }
+                    try members.append(self.arena, .{ .name = c.interner.get(member.name), .key = unique_key, .type = member_type, .optional = member.is_optional, .readonly = member.is_readonly, .method = member.is_method });
                 },
                 .index_signature => {
                     const index = hir.indexSignatureOf(&c.hir, node);
@@ -2631,6 +2738,8 @@ pub const Builder = struct {
                 const operand = hir.typeofTypeOf(&c.hir, node).operand;
                 if (c.hir.kindOf(operand) != .identifier) return self.expression(.unsupported);
                 const identifier = hir.identifierOf(&c.hir, operand);
+                if (try self.namesGlobalValue(context.source, operand, identifier.name))
+                    return self.expression(.{ .global_value = c.interner.get(identifier.name) });
                 return switch (try self.resolve(context.source, operand, identifier.name)) {
                     .declaration => |key| blk: {
                         const target = try self.declaration(key);
