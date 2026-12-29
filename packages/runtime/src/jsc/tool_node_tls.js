@@ -138,7 +138,7 @@ globalThis.__home_tool_init_tls = function(deps) {
       validateString(sigalgs, 'options.sigalgs');
       if (sigalgs === '') throw wrongValue('options.sigalgs', sigalgs);
     }
-    const textOrNothing = 'of type string or one of null or undefined';
+    const textOrNothing = 'of type string, null, or undefined';
     if (isSet(privateKeyIdentifier)) {
       if (!isSet(privateKeyEngine)) throw wrongValue('options.privateKeyEngine', privateKeyEngine);
       if (key) throw wrongValue('options.privateKeyIdentifier', privateKeyIdentifier);
@@ -1255,7 +1255,7 @@ globalThis.__home_tool_init_tls = function(deps) {
       const { signal, onread, highWaterMark, readableHighWaterMark, writableHighWaterMark } = options;
       const server = options[kServer];
       super({
-        allowHalfOpen: Boolean(server ? server._allowHalfOpen : isStream(below) ? below.allowHalfOpen : options.allowHalfOpen),
+        allowHalfOpen: Boolean(server ? server._allowHalfOpen : isStream(below) ? below instanceof NetSocket && below.allowHalfOpen : options.allowHalfOpen),
         ...(signal === undefined ? {} : { signal }), ...(onread ? { onread } : {}),
         highWaterMark: highWaterMark ?? 65536, ...(readableHighWaterMark === undefined ? {} : { readableHighWaterMark }), ...(writableHighWaterMark === undefined ? {} : { writableHighWaterMark }),
       });
