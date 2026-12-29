@@ -3881,6 +3881,11 @@ globalThis.__home_tool_init_http2 = function(deps) {
               s.emit('aborted');
             }
             if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT && s._wasOpenAtSessionClose) {
+              // Cut off while still sending.
+              if (!s._responseReceived && !s._remoteEnded && !s._endRequested) {
+                s.aborted = true;
+                s.emit('aborted');
+              }
               if (s._responseReceived && !s._remoteEnded) {
                 s.aborted = true;
                 s.emit('aborted');
