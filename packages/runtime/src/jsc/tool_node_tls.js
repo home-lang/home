@@ -415,10 +415,11 @@ globalThis.__home_tool_init_tls = function(deps) {
   // Certificates
 
   const fromDer = der => Buffer.from(der.buffer, der.byteOffset, der.byteLength);
-  function toPem(der) {
-    const lines = fromDer(der).toString('base64').match(/.{1,72}/g);
-    return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----`;
-  }
+  const linesOf = (der, width) => fromDer(der).toString('base64').match(new RegExp(`.{1,${width}}`, 'g')).join('\n');
+  /** As OpenSSL writes it. */
+  const toPem = der => `-----BEGIN CERTIFICATE-----\n${linesOf(der, 64)}\n-----END CERTIFICATE-----\n`;
+  /** As the list of Mozilla's roots has it, in Node and in Bun. */
+  const toRootPem = der => `-----BEGIN CERTIFICATE-----\n${linesOf(der, 72)}\n-----END CERTIFICATE-----`;
   const grouped = (pairs, target, single) => {
     for (const [key, value] of pairs) {
       if (!Object.hasOwn(target, key)) target[key] = single ? value : [value];
@@ -531,7 +532,7 @@ globalThis.__home_tool_init_tls = function(deps) {
 
   /** The certificates that the runtime trusts, in PEM. */
   let bundledRoots, systemRoots, extraRoots, defaultRoots;
-  const bundledCertificates = () => (bundledRoots ??= Object.freeze(native.roots().map(toPem)));
+  const bundledCertificates = () => (bundledRoots ??= Object.freeze(native.roots().map(toRootPem)));
   const systemCertificates = () => (systemRoots ??= Object.freeze(native.systemCertificates().map(toPem)));
   function extraCertificates() {
     const { NODE_EXTRA_CA_CERTS: path } = process.env;

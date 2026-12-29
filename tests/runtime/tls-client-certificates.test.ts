@@ -136,6 +136,17 @@ describe('NODE_EXTRA_CA_CERTS', () => {
     expect(await trusts(ca)).toEqual({ code: 0, stdout: 'trusted trusted 1', warnings: 0 })
   })
 
+  test('lists them as OpenSSL writes them, and the bundled roots as they are in Node', () => {
+    const forms = (type: 'bundled' | 'default') => [...new Set(tls.getCACertificates(type).map(text => `${text.split('\n')[1].length}${text.endsWith('\n') ? ' with a last newline' : ''}`))]
+    expect(forms('bundled')).toEqual(['72'])
+    const before = tls.getCACertificates('default')
+    try {
+      tls.setDefaultCACertificates([tls.rootCertificates[0], ca])
+      expect(forms('default')).toEqual(['64 with a last newline'])
+    }
+    finally { tls.setDefaultCACertificates(before) }
+  })
+
   test.each([
     ['behind', ca + broken],
     ['before', broken + ca],
