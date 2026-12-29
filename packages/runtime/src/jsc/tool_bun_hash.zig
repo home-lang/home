@@ -1,4 +1,4 @@
-//! `Bun.hash` for programs that Home runs.
+//! `Bun.hash` for programs that Home runs, and the Blob bytes it reads.
 const std = @import("std");
 const api = @import("extern_fns.zig");
 const types = @import("opaques.zig");
@@ -32,6 +32,28 @@ fn hashNative(
     return @ptrCast(api.JSObjectMakeArray(c, halves.len, &halves, exception));
 }
 
+/// A Blob's bytes in a new Uint8Array, or null for anything but a Blob. Its own
+/// methods give a promise, which a call that has to answer at once cannot use.
+fn blobBytesNative(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (count < 1) return api.JSValueMakeNull(c);
+    const len = api.ZJSBlobCopyBytes(c, args[0], null, 0);
+    if (len == std.math.maxInt(usize)) return api.JSValueMakeNull(c);
+    const array = api.JSObjectMakeTypedArray(c, .kJSTypedArrayTypeUint8Array, len, exception) orelse return null;
+    if (len > 0) {
+        const bytes = api.JSObjectGetTypedArrayBytesPtr(c, array, exception) orelse return null;
+        _ = api.ZJSBlobCopyBytes(c, args[0], @ptrCast(bytes), len);
+    }
+    return @ptrCast(array);
+}
+
 fn word(ctx: *types.JSContextRef, value: ?*types.JSValue) u32 {
     const number = api.JSValueToNumber(ctx, value orelse return 0, null);
     return if (number >= 0 and number <= std.math.maxInt(u32)) @intFromFloat(number) else 0;
@@ -39,4 +61,5 @@ fn word(ctx: *types.JSContextRef, value: ?*types.JSValue) u32 {
 
 pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_bun_hash", hashNative);
+    callback.registerCallback(ctx, global, "__home_tool_blob_bytes", blobBytesNative);
 }
