@@ -4,7 +4,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   const {
     bunApi, Buffer, inspectMod, cryptoApi, zlibApi, urlApi, posixPath, childProcess,
     timers, isDeepStrictEqual, isDeepEqual, inspectValue, fs, sqliteApi,
-    nativePasswordHash, nativePasswordVerify,
+    nativePasswordHash, nativePasswordVerify, nativeBunHash,
   } = deps;
 
   bunApi.version = '1.4.4';
@@ -125,69 +125,33 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     return width;
   };
 
-  // Fast non-cryptographic hashes (CRC32, Adler32, FNV-1a, Wyhash-style 64-bit)
-  let crcTable = null;
-  function getCrcTable() {
-    if (!crcTable) {
-      crcTable = new Uint32Array(256);
-      for (let n = 0; n < 256; n++) {
-        let c = n;
-        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-        crcTable[n] = c >>> 0;
-      }
-    }
-    return crcTable;
-  }
   function hashBytes(input) {
-    if (typeof input === 'string') return Buffer.from(input, 'utf8');
-    if (input instanceof ArrayBuffer) return new Uint8Array(input);
     if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-    throw new TypeError('Bun.hash expects a string, ArrayBuffer, or TypedArray');
+    if (input instanceof ArrayBuffer) return new Uint8Array(input);
+    if (typeof globalThis.Blob === 'function' && input instanceof globalThis.Blob && input._bytes instanceof Uint8Array) return input._bytes;
+    if (input === undefined || input === null) throw new TypeError('data must be a string, ArrayBuffer, ArrayBufferView or Blob');
+    return Buffer.from(String(input), 'utf8');
   }
-  function crc32(input) {
-    const tbl = getCrcTable();
-    const bytes = hashBytes(input);
-    let c = 0xffffffff;
-    for (let i = 0; i < bytes.length; i++) c = tbl[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-    return (c ^ 0xffffffff) >>> 0;
+  function hashWith(algorithm, wide) {
+    return (input, seed = 0) => {
+      const bits = BigInt.asUintN(64, typeof seed === 'bigint' ? seed : BigInt(Math.trunc(Number(seed)) || 0));
+      const [low, high] = nativeBunHash(algorithm, hashBytes(input), Number(bits & 0xffffffffn), Number(bits >> 32n));
+      return wide ? (BigInt(high) << 32n) | BigInt(low) : low;
+    };
   }
-  function adler32(input) {
-    const bytes = hashBytes(input);
-    let a = 1, b = 0;
-    for (let i = 0; i < bytes.length; i++) {
-      a = (a + bytes[i]) % 65521;
-      b = (b + a) % 65521;
-    }
-    return ((b << 16) | a) >>> 0;
-  }
-  function fnv1a32(input) {
-    const bytes = hashBytes(input);
-    let h = 0x811c9dc5;
-    for (let i = 0; i < bytes.length; i++) {
-      h ^= bytes[i];
-      h = Math.imul(h, 0x01000193) >>> 0;
-    }
-    return h >>> 0;
-  }
-  function fnv1a64(input, seed = 0n) {
-    const bytes = hashBytes(input);
-    let h = (0xcbf29ce484222325n ^ BigInt(seed)) & 0xffffffffffffffffn;
-    for (let i = 0; i < bytes.length; i++) {
-      h ^= BigInt(bytes[i]);
-      h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
-    }
-    return h;
-  }
-  function bunHash(input, seed = 0n) {
-    return fnv1a64(input, seed);
-  }
-  bunHash.crc32 = crc32;
-  bunHash.adler32 = adler32;
-  bunHash.wyhash = fnv1a64;
-  bunHash.xxHash32 = fnv1a32;
-  bunHash.xxHash64 = fnv1a64;
-  bunHash.cityHash32 = fnv1a32;
-  bunHash.cityHash64 = fnv1a64;
+  const bunHash = hashWith(0, true);
+  bunHash.wyhash = hashWith(0, true);
+  bunHash.adler32 = hashWith(2, false);
+  bunHash.crc32 = hashWith(1, false);
+  bunHash.cityHash32 = hashWith(3, false);
+  bunHash.cityHash64 = hashWith(4, true);
+  bunHash.xxHash32 = hashWith(7, false);
+  bunHash.xxHash64 = hashWith(8, true);
+  bunHash.xxHash3 = hashWith(9, true);
+  bunHash.murmur32v2 = hashWith(10, false);
+  bunHash.murmur32v3 = hashWith(5, false);
+  bunHash.murmur64v2 = hashWith(6, true);
+  bunHash.rapidhash = hashWith(11, true);
   bunApi.hash = bunHash;
 
   // Bun.CryptoHasher backed by native Zig std.crypto
@@ -3024,10 +2988,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   // (using native Zig zlib deflate/inflate + IEEE CRC32), resize, crop, flip
   // =========================================================================
   function crc32Bytes(buf, start = 0, end = buf.length) {
-    const tbl = getCrcTable();
-    let c = 0xffffffff;
-    for (let i = start; i < end; i++) c = tbl[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-    return (c ^ 0xffffffff) >>> 0;
+    return bunHash.crc32(buf.subarray(start, end));
   }
   function paethPredictor(a, b, c) {
     const p = a + b - c;
