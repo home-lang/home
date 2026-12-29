@@ -25,6 +25,7 @@ const callback = @import("callback.zig");
 const evaluate = @import("evaluate.zig");
 const timers_mod = @import("tool_timers.zig");
 const tool_sockets = @import("tool_sockets.zig");
+const tls_serve = @import("tool_tls_serve.zig");
 
 const c = std.c;
 const JSValue = types.JSValue;
@@ -531,6 +532,8 @@ const HttpServer = struct {
     unix_path: ?[]u8 = null,
     handler: ?*JSObject = null,
     handler_raw: ?*JSObject = null,
+    /// Set for https.
+    tls: ?*tls_serve.Options = null,
 };
 
 const HttpConn = struct {
@@ -556,9 +559,41 @@ const HttpConn = struct {
     /// A file whose contents follow `out`.
     out_file: c_int = -1,
     last_sent_ms: i64 = 0,
+    /// Between the socket and everything above, for https.
+    tls: ?tls_serve.Connection = null,
 
     fn hasUnsent(self: *const HttpConn) bool {
-        return self.out_sent < self.out.items.len or self.out_file >= 0;
+        return self.out_sent < self.out.items.len or self.out_file >= 0 or self.unsentCipher() > 0;
+    }
+
+    fn unsentCipher(self: *const HttpConn) usize {
+        return if (self.tls) |*secure| secure.unsent() else 0;
+    }
+
+    /// Writes what there is room for. Null when the connection is broken.
+    fn write(self: *HttpConn, bytes: []const u8) ?usize {
+        return if (self.tls) |*secure| secure.write(self.fd, bytes) else writeSome(self.fd, bytes);
+    }
+
+    fn read(self: *HttpConn, buf: []u8) tls_serve.Connection.Read {
+        if (self.tls) |*secure| return secure.read(self.fd, buf);
+        while (true) {
+            const n = c.read(self.fd, buf.ptr, buf.len);
+            if (n > 0) return .{ .bytes = @intCast(n) };
+            if (n == 0) return .end;
+            switch (std.posix.errno(n)) {
+                .INTR => continue,
+                .AGAIN => return .again,
+                else => return .failed,
+            }
+        }
+    }
+
+    fn close(self: *HttpConn) void {
+        if (self.tls) |*secure| secure.deinit(self.fd);
+        self.tls = null;
+        if (self.fd >= 0) _ = c.close(self.fd);
+        self.fd = -1;
     }
 
     /// Sends `bytes` after everything sent before, without waiting for a slow
@@ -567,7 +602,7 @@ const HttpConn = struct {
         var rest = bytes;
         if (!self.hasUnsent()) {
             self.last_sent_ms = nowMs();
-            rest = bytes[writeSome(self.fd, bytes) orelse return false ..];
+            rest = bytes[self.write(bytes) orelse return false ..];
         }
         if (rest.len == 0) return true;
         self.out.appendSlice(allocator, rest) catch return false;
@@ -580,10 +615,11 @@ const HttpConn = struct {
         var turns: usize = 16;
         while (turns > 0) : (turns -= 1) {
             const unsent = self.out.items[self.out_sent..];
-            const sent = writeSome(self.fd, unsent) orelse return false;
-            if (sent > 0) self.last_sent_ms = nowMs();
+            const waiting = self.unsentCipher();
+            const sent = self.write(unsent) orelse return false;
+            if (sent > 0 or self.unsentCipher() < waiting) self.last_sent_ms = nowMs();
             self.out_sent += sent;
-            if (sent < unsent.len) return true;
+            if (sent < unsent.len or self.unsentCipher() > 0) return true;
             self.out.clearRetainingCapacity();
             self.out_sent = 0;
             if (self.out_file < 0) break;
@@ -605,7 +641,7 @@ const HttpConn = struct {
     }
 
     fn unsentValue(self: *const HttpConn, cx: *JSContextRef) ?*JSValue {
-        return api.JSValueMakeNumber(cx, @floatFromInt(self.out.items.len - self.out_sent));
+        return api.JSValueMakeNumber(cx, @floatFromInt(self.out.items.len - self.out_sent + self.unsentCipher()));
     }
 
     /// Closes the connection once the peer has everything.
@@ -619,10 +655,7 @@ const HttpConn = struct {
     }
 
     fn reset(self: *HttpConn, allocator: std.mem.Allocator) void {
-        if (self.fd >= 0) {
-            _ = c.close(self.fd);
-            self.fd = -1;
-        }
+        self.close();
         self.read_buf.clearRetainingCapacity();
         if (self.read_buf.capacity > 64 * 1024) {
             self.read_buf.deinit(allocator);
@@ -665,10 +698,7 @@ const HttpConn = struct {
     }
 
     fn deinit(self: *HttpConn, allocator: std.mem.Allocator) void {
-        if (self.fd >= 0) {
-            _ = c.close(self.fd);
-            self.fd = -1;
-        }
+        self.close();
         if (self.out_file >= 0) {
             _ = c.close(self.out_file);
             self.out_file = -1;
@@ -1482,6 +1512,8 @@ pub const Host = struct {
             api.JSValueUnprotect(self.ctx, @ptrCast(h));
             srv.handler_raw = null;
         }
+        if (srv.tls) |secure| secure.unref();
+        srv.tls = null;
         for (&self.conns) |*conn| {
             if (conn.state == .free or conn.state == .flushing or conn.server_idx != idx) continue;
             if (conn.state == .reading and conn.hasUnsent()) conn.state = .flushing else conn.reset(self.allocator);
@@ -1545,6 +1577,7 @@ pub const Host = struct {
                 var placed = false;
                 for (&self.conns) |*conn| {
                     if (conn.state == .free) {
+                        conn.tls = if (srv.tls) |secure| tls_serve.Connection.init(secure) catch break else null;
                         conn.state = .reading;
                         conn.fd = fd;
                         conn.server_idx = srv_idx;
@@ -1564,6 +1597,7 @@ pub const Host = struct {
                             conn.remote_port = std.mem.bigToNative(u16, addr.port);
                         }
                         conn.last_activity_ms = nowMs();
+                        conn.last_sent_ms = conn.last_activity_ms;
                         conn.is_head = false;
                         placed = true;
                         accepted_any = true;
@@ -1571,7 +1605,7 @@ pub const Host = struct {
                     }
                 }
                 if (!placed) {
-                    _ = writeAllFd(fd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    if (srv.tls == null) _ = writeAllFd(fd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     _ = c.close(fd);
                 }
             }
@@ -1596,11 +1630,12 @@ pub const Host = struct {
             if (conn.state != .reading or conn.fd < 0 or conn.hasUnsent()) continue;
             var got_bytes = false;
             while (true) {
-                const n = c.read(conn.fd, &tmp, tmp.len);
-                if (n > 0) {
+                const got = conn.read(&tmp);
+                if (conn.unsentCipher() > 0) conn.last_sent_ms = now;
+                if (got == .bytes) {
                     got_bytes = true;
                     conn.last_activity_ms = now;
-                    const count: usize = @intCast(n);
+                    const count = got.bytes;
                     if (conn.read_buf.items.len + count > MAX_BODY_BYTES + MAX_HEADER_BYTES) {
                         conn.end(self.allocator, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         break;
@@ -1638,7 +1673,7 @@ pub const Host = struct {
                             break;
                         }
                     }
-                } else if (n == 0) {
+                } else if (got == .end) {
                     // Peer closed before sending a full request.
                     if (conn.header_end) |hend| {
                         if (conn.chunks == null and conn.read_buf.items.len >= hend) {
@@ -1650,10 +1685,7 @@ pub const Host = struct {
                     conn.reset(self.allocator);
                     break;
                 } else {
-                    const err = std.posix.errno(n);
-                    if (err == .INTR) continue;
-                    if (err == .AGAIN) break;
-                    conn.reset(self.allocator);
+                    if (got == .failed) conn.reset(self.allocator);
                     break;
                 }
             }
@@ -1785,10 +1817,11 @@ pub const Host = struct {
         }
         try hdr_json.append(self.allocator, ']');
 
+        const scheme = if (conn.tls != null) "https" else "http";
         const full_url = if (std.mem.startsWith(u8, target, "http://") or std.mem.startsWith(u8, target, "https://"))
             try self.allocator.dupe(u8, target)
         else
-            try std.fmt.allocPrint(self.allocator, "http://{s}{s}", .{ host_hdr, target });
+            try std.fmt.allocPrint(self.allocator, "{s}://{s}{s}", .{ scheme, host_hdr, target });
         defer self.allocator.free(full_url);
 
         conn.is_head = std.ascii.eqlIgnoreCase(method, "HEAD");
@@ -2041,6 +2074,12 @@ pub const Host = struct {
                 timeout_ms = @min(wait_ms, 250);
             }
             if (g_pending_signals.load(.acquire) != 0) timeout_ms = 0;
+            // The socket has nothing to say about what is decrypted already.
+            for (&self.conns) |*conn| if (conn.state == .reading and !conn.hasUnsent()) {
+                if (conn.tls) |*secure| if (secure.buffered() > 0) {
+                    timeout_ms = 0;
+                };
+            };
 
             if (nfds > 0) {
                 const prc = c.poll(@ptrCast(&pfds), @intCast(nfds), timeout_ms);
@@ -2093,10 +2132,22 @@ fn currentHost(ctx: *JSContextRef) ?*Host {
 // Native Callbacks — HTTP Server
 // ---------------------------------------------------------------------------
 
+/// What `serveOptions` of tool_node_tls.js says about the `tls` of a server.
+fn tlsArgument(host: *Host, cx: *JSContextRef, value: ?*JSValue) !?*tls_serve.Options {
+    const given = value orelse return null;
+    if (api.JSValueIsUndefined(cx, given) or api.JSValueIsNull(cx, given)) return null;
+    const text = valueToUtf8(host.allocator, cx, given) orelse return error.InvalidArgument;
+    defer host.allocator.free(text);
+    return try tls_serve.Options.parse(text);
+}
+
 fn httpServeImpl(ctx: ?*JSContextRef, argc: usize, argv: [*c]const ?*JSValue, is_raw: bool) ?*JSValue {
     const cx = ctx orelse return null;
     const host = currentHost(cx) orelse return api.JSValueMakeNull(cx);
     if (argc < 3) return api.JSValueMakeNull(cx);
+    const tls = tlsArgument(host, cx, if (argc > 3) argv[3] else null) catch return api.JSValueMakeNull(cx);
+    var listening = false;
+    defer if (!listening) if (tls) |secure| secure.unref();
 
     const hostname = valueToUtf8(host.allocator, cx, argv[0]) orelse return api.JSValueMakeNull(cx);
     defer host.allocator.free(hostname);
@@ -2146,7 +2197,9 @@ fn httpServeImpl(ctx: ?*JSContextRef, argc: usize, argv: [*c]const ?*JSValue, is
         .port = actual_port,
         .handler = if (is_raw) null else handler_obj,
         .handler_raw = if (is_raw) handler_obj else null,
+        .tls = tls,
     };
+    listening = true;
 
     return api.JSValueMakeNumber(cx, @floatFromInt(actual_port));
 }
@@ -2163,6 +2216,10 @@ fn httpServeUnixNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
     const cx = ctx orelse return null;
     const host = currentHost(cx) orelse return api.JSValueMakeNull(cx);
     if (argc < 2) return api.JSValueMakeNull(cx);
+
+    const tls = tlsArgument(host, cx, if (argc > 2) argv[2] else null) catch return api.JSValueMakeNull(cx);
+    var listening = false;
+    defer if (!listening) if (tls) |secure| secure.unref();
 
     const unix_path = valueToUtf8(host.allocator, cx, argv[0]) orelse return api.JSValueMakeNull(cx);
     errdefer host.allocator.free(unix_path);
@@ -2226,7 +2283,9 @@ fn httpServeUnixNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
         .unix_path = unix_path,
         .handler = handler_obj,
         .handler_raw = null,
+        .tls = tls,
     };
+    listening = true;
 
     return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(slot_idx + 1)));
 }
@@ -2698,7 +2757,7 @@ fn httpStreamEndNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
 }
 
 /// Gives a request's connection away, for a protocol that takes it over.
-/// Args: (reqId). Returns [fd, bytes already read past the request], or null.
+/// Args: (reqId). Returns [fd, bytes already read past the request, the number of its TLS session or 0], or null.
 /// The server forgets the connection: closing it is now the caller's job.
 fn httpDetachNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
@@ -2712,7 +2771,9 @@ fn httpDetachNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         const rest = makeJsUint8Array(cx, conn.read_buf.items[request_end..]) orelse return api.JSValueMakeNull(cx);
         api.JSValueProtect(cx, rest);
         defer api.JSValueUnprotect(cx, rest);
-        const items = [_]?*JSValue{ api.JSValueMakeNumber(cx, @floatFromInt(conn.fd)), rest };
+        const session = if (conn.tls) |*secure| secure.detach() catch return api.JSValueMakeNull(cx) else 0;
+        conn.tls = null;
+        const items = [_]?*JSValue{ api.JSValueMakeNumber(cx, @floatFromInt(conn.fd)), rest, api.JSValueMakeNumber(cx, @floatFromInt(session)) };
         const taken = api.JSObjectMakeArray(cx, items.len, &items, null) orelse return api.JSValueMakeNull(cx);
         conn.fd = -1;
         conn.reset(host.allocator);
@@ -2734,6 +2795,10 @@ fn httpStreamOpenNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc:
                 conn.reset(host.allocator);
                 return api.JSValueMakeNumber(cx, -1);
             }
+            if (conn.tls) |*secure| if (!secure.isOpen(conn.fd)) {
+                conn.reset(host.allocator);
+                return api.JSValueMakeNumber(cx, -1);
+            };
             var pfd = c.pollfd{ .fd = conn.fd, .events = c.POLL.IN, .revents = 0 };
             const prc = c.poll(@ptrCast(&pfd), 1, 0);
             if (prc > 0) {
