@@ -166,6 +166,19 @@
     EIO: 'i/o error',
   };
 
+  const APP_ERRNO_NUM = (globalThis.process && globalThis.process.platform === 'linux') ? {
+    EPERM: -1, ENOENT: -2, ESRCH: -3, EINTR: -4, EIO: -5, ENXIO: -6, EBADF: -9,
+    EAGAIN: -11, ENOMEM: -12, EACCES: -13, EFAULT: -14, EBUSY: -16, EEXIST: -17,
+    EXDEV: -18, ENODEV: -19, ENOTDIR: -20, EISDIR: -21, EINVAL: -22, ENFILE: -23,
+    EMFILE: -24, ENOTTY: -25, EFBIG: -27, ENOSPC: -28, ESPIPE: -29, EROFS: -30,
+    EMLINK: -31, EPIPE: -32, ENAMETOOLONG: -36, ENOSYS: -38, ENOTEMPTY: -39, ELOOP: -40,
+  } : {
+    EPERM: -1, ENOENT: -2, ESRCH: -3, EINTR: -4, EIO: -5, ENXIO: -6, EBADF: -9,
+    ENOMEM: -12, EACCES: -13, EFAULT: -14, EBUSY: -16, EEXIST: -17, EXDEV: -18,
+    ENODEV: -19, ENOTDIR: -20, EISDIR: -21, EINVAL: -22, ENFILE: -23, EMFILE: -24,
+    ENOTTY: -25, EFBIG: -27, ENOSPC: -28, ESPIPE: -29, EROFS: -30, EMLINK: -31,
+    EPIPE: -32, EAGAIN: -35, ELOOP: -62, ENAMETOOLONG: -63, ENOTEMPTY: -66, ENOSYS: -78,
+  };
   function makeErrnoError(code, syscall, targetPath, msg) {
     const desc = APP_ERRNO_DESC[code];
     const defaultMsg = desc
@@ -173,6 +186,7 @@
       : `${code}: ${syscall}${targetPath ? ` '${targetPath}'` : ''}`;
     const err = new Error(msg || defaultMsg);
     err.code = code;
+    if (APP_ERRNO_NUM[code] !== undefined) err.errno = APP_ERRNO_NUM[code];
     err.syscall = syscall;
     if (targetPath !== undefined) err.path = targetPath;
     return err;
@@ -3313,6 +3327,7 @@
         }
         if (len === undefined) len = buffer.byteLength - off;
         const n = fsFdPread(fd, buffer, off, len, pos === undefined || pos === null ? null : pos);
+        if (typeof n === 'string') throw makeErrnoError(n, 'read');
         if (n < 0) throw makeErrnoError('EIO', 'read');
         return n;
       };
@@ -3343,6 +3358,7 @@
         pos = typeof position === 'number' ? position : null;
       }
       const n = fsFdPwrite(fd, bytes, off, len, pos);
+      if (typeof n === 'string') throw makeErrnoError(n, 'write');
       if (n < 0) throw makeErrnoError('EIO', 'write');
       return n;
     };
@@ -3375,6 +3391,7 @@
             if (!buffer) buffer = BufferCtor.alloc(16384);
             if (len === undefined) len = buffer.byteLength - off;
             const bytesRead = fsFdPread(fd, buffer, off, len, pos === undefined || pos === null ? null : pos);
+            if (typeof bytesRead === 'string') throw makeErrnoError(bytesRead, 'read');
             if (bytesRead < 0) throw makeErrnoError('EIO', 'read');
             return { bytesRead, buffer };
           },
@@ -3392,6 +3409,7 @@
             let off = 0;
             while (off < st.size) {
               const n = fsFdPread(fd, buf, off, st.size - off, off);
+              if (typeof n === 'string') throw makeErrnoError(n, 'read');
               if (n <= 0) break;
               off += n;
             }
@@ -3539,6 +3557,7 @@
           let off = 0;
           while (off < st.size) {
             const n = fsFdPread(targetPath, buf, off, st.size - off, off);
+            if (typeof n === 'string') throw makeErrnoError(n, 'read');
             if (n <= 0) break;
             off += n;
           }

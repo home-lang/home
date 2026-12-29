@@ -3438,6 +3438,7 @@ fn fsFdPreadNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usiz
         c.pread(fd, slice.ptr + off, to_read, @intFromFloat(@max(0, api.JSValueToNumber(cx, argv[4], null))))
     else
         c.read(fd, slice.ptr + off, to_read);
+    if (n < 0) return makeJsString(cx, errnoName(std.posix.errno(n)));
     return api.JSValueMakeNumber(cx, @floatFromInt(n));
 }
 
@@ -3455,6 +3456,7 @@ fn fsFdPwriteNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         c.pwrite(fd, slice.ptr + off, to_write, @intFromFloat(@max(0, api.JSValueToNumber(cx, argv[4], null))))
     else
         c.write(fd, slice.ptr + off, to_write);
+    if (n < 0) return makeJsString(cx, errnoName(std.posix.errno(n)));
     return api.JSValueMakeNumber(cx, @floatFromInt(n));
 }
 

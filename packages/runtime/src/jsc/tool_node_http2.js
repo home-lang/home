@@ -4354,7 +4354,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
       const port = Number(portStr) || (proto === 'https:' ? 443 : 80);
       const isHttps = proto === 'https:';
       const effectiveServername = (typeof opts.servername === 'string' && opts.servername.length > 0) ? opts.servername : host;
-      const netConnectOpts = { port: portStr, host };
+      const netConnectOpts = { port: portStr, host, noDelay: true };
       if (opts.localAddress !== undefined) netConnectOpts.localAddress = opts.localAddress;
       if (opts.localPort !== undefined) netConnectOpts.localPort = opts.localPort;
       if (opts.lookup !== undefined) netConnectOpts.lookup = opts.lookup;

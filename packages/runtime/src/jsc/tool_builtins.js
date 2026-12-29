@@ -674,24 +674,24 @@
     if (!(this instanceof Stats)) {
       return new Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs);
     }
-    this.dev = dev ?? 0;
-    this.mode = mode ?? 0;
-    this.nlink = nlink ?? 0;
-    this.uid = uid ?? 0;
-    this.gid = gid ?? 0;
-    this.rdev = rdev ?? 0;
-    this.blksize = blksize ?? 0;
-    this.ino = ino ?? 0;
-    this.size = size ?? 0;
-    this.blocks = blocks ?? 0;
-    this.atimeMs = atimeMs ?? 0;
-    this.mtimeMs = mtimeMs ?? 0;
-    this.ctimeMs = ctimeMs ?? 0;
-    this.birthtimeMs = birthtimeMs ?? 0;
-    this.atime = new Date(Number(this.atimeMs));
-    this.mtime = new Date(Number(this.mtimeMs));
-    this.ctime = new Date(Number(this.ctimeMs));
-    this.birthtime = new Date(Number(this.birthtimeMs));
+    this.dev = dev;
+    this.mode = mode;
+    this.nlink = nlink;
+    this.uid = uid;
+    this.gid = gid;
+    this.rdev = rdev;
+    this.blksize = blksize;
+    this.ino = ino;
+    this.size = size;
+    this.blocks = blocks;
+    this.atimeMs = atimeMs;
+    this.mtimeMs = mtimeMs;
+    this.ctimeMs = ctimeMs;
+    this.birthtimeMs = birthtimeMs;
+    this.atime = new Date(typeof atimeMs === 'bigint' ? Number(atimeMs) : atimeMs);
+    this.mtime = new Date(typeof mtimeMs === 'bigint' ? Number(mtimeMs) : mtimeMs);
+    this.ctime = new Date(typeof ctimeMs === 'bigint' ? Number(ctimeMs) : ctimeMs);
+    this.birthtime = new Date(typeof birthtimeMs === 'bigint' ? Number(birthtimeMs) : birthtimeMs);
   }
   Stats.prototype._modeType = function _modeType() { return (Number(this.mode) & 0o170000); };
   Stats.prototype.isFile = function isFile() { return this._modeType() === 0o100000; };

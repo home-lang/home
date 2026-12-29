@@ -3353,7 +3353,10 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
       };
       const validateOpenFlagsAndMode = (flags, mode) => {
         if (typeof flags === 'number') {
-          if (!Number.isInteger(flags) || flags < -2147483648 || flags > 2147483647) {
+          if (!Number.isInteger(flags)) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "flags" is out of range. It must be an integer. Received ${flags}`, RangeError);
+          }
+          if (flags < -2147483648 || flags > 2147483647) {
             throw nodeErr('ERR_OUT_OF_RANGE', `The value of "flags" is out of range. It must be >= -2147483648 and <= 2147483647. Received ${flags}`, RangeError);
           }
         }
