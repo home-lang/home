@@ -5,9 +5,9 @@ description: Live Node.js compatibility pass rates across the official Node.js t
 
 # Node.js Compatibility
 
-_Automatically updated on 2026-12-29 19:27 UTC against commit `0185146a8` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
+_Automatically updated on 2026-12-29 20:40 UTC against commit `7cbf55b9d` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
 
-> **Overall Node.js Test Parity:** **97.0%** runnable pass rate (2,920 / 3,009 runnable tests) · **93.2%** overall 100%-denominator progress (2,920 / 3,133 total, 124 skipped) `█████████░`
+> **Overall Node.js Test Parity:** **97.1%** runnable pass rate (2,921 / 3,009 runnable tests) · **93.2%** overall 100%-denominator progress (2,921 / 3,133 total, 124 skipped) `█████████░`
 >
 > **Core API Export Surface (v22.18.0):** **100.0%** (1,213 / 1,213 core exports across 53 `node:*` modules) `██████████`
 
@@ -19,7 +19,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 |---|---|---:|---:|---:|---:|---:|---|
 | **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,692 | 96 | 30 | 2,818 | **98.9%** | `██████████` **95.5%** |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 36 | 12 | 2 | 50 | **94.7%** | `███████░░░` **72.0%** |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 192 | 16 | 57 | 265 | **77.1%** | `███████░░░` **72.5%** |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 193 | 16 | 56 | 265 | **77.5%** | `███████░░░` **72.8%** |
 
 ## Core Built-in Modules (48 Modules)
 
@@ -29,7 +29,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:async_hooks` | 🟢 High | **100.0%** (7/7) | 18 / 0 / 18 | 5 / 5 | **100.0%** | `██████████` | AsyncResource lifecycle hooks & AsyncLocalStorage.disable() |
 | `node:buffer` | 🟢 High | **100.0%** (14/14) | 54 / 7 / 64 | — | **94.7%** | `█████████░` | Full Node error-code validation & edge encoding/indexOf specs |
 | `node:child_process` | 🟢 High | **100.0%** (8/8) | 86 / 3 / 89 | 7 / 8 | **98.9%** | `██████████` | IPC channels (fork send/message), detached stdio & signal races |
-| `node:cluster` | 🟢 High | **100.0%** (13/13) | 54 / 0 / 54 | — | **100.0%** | `██████████` | Multi-worker process clustering & shared socket dispatch |
+| `node:cluster` | 🟢 High | **100.0%** (13/13) | 53 / 0 / 54 | — | **98.1%** | `██████████` | Multi-worker process clustering & shared socket dispatch |
 | `node:console` | 🟢 High | **100.0%** (25/25) | 14 / 0 / 14 | 2 / 2 | **100.0%** | `██████████` | Custom Console formatting, colors, inspect options & TTY width |
 | `node:constants` | 🟢 High | **100.0%** (235/235) | — | — | — | — | POSIX errno/fs flags verified via native_constants.mjs; crypto/zlib constants partial |
 | `node:crypto` | 🟢 High | **100.0%** (67/67) | 105 / 1 / 107 | 15 / 17 | **97.6%** | `██████████` | OpenSSL-compat ciphers, sign/verify RSA/EC/Ed25519, X509, DH |
@@ -49,7 +49,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:os` | 🟢 High | **100.0%** (23/23) | 5 / 0 / 5 | 1 / 1 | **100.0%** | `██████████` | Native priority, userInfo edge options, Windows compat |
 | `node:path` | 🟢 High | **100.0%** (16/16) | 16 / 0 / 16 | 18 / 19 | **100.0%** | `██████████` | Full win32 path surface (relative/resolve/parse/format/matchesGlob) |
 | `node:perf_hooks` | 🟢 High | **100.0%** (11/11) | 1 / 0 / 1 | 1 / 1 | **100.0%** | `██████████` | PerformanceObserver, monitorEventLoopDelay, histogram |
-| `node:process` | 🟢 High | **100.0%** (67/67) | 82 / 1 / 84 | 12 / 17 | **94.9%** | `█████████░` | Full stdio TTY/pipe streams, warnings, POSIX signals, hrtime/dlopen |
+| `node:process` | 🟢 High | **100.0%** (67/67) | 82 / 1 / 84 | 13 / 17 | **96.0%** | `██████████` | Full stdio TTY/pipe streams, warnings, POSIX signals, hrtime/dlopen |
 | `node:punycode` | 🟢 High | **100.0%** (6/6) | 1 / 0 / 1 | — | **100.0%** | `██████████` | RFC 3492 IDNA punycode encode/decode |
 | `node:querystring` | 🟢 High | **100.0%** (7/7) | 4 / 0 / 4 | — | **100.0%** | `██████████` | Surrogate pair & maxKeys edge cases |
 | `node:readline` | 🟢 High | **100.0%** (8/8) | 19 / 0 / 19 | 6 / 7 | **96.2%** | `██████████` | Interactive TTY editing, history, readline/promises |
@@ -68,7 +68,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:tty` | 🟢 High | **100.0%** (3/3) | 3 / 0 / 3 | — | **100.0%** | `██████████` | ReadStream raw mode, WriteStream resize events |
 | `node:url` | 🟢 High | **100.0%** (13/13) | 37 / 0 / 38 | 9 / 17 | **92.0%** | `█████████░` | Full WHATWG URL / URLPattern / legacy url edge cases |
 | `node:util` | 🟡 Partial | **100.0%** (45/45) | 16 / 4 / 22 | 14 / 17 | **85.7%** | `█████████░` | util.inspect formatting parity, MIMEType, parseEnv, full util.types |
-| `node:v8` | 🟡 Partial | **100.0%** (22/22) | 4 / 0 / 5 | 1 / 2 | **71.4%** | `███████░░░` | Serializer/Deserializer, heap snapshot/statistics, startup snapshot |
+| `node:v8` | 🟡 Partial | **100.0%** (22/22) | 5 / 0 / 5 | 1 / 2 | **85.7%** | `█████████░` | Serializer/Deserializer, heap snapshot/statistics, startup snapshot |
 | `node:vm` | 🟢 High | **100.0%** (10/10) | 94 / 0 / 97 | 2 / 7 | **92.3%** | `█████████░` | Isolated realms/contexts, SourceTextModule, timeout interrupts |
 | `node:wasi` | 🔴 Planned | **100.0%** (1/1) | — | — | — | — | WASI preview1 syscall host bindings |
 | `node:worker_threads` | 🟢 High | **100.0%** (19/19) | 54 / 0 / 55 | 3 / 5 | **95.0%** | `██████████` | Real OS-thread JS isolates, MessageChannel transferables, SharedArrayBuffer |
@@ -78,8 +78,8 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 
 | Count | Top Error |
 |---:|---|
-| 10 | `at NodeAssertionError (<anonymous>:<line>)` |
 | 10 | `TIMEOUT (6.0s)` |
+| 10 | `at NodeAssertionError (<anonymous>:<line>)` |
 | 2 | `AssertionError: Expected values to be strictly deep-equal:` |
 | 1 | `'RangeError: Invalid string length'` |
 | 1 | `Uncaught uncaughtException: Error: FIPS mode not supported` |
