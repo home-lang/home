@@ -25,6 +25,12 @@ const string_interner = @import("string_interner");
 pub const TypeId = types.TypeId;
 pub const StringId = types.StringId;
 
+/// The `extends` type of a built-in conditional and its `infer` placeholder.
+pub const InferencePattern = struct {
+    pattern: TypeId = types.Primitive.none,
+    inferred: TypeId = types.Primitive.none,
+};
+
 /// Cache of pre-built lib types. Lives on `Checker` and is populated
 /// lazily by the `*Proto*` accessors below.
 pub const LibCache = struct {
@@ -69,10 +75,9 @@ pub const LibCache = struct {
     promise_rejected_result: TypeId = types.Primitive.none,
     /// The `extends` signature and `infer` placeholder of `Parameters`,
     /// `ReturnType`, `ConstructorParameters` and `InstanceType`.
-    function_utility_patterns: [4]struct {
-        pattern: TypeId = types.Primitive.none,
-        inferred: TypeId = types.Primitive.none,
-    } = @splat(.{}),
+    function_utility_patterns: [4]InferencePattern = @splat(.{}),
+    /// `PromiseLike<infer V>`, the test behind an unresolved `Awaited<T>`.
+    awaited_pattern: InferencePattern = .{},
     /// `Array` global — static helpers such as `isArray`.
     array_global: TypeId = types.Primitive.none,
     /// `Math` global — `PI`, `E`, `abs`, `floor`, etc. Built once on

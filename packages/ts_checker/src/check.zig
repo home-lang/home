@@ -34768,6 +34768,55 @@ pub const Checker = struct {
         return self.evalAwaitedDepth(t, 0);
     }
 
+    /// `Awaited<T>`. It waits for `T` when that may turn out to be a promise,
+    /// as a conditional over `PromiseLike`, so that `Awaited<ReturnType<F>>`
+    /// is `number` once `F` is known to return a `Promise<number>`.
+    fn awaitedTypeReference(self: *Checker, t: TypeId) CheckError!TypeId {
+        const awaited_t = self.evalAwaited(t);
+        if (awaited_t >= self.interner.pool.typeCount() or !self.containsFreeTypeParameter(awaited_t)) return awaited_t;
+        const flags = self.interner.pool.flagsOf(awaited_t);
+        if (flags.is_union) {
+            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(awaited_t));
+            defer self.gpa.free(members);
+            for (members) |*member| member.* = try self.awaitedTypeReference(member.*);
+            return self.interner.internUnion(members) catch return error.OutOfMemory;
+        }
+        if (flags.is_intersection) return awaited_t;
+        const pattern = try self.awaitedPattern();
+        if (flags.is_conditional) {
+            if (self.interner.conditionalPayload(awaited_t).extends_type == pattern.pattern) return awaited_t;
+        } else if (!flags.is_type_parameter and !flags.is_indexed_access and !flags.is_instantiation) {
+            return awaited_t;
+        }
+        if (flags.is_type_parameter) {
+            // `T extends string` is never a promise.
+            if (self.typeParameterConstraint(awaited_t)) |constraint| {
+                if (self.isConcretePrimitiveLike(constraint)) return awaited_t;
+            }
+        }
+        const deferred = self.interner.internConditionalWithDistribution(awaited_t, pattern.pattern, pattern.inferred, awaited_t, true) catch return error.OutOfMemory;
+        const name = self.string_interner.intern("Awaited") catch return error.OutOfMemory;
+        try self.registerAliasDisplayName(deferred, name, &.{awaited_t});
+        return deferred;
+    }
+
+    fn awaitedPattern(self: *Checker) CheckError!lib.InferencePattern {
+        const cached = &self.lib_cache.awaited_pattern;
+        if (cached.pattern == types.Primitive.none) {
+            const inferred_t = self.interner.internFreshTypeParameterWithFlags(
+                self.string_interner.intern("V") catch return error.OutOfMemory,
+                types.Primitive.unknown,
+                types.Primitive.none,
+                .bivariant,
+                false,
+            ) catch return error.OutOfMemory;
+            cached.* = .{ .pattern = try self.buildStructuralPromiseLike(inferred_t), .inferred = inferred_t };
+            self.engine.awaited_pattern = cached.pattern;
+        }
+        try self.infer_type_parameters.put(self.gpa, cached.inferred, {});
+        return cached.*;
+    }
+
     fn evalAwaitedDepth(self: *Checker, t: TypeId, depth: u8) TypeId {
         if (depth >= 64 or t >= self.interner.pool.typeCount()) return t;
         if (self.interner.pool.flagsOf(t).is_union) {
@@ -88656,7 +88705,7 @@ pub const Checker = struct {
                         if (std.mem.eql(u8, name_str, "Awaited")) {
                             const args = hir_mod.typeRefArgs(self.hir, type_node);
                             const inner = try self.lowererLowerWithTypeParams(args[0]);
-                            return self.evalAwaited(inner);
+                            return self.awaitedTypeReference(inner);
                         }
                     }
                     if (try self.importEqualsExportAssignmentGenericInstanceType(type_node, r.name)) |t| return t;
@@ -93537,6 +93586,7 @@ pub const Checker = struct {
         allow_infer_match: bool,
         is_distributive: bool,
     ) CheckError!TypeId {
+        if (ext != types.Primitive.none and ext == self.lib_cache.awaited_pattern.pattern) return self.awaitedTypeReference(check);
         // Keep a conditional whose extends-side still depends on an ordinary
         // generic parameter intact. Distributing a large concrete check union
         // here would manufacture one deferred conditional per member, even
@@ -107547,6 +107597,8 @@ pub const Checker = struct {
         const resolved_source = try self.resolveGenericType(source_t);
         const resolved_target = try self.resolveGenericType(target_t);
         if (resolved_source != source_t or resolved_target != target_t) return self.checkerAssignableTo(resolved_source, resolved_target);
+        if (self.engine.awaitedOperand(source_t)) |operand| return self.checkerAssignableTo(operand, target_t);
+        if (self.engine.awaitedOperand(target_t)) |operand| return self.checkerAssignableTo(source_t, operand);
         if (self.noInferInnerType(source_t)) |inner| return self.checkerAssignableTo(inner, target_t);
         if (self.noInferInnerType(target_t)) |inner| return self.checkerAssignableTo(source_t, inner);
         // If T is constrained to extend S, every key guaranteed by S is
@@ -138461,7 +138513,10 @@ pub const Checker = struct {
                 }
                 const awaited = try self.awaitedTypeForAwaitExpression(node, inner_t);
                 const awaited_t = awaited.type;
-                if (!await_has_context_error and !awaited.invalid_thenable and awaited_t == inner_t) {
+                if (!await_has_context_error and !awaited.invalid_thenable and awaited_t == inner_t and
+                    inner_t != types.Primitive.any and inner_t != types.Primitive.unknown and
+                    try self.awaitedTypeReference(inner_t) == inner_t)
+                {
                     try self.diagnostics.append(self.gpa, .{
                         .node = node,
                         .code = TsCodes.await_has_no_effect,
@@ -332135,6 +332190,19 @@ test "checker: a recursive tuple alias resolves for concrete arguments" {
     const b = try newBoundSetup(
         \\type Rev<T extends unknown[]> = T extends [infer H, ...infer R] ? [...Rev<R>, H] : []; const a: Rev<[1, 2, 3]> = [3, 2, 1]; type Zip<A extends unknown[], B extends unknown[]> = A extends [infer X, ...infer R] ? B extends [infer Y, ...infer S] ? [[X, Y], ...Zip<R, S>] : [] : []; const z: Zip<[1, 2], ["a", "b"]> = [[1, "a"], [2, "b"]]; type Build<N extends number, A extends unknown[] = []> = A["length"] extends N ? A : Build<N, [...A, 0]>; const b: Build<2> = [0, 0];
         \\const c: Rev<[1, 2]> = [2, 2];
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: Awaited of a type parameter resolves with its argument" {
+    const b = try newBoundSetup(
+        \\async function a<T>(x: T): Promise<Awaited<T>> { return await x; } async function b<T>(x: Promise<T>): Promise<Awaited<T>> { const v = await x; return v; } declare function aw<S>(s: S): Awaited<S>; declare const ps: Promise<number>; const n: number = aw(ps); async function run<F extends () => unknown>(f: F): Promise<Awaited<ReturnType<F>>> { return (await f()) as Awaited<ReturnType<F>>; } async function g() { const m: number = await run(async () => 1); const s: string = await run(() => "a"); }
+        \\const s: string = aw(ps);
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });

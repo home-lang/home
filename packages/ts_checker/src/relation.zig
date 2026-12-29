@@ -527,6 +527,8 @@ pub const Engine = struct {
     /// members are supplied by Object.prototype, while explicit source
     /// members must still be compatible with the inherited declaration.
     upper_object_targets: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    /// The `PromiseLike<infer V>` that every unresolved `Awaited<T>` tests.
+    awaited_pattern: TypeId = types.Primitive.none,
     /// Current nesting depth of `computeAssignable`. Recursive generic
     /// aliases such as `type Foo<T> = T | { x: Foo<T> }` can produce a
     /// fresh `TypeId` at each instantiation level, so the
@@ -1268,6 +1270,16 @@ pub const Engine = struct {
         return self.isRelatedTo(self.active_relation, source, target);
     }
 
+    /// The `T` of an unresolved `Awaited<T>`. The checker reads `await x` of a
+    /// `T` as `T`, so the two compare as one type.
+    pub fn awaitedOperand(self: *Engine, t: TypeId) ?TypeId {
+        if (self.awaited_pattern == Primitive.none or t >= self.pool().typeCount()) return null;
+        const flags = self.pool().flagsOf(t);
+        if (!flags.is_conditional or flags.is_union or flags.is_intersection) return null;
+        const conditional = self.interner.conditionalPayload(t);
+        return if (conditional.extends_type == self.awaited_pattern) conditional.check_type else null;
+    }
+
     fn isRelatedTo(self: *Engine, rel: Relation, source: TypeId, target: TypeId) anyerror!bool {
         if (self.relate_depth == 0) self.sound_violation = .none;
         if (source == target) return true;
@@ -1276,8 +1288,8 @@ pub const Engine = struct {
             self.relate_cycle_events += 1;
             return true;
         }
-        const left = if (source < Primitive.first_dynamic) source else try self.resolveRelationSurface(source);
-        const right = if (target < Primitive.first_dynamic) target else try self.resolveRelationSurface(target);
+        const left = if (source < Primitive.first_dynamic) source else try self.resolveRelationSurface(self.awaitedOperand(source) orelse source);
+        const right = if (target < Primitive.first_dynamic) target else try self.resolveRelationSurface(self.awaitedOperand(target) orelse target);
         if (left != source) try self.recordSurfaceOrigin(source, left);
         if (right != target) try self.recordSurfaceOrigin(target, right);
         if (left != source or right != target) {
