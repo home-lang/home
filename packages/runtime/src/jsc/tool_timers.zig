@@ -207,12 +207,15 @@ pub const Loop = struct {
             const task = self.immediates.swapRemove(index);
             defer self.release(task);
             progressed = true;
-            const res = try self.invokeWithStatus(task.function, handler);
-            if (res.diagnostic) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
-            if (res.threw) {
-                defer_immediate_checkpoint = true;
-            } else if (!defer_immediate_checkpoint) {
-                if (try self.checkpoint(handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
+            while (true) {
+                const res = try self.invokeWithStatus(task.function, handler);
+                if (res.diagnostic) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
+                if (res.threw) {
+                    defer_immediate_checkpoint = true;
+                } else if (!defer_immediate_checkpoint) {
+                    if (try self.checkpoint(handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
+                }
+                if (!res.more) break;
             }
         }
         if (defer_immediate_checkpoint) {
@@ -255,6 +258,8 @@ pub const Loop = struct {
     const InvokeStatus = struct {
         diagnostic: ?[]u8 = null,
         threw: bool = false,
+        /// The function has more callbacks to run, each after a checkpoint.
+        more: bool = false,
     };
 
     fn invokeWithStatus(self: *Loop, function: *types.JSObject, handler: *types.JSValue) !InvokeStatus {
@@ -272,7 +277,8 @@ pub const Loop = struct {
             if (handled == null) return error.TimerDispatchFailed;
             return .{ .diagnostic = null, .threw = true };
         } else if (result == null) return error.TimerCallbackFailed;
-        return .{ .diagnostic = null, .threw = api.JSValueToBoolean(self.ctx, result.?) };
+        const status = api.JSValueToNumber(self.ctx, result.?, null);
+        return .{ .diagnostic = null, .threw = status == 1 or status == 3, .more = status >= 2 };
     }
 
     fn invoke(self: *Loop, function: *types.JSObject, handler: *types.JSValue) !?[]u8 {
@@ -381,12 +387,15 @@ pub const Loop = struct {
                 const task = self.immediates.swapRemove(index);
                 defer self.release(task);
                 progressed = true;
-                const res = try self.invokeWithStatus(task.function, handler);
-                if (res.diagnostic) |diagnostic| return diagnostic;
-                if (res.threw) {
-                    defer_immediate_checkpoint = true;
-                } else if (!defer_immediate_checkpoint) {
-                    if (try self.checkpoint(handler)) |diagnostic| return diagnostic;
+                while (true) {
+                    const res = try self.invokeWithStatus(task.function, handler);
+                    if (res.diagnostic) |diagnostic| return diagnostic;
+                    if (res.threw) {
+                        defer_immediate_checkpoint = true;
+                    } else if (!defer_immediate_checkpoint) {
+                        if (try self.checkpoint(handler)) |diagnostic| return diagnostic;
+                    }
+                    if (!res.more) break;
                 }
             }
             if (defer_immediate_checkpoint) {
