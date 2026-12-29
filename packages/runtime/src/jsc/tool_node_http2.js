@@ -623,50 +623,44 @@ globalThis.__home_tool_init_http2 = function(deps) {
       return out;
     }
 
-    function encodeHeaderBlock(headers, rawPairs, alreadyOrdered = false) {
-      let sensSet = null;
-      const sensList = headers && headers[sensitiveHeaders];
-      if (Array.isArray(sensList) && sensList.length > 0) {
-        sensSet = new Set();
-        for (let i = 0; i < sensList.length; i++) sensSet.add(String(sensList[i]).toLowerCase());
+    /**
+     * Header fields as HTTP/2 puts them on the wire (RFC 7541). Nothing goes into the table of the peer, so there is no state
+     * to keep. What is sensitive is marked, for nobody on the way to keep it either.
+     */
+    function encodeHeaderBlock(headers, rawPairs) {
+      const sensitive = new Set();
+      const said = headers && headers[sensitiveHeaders];
+      if (Array.isArray(said)) for (let i = 0; i < said.length; i++) sensitive.add(String(said[i]).toLowerCase());
+      const out = [];
+      const put = (rawName, value) => {
+        const name = String(rawName).toLowerCase();
+        const text = String(value);
+        const known = hpackStaticIndex(name);
+        // Short cookies can be guessed, as nghttp2 has it.
+        const secret = sensitive.has(name) || (name === 'cookie' && text.length < 20);
+        const exact = secret || known === undefined ? undefined : known.values.get(text);
+        if (exact !== undefined) return hpackWriteInt(out, 7, 0x80, exact);
+        hpackWriteInt(out, 4, secret ? 0x10 : 0x00, known === undefined ? 0 : known.index);
+        if (known === undefined) hpackWritePlain(out, name);
+        hpackWritePlain(out, text);
+      };
+      const raw = Array.isArray(rawPairs) ? rawPairs : headers && headers[kRawH2Headers];
+      if (Array.isArray(raw)) {
+        for (let i = 0; i + 1 < raw.length; i += 2) if (String(raw[i]).charCodeAt(0) === 58) put(raw[i], raw[i + 1]);
+        for (let i = 0; i + 1 < raw.length; i += 2) if (String(raw[i]).charCodeAt(0) !== 58) put(raw[i], raw[i + 1]);
+        return Buffer.from(out);
       }
-      if (headers && typeof headers.cookie === 'string' && headers.cookie.length < 20) {
-        if (!sensSet) sensSet = new Set();
-        sensSet.add('cookie');
-      }
-      const effRaw = Array.isArray(rawPairs) ? rawPairs : (headers && Array.isArray(headers[kRawH2Headers]) ? headers[kRawH2Headers] : null);
-      if (alreadyOrdered && !sensSet && !effRaw) {
-        return Buffer.from(JSON.stringify(headers), 'utf8');
-      }
-      let orderedHdrs;
-      if (alreadyOrdered) {
-        orderedHdrs = headers;
-      } else {
-        orderedHdrs = Object.create(null);
-        if (headers && typeof headers === 'object') {
-          const keys = Object.keys(headers);
-          for (let i = 0; i < keys.length; i++) {
-            if (keys[i].charCodeAt(0) === 58) orderedHdrs[keys[i]] = headers[keys[i]];
-          }
-          for (let i = 0; i < keys.length; i++) {
-            if (keys[i].charCodeAt(0) !== 58) orderedHdrs[keys[i]] = headers[keys[i]];
-          }
+      const names = Object.keys(headers || {});
+      for (let pass = 0; pass < 2; pass++) {
+        for (let i = 0; i < names.length; i++) {
+          if ((names[i].charCodeAt(0) === 58) !== (pass === 0)) continue;
+          const value = headers[names[i]];
+          if (value === undefined) continue;
+          if (Array.isArray(value)) for (let j = 0; j < value.length; j++) put(names[i], value[j]);
+          else put(names[i], value);
         }
       }
-      if ((sensSet && sensSet.size > 0) || effRaw) {
-        const wire = Object.assign(Object.create(null), orderedHdrs);
-        if (sensSet && sensSet.size > 0) {
-          const ordered = [];
-          for (const k in orderedHdrs) {
-            const lk = k.toLowerCase();
-            if (sensSet.has(lk)) ordered.push(lk);
-          }
-          wire.__h2_sensitive = ordered;
-        }
-        if (effRaw) wire.__h2_raw = effRaw;
-        return Buffer.from(JSON.stringify(wire), 'utf8');
-      }
-      return Buffer.from(JSON.stringify(orderedHdrs), 'utf8');
+      return Buffer.from(out);
     }
     const HPACK_STATIC_TABLE = [
       null,
@@ -787,7 +781,26 @@ globalThis.__home_tool_init_http2 = function(deps) {
         for (let i = 0; i < raw.length; i++) out.push(raw[i]);
       }
     }
-    function encodeHpackHeaderBlock(headers, noIndex = false) {
+    function hpackWritePlain(out, text) {
+      const bytes = Buffer.from(text, 'latin1');
+      hpackWriteInt(out, 7, 0x00, bytes.length);
+      for (let i = 0; i < bytes.length; i++) out.push(bytes[i]);
+    }
+    let hpackStaticNames = null;
+    /** Where the static table has a name, and which values it has there. */
+    function hpackStaticIndex(name) {
+      if (hpackStaticNames === null) {
+        hpackStaticNames = new Map();
+        for (let i = 1; i < HPACK_STATIC_TABLE.length; i++) {
+          const entry = HPACK_STATIC_TABLE[i];
+          let known = hpackStaticNames.get(entry[0]);
+          if (known === undefined) hpackStaticNames.set(entry[0], known = { index: i, values: new Map() });
+          known.values.set(entry[1], i);
+        }
+      }
+      return hpackStaticNames.get(name);
+    }
+    function encodeHpackHeaderBlock(headers) {
       const out = [];
       const keys = Object.keys(headers || {});
       const ordered = [];
@@ -812,11 +825,10 @@ globalThis.__home_tool_init_http2 = function(deps) {
           if (exactIdx > 0) {
             hpackWriteInt(out, 7, 0x80, exactIdx);
           } else if (nameIdx > 0) {
-            if (noIndex) hpackWriteInt(out, 4, 0x00, nameIdx);
-            else hpackWriteInt(out, 6, 0x40, nameIdx);
+            hpackWriteInt(out, 6, 0x40, nameIdx);
             hpackWriteStr(out, v);
           } else {
-            out.push(noIndex ? 0x00 : 0x40);
+            out.push(0x40);
             hpackWriteStr(out, k);
             hpackWriteStr(out, v);
           }
@@ -827,6 +839,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
     function decodeHpackHeaderBlock(buf, dynState) {
       const out = Object.create(null);
       const raw = [];
+      const secrets = [];
       let pos = 0;
       const readInt = (prefixBits) => {
         const mask = (1 << prefixBits) - 1;
@@ -881,10 +894,11 @@ globalThis.__home_tool_init_http2 = function(deps) {
         if (!k) return;
         raw.push(k, v);
         const storedVal = (k === ':status' && /^\d+$/.test(v)) ? Number(v) : v;
-        if (out[k] === undefined) out[k] = storedVal;
-        else if (k === 'set-cookie') {
-          if (Array.isArray(out[k])) out[k].push(v);
-          else out[k] = [out[k], v];
+        if (k === 'set-cookie') {
+          if (out[k] === undefined) out[k] = [v];
+          else out[k].push(v);
+        } else if (out[k] === undefined) {
+          out[k] = storedVal;
         } else if (k === 'cookie') {
           out[k] = `${out[k]}; ${v}`;
         } else {
@@ -897,11 +911,13 @@ globalThis.__home_tool_init_http2 = function(deps) {
           const idx = readInt(7);
           if (idx === 0) throw new Error('Invalid HPACK index 0');
           const entry = lookupIdx(idx);
-          if (entry) addPair(entry[0], entry[1]);
+          if (!entry) throw new Error('Invalid HPACK index');
+          addPair(entry[0], entry[1]);
         } else if ((b & 0xc0) === 0x40) {
           const idx = readInt(6);
           const entry = idx > 0 ? lookupIdx(idx) : null;
-          const name = idx > 0 ? (entry ? entry[0] : `x-h${idx}`) : readStr();
+          if (idx > 0 && !entry) throw new Error('Invalid HPACK index');
+          const name = entry ? entry[0] : readStr();
           const val = readStr();
           insertDyn(name, val);
           addPair(name, val);
@@ -909,14 +925,17 @@ globalThis.__home_tool_init_http2 = function(deps) {
           const newMax = readInt(5);
           if (dynState) { dynState.maxSize = newMax; evictDyn(); }
         } else {
+          const secret = (b & 0x10) !== 0;
           const idx = readInt(4);
           const entry = idx > 0 ? lookupIdx(idx) : null;
-          const name = idx > 0 ? (entry ? entry[0] : `x-h${idx}`) : readStr();
+          if (idx > 0 && !entry) throw new Error('Invalid HPACK index');
+          const name = entry ? entry[0] : readStr();
           const val = readStr();
           addPair(name, val);
+          if (secret && !secrets.includes(name)) secrets.push(name);
         }
       }
-      out[sensitiveHeaders] = [];
+      out[sensitiveHeaders] = secrets;
       Object.defineProperty(out, kRawH2Headers, { value: raw, enumerable: false, configurable: true });
       return out;
     }
@@ -928,61 +947,21 @@ globalThis.__home_tool_init_http2 = function(deps) {
         Object.defineProperty(out, kRawH2Headers, { value: [':status', '200'], enumerable: false, configurable: true });
         return out;
       }
-      if (buf && buf.length > 0 && buf[0] !== 0x7b) {
-        const h = decodeHpackHeaderBlock(buf, dynState);
-        if (stripWs) {
-          for (const hk in h) {
-            if (hk.charCodeAt(0) === 58) continue;
-            const hv = h[hk];
-            if (Array.isArray(hv)) {
-              const kept = hv.filter((v) => !H2_WS_EDGE_RE.test(String(v)));
-              if (kept.length === 0) delete h[hk];
-              else h[hk] = kept;
-            } else if (H2_WS_EDGE_RE.test(String(hv))) {
-              delete h[hk];
-            }
-          }
-        }
-        return h;
-      }
-      const parsed = JSON.parse(buf.toString('utf8'));
-      const sens = Array.isArray(parsed.__h2_sensitive) ? parsed.__h2_sensitive : [];
-      const explicitRaw = Array.isArray(parsed.__h2_raw) ? parsed.__h2_raw : null;
-      if (parsed.__h2_sensitive !== undefined) delete parsed.__h2_sensitive;
-      if (parsed.__h2_raw !== undefined) delete parsed.__h2_raw;
-      Object.setPrototypeOf(parsed, null);
-      const raw = explicitRaw || [];
-      for (const k in parsed) {
-        let v = parsed[k];
-        if (v === undefined) continue;
-        const isPseudo = k.charCodeAt(0) === 58;
-        if (!explicitRaw) {
-          const lk = k.toLowerCase();
-          if (Array.isArray(v)) {
-            for (let vi = 0; vi < v.length; vi++) raw.push(lk, String(v[vi]));
-          } else {
-            raw.push(lk, String(v));
-          }
-        }
-        if (!isPseudo) {
-          if (k !== 'set-cookie' && Array.isArray(v)) {
-            v = v.map(String).join(k === 'cookie' ? '; ' : ', ');
-            parsed[k] = v;
-          }
-          if (stripWs) {
-            if (Array.isArray(v)) {
-              const kept = v.filter((item) => !H2_WS_EDGE_RE.test(String(item)));
-              if (kept.length === 0) delete parsed[k];
-              else parsed[k] = kept;
-            } else if (H2_WS_EDGE_RE.test(String(v))) {
-              delete parsed[k];
-            }
+      const h = decodeHpackHeaderBlock(buf, dynState);
+      if (stripWs) {
+        for (const hk in h) {
+          if (hk.charCodeAt(0) === 58) continue;
+          const hv = h[hk];
+          if (Array.isArray(hv)) {
+            const kept = hv.filter((v) => !H2_WS_EDGE_RE.test(String(v)));
+            if (kept.length === 0) delete h[hk];
+            else h[hk] = kept;
+          } else if (H2_WS_EDGE_RE.test(String(hv))) {
+            delete h[hk];
           }
         }
       }
-      parsed[sensitiveHeaders] = sens;
-      Object.defineProperty(parsed, kRawH2Headers, { value: raw, enumerable: false, configurable: true });
-      return parsed;
+      return h;
     }
 
     function recordH2PerfEntry(name, startTime, extra) {
@@ -1256,9 +1235,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
           }
         }
         const validated = validateH2Headers(normHeaders, true);
-        const hdrBlock = (this.session && this.session._rawSocket && this.session._rawSocket._isNativeWireTls)
-          ? encodeHpackHeaderBlock(validated, true)
-          : encodeHeaderBlock(validated, rawPairs);
+        const hdrBlock = encodeHeaderBlock(validated, rawPairs);
         const maxHdrList = (this.session && this.session.remoteSettings && typeof this.session.remoteSettings.maxHeaderListSize === 'number')
           ? this.session.remoteSettings.maxHeaderListSize
           : 65535;
@@ -1443,11 +1420,9 @@ globalThis.__home_tool_init_http2 = function(deps) {
           publishH2Dc('http2.server.stream.finish', { stream: this, headers: Object.assign(Object.create(null), validated), flags });
         }
         const respPadStrategy = this.session ? this.session._paddingStrategy : 0;
-        const respHdrBlock = (this.session && this.session._rawSocket && this.session._rawSocket._isNativeWireTls)
-          ? encodeHpackHeaderBlock(validated, true)
-          : (respPadStrategy === HTTP2_CONSTANTS.PADDING_STRATEGY_ALIGNED
-            ? encodeHpackHeaderBlock(validated)
-            : encodeHeaderBlock(validated, wireRaw, true));
+        const respHdrBlock = respPadStrategy === HTTP2_CONSTANTS.PADDING_STRATEGY_ALIGNED
+          ? encodeHpackHeaderBlock(validated)
+          : encodeHeaderBlock(validated, wireRaw);
         this.session._sendFrame(FRAME_HEADERS, flags, this.id, respHdrBlock, respPadStrategy);
         if (endStream) {
           this._endRequested = true;
@@ -2641,6 +2616,11 @@ globalThis.__home_tool_init_http2 = function(deps) {
           this._processingFrames = false;
         }
       }
+      /** What the peer has put into the table that its header fields refer to. */
+      _hpackTable() {
+        if (!this._hpackDynState) this._hpackDynState = { entries: [], size: 0, maxSize: (this.localSettings && this.localSettings.headerTableSize) || 4096 };
+        return this._hpackDynState;
+      }
       _dispatchFrame(type, flags, streamId, payload) {
         if (this._pendingCont) {
           if (type !== FRAME_CONTINUATION || streamId !== this._pendingCont.streamId) {
@@ -2888,7 +2868,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
             return;
           }
           let headers;
-          try { headers = decodeHeaderBlock(hdrPayload, this._strictFieldWhitespaceValidation !== false, this._hpackDynState || (this._hpackDynState = { entries: [], size: 0, maxSize: (this.localSettings && this.localSettings.headerTableSize) || 4096 })); } catch {
+          try { headers = decodeHeaderBlock(hdrPayload, this._strictFieldWhitespaceValidation !== false, this._hpackTable()); } catch {
             this.goaway(HTTP2_CONSTANTS.NGHTTP2_COMPRESSION_ERROR);
             return;
           }
@@ -3041,7 +3021,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
             return;
           }
           let promisedHeaders;
-          try { promisedHeaders = decodeHeaderBlock(payload.subarray(4)); } catch {
+          try { promisedHeaders = decodeHeaderBlock(payload.subarray(4), false, this._hpackTable()); } catch {
             this.goaway(HTTP2_CONSTANTS.NGHTTP2_COMPRESSION_ERROR);
             return;
           }
@@ -3425,12 +3405,9 @@ globalThis.__home_tool_init_http2 = function(deps) {
         const flags = FLAG_END_HEADERS | (endStream ? FLAG_END_STREAM : 0);
         const reqPadStrategy = typeof o.paddingStrategy === 'number' ? o.paddingStrategy : this._paddingStrategy;
         stream._paddingStrategy = reqPadStrategy;
-        const useWireHpack = Boolean(this._rawSocket && this._rawSocket._isNativeWireTls);
-        const hdrBlock = useWireHpack
-          ? encodeHpackHeaderBlock(validated, true)
-          : (reqPadStrategy === HTTP2_CONSTANTS.PADDING_STRATEGY_ALIGNED
-            ? encodeHpackHeaderBlock(validated)
-            : encodeHeaderBlock(validated, wireRaw, true));
+        const hdrBlock = reqPadStrategy === HTTP2_CONSTANTS.PADDING_STRATEGY_ALIGNED
+          ? encodeHpackHeaderBlock(validated)
+          : encodeHeaderBlock(validated, wireRaw);
         if (hdrBlock.length > this._maxSendHeaderBlockLength) {
           this._streams.delete(id);
           stream.rstCode = HTTP2_CONSTANTS.NGHTTP2_REFUSED_STREAM;
