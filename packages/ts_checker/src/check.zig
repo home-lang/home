@@ -24927,13 +24927,7 @@ pub const Checker = struct {
             } else {
                 var ret_types: std.ArrayListUnmanaged(TypeId) = .empty;
                 defer ret_types.deinit(self.gpa);
-                try self.collectReturnTypes(f.body, &ret_types);
-                if (self.strict_flags.strict_null_checks and
-                    ret_types.items.len > 0 and
-                    self.fnBodyHasBareReturn(f.body))
-                {
-                    try ret_types.append(self.gpa, types.Primitive.undefined_t);
-                }
+                try self.collectBodyReturnTypes(f.body, &ret_types);
                 if (f.name != hir_mod.none_node_id and
                     self.hir.kindOf(f.name) == .identifier and
                     try self.functionBodyReturnsOnlyDirectSelfCalls(f.body, hir_mod.identifierOf(self.hir, f.name).name))
@@ -38247,7 +38241,7 @@ pub const Checker = struct {
         else if (f.body != hir_mod.none_node_id and self.hir.kindOf(f.body) == .block_stmt) blk: {
             var ret_types: std.ArrayListUnmanaged(TypeId) = .empty;
             defer ret_types.deinit(self.gpa);
-            try self.collectReturnTypes(f.body, &ret_types);
+            try self.collectBodyReturnTypes(f.body, &ret_types);
             break :blk if (ret_types.items.len == 0)
                 self.valuelessBlockBodyReturnType(f.body)
             else if (ret_types.items.len == 1)
@@ -40339,6 +40333,17 @@ pub const Checker = struct {
         return null;
     }
 
+    /// The types a function body returns. Reaching its end, or a bare
+    /// `return`, returns undefined once another path returns a value.
+    fn collectBodyReturnTypes(self: *Checker, body: NodeId, out: *std.ArrayListUnmanaged(TypeId)) CheckError!void {
+        try self.collectReturnTypes(body, out);
+        if (self.strict_flags.strict_null_checks and out.items.len > 0 and
+            (self.fnBodyHasBareReturn(body) or !self.statementDefinitelyExits(body)))
+        {
+            try out.append(self.gpa, types.Primitive.undefined_t);
+        }
+    }
+
     fn collectReturnTypes(
         self: *Checker,
         node: NodeId,
@@ -41346,7 +41351,7 @@ pub const Checker = struct {
 
         var return_types: std.ArrayListUnmanaged(TypeId) = .empty;
         defer return_types.deinit(self.gpa);
-        try self.collectReturnTypes(f.body, &return_types);
+        try self.collectBodyReturnTypes(f.body, &return_types);
         const return_t: TypeId = if (return_types.items.len == 0)
             types.Primitive.void_t
         else if (return_types.items.len == 1)
@@ -210447,7 +210452,7 @@ pub const Checker = struct {
         if (self.hir.kindOf(f.body) == .block_stmt) {
             var ret_types: std.ArrayListUnmanaged(TypeId) = .empty;
             defer ret_types.deinit(self.gpa);
-            try self.collectReturnTypes(f.body, &ret_types);
+            try self.collectBodyReturnTypes(f.body, &ret_types);
             ret_t = if (ret_types.items.len == 0)
                 self.valuelessBlockBodyReturnType(f.body)
             else if (ret_types.items.len == 1)
@@ -210616,7 +210621,7 @@ pub const Checker = struct {
             else if (self.hir.kindOf(f.body) == .block_stmt) blk: {
                 var ret_types: std.ArrayListUnmanaged(TypeId) = .empty;
                 defer ret_types.deinit(self.gpa);
-                try self.collectReturnTypes(f.body, &ret_types);
+                try self.collectBodyReturnTypes(f.body, &ret_types);
                 break :blk if (ret_types.items.len == 0)
                     self.valuelessBlockBodyReturnType(f.body)
                 else if (ret_types.items.len == 1)
@@ -210676,7 +210681,7 @@ pub const Checker = struct {
         if (!declares_return and self.hir.kindOf(f.body) == .block_stmt) {
             var ret_types: std.ArrayListUnmanaged(TypeId) = .empty;
             defer ret_types.deinit(self.gpa);
-            try self.collectReturnTypes(f.body, &ret_types);
+            try self.collectBodyReturnTypes(f.body, &ret_types);
             ret_t = if (ret_types.items.len == 0)
                 self.valuelessBlockBodyReturnType(f.body)
             else if (ret_types.items.len == 1)
@@ -335510,6 +335515,20 @@ test "checker: a return inside a for...of loop is a return" {
         \\function f(xs: number[]) { for (const x of xs) { if (x > 1) return x; } return null; } const a: number | null = f([]); function g(o: { a: 1 }) { for (const k in o) return k; return ""; } g({ a: 1 }).length; const h = (xs: number[]) => { outer: for (const x of xs) { for (const y of xs) { if (x < y) return [x]; continue outer; } } return []; }; const hs: number[] = h([]);
         \\class L<T extends { id: number }> { xs: T[] = []; find(id: number) { for (const x of this.xs) if (x.id === id) return x; return null; } two(xs: { v: string }[]) { for (const { v } of xs) return v; return ""; } } declare const l: L<{ id: number; n: string }>; const found = l.find(1); if (found) found.n.length; l.two([]).length;
         \\const bad: string = f([]);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a function that can reach its end may return undefined" {
+    const b = try newBoundSetup(
+        \\type S = { k: "a"; x: number } | { k: "b"; y: string }; function area(s: S) { switch (s.k) { case "a": return s.x; case "b": return s.y; } } const r: string | number = area(null!); function th(n: number) { if (n) return 1; throw 1; } const t: number = th(1); function wt(n: number) { while (true) { if (n) return 2; } } const w: number = wt(1); const tr = (n: number) => { try { return n; } finally { n; } }; tr(1).toFixed(); function sw(n: number) { switch (n) { case 1: return 1; default: throw 1; } } sw(1).toFixed();
+        \\function f(n: number) { if (n) return n; } const a: number | undefined = f(1); const cb: () => void = () => { if (r) return 1; }; declare function eff(f: () => void | (() => void)): void; eff(() => { if (r) return () => {}; }); const o = { m(n: number) { if (n) return n; } }; const b: number | undefined = o.m(1); const c: (number | undefined)[] = [1].map(x => { if (x) return x; });
+        \\const bad: number = f(1);
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
