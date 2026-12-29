@@ -1328,6 +1328,9 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   }
 
   function utilInspectInternal(val, opts, depth, seen, circSet, circIds) {
+    if (depth > 600) {
+      return utilStylize('[Object: Inspection interrupted prematurely. Maximum call stack size exceeded.]', 'special', opts);
+    }
     const maxDepth = opts.depth === null ? Infinity : (typeof opts.depth === 'number' ? opts.depth : utilDefaultOptions.depth);
     const breakLength = typeof opts.breakLength === 'number' ? opts.breakLength : utilDefaultOptions.breakLength;
     const compact = opts.compact !== undefined ? opts.compact : utilDefaultOptions.compact;

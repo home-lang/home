@@ -804,6 +804,12 @@ globalThis.__home_tool_init_vm = function(deps) {
       if (sandbox && sandbox !== entry.global) entry.sandbox = sandbox;
       const beforeKeys = shouldSync ? new Set(Reflect.ownKeys(sandbox)) : null;
       const protoSnapshots = shouldSync ? syncInToRealm(sandbox, entry.global) : null;
+      const prevVmSyncOut = globalThis.__home_vm_active_sync_out;
+      if (shouldSync) {
+        globalThis.__home_vm_active_sync_out = () => {
+          syncOutFromRealm(sandbox, entry.global, entry.baselineKeys, entry.initialValues, beforeKeys, protoSnapshots, explicitAssigned);
+        };
+      }
       try {
         return runWithVmDeadline(timeoutMs || 0, (effTimeout) => {
           const res = nativeEvalRealm(entry.id, runCode, filename || 'evalmachine.<anonymous>', lineOffset || 0, effTimeout, Boolean(breakOnSigint));
@@ -824,6 +830,7 @@ globalThis.__home_tool_init_vm = function(deps) {
       } catch (err) {
         throw formatVmThrownStack(err, codeStr, filename, lineOffset, columnOffset, displayErrors);
       } finally {
+        globalThis.__home_vm_active_sync_out = prevVmSyncOut;
         entry.sandbox = prevSandbox;
         if (installedDynImport) {
           try { delete entry.global.__home_vm_dyn_import; } catch {}

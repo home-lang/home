@@ -11088,10 +11088,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       class SourceMap {
         constructor(payload, options) {
           if (!payload || typeof payload !== 'object') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "payload" argument must be of type object.', TypeError);
+            const recv = payload === undefined ? ' Received undefined'
+              : (payload === null ? ' Received null' : ` Received type ${typeof payload} (${typeof payload === 'string' ? `'${payload}'` : String(payload)})`);
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "payload" argument must be of type object.${recv}`, TypeError);
           }
           if (options !== undefined && (options === null || typeof options !== 'object')) {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+            const recv = options === null ? ' Received null' : ` Received type ${typeof options} (${typeof options === 'string' ? `'${options}'` : String(options)})`;
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${recv}`, TypeError);
           }
           this[kSmPayload] = payload;
           this[kSmEntries] = decodeSourceMapMappings(payload);

@@ -311,7 +311,12 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
       emitHook('init', id, type, triggerId, resource);
     },
     runWithScope(id, triggerId, resource, frame, fn, thisArg, args) {
-      const previous = swapContext(frame);
+      let previous;
+      let swapped = false;
+      try {
+        previous = swapContext(frame);
+        swapped = true;
+      } catch {}
       execStack.push({ asyncId: id, triggerAsyncId: triggerId, resource });
       emitHook('before', id);
       try {
@@ -320,7 +325,9 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
       finally {
         emitHook('after', id);
         execStack.pop();
-        swapContext(previous);
+        if (swapped) {
+          try { swapContext(previous); } catch {}
+        }
       }
     },
     emitDestroy(id) {
@@ -330,7 +337,7 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
       return getContext();
     },
     swapFrame(frame) {
-      return swapContext(frame);
+      try { return swapContext(frame); } catch { return undefined; }
     },
   };
 

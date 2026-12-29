@@ -61,6 +61,7 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
     const handle = new Timeout();
     const hasContext = typeof getContext === 'function' && typeof swapContext === 'function';
     const context = hasContext ? getContext() : undefined;
+    const vmSyncOut = typeof globalThis.__home_vm_active_sync_out === 'function' ? globalThis.__home_vm_active_sync_out : null;
     const ah = globalThis.__home_async_hooks_internal;
     const asyncId = ah ? ah.allocId() : 0;
     const triggerId = ah ? ah.executionAsyncId() : 0;
@@ -81,11 +82,16 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
         } catch (error) {
           uncaught(error);
         } finally {
+          if (vmSyncOut) { try { vmSyncOut(); } catch {} }
           if (!repeat) emitDestroyed();
         }
         return;
       }
-      const previous = hasContext ? swapContext(context) : undefined;
+      let previous;
+      let swapped = false;
+      if (hasContext) {
+        try { previous = swapContext(context); swapped = true; } catch {}
+      }
       try {
         try {
           Reflect.apply(callback, handle, args);
@@ -95,7 +101,8 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
         }
       }
       finally {
-        if (hasContext) swapContext(previous);
+        if (vmSyncOut) { try { vmSyncOut(); } catch {} }
+        if (swapped) { try { swapContext(previous); } catch {} }
       }
     }, milliseconds, true, repeat);
     if (!(id > 0)) throw new Error('Native timer registration failed');
@@ -177,10 +184,15 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
             anyThrew = true;
             uncaught(error);
           } finally {
+            if (item.vmSyncOut) { try { item.vmSyncOut(); } catch {} }
             item.emitDestroyed();
           }
         } else {
-          const previous = item.hasContext ? swapContext(item.context) : undefined;
+          let previous;
+          let swapped = false;
+          if (item.hasContext) {
+            try { previous = swapContext(item.context); swapped = true; } catch {}
+          }
           try {
             try { Reflect.apply(item.callback, item.handle, item.args); }
             catch (error) {
@@ -189,7 +201,8 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
               uncaught(error);
             }
           } finally {
-            if (item.hasContext) swapContext(previous);
+            if (item.vmSyncOut) { try { item.vmSyncOut(); } catch {} }
+            if (swapped) { try { swapContext(previous); } catch {} }
           }
         }
         if (!threw && typeof globalThis.__home_flush_next_ticks === 'function') {
@@ -230,6 +243,7 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
     immediateStates.set(handle, state);
     const hasContext = typeof getContext === 'function' && typeof swapContext === 'function';
     const context = hasContext ? getContext() : undefined;
+    const vmSyncOut = typeof globalThis.__home_vm_active_sync_out === 'function' ? globalThis.__home_vm_active_sync_out : null;
     const ah = globalThis.__home_async_hooks_internal;
     const asyncId = ah ? ah.allocId() : 0;
     const triggerId = ah ? ah.executionAsyncId() : 0;
@@ -242,7 +256,7 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
       }
     };
     state.emitDestroyed = emitDestroyed;
-    immediateQueue.push({ handle, state, callback, args, hasContext, context, ah, asyncId, triggerId, emitDestroyed });
+    immediateQueue.push({ handle, state, callback, args, hasContext, context, vmSyncOut, ah, asyncId, triggerId, emitDestroyed });
     syncImmediateBatch();
     if (!(immediateBatchId > 0)) {
       state.active = false;
