@@ -2430,17 +2430,40 @@
   if (isAppMode) delete globalThis.__home_tool_app_mode;
   let runTestsFn = null;
   if (isTestMode) {
+    const baseBunTest = builtins['bun:test'];
     let fullBunTest = null;
-    if (typeof bunTestFactory === 'function') {
-      fullBunTest = bunTestFactory(builtins['bun:test'], nodeExtras.isDeepEqual, nodeExtras.isDeepStrictEqual, nodeExtras.inspectValue);
-      runTestsFn = fullBunTest.__runAllTests;
-      const nodeTestApi = fullBunTest.__nodeTest;
-      delete fullBunTest.__runAllTests;
-      delete fullBunTest.__nodeTest;
-      builtins['bun:test'] = fullBunTest;
-      builtins['node:test'] = nodeTestApi;
-      builtins.test = nodeTestApi;
-    }
+    let nodeTestApi = null;
+    const ensureBunTest = () => {
+      if (!fullBunTest) {
+        let factory = bunTestFactory;
+        if (typeof factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+          globalThis.__home_tool_eval_lazy('bun_test');
+          factory = globalThis.__home_tool_bun_test_factory;
+          delete globalThis.__home_tool_bun_test_factory;
+        }
+        if (typeof factory === 'function') {
+          fullBunTest = factory(baseBunTest, nodeExtras.isDeepEqual, nodeExtras.isDeepStrictEqual, nodeExtras.inspectValue);
+          runTestsFn = fullBunTest.__runAllTests;
+          nodeTestApi = fullBunTest.__nodeTest;
+          delete fullBunTest.__runAllTests;
+          delete fullBunTest.__nodeTest;
+        } else {
+          fullBunTest = baseBunTest;
+          nodeTestApi = {};
+        }
+        Object.defineProperty(builtins, 'bun:test', { value: fullBunTest, writable: true, enumerable: true, configurable: true });
+        Object.defineProperty(builtins, 'node:test', { value: nodeTestApi, writable: true, enumerable: true, configurable: true });
+        Object.defineProperty(builtins, 'test', { value: nodeTestApi, writable: true, enumerable: true, configurable: true });
+      }
+      return fullBunTest;
+    };
+    Object.defineProperty(builtins, 'bun:test', { get: ensureBunTest, set(v) { fullBunTest = v; Object.defineProperty(builtins, 'bun:test', { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
+    Object.defineProperty(builtins, 'node:test', { get() { ensureBunTest(); return nodeTestApi; }, set(v) { nodeTestApi = v; Object.defineProperty(builtins, 'node:test', { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
+    Object.defineProperty(builtins, 'test', { get() { ensureBunTest(); return nodeTestApi; }, set(v) { nodeTestApi = v; Object.defineProperty(builtins, 'test', { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
+    runTestsFn = function runBunTestsLazy(...args) {
+      ensureBunTest();
+      return typeof runTestsFn === 'function' && runTestsFn !== runBunTestsLazy ? runTestsFn(...args) : undefined;
+    };
     if (builtins['node:worker_threads'] === undefined) {
       const wt = { isMainThread: true, threadId: 0, workerData: null, resourceLimits: {}, parentPort: null };
       builtins['node:worker_threads'] = wt;
@@ -2456,7 +2479,7 @@
     }
     const nativeGcRun = globalThis.__home_tool_gc_run;
     const nativeMemStats = globalThis.__home_tool_process_memory_usage;
-    bunApi.jest = function jest(_path) { return fullBunTest; };
+    bunApi.jest = function jest(_path) { return ensureBunTest(); };
     bunApi.gc = function gc(sync) {
       if (typeof nativeGcRun === 'function') nativeGcRun(Boolean(sync));
     };

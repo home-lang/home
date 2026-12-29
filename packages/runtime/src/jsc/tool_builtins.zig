@@ -1,8 +1,44 @@
 //! Real, deliberately bounded built-in adapters for the repository-tool host.
 const std = @import("std");
+const api = @import("extern_fns.zig");
+const callback = @import("callback.zig");
 const evaluate = @import("evaluate.zig");
 const opaques = @import("opaques.zig");
 const minified_js = @import("minified_js");
+
+fn evalLazyBuiltin(
+    ctx: ?*opaques.JSContextRef,
+    _: ?*opaques.JSObject,
+    _: ?*opaques.JSObject,
+    count: usize,
+    args: [*c]const ?*opaques.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*opaques.JSValue {
+    const c = ctx orelse return null;
+    if (count < 1) return api.JSValueMakeBoolean(c, false);
+    const js_str = api.JSValueToStringCopy(c, args[0], exception) orelse return api.JSValueMakeBoolean(c, false);
+    defer api.JSStringRelease(js_str);
+    var buf: [64]u8 = undefined;
+    const n = api.JSStringGetUTF8CString(js_str, &buf, buf.len);
+    const name = if (n > 0) buf[0 .. n - 1] else "";
+    const src: ?[]const u8 = if (std.mem.eql(u8, name, "bun_test"))
+        minified_js.tool_bun_test
+    else if (std.mem.eql(u8, name, "node_tls"))
+        minified_js.tool_node_tls
+    else if (std.mem.eql(u8, name, "node_http2"))
+        minified_js.tool_node_http2
+    else if (std.mem.eql(u8, name, "node_wasi"))
+        minified_js.tool_node_wasi
+    else if (std.mem.eql(u8, name, "node_stream_iter"))
+        minified_js.tool_node_stream_iter
+    else
+        null;
+    if (src) |s| {
+        const ok = evalBuiltin(std.heap.page_allocator, c, s, "home:tool-lazy-builtin");
+        return api.JSValueMakeBoolean(c, ok);
+    }
+    return api.JSValueMakeBoolean(c, false);
+}
 
 fn evalBuiltin(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, source: []const u8, label: [:0]const u8) bool {
     // Pass null source_url so zig-js does not retain ~1.6 MB of builtin JS source
@@ -50,8 +86,10 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
         minified_js.tool_bun_extras ++ "\n;\n";
 
     if (include_compat) {
+        if (api.JSContextGetGlobalObject(ctx)) |g| {
+            callback.registerCallback(ctx, @ptrCast(g), "__home_tool_eval_lazy", evalLazyBuiltin);
+        }
         const compat_bundle = core_prefix ++
-            (if (!is_app) minified_js.tool_bun_test ++ "\n;\n" else "") ++
             minified_js.tool_net_dgram ++ "\n;\n" ++
             minified_js.tool_http_wire ++ "\n;\n" ++
             minified_js.tool_node_compat_ext ++ "\n;\n" ++
