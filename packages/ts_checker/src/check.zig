@@ -170112,9 +170112,25 @@ pub const Checker = struct {
         const target_t = try self.contextualTargetTypeForExpression(expr) orelse
             self.enclosingReturnTargetType(expr) orelse
             return false;
+        if (self.uninferredContextAddsNothing(target_t)) return false;
         return target_t != types.Primitive.none and
             target_t != types.Primitive.any and
             target_t != types.Primitive.unknown;
+    }
+
+    /// `id(Promise.resolve("a"))` infers `S` from the promise, so an `S` that
+    /// is still open says nothing about it. One constrained to literals would
+    /// keep the literal.
+    fn uninferredContextAddsNothing(self: *Checker, target_t: TypeId) bool {
+        if (target_t >= self.interner.pool.typeCount() or !self.containsFreeTypeParameter(target_t)) return false;
+        const payload_t = self.evalAwaited(target_t);
+        const payload_flags = self.interner.pool.flagsOf(payload_t);
+        if (!payload_flags.is_type_parameter) return payload_flags.is_conditional or payload_flags.is_object_type;
+        const constraint = self.typeParameterConstraint(payload_t) orelse return true;
+        if (constraint >= self.interner.pool.typeCount()) return true;
+        const flags = self.interner.pool.flagsOf(constraint);
+        return constraint == types.Primitive.unknown or constraint == types.Primitive.any or
+            (flags.is_object_type and !flags.is_union);
     }
 
     fn objectAssignTargetSatisfies(self: *Checker, target_t: TypeId, constraint_t: TypeId) CheckError!bool {
@@ -332337,5 +332353,18 @@ test "checker: a leading rest argument list splits a variadic tuple" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a promise passed to a generic call keeps its value" {
+    const b = try newBoundSetup(
+        \\declare function id<S>(s: S): S; declare function un<S>(s: Promise<S>): S; const a: Promise<string> = id(Promise.resolve("a")); const b: { a: number } = un(Promise.resolve({ a: 1 })); class Q<T> { constructor(public p: Promise<T>) {} g(): T { return null!; } } const q: number = new Q(Promise.resolve(1)).g(); declare function lit<S extends string>(s: Promise<S>): S; const c: "a" = lit(Promise.resolve("a"));
+        \\const d: number = un(Promise.resolve("a"));
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
