@@ -20,6 +20,7 @@
   const tcpListenClose = globalThis.__home_app_listen_close;
   const fetchStart = globalThis.__home_app_fetch_start;
   const fetchPoll = globalThis.__home_app_fetch_poll;
+  const fetchCancel = globalThis.__home_app_fetch_cancel;
   const spawnAsyncNative = globalThis.__home_app_spawn_async;
   const spawnDetachedNative = globalThis.__home_app_spawn_detached;
   const waitpidNative = globalThis.__home_app_waitpid;
@@ -71,7 +72,7 @@
     '__home_app_http_serve', '__home_app_http_serve_raw', '__home_app_http_serve_unix', '__home_app_http_finish', '__home_app_http_finish_raw', '__home_app_http_stream_start',
     '__home_app_http_stream_chunk', '__home_app_http_stream_end', '__home_app_http_stream_open',
     '__home_app_http_detach', '__home_app_http_stop', '__home_app_listen_open', '__home_app_listen_close',
-    '__home_app_fetch_start', '__home_app_fetch_poll',
+    '__home_app_fetch_start', '__home_app_fetch_poll', '__home_app_fetch_cancel',
     '__home_app_spawn_async', '__home_app_spawn_detached', '__home_app_waitpid', '__home_app_kill',
     '__home_app_fd_read_into', '__home_app_fd_write_from', '__home_app_fd_close',
     '__home_app_register_pipe_fd', '__home_app_unregister_pipe_fd', '__home_app_take_signals', '__home_app_set_signal_mask',
@@ -1635,6 +1636,43 @@
   // -------------------------------------------------------------------------
 
   const activeFetches = [];
+
+  function endFetch(f) {
+    f.done = true;
+    if (f.id >= 0) fetchCancel(f.id);
+  }
+
+  // The body of a response whose length nobody announced. Each pull takes what
+  // has arrived since, and dropping the stream closes the connection.
+  function openLiveFetch(f) {
+    const live = f.live = { controller: null, wanted: false, received: 0 };
+    return new globalThis.ReadableStream({
+      start(controller) { live.controller = controller; },
+      pull() { live.wanted = true; },
+      cancel() { if (!f.done) endFetch(f); },
+    });
+  }
+
+  function readLiveFetch(f, res) {
+    const { live } = f;
+    live.wanted = false;
+    if (res.chunk) {
+      live.received += res.chunk.byteLength;
+      if (f.maxDecompressedBytes > 0 && live.received > f.maxDecompressedBytes) {
+        if (!res.done) endFetch(f);
+        f.done = true;
+        const err = new RangeError(`Decompressed fetch response (${live.received} bytes) exceeds maxDecompressedBytes (${f.maxDecompressedBytes})`);
+        err.code = 'ERR_BUFFER_TOO_LARGE';
+        live.controller.error(err);
+        return;
+      }
+      live.controller.enqueue(res.chunk);
+    }
+    if (!res.done) return;
+    f.done = true;
+    if (res.error) live.controller.error(new TypeError(res.error));
+    else live.controller.close();
+  }
   const activePipes = [];
   const activeWritablePipes = [];
   const activeHttpStreams = [];
@@ -2278,8 +2316,10 @@
         const perfStartTime = (globalThis.performance && typeof globalThis.performance.now === 'function') ? globalThis.performance.now() : 0;
         const ah = globalThis.__home_async_hooks_internal;
         const fetchFrame = ah ? ah.captureFrame() : undefined;
-        const id = fetchStart(method, url, headersJson, reqBody, false, followRedirects, decompress, unixSocketPath);
-        if (id < 0) {
+        // -2 means that all the slots are taken: the event loop tries again when one is free.
+        const start = () => fetchStart(method, url, headersJson, reqBody, false, followRedirects, decompress, unixSocketPath);
+        const id = start();
+        if (id < 0 && id !== -2) {
           reject(new TypeError('fetch failed: unable to start HTTP request'));
           return;
         }
@@ -2293,14 +2333,16 @@
             }
           : resolve;
         const entry = {
-          id, url, method, reqHeaders, reqBody, decompress, maxDecompressedBytes,
+          id, start, live: null, url, method, reqHeaders, reqBody, decompress, maxDecompressedBytes,
           perfStartTime, fetchFrame, resolve: resolveWrapped, reject, signal, done: false,
         };
         if (signal && typeof signal.addEventListener === 'function') {
           signal.addEventListener('abort', () => {
             if (entry.done) return;
-            entry.done = true;
-            reject(signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+            const reason = signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+            endFetch(entry);
+            if (entry.live) entry.live.controller.error(reason);
+            else reject(reason);
           }, { once: true });
         }
         activeFetches.push(entry);
@@ -2692,20 +2734,41 @@
     }
 
     // 2. Background native TLS fetches
+    for (const f of activeFetches) {
+      if (f.id !== -2 || f.done) continue;
+      f.id = f.start();
+      if (f.id === -2) break;
+      if (f.id < 0) {
+        f.done = true;
+        f.reject(new TypeError('fetch failed: unable to start HTTP request'));
+      }
+    }
     for (let i = activeFetches.length - 1; i >= 0; i--) {
       const f = activeFetches[i];
+      if (f.id < 0) {
+        if (f.done) activeFetches.splice(i, 1);
+        else hasActive = true;
+        continue;
+      }
+      // Its reader is busy with the last part, so the rest can wait where it is.
+      if (f.live && !f.live.wanted && !f.done) continue;
       const res = fetchPoll(f.id);
       if (res === null || res === undefined) {
         if (!f.done) hasActive = true;
         continue;
       }
-      activeFetches.splice(i, 1);
       didWork = true;
+      const over = res.done || !(res.live || res.chunk);
+      if (over) activeFetches.splice(i, 1);
       if (f.done) {
         if (res.bodyFile) { try { fs.unlinkSync(res.bodyFile); } catch {} }
         continue;
       }
-      f.done = true;
+      if (f.live) {
+        readLiveFetch(f, res);
+        continue;
+      }
+      if (!res.live) f.done = true;
       const ah = globalThis.__home_async_hooks_internal;
       const prevFrame = ah && f.fetchFrame !== undefined ? ah.swapFrame(f.fetchFrame) : undefined;
       try {
@@ -2801,8 +2864,8 @@
         } else {
           let hdrs = [];
           try { hdrs = JSON.parse(res.headersJson || '[]'); } catch {}
-          let finalBody = res.body || null;
-          if (f.decompress !== false && finalBody && finalBody.byteLength > 0) {
+          let finalBody = res.live ? openLiveFetch(f) : res.body || null;
+          if (f.decompress !== false && !res.live && finalBody && finalBody.byteLength > 0) {
             const ceIdx = hdrs.findIndex(([k]) => String(k).toLowerCase() === 'content-encoding');
             if (ceIdx >= 0) {
               const ceVal = String(hdrs[ceIdx][1] || '').trim().toLowerCase();
