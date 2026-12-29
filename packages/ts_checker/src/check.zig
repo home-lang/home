@@ -12986,7 +12986,7 @@ pub const Checker = struct {
                     try self.pushNarrowScope();
                     {
                         defer self.popNarrowScope();
-                        try self.primeAnnotatedLoopFlowTypes(w.body);
+                        try self.primeAnnotatedLoopFlowTypes(w.cond, w.body);
                     }
                 }
                 try self.pushNarrowScope();
@@ -101504,7 +101504,7 @@ pub const Checker = struct {
         return false;
     }
 
-    fn primeAnnotatedLoopFlowTypes(self: *Checker, body: NodeId) CheckError!void {
+    fn primeAnnotatedLoopFlowTypes(self: *Checker, condition: NodeId, body: NodeId) CheckError!void {
         const diagnostic_start = self.diagnostics.items.len;
         const previous = self.priming_annotated_loop_flow;
         self.priming_annotated_loop_flow = true;
@@ -101512,6 +101512,9 @@ pub const Checker = struct {
             self.priming_annotated_loop_flow = previous;
             self.diagnostics.shrinkRetainingCapacity(diagnostic_start);
         }
+        // `while (l.r) l = l.r;` assigns what the condition has tested.
+        _ = try self.checkExpression(condition);
+        try self.applyTypeGuard(condition, true);
         try self.checkStatement(body);
     }
 
@@ -154025,6 +154028,17 @@ pub const Checker = struct {
     }
 
     /// A property's type on an estimated object, for a loop head estimate.
+    /// `a.b.c` twice, with or without `?.`.
+    fn memberAccessesReadSameReference(self: *Checker, a: NodeId, b: NodeId) bool {
+        const kind = self.hir.kindOf(a);
+        if (kind != self.hir.kindOf(b)) return false;
+        if (kind == .identifier) return hir_mod.identifierOf(self.hir, a).name == hir_mod.identifierOf(self.hir, b).name;
+        if (kind != .member_access) return false;
+        const left = hir_mod.memberOf(self.hir, a);
+        const right = hir_mod.memberOf(self.hir, b);
+        return left.name == right.name and self.memberAccessesReadSameReference(left.object, right.object);
+    }
+
     fn estimateMemberType(
         self: *Checker,
         node: NodeId,
@@ -154044,6 +154058,10 @@ pub const Checker = struct {
         if (member_t == types.Primitive.none) return null;
         // An optional property reads as possibly `undefined`.
         const optional_property = self.strict_flags.strict_null_checks and self.objectMemberAccessIsOptional(base, member.name);
+        // `while (l.r) { l = l.r; }` assigns what the condition just tested.
+        if (walk.path) |guard| {
+            if (guard.when_true and self.memberAccessesReadSameReference(guard.condition, node)) return try self.logicalOrTruthyType(member_t);
+        }
         if ((member.optional and nullish) or optional_property) {
             return self.interner.internUnion(&.{ member_t, types.Primitive.undefined_t }) catch return error.OutOfMemory;
         }
@@ -158475,7 +158493,9 @@ pub const Checker = struct {
             const possible = if (when_true)
                 self.logicalTypeCanBeTruthy(prop_t)
             else
-                self.logicalTypeCanBeFalsy(prop_t);
+                // A member's type leaves out the `undefined` of `r?: N`.
+                self.logicalTypeCanBeFalsy(prop_t) or
+                    if (try self.mappedSourceMemberInfo(candidate, prop_name)) |member| member.is_optional else false;
             if (possible) {
                 if (use_heap_kept) {
                     try heap_kept.append(self.gpa, candidate);
@@ -331288,5 +331308,18 @@ test "checker: the rest of a destructured parameter keeps its type" {
     try s.checker.checkSourceFile(s.root);
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: a loop condition narrows an optional member" {
+    const s = try newSetup(
+        \\interface N { v: number; r?: N; l: N | null } function f(t: N | undefined) { let l = t; while (l?.r) l = l.r; if (l) l.v.toFixed(); } function g(t: N) { let l: N | undefined = t; while (l.r) { l = l.r; } l.v; let c: N | null = t; while (c.l) { c = c.l; } c.v; }
+        \\function h(t: N | undefined) { let l = t; while (l?.r) l = l.r; const x: never = l; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
 }
