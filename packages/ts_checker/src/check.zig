@@ -88825,10 +88825,12 @@ pub const Checker = struct {
                                     if (try self.substitutionReference(info.body, &subs, null)) |reference| return reference;
                                 }
                                 // The same holds for `keyof Params<Rest>` inside `Params`,
-                                // and for `Params<Rest>` in a type that takes a string apart.
+                                // for `Params<Rest>` in a type that takes a string or a tuple
+                                // apart, and for `Fill<N, [...A, 0]>` that builds a tuple up.
                                 if (info.body_node != hir_mod.none_node_id and self.hir.kindOf(info.body_node) == .conditional_type and
                                     (self.hir.kindOf(self.hir.parentOf(type_node)) == .keyof_type or
-                                        self.conditionalParsesString(info.body_node)))
+                                        self.conditionalParsesString(info.body_node) or
+                                        self.conditionalWalksTuple(info.body_node)))
                                 {
                                     const declaration = self.hir.parentOf(info.body_node);
                                     if (self.hir.kindOf(declaration) == .type_alias_decl) {
@@ -194271,6 +194273,22 @@ pub const Checker = struct {
     fn conditionalParsesString(self: *Checker, node: NodeId) bool {
         const conditional = hir_mod.conditionalTypeOf(self.hir, node);
         return self.hir.kindOf(conditional.extends) == .template_literal_type;
+    }
+
+    /// `T extends [infer H, ...infer R] ? … : …`, or `A["length"] extends N ? … : …`
+    fn conditionalWalksTuple(self: *Checker, node: NodeId) bool {
+        const conditional = hir_mod.conditionalTypeOf(self.hir, node);
+        if (self.hir.kindOf(conditional.extends) == .tuple_type) {
+            for (hir_mod.tupleTypeElements(self.hir, conditional.extends)) |element| {
+                if (self.hir.kindOf(element) == .rest_type) return true;
+            }
+        }
+        if (self.hir.kindOf(conditional.check) != .indexed_access_type) return false;
+        const index = hir_mod.indexedAccessTypeOf(self.hir, conditional.check).index;
+        const source = self.source orelse return false;
+        const span = self.hir.spanOf(index);
+        if (span.end > source.len or span.end < span.start + 2) return false;
+        return std.mem.eql(u8, source[span.start + 1 .. span.end - 1], "length");
     }
 
     /// The substituted type, expanded when it is a reference such as
@@ -332104,6 +332122,19 @@ test "checker: a destructured callback parameter has the type of its context" {
     const b = try newBoundSetup(
         \\interface P { s(o: { a?: number }): void } const p: P = { s({ a = 2 }) { const n: number = a; } }; const q: P = { s: ({ a = 2, ...r }) => { const n: number = a; } }; const f: (o: [string, number?]) => void = ([a, b = 1]) => { const n: number = b; const s: string = a; };
         \\const r: P = { s({ a = 2 }) { const s: string = a; } };
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a recursive tuple alias resolves for concrete arguments" {
+    const b = try newBoundSetup(
+        \\type Rev<T extends unknown[]> = T extends [infer H, ...infer R] ? [...Rev<R>, H] : []; const a: Rev<[1, 2, 3]> = [3, 2, 1]; type Zip<A extends unknown[], B extends unknown[]> = A extends [infer X, ...infer R] ? B extends [infer Y, ...infer S] ? [[X, Y], ...Zip<R, S>] : [] : []; const z: Zip<[1, 2], ["a", "b"]> = [[1, "a"], [2, "b"]]; type Build<N extends number, A extends unknown[] = []> = A["length"] extends N ? A : Build<N, [...A, 0]>; const b: Build<2> = [0, 0];
+        \\const c: Rev<[1, 2]> = [2, 2];
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
