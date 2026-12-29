@@ -2062,7 +2062,15 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
         plainBuf = subtleDecryptCore(unwrapAlgo, unwrappingKey, wrappedBytes);
       }
       if (format === 'jwk') {
-        const jwk = JSON.parse(Buffer.from(plainBuf).toString('utf8'));
+        let jwk;
+        try {
+          jwk = JSON.parse(Buffer.from(plainBuf).toString('utf8'));
+        } catch {
+          throw subtleErr('Invalid JWK JSON', 'DataError');
+        }
+        if (!jwk || typeof jwk !== 'object' || Array.isArray(jwk) || typeof jwk.kty !== 'string' || jwk.kty.length === 0) {
+          throw new TypeError('Invalid JWK: missing required property "kty"');
+        }
         return subtleCrypto.importKey('jwk', jwk, unwrappedKeyAlgo, extractable, keyUsages);
       }
       return subtleCrypto.importKey(format, plainBuf, unwrappedKeyAlgo, extractable, keyUsages);
@@ -5382,7 +5390,7 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
     ? cryptoApi.webcrypto
     : Object.create(globalThis.Crypto.prototype);
   Object.defineProperties(wc, {
-    subtle: { value: subtleCrypto, writable: true, enumerable: true, configurable: true },
+    subtle: { get() { return subtleCrypto; }, set() {}, enumerable: true, configurable: true },
     CryptoKey: { value: CryptoKey, writable: true, enumerable: true, configurable: true },
     randomUUIDv7: { value: cryptoApi.randomUUIDv7, writable: true, enumerable: true, configurable: true },
   });

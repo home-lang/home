@@ -3580,7 +3580,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   };
   webcryptoObj.randomUUID = cryptoApi.randomUUID;
   Object.defineProperties(webcryptoObj, {
-    subtle: { get() { ensureCryptoExt(); return cryptoApi.subtle; }, configurable: true, enumerable: true },
+    subtle: { get() { ensureCryptoExt(); return cryptoApi.subtle; }, set() {}, configurable: true, enumerable: true },
     CryptoKey: { get() { ensureCryptoExt(); return globalThis.CryptoKey; }, configurable: true, enumerable: true },
     randomUUIDv7: { get() { ensureCryptoExt(); return cryptoApi.randomUUIDv7; }, configurable: true, enumerable: true },
   });
