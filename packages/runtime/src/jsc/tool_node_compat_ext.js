@@ -142,7 +142,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (refreshGen !== gen) return res;
             if (kind === 'timeout' && !wrapper._destroyed && wrapper._idleTimeout !== -1 && wrapper._onTimeout !== null && wrapper._repeat && Number(wrapper._repeat) > 0) {
               const repDelay = Math.max(1, Math.trunc(Number(wrapper._repeat)));
-              inner = origSetTimeout(wrappedFn, repDelay, ...args);
+              inner = Reflect.apply(origSetTimeout, undefined, [wrappedFn, repDelay].concat(args));
               entry.inner = inner;
               if (!refd && inner && typeof inner.unref === 'function') inner.unref();
               return res;
@@ -151,11 +151,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (numericId) idToWrapper.delete(numericId);
             return res;
           };
+      // Without a spread: a program may have taken the iterator away from arrays.
       const createInner = () => (kind === 'interval'
-        ? origSetInterval(wrappedFn, effDelay, ...args)
+        ? Reflect.apply(origSetInterval, undefined, [wrappedFn, effDelay].concat(args))
         : kind === 'immediate'
-          ? origSetImmediate(wrappedFn, ...args)
-          : origSetTimeout(wrappedFn, Number.isFinite(d) && d >= 0 && d <= 2147483647 ? Math.trunc(d) : 1, ...args));
+          ? Reflect.apply(origSetImmediate, undefined, [wrappedFn].concat(args))
+          : Reflect.apply(origSetTimeout, undefined, [wrappedFn, Number.isFinite(d) && d >= 0 && d <= 2147483647 ? Math.trunc(d) : 1].concat(args)));
       let inner = createInner();
       let refd = true;
       const entry = { inner, kind, numericId };
