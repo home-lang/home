@@ -110030,7 +110030,8 @@ pub const Checker = struct {
         try visited.put(self.gpa, t, {});
         const flags = self.interner.pool.flagsOf(t);
         const payload_idx = self.interner.pool.payloadOf(t);
-        if (flags.is_type_parameter) {
+        // `U | readonly U[]` carries its member's flag.
+        if (flags.is_type_parameter and !flags.is_union and !flags.is_intersection) {
             if (self.isThisTypeParameter(t)) return;
             if (!subs.contains(t)) {
                 const fallback = if (use_constraints)
@@ -331742,6 +331743,19 @@ test "checker: a generic target types the handler of a Proxy" {
     const b = try newBoundSetup(
         \\type C<S> = { [K in keyof S]: S[K] }; function a<T extends object>(t: T): T { return new Proxy(t, { get: (o, k) => o[k as keyof T], set(o, k, v) { o[k as keyof T] = v; return true; } }); } function b<S>(): C<S> { return new Proxy({} as C<S>, { get: (_, p) => p }); }
         \\function c<T extends object>(t: T) { return new Proxy(t, { get: (o, k) => o.nope }); }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: flatMap accepts a callback that returns any" {
+    const b = try newBoundSetup(
+        \\interface N { v: number; kids: N[] } declare const an: any; const x: N[] = [1].flatMap(k => an); const all = (t: N): N[] => [t, ...t.kids.flatMap(k => all(k))]; const flat = <T,>(xs: (T | T[])[]): T[] => xs.flatMap(x => Array.isArray(x) ? flat(x) : [x]);
+        \\[1].flatMap(k => [k]).nope;
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
