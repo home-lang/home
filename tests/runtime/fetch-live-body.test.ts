@@ -3,6 +3,7 @@ import { createServer } from 'node:net'
 
 describe('fetch with a body that is still arriving', () => {
   let open = 0
+  let arrived = 0
   const server = Bun.serve({
     port: 0,
     hostname: '127.0.0.1',
@@ -17,7 +18,8 @@ describe('fetch with a body that is still arriving', () => {
         }))
       }
       if (pathname === '/slow') {
-        await Bun.sleep(100)
+        arrived++
+        await Bun.sleep(arrived <= 200 ? 1000 : 10)
         return new Response('slow')
       }
       let sending = true
@@ -72,7 +74,14 @@ describe('fetch with a body that is still arriving', () => {
   })
 
   test('lets more requests wait than can run at once', async () => {
-    const texts = await Promise.all(Array.from({ length: 300 }, async () => (await fetch(url('/slow'))).text()))
+    // A hundred at a time, as macOS drops connections once 128 of them wait to be accepted.
+    const all: Promise<string>[] = []
+    for (let sent = 100; sent <= 300; sent += 100) {
+      for (let i = 0; i < 100; i++) all.push(fetch(url('/slow')).then(response => response.text()))
+      while (sent < 300 && arrived < sent) await Bun.sleep(5)
+    }
+    const texts = await Promise.all(all)
+    expect(texts.length).toBe(300)
     expect(texts.every(text => text === 'slow')).toBe(true)
   })
 
