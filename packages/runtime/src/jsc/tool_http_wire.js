@@ -1609,6 +1609,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this.finished = true;
       }
       this._pendingWriteBytes = 0;
+      if (this.socket && this.socket._httpMessage === this) this.socket._httpMessage = null;
       const done = this._onFinished;
       this._onFinished = null;
       if (typeof done === 'function') done();
@@ -2679,6 +2680,34 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     return false;
   }
 
+  function attachIdleSocketListeners(agent, sock, connOpts, includeTimeoutAndData) {
+    if (!sock._homeIdleErrListener) {
+      sock._homeIdleErrListener = () => {
+        agent.removeSocket(sock, connOpts);
+        if (!sock.destroyed) sock.destroy();
+      };
+      sock.on('error', sock._homeIdleErrListener);
+    }
+    if (!sock._homeIdleCloseListener) {
+      sock._homeIdleCloseListener = () => agent.removeSocket(sock, connOpts);
+      sock.once('close', sock._homeIdleCloseListener);
+    }
+    if (sock.listenerCount('end') === 0 && !sock._homeIdleEndListener) {
+      sock._homeIdleEndListener = () => { if (!sock.destroyed) sock.destroy(); };
+      sock.once('end', sock._homeIdleEndListener);
+    }
+    if (includeTimeoutAndData) {
+      if (!sock._homeIdleTimeoutListener) {
+        sock._homeIdleTimeoutListener = () => {
+          agent.removeSocket(sock, connOpts);
+          if (!sock.destroyed) sock.destroy();
+        };
+        sock.on('timeout', sock._homeIdleTimeoutListener);
+      }
+
+    }
+  }
+
   class AgentImpl extends EventEmitter {
     constructor(options = {}) {
       super();
@@ -2828,6 +2857,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       return true;
     }
     reuseSocket(socket, req) {
+      if (socket && socket._homeIdleDataListener) {
+        socket.removeListener('data', socket._homeIdleDataListener);
+        socket._homeIdleDataListener = null;
+      }
       if (socket && typeof socket.ref === 'function') socket.ref();
       if (req) req.reusedSocket = true;
     }
@@ -2839,6 +2872,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (idx >= 0) map[name].splice(idx, 1);
           if (map[name].length === 0) delete map[name];
         }
+      }
+      if (s && s._homeIdleDataListener) {
+        s.removeListener('data', s._homeIdleDataListener);
+        s._homeIdleDataListener = null;
       }
       if (s && s._homeIdleErrListener) {
         s.removeListener('error', s._homeIdleErrListener);
@@ -3634,28 +3671,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               return;
             }
             agent.freeSockets[key].push(sock);
-            if (!sock._homeIdleErrListener) {
-              sock._homeIdleErrListener = () => {
-                agent.removeSocket(sock, connOpts);
-                if (!sock.destroyed) sock.destroy();
-              };
-              sock.on('error', sock._homeIdleErrListener);
-            }
-            if (!sock._homeIdleCloseListener) {
-              sock._homeIdleCloseListener = () => agent.removeSocket(sock, connOpts);
-              sock.once('close', sock._homeIdleCloseListener);
-            }
-            if (sock.listenerCount('end') === 0 && !sock._homeIdleEndListener) {
-              sock._homeIdleEndListener = () => { if (!sock.destroyed) sock.destroy(); };
-              sock.once('end', sock._homeIdleEndListener);
-            }
-            if (!sock._homeIdleTimeoutListener) {
-              sock._homeIdleTimeoutListener = () => {
-                agent.removeSocket(sock, connOpts);
-                if (!sock.destroyed) sock.destroy();
-              };
-              sock.on('timeout', sock._homeIdleTimeoutListener);
-            }
+            attachIdleSocketListeners(agent, sock, connOpts, true);
             if (!this._sockFreeEmitted) {
               this._sockFreeEmitted = true;
               sock.emit('free');
@@ -3932,6 +3948,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
           };
           res._onEndCleanup = () => {
+            res._beforeEndEmit = null;
+            res._onEndCleanup = null;
             if (this._responseDone) this._releaseOrCloseSocket(sock, res);
           };
 

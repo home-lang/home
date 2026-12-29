@@ -1599,7 +1599,7 @@ pub const Host = struct {
         while (true) {
             if (need_initial_checkpoint) {
                 need_initial_checkpoint = false;
-                if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
+                if (try timers.checkpointRejectionsOnly(uncaught_handler)) |diag| return diag;
             }
             if (self.force_quiesce) {
                 if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
@@ -1673,6 +1673,16 @@ pub const Host = struct {
                     if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
                 }
                 if (self.force_quiesce) return null;
+                if (self.gc_requested) {
+                    self.gc_requested = false;
+                    self.gc_work_ops = 0;
+                    self.last_gc_ms = nowMs();
+                    api.JSGarbageCollect(self.ctx);
+                    if (comptime @import("build_options").use_zig_js) {
+                        var fin_exc: ?*types.JSValue = null;
+                        _ = api.ZJSEvaluateScriptUTF8(self.ctx, "", 0, null, null, 1, &fin_exc);
+                    }
+                }
                 idle_iters = 0;
                 continue;
             }
@@ -1680,14 +1690,18 @@ pub const Host = struct {
             // 4b. Quiescent garbage collection: safe because no JS frame is on
             //     the stack here. Reclaims per-request / per-scan allocations
             //     so long-running desktop agents stay at a flat memory footprint.
-            if (self.gc_requested or self.gc_work_ops >= 32) {
+            if (self.gc_requested or self.gc_work_ops >= 4096) {
                 const now = nowMs();
                 const elapsed = now - self.last_gc_ms;
-                if (self.gc_requested or (self.gc_work_ops >= 32 and elapsed >= 500) or elapsed >= 2500) {
+                if (self.gc_requested or (self.gc_work_ops >= 4096 and elapsed >= 5000)) {
                     self.gc_requested = false;
                     self.gc_work_ops = 0;
                     self.last_gc_ms = now;
                     api.JSGarbageCollect(self.ctx);
+                    if (comptime @import("build_options").use_zig_js) {
+                        var fin_exc: ?*types.JSValue = null;
+                        _ = api.ZJSEvaluateScriptUTF8(self.ctx, "", 0, null, null, 1, &fin_exc);
+                    }
                 }
             }
 

@@ -10377,6 +10377,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
       }
     }
+    const normalizeNfcAngleHost = (raw, isHostOnly) => {
+      if (typeof raw !== 'string' || raw.indexOf('\u0338') === -1) return raw;
+      if (isHostOnly) {
+        return raw.replace(/<\u00AD*\u0338/g, '\u226E').replace(/>\u00AD*\u0338/g, '\u226F');
+      }
+      const m = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/?#]*)(.*)$/.exec(raw);
+      if (!m) return raw;
+      const fixedAuth = m[2].replace(/<\u00AD*\u0338/g, '\u226E').replace(/>\u00AD*\u0338/g, '\u226F');
+      return fixedAuth === m[2] ? raw : m[1] + fixedAuth + m[3];
+    };
     const hasInvalidXnHost = (raw) => {
       if (typeof raw !== 'string') return false;
       const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)/.exec(raw);
@@ -10443,8 +10453,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (!(this instanceof URLCtor)) {
               throw nodeErr('ERR_INVALID_THIS', `URL.${prop} can only be used on instances of URL`, TypeError);
             }
-            if ((prop === 'host' || prop === 'hostname') && typeof v !== 'symbol' && hasInvalidXnHost(String(v))) {
-              return;
+            if ((prop === 'host' || prop === 'hostname') && typeof v !== 'symbol') {
+              const sv = String(v);
+              if (hasInvalidXnHost(sv)) return;
+              const nv = normalizeNfcAngleHost(sv, true);
+              if (nv !== sv) return origSet.call(this, nv);
             }
             if (prop === 'search' && typeof v !== 'symbol') {
               const sv = String(v);
@@ -10492,9 +10505,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
           }
+          let ctorArgs = args;
+          if (typeof args[0] !== 'symbol') {
+            const s0 = String(args[0]);
+            const n0 = normalizeNfcAngleHost(s0, false);
+            if (n0 !== s0) ctorArgs = args.length >= 2 ? [n0, args[1]] : [n0];
+          }
           let inst;
           try {
-            inst = Reflect.construct(target, args, newTarget);
+            inst = Reflect.construct(target, ctorArgs, newTarget);
           } catch (err) {
             if (err instanceof TypeError) {
               const e = new TypeError('Invalid URL');

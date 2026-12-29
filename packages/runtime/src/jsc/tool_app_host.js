@@ -5154,23 +5154,33 @@
   }
   if (typeof gcRequestNative === 'function') {
     const prevBunGc = typeof bunApi.gc === 'function' ? bunApi.gc : null;
+    const scheduleAsyncGc = () => new Promise((resolve) => {
+      const sched = typeof globalThis.setImmediate === 'function' ? globalThis.setImmediate : (fn) => setTimeout(fn, 0);
+      sched(() => {
+        gcRequestNative();
+        sched(() => resolve());
+      });
+    });
     bunApi.gc = function gc(forceOrOpts) {
       if (forceOrOpts && typeof forceOrOpts === 'object' && forceOrOpts.execution === 'async') {
-        return new Promise((resolve) => {
-          const sched = typeof globalThis.setImmediate === 'function' ? globalThis.setImmediate : (fn) => setTimeout(fn, 0);
-          sched(() => {
-            if (prevBunGc) { try { prevBunGc(true); } catch {} }
-            gcRequestNative();
-            sched(() => resolve());
-          });
-        });
+        return scheduleAsyncGc();
       }
-      if (forceOrOpts !== false && prevBunGc) {
+      if (forceOrOpts === true && prevBunGc) {
         try { prevBunGc(true); } catch {}
       }
       gcRequestNative();
     };
-    if (typeof globalThis.gc === 'function') globalThis.gc = bunApi.gc;
+    if (typeof globalThis.gc === 'function') {
+      globalThis.gc = function gc(forceOrOpts) {
+        if (forceOrOpts && typeof forceOrOpts === 'object' && forceOrOpts.execution === 'async') {
+          return scheduleAsyncGc();
+        }
+        if (forceOrOpts !== false && prevBunGc) {
+          try { prevBunGc(true); } catch {}
+        }
+        gcRequestNative();
+      };
+    }
   }
   if (!bunApi.version) bunApi.version = '1.2.0-home';
   if (!bunApi.main) bunApi.main = (process.argv && process.argv[1]) || '';

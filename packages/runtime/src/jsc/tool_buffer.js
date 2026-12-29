@@ -990,11 +990,11 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
 
     Object.defineProperty(Buffer.prototype, 'offset', {
       configurable: true,
-      get() { return this.byteOffset; },
+      get() { return (ArrayBuffer.isView(this) && this instanceof Buffer) ? this.byteOffset : undefined; },
     });
     Object.defineProperty(Buffer.prototype, 'parent', {
       configurable: true,
-      get() { return this instanceof Buffer ? this.buffer : undefined; },
+      get() { return (ArrayBuffer.isView(this) && this instanceof Buffer) ? this.buffer : undefined; },
     });
 
     function checkFloatOffset(buf, offset, width) {

@@ -698,23 +698,66 @@
   fs.W_OK = 2;
   fs.X_OK = 1;
 
+  const STAT_RAW_NS_SYM = Symbol.for('home.fs.statRawNs');
+  function statReadNs(obj, field, msField) {
+    const raw = obj && obj[STAT_RAW_NS_SYM];
+    if (raw && raw[field] !== undefined) {
+      return typeof raw[field] === 'bigint' ? raw[field] : BigInt(raw[field]);
+    }
+    return BigInt(Math.trunc((Number(obj && obj[msField]) || 0) * 1e6));
+  }
+  Object.defineProperty(Stats.prototype, STAT_NANOS_SYM, {
+    configurable: true,
+    enumerable: false,
+    get() {
+      return {
+        atimeNs: statReadNs(this, 0, 'atimeMs'),
+        mtimeNs: statReadNs(this, 1, 'mtimeMs'),
+        ctimeNs: statReadNs(this, 2, 'ctimeMs'),
+        birthtimeNs: statReadNs(this, 3, 'birthtimeMs'),
+      };
+    },
+  });
+  for (const [instName, idx, msName] of [
+    ['atimeInstant', 0, 'atimeMs'],
+    ['mtimeInstant', 1, 'mtimeMs'],
+    ['ctimeInstant', 2, 'ctimeMs'],
+    ['birthtimeInstant', 3, 'birthtimeMs'],
+  ]) {
+    Object.defineProperty(Stats.prototype, instName, {
+      configurable: true,
+      enumerable: false,
+      get() {
+        const ns = statReadNs(this, idx, msName);
+        if (typeof globalThis.Temporal === 'object' && globalThis.Temporal && typeof globalThis.Temporal.Instant === 'function') {
+          const inst = new globalThis.Temporal.Instant(ns);
+          Object.defineProperty(this, instName, { value: inst, writable: true, enumerable: true, configurable: true });
+          return inst;
+        }
+        return undefined;
+      },
+    });
+  }
   function statResult(result, asBigInt) {
-    const kind = result.kind;
+    const rawA = result._atimeNs;
+    const rawM = result._mtimeNs;
+    const rawC = result._ctimeNs;
+    const rawB = result._birthtimeNs;
     delete result.kind;
     delete result.identity;
-    Object.setPrototypeOf(result, Stats.prototype);
-    const atimeNs = typeof result._atimeNs === 'string' ? BigInt(result._atimeNs) : BigInt(Math.trunc((result.atimeMs || 0) * 1e6));
-    const mtimeNs = typeof result._mtimeNs === 'string' ? BigInt(result._mtimeNs) : BigInt(Math.trunc((result.mtimeMs || 0) * 1e6));
-    const ctimeNs = typeof result._ctimeNs === 'string' ? BigInt(result._ctimeNs) : BigInt(Math.trunc((result.ctimeMs || 0) * 1e6));
-    const birthtimeNs = typeof result._birthtimeNs === 'string' ? BigInt(result._birthtimeNs) : BigInt(Math.trunc((result.birthtimeMs || 0) * 1e6));
     delete result._atimeNs;
     delete result._mtimeNs;
     delete result._ctimeNs;
     delete result._birthtimeNs;
-    if (!('rdev' in result)) result.rdev = 0;
-    if (!('blksize' in result)) result.blksize = 4096;
-    if (!('blocks' in result)) result.blocks = Math.ceil((Number(result.size) || 0) / 512);
+    Object.setPrototypeOf(result, Stats.prototype);
+    if (result.rdev === undefined) result.rdev = 0;
+    if (result.blksize === undefined) result.blksize = 4096;
+    if (result.blocks === undefined) result.blocks = Math.ceil((Number(result.size) || 0) / 512);
     if (asBigInt) {
+      const atimeNs = typeof rawA === 'string' ? BigInt(rawA) : BigInt(Math.trunc((result.atimeMs || 0) * 1e6));
+      const mtimeNs = typeof rawM === 'string' ? BigInt(rawM) : BigInt(Math.trunc((result.mtimeMs || 0) * 1e6));
+      const ctimeNs = typeof rawC === 'string' ? BigInt(rawC) : BigInt(Math.trunc((result.ctimeMs || 0) * 1e6));
+      const birthtimeNs = typeof rawB === 'string' ? BigInt(rawB) : BigInt(Math.trunc((result.birthtimeMs || 0) * 1e6));
       for (const k of ['dev', 'mode', 'size', 'ino', 'nlink', 'uid', 'gid', 'rdev', 'blksize', 'blocks']) {
         if (typeof result[k] === 'number' && Number.isFinite(result[k])) result[k] = BigInt(Math.trunc(result[k]));
       }
@@ -726,28 +769,20 @@
       result.mtimeMs = mtimeNs / 1000000n;
       result.ctimeMs = ctimeNs / 1000000n;
       result.birthtimeMs = birthtimeNs / 1000000n;
+      result[STAT_RAW_NS_SYM] = [atimeNs, mtimeNs, ctimeNs, birthtimeNs];
+      result.mtime = new Date(Number(mtimeNs / 1000000n));
+      result.ctime = new Date(Number(ctimeNs / 1000000n));
+      result.atime = new Date(Number(atimeNs / 1000000n));
+      result.birthtime = new Date(Number(birthtimeNs / 1000000n));
+    } else {
+      if (rawA !== undefined || rawM !== undefined) {
+        result[STAT_RAW_NS_SYM] = [rawA, rawM, rawC, rawB];
+      }
+      result.mtime = new Date(Math.trunc(result.mtimeMs || 0));
+      result.ctime = new Date(Math.trunc(result.ctimeMs || 0));
+      result.atime = new Date(Math.trunc(result.atimeMs || 0));
+      result.birthtime = new Date(Math.trunc(result.birthtimeMs || 0));
     }
-    Object.defineProperty(result, STAT_NANOS_SYM, {
-      value: { atimeNs, mtimeNs, ctimeNs, birthtimeNs },
-      enumerable: false,
-      configurable: true,
-    });
-    result.isFile = function() { return kind === 'file'; };
-    result.isDirectory = function() { return kind === 'directory'; };
-    result.isSymbolicLink = function() { return kind === 'sym_link'; };
-    result.isBlockDevice = function() { return kind === 'block_device'; };
-    result.isCharacterDevice = function() { return kind === 'character_device'; };
-    result.isFIFO = function() { return kind === 'named_pipe'; };
-    result.isSocket = function() { return kind === 'unix_domain_socket'; };
-    const nsToDate = (ns) => new Date(Number(ns / 1000000n));
-    result.mtime = nsToDate(mtimeNs);
-    result.ctime = nsToDate(ctimeNs);
-    result.atime = nsToDate(atimeNs);
-    result.birthtime = nsToDate(birthtimeNs);
-    defineInstantAccessor(result, 'atimeInstant', atimeNs);
-    defineInstantAccessor(result, 'mtimeInstant', mtimeNs);
-    defineInstantAccessor(result, 'ctimeInstant', ctimeNs);
-    defineInstantAccessor(result, 'birthtimeInstant', birthtimeNs);
     return result;
   }
   function parseUnixTime(value) {

@@ -5212,7 +5212,7 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
             err.filename = targetPath;
             throw err;
           }
-          const interval = Math.max(25, Number(opts && opts.interval) || 40);
+          const interval = Math.max(10, Number(opts && opts.interval) || 15);
           this._timer = setInterval(() => {
             if (this._closed) return;
             const now = this._stat();
