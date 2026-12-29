@@ -32890,10 +32890,10 @@ pub const Checker = struct {
                     break;
                 }
                 const member_flags = self.interner.pool.flagsOf(member);
-                if (member_flags.is_object_type and
+                if (member_flags.is_intersection or (member_flags.is_object_type and
                     (self.interner.objectMembers(member).len > 0 or
                         self.interner.objectStringIndex(member) != types.Primitive.none or
-                        self.interner.objectNumberIndex(member) != types.Primitive.none))
+                        self.interner.objectNumberIndex(member) != types.Primitive.none)))
                 {
                     saw_nonempty_object_member = true;
                 }
@@ -32901,7 +32901,7 @@ pub const Checker = struct {
                     member_flags.is_bigint or member_flags.is_symbol))
                 {
                     all_members_are_primitive = false;
-                    break;
+                    continue;
                 }
                 saw_primitive_member = true;
             }
@@ -335616,4 +335616,17 @@ test "checker: a destructured optional property may be undefined" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.object_possibly_undefined_18048, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: destructuring options with a {} fallback reads the declared properties" {
+    const b = try newBoundSetup(
+        \\interface Init { m?: string } declare const i: (Init & { json?: unknown; n: number }) | undefined; const { json, m } = i ?? {}; const { n } = i || {}; const s: string | undefined = m; const k: number | undefined = n; json;
+        \\const bad: number = n;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
