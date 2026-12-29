@@ -2118,102 +2118,23 @@
         }
       }
 
-      const startProxyFetch = () => {
-        const netMod = builtins['node:net'] || builtins.net;
-        if (!netMod || typeof netMod.connect !== 'function') {
-          reject(new TypeError('fetch proxy requires node:net'));
-          return;
-        }
-        const pu = new URL(proxyUrl);
-        const tu = new URL(url);
-        const pPort = Number(pu.port || (pu.protocol === 'https:' ? 443 : 80));
-        const pHost = pu.hostname;
-        const tPort = Number(tu.port || (tu.protocol === 'https:' ? 443 : 80));
-        const isConnect = tu.protocol === 'https:' || (init && init.proxyConnect === true);
-        const sock = netMod.connect({ host: pHost, port: pPort });
-        let settled = false;
-        const doneErr = (e) => {
-          if (settled) return;
-          settled = true;
-          try { sock.destroy(); } catch {}
-          reject(e);
+      // Over node:http and node:https: all that is encrypted, so that there is one place that decides whom to trust,
+      // and all that goes through a proxy.
+      const startNodeFetch = () => {
+        const startTime = globalThis.performance?.now?.() ?? 0;
+        const agents = {};
+        const agentFor = (secure) => {
+          if (!proxyUrl) return false;
+          const { Agent } = secure ? builtins.https : builtins.http;
+          return agents[secure] ??= new Agent({ proxyEnv: secure ? { https_proxy: proxyUrl } : { http_proxy: proxyUrl } });
         };
-        if (signal && typeof signal.addEventListener === 'function') {
-          signal.addEventListener('abort', () => doneErr(signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })), { once: true });
-        }
-        let phase = isConnect ? 'connect' : 'http';
-        let rawBuf = BufferCtor.alloc(0);
-        const writeHttpReq = (targetLine) => {
-          const pairs = headersToPairs(reqHeaders);
-          const hasHost = pairs.some(([k]) => k.toLowerCase() === 'host');
-          const hasConn = pairs.some(([k]) => k.toLowerCase() === 'connection');
-          const bodyBuf = reqBody ? BufferCtor.from(reqBody) : BufferCtor.alloc(0);
-          let head = `${method} ${targetLine} HTTP/1.1\r\n`;
-          if (!hasHost) head += `Host: ${tu.host}\r\n`;
-          if (!hasConn) head += `Connection: close\r\n`;
-          if (bodyBuf.length > 0 && !pairs.some(([k]) => k.toLowerCase() === 'content-length')) {
-            head += `Content-Length: ${bodyBuf.length}\r\n`;
-          }
-          for (const [k, v] of pairs) head += `${k}: ${v}\r\n`;
-          head += '\r\n';
-          sock.write(BufferCtor.from(head, 'utf8'));
-          if (bodyBuf.length > 0) sock.write(bodyBuf);
-        };
-        sock.on('connect', () => {
-          if (isConnect) {
-            const auth = pu.username ? `Proxy-Authorization: Basic ${BufferCtor.from(`${decodeURIComponent(pu.username)}:${decodeURIComponent(pu.password)}`).toString('base64')}\r\n` : '';
-            sock.write(`CONNECT ${tu.hostname}:${tPort} HTTP/1.1\r\nHost: ${tu.hostname}:${tPort}\r\n${auth}\r\n`);
-          } else {
-            writeHttpReq(tu.href);
-          }
-        });
-        sock.on('data', (chunk) => {
-          if (settled) return;
-          rawBuf = BufferCtor.concat([rawBuf, BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk)]);
-          if (phase === 'connect') {
-            const idx = rawBuf.indexOf('\r\n\r\n');
-            if (idx < 0) return;
-            const headStr = rawBuf.subarray(0, idx).toString('latin1');
-            const firstLine = headStr.split('\r\n')[0] || '';
-            const status = Number((firstLine.split(' ')[1]) || 0);
-            if (status < 200 || status >= 300) {
-              doneErr(new TypeError(`Proxy CONNECT failed with HTTP ${status}`));
-              return;
-            }
-            // Tunnel established — preserve any trailing bytes after CONNECT response!
-            rawBuf = rawBuf.subarray(idx + 4);
-            phase = 'http';
-            writeHttpReq((tu.pathname || '/') + (tu.search || ''));
-          }
-        });
-        sock.on('end', () => {
-          if (settled) return;
-          settled = true;
-          const idx = rawBuf.indexOf('\r\n\r\n');
-          if (idx < 0) { reject(new TypeError('Malformed proxied HTTP response')); return; }
-          const headStr = rawBuf.subarray(0, idx).toString('latin1');
-          const lines = headStr.split('\r\n');
-          const status = Number(((lines[0] || '').split(' ')[1]) || 200);
-          const hdrs = [];
-          for (let i = 1; i < lines.length; i++) {
-            const c = lines[i].indexOf(':');
-            if (c > 0) hdrs.push([lines[i].slice(0, c).trim(), lines[i].slice(c + 1).trim()]);
-          }
-          const body = rawBuf.subarray(idx + 4);
-          resolve(new HomeResponse(new Uint8Array(body), { status, headers: hdrs, url }));
-        });
-        sock.on('error', (err) => doneErr(new TypeError(`fetch proxy failed: ${err && err.message ? err.message : String(err)}`)));
-      };
-
-      // With settings of its own for TLS, which the native client does not take.
-      const startTlsFetch = () => {
         let target = new URL(url);
         let sentMethod = method;
         let sentBody = reqBody ? BufferCtor.from(reqBody) : null;
         const sentHeaders = new HeadersCtor(reqHeaders);
         if (!sentHeaders.has('accept')) sentHeaders.set('accept', '*/*');
         if (!sentHeaders.has('user-agent')) sentHeaders.set('user-agent', 'Home/1.0');
-        if (decompress !== false && !sentHeaders.has('accept-encoding')) sentHeaders.set('accept-encoding', 'gzip, deflate, br');
+        if (decompress !== false && !sentHeaders.has('accept-encoding')) sentHeaders.set('accept-encoding', 'gzip, deflate, br, zstd');
         let redirects = 0;
         let request;
         let body;
@@ -2231,7 +2152,10 @@
           const headers = {};
           for (const [name, value] of headersToPairs(sentHeaders)) headers[name] = value;
           if (sentBody) headers['content-length'] = String(sentBody.length);
-          request = (secure ? builtins.https : builtins.http).request(target, { ...(secure ? init.tls : {}), agent: false, method: sentMethod, headers });
+          request = (secure ? builtins.https : builtins.http).request(target, {
+            ...(secure ? init?.tls : {}), agent: agentFor(secure), method: sentMethod, headers,
+            ...(unixSocketPath ? { socketPath: unixSocketPath } : {}), ...(init?.proxyConnect === true ? { _proxyTunnel: true } : {}),
+          });
           request.on('error', fail);
           request.on('response', receive);
           request.end(sentBody || undefined);
@@ -2256,7 +2180,7 @@
               for (const name of ['authorization', 'cookie', 'proxy-authorization', 'host']) sentHeaders.delete(name);
             }
             target = next;
-            return send();
+            try { return send(); } catch (error) { return fail(error); }
           }
 
           let pairs = [];
@@ -2265,7 +2189,7 @@
           const zlib = builtins.zlib;
           const encoding = String(headers['content-encoding'] || '').trim().toLowerCase();
           const decoder = decompress === false || isEmpty ? undefined
-            : { gzip: zlib.createGunzip, 'x-gzip': zlib.createGunzip, deflate: zlib.createInflate, br: zlib.createBrotliDecompress }[encoding];
+            : { gzip: zlib.createGunzip, 'x-gzip': zlib.createGunzip, deflate: zlib.createInflate, br: zlib.createBrotliDecompress, zstd: zlib.createZstdDecompress }[encoding];
           body = response;
           if (decoder) {
             body = decoder();
@@ -2275,6 +2199,9 @@
             pairs = pairs.filter(([name]) => !['content-encoding', 'content-length'].includes(name.toLowerCase()));
           }
           const describe = { status, statusText: response.statusMessage, headers: pairs, url: target.href, redirected: redirects > 0 };
+          globalThis.performance?.markResourceTiming?.(
+            { startTime, endTime: globalThis.performance.now() }, target.href, 'fetch', globalThis, '', { encodedBodySize: 0, decodedBodySize: 0 }, status,
+          );
           if (isEmpty) {
             response.resume();
             finished();
@@ -2322,12 +2249,11 @@
           reject(signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
           return;
         }
-        if (proxyUrl) {
-          startProxyFetch();
-          return;
-        }
-        if (/^https:/i.test(url) && init && init.tls && typeof init.tls === 'object' && Object.keys(init.tls).length > 0) {
-          startTlsFetch();
+        // Packaged apps have no node:tls. There, the native client encrypts, with the certificates of the system.
+        const secure = /^https:/i.test(url);
+        const options = secure && init && init.tls && typeof init.tls === 'object' && Object.keys(init.tls).length > 0;
+        if (proxyUrl || options || (secure && (unixSocketPath || builtins.tls?.[Symbol.for('home.tls.internals')]))) {
+          startNodeFetch();
           return;
         }
         const headersJson = JSON.stringify(headersToPairs(reqHeaders));
