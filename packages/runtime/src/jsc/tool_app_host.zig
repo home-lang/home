@@ -1838,7 +1838,14 @@ pub const Host = struct {
     fn callEventTick(self: *Host, uncaught_handler: *JSValue) !struct { active: bool, worked: bool } {
         const tick_fn = self.event_tick_fn orelse return .{ .active = false, .worked = false };
         var exc: ?*JSValue = null;
-        const ret = api.JSObjectCallAsFunction(self.ctx, tick_fn, null, 0, null, &exc);
+        // Bit 2 asks for another call: the engine runs promise jobs as each one
+        // returns, so one socket's jobs run before the next socket is read.
+        const ret = while (true) {
+            const value = api.JSObjectCallAsFunction(self.ctx, tick_fn, null, 0, null, &exc);
+            if (exc != null or self.force_quiesce) break value;
+            const again = if (value) |v| api.JSValueToNumber(self.ctx, v, null) >= 4 else false;
+            if (!again) break value;
+        };
         if (exc) |thrown| {
             api.JSValueProtect(self.ctx, thrown);
             defer api.JSValueUnprotect(self.ctx, thrown);
@@ -1849,7 +1856,7 @@ pub const Host = struct {
             }
             return .{ .active = false, .worked = true };
         }
-        // Return convention: bit 0 = hasActiveHandles, bit 1 = didWork
+        // Return convention: bit 0 = hasActiveHandles, bit 1 = didWork, bit 2 = call again
         const bits: i32 = if (ret) |r| @intFromFloat(api.JSValueToNumber(self.ctx, r, null)) else 0;
         return .{
             .active = (bits & 1) != 0,

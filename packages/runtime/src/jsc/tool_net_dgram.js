@@ -250,68 +250,80 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
   }
 
-  function pumpOnceInternal(maxIters) {
-    if (registry.size === 0) {
-      syncTimerRef();
-      return 0;
+  // Sockets the last poll found ready. The loop runs promise jobs when a call
+  // returns, so each call handles one read and says whether more are waiting.
+  const ready = [];
+  let readyIndex = 0;
+
+  function pollReady() {
+    const n = registry.size;
+    ensurePollCapacity(n);
+    let idx = 0;
+    for (const entry of registry.values()) {
+      pollEntries[idx] = entry;
+      pollFds[idx] = entry.fd;
+      pollWantOut[idx] = entry.wantOut() ? 1 : 0;
+      idx++;
     }
-    let anyWork = false;
-    for (let iter = 0; iter < maxIters; iter++) {
-      const n = registry.size;
-      if (n === 0) {
-        syncTimerRef();
-        return anyWork ? 2 : 0;
-      }
-      ensurePollCapacity(n);
-      pollEntries.length = n;
-      let idx = 0;
-      for (const entry of registry.values()) {
-        pollEntries[idx] = entry;
-        pollFds[idx] = entry.fd;
-        pollWantOut[idx] = entry.wantOut() ? 1 : 0;
-        idx++;
-      }
-      const revents = native.poll(pollFds, pollWantOut, 0, pollRevents, n);
-      if (!revents) break;
-      let didWork = false;
+    const revents = native.poll(pollFds, pollWantOut, 0, pollRevents, n);
+    if (revents) {
       for (let i = 0; i < n; i++) {
-        const mask = revents[i];
-        if (mask !== 0) {
-          const entry = pollEntries[i];
-          if (registry.has(entry.fd)) {
-            didWork = true;
-            anyWork = true;
-            try {
-              entry.onPoll(mask);
-            } catch (err) {
-              setTimeout(() => { throw err; }, 0);
-            }
-          }
+        if (revents[i] !== 0) ready.push({ entry: pollEntries[i], fd: pollFds[i], mask: revents[i], reads: 1 });
+      }
+    }
+    pollEntries.length = 0;
+  }
+
+  // Bit 0: something keeps the loop alive. Bit 1: work was done. Bit 2: call again.
+  function pumpOnceInternal() {
+    if (readyIndex >= ready.length) {
+      ready.length = 0;
+      readyIndex = 0;
+      if (registry.size > 0) pollReady();
+    }
+    let worked = false;
+    while (readyIndex < ready.length && !worked) {
+      const item = ready[readyIndex];
+      let again = false;
+      // An earlier callback may have closed it, and its number may be in use again.
+      if (item.entry.fd === item.fd && registry.get(item.fd) === item.entry) {
+        worked = true;
+        try {
+          again = item.entry.onPoll(item.mask) === true && item.reads++ < 16;
+        } catch (err) {
+          setTimeout(() => { throw err; }, 0);
         }
       }
-      if (!didWork) break;
+      if (!again) readyIndex++;
+    }
+    const more = readyIndex < ready.length;
+    if (registry.size === 0 && !more) {
+      syncTimerRef();
+      return worked ? 2 : 0;
     }
     let anyRefd = false;
     for (const entry of registry.values()) {
       if (entry.refd) { anyRefd = true; break; }
     }
     if (globalThis.__home_tool_net_host_integrated) {
-      if (anyWork || hostFdsDirty || registry.size !== lastSyncedCount) syncHostFds(false);
-    } else if (anyWork && registry.size > 0) {
+      if (worked || hostFdsDirty || registry.size !== lastSyncedCount) syncHostFds(false);
+    } else if (more) {
+      setImmediate(pumpOnceInternal);
+    } else if (worked) {
       scheduleBurst();
     } else {
       burstStreak = 0;
     }
-    return (anyRefd ? 1 : 0) | (anyWork ? 2 : 0);
+    return (anyRefd ? 1 : 0) | (worked ? 2 : 0) | (more ? 4 : 0);
   }
 
   function pumpOnce() {
-    pumpOnceInternal(1);
+    // A chain of immediates is already working through the last poll.
+    if (readyIndex < ready.length) return;
+    pumpOnceInternal();
   }
 
-  globalThis.__home_tool_net_pump = function () {
-    return pumpOnceInternal(1);
-  };
+  globalThis.__home_tool_net_pump = pumpOnceInternal;
   globalThis.__home_tool_net_sync_host_mode = syncTimerRef;
 
   // ---- node:net ----
@@ -709,8 +721,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
       // 3. Read incoming bytes (unless paused)
       if ((mask & (1 | 8 | 4)) !== 0 && !this._paused && !this.readableEnded) {
-        for (let iter = 0; iter < 16; iter++) {
-          if (this.destroyed || this._fd < 0 || this._paused || this.readableEnded) break;
+        do {
           const res = native.read(this._fd, 65536);
           if (res === null) break; // EAGAIN
           if (typeof res === 'number') {
@@ -774,10 +785,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
                 this._readByteLen += rlen;
               }
             }
-            // Short read (< 64 KB): socket buffer is drained; avoid a guaranteed EAGAIN recv().
-            if (rlen < 65536) break;
+            // A short read has emptied the socket. After a full one, come back
+            // for the rest once this chunk's promise jobs have run.
+            return rlen === 65536 && !this.destroyed && this._fd >= 0 && !this._paused && !this.readableEnded;
           }
-        }
+        } while (false);
       }
     }
 
