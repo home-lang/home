@@ -1,119 +1,29 @@
 name: Bun & Node.js runtime compatibility
-
+# Scratch branch: does the malware scan accept the assembled zig-js package? Never merged.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'packages/runtime/**'
-      - 'packages/ts_*/**'
-      - 'packages/binder/**'
-      - 'packages/d_hm/**'
-      - 'packages/hir/**'
-      - 'packages/string_interner/**'
-      - 'packages/tsconfig/**'
-      - 'packages/lsp/**'
-      - 'src/**'
-      - 'tests/compat/**'
-      - 'tests/runtime/**'
-      - 'build.zig'
-      - 'build-support/**'
-      - 'pantry.json'
-      - 'pantry.lock'
-      - 'scripts/build-zig-js.sh'
-      - 'scripts/run-bounded.pl'
-      - 'scripts/run-bun-node-compat.py'
-      - 'scripts/setup-toolchain.sh'
-      - '.github/workflows/bun-node-compat.yml'
-  pull_request:
-    branches: [main]
-    paths:
-      - 'packages/runtime/**'
-      - 'packages/ts_*/**'
-      - 'packages/binder/**'
-      - 'packages/d_hm/**'
-      - 'packages/hir/**'
-      - 'packages/string_interner/**'
-      - 'packages/tsconfig/**'
-      - 'packages/lsp/**'
-      - 'src/**'
-      - 'tests/compat/**'
-      - 'tests/runtime/**'
-      - 'build.zig'
-      - 'build-support/**'
-      - 'pantry.json'
-      - 'pantry.lock'
-      - 'scripts/build-zig-js.sh'
-      - 'scripts/run-bounded.pl'
-      - 'scripts/run-bun-node-compat.py'
-      - 'scripts/setup-toolchain.sh'
-      - '.github/workflows/bun-node-compat.yml'
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
-
 jobs:
-  bun-node-compat:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
-      - uses: oven-sh/setup-bun@v2
-
-      - name: Use cached pantry toolchain and zig-js
-        uses: actions/cache@v5
-        with:
-          path: |
-            pantry
-            .pantry-zig-018
-          key: pantry-runtime-${{ runner.os }}-${{ hashFiles('pantry.lock', 'pantry.json') }}
-          restore-keys: |
-            pantry-runtime-${{ runner.os }}-
-
-      - name: Set up Pantry
-        uses: pantry-pm/pantry/packages/action@main
-        with:
-          install: 'false'
-
-      - name: Install toolchain and zig-js via Pantry
-        run: ./scripts/setup-toolchain.sh
-
-      - name: Build zig-js static library from Pantry package
-        run: ./scripts/build-zig-js.sh
-
-      - name: Build unified home binary against Pantry zig-js
-        env:
-          HOME_RUN_MAX_MB: '3840'
-        run: perl scripts/run-bounded.pl 1200 ./pantry/.bin/zig build home -Doptimize=ReleaseSafe -j2 --summary all
-
-      - name: Keep the home binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: home-runtime-${{ runner.os }}-${{ runner.arch }}
-          path: zig-out/bin/home
-          retention-days: 7
-
-      - name: Run home unified JS/TS runtime & AOT smoke suites
-        env:
-          HOME_RUN_MAX_MB: '3840'
+        with: { repository: zig-utils/zig-js, ref: perf/string-positions, path: z, fetch-depth: 0 }
+      - uses: pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9
+        with: { packages: zig@0.18.0-dev.146+35accc06e, install: 'false' }
+      - name: Package and scan
+        env: { GH_TOKEN: '${{ github.token }}' }
         run: |
-          perl scripts/run-bounded.pl 600 ./pantry/.bin/zig build \
-            home-runtime-smoke \
-            home-aot-rt-smoke \
-            home-tool-rejections-smoke \
-            home-tool-async-context-smoke \
-            home-tool-file-url-smoke \
-            -Doptimize=ReleaseSafe -j2 --summary all
-
-      - name: Run Bun & Node.js compatibility suites (first-party + curated upstream)
-        env:
-          HOME_RUN_MAX_MB: '3840'
-        run: perl scripts/run-bounded.pl 600 python3 scripts/run-bun-node-compat.py --home zig-out/bin/home
+          zig version; (cd z && zig build package -- zig-out/package)
+          paths="build.zig build.zig.zon src include bench/wasm_threads_comparison.js README.md LICENSE"
+          tar czf new.tar.gz -C z/zig-out/package $paths; (cd z && git checkout -q v0.2.6 && tar czf ../old.tar.gz $paths); ls -l *.tar.gz
+          mkdir new old; tar xzf new.tar.gz -C new; tar xzf old.tar.gz -C old
+          sudo apt-get update -qq && sudo apt-get install -y -qq clamav >/dev/null; sudo systemctl stop clamav-freshclam || true; sudo freshclam --quiet || true
+          mkdir sig u; sigtool --find-sigs 'CVE_2017_8524' | sed 's/^\[[^]]*\] //' > sig/one.ldb; (cd u && sigtool --unpack $(ls /var/lib/clamav/daily.c?d) && cp daily.ftm ../sig/)
+          gh release download v0.5.5 -R zig-utils/zig-anti-virus -p 'zav-linux-x64.tar.gz' -D rel; mkdir bin; tar xzf rel/*.gz -C bin; Z=$PWD/bin/zav
+          "$Z" compile --out one.zavdb sig/one.ldb sig/daily.ftm
+          for f in old.tar.gz old/src/context.zig new.tar.gz new/src/context.zig; do echo "== zav $f"; "$Z" scan --db one.zavdb --allow-unsigned $f || true; done
+          echo "== zav every new file"; find new -type f | while read -r f; do "$Z" scan --db one.zavdb --allow-unsigned "$f" >out 2>&1 || { echo "FLAGGED $f"; cat out; }; done; echo done
+          echo "== clamav, all signatures"; clamscan -r --max-filesize=400M --max-scansize=2000M new new.tar.gz || true
