@@ -975,7 +975,10 @@ globalThis.__home_tool_init_ws = function(deps) {
           return sockets.open({
             take: () => {
               const connection = server[DETACH](req);
-              return connection && { socket: new netMod.Socket({ fd: connection.fd, readable: true, writable: true }), rest: connection.rest };
+              if (!connection) return connection;
+              const socket = new netMod.Socket({ fd: connection.fd, readable: true, writable: true });
+              const { session, rest } = connection;
+              return { socket: session ? builtins.tls[Symbol.for('home.tls.internals')].adopt(session, socket) : socket, rest };
             },
             header: name => req.headers.get(name),
             options: upgradeOpts,

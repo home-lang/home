@@ -2228,91 +2228,116 @@
         sock.on('error', (err) => doneErr(new TypeError(`fetch proxy failed: ${err && err.message ? err.message : String(err)}`)));
       };
 
-      const startTlsFetch = (tu, tPort) => {
-        const tlsMod = builtins['node:tls'] || builtins.tls;
-        if (!tlsMod || typeof tlsMod.connect !== 'function') {
-          reject(new TypeError('fetch tls requires node:tls'));
-          return;
-        }
-        const tlsOpts = Object.assign(
-          {},
-          (init && init.tls && typeof init.tls === 'object') ? init.tls : {},
-          { host: tu.hostname, port: tPort }
-        );
-        let sock;
-        try {
-          sock = tlsMod.connect(tlsOpts);
-        } catch (err) {
-          reject(err);
-          return;
-        }
-        let settled = false;
-        const doneErr = (e) => {
-          if (settled) return;
-          settled = true;
-          try { sock.destroy(); } catch {}
-          reject(e);
+      // With settings of its own for TLS, which the native client does not take.
+      const startTlsFetch = () => {
+        let target = new URL(url);
+        let sentMethod = method;
+        let sentBody = reqBody ? BufferCtor.from(reqBody) : null;
+        const sentHeaders = new HeadersCtor(reqHeaders);
+        if (!sentHeaders.has('accept')) sentHeaders.set('accept', '*/*');
+        if (!sentHeaders.has('user-agent')) sentHeaders.set('user-agent', 'Home/1.0');
+        if (decompress !== false && !sentHeaders.has('accept-encoding')) sentHeaders.set('accept-encoding', 'gzip, deflate, br');
+        let redirects = 0;
+        let request;
+        let body;
+        const abort = () => {
+          const reason = signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+          reject(reason);
+          if (body) body.destroy(reason);
+          request.destroy(reason);
         };
-        if (signal && typeof signal.addEventListener === 'function') {
-          signal.addEventListener('abort', () => doneErr(signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })), { once: true });
-        }
-        let rawBuf = BufferCtor.alloc(0);
-        const finishFromBuf = () => {
-          if (settled) return;
-          const idx = rawBuf.indexOf('\r\n\r\n');
-          if (idx < 0) { doneErr(new TypeError('Malformed HTTPS response')); return; }
-          settled = true;
-          const headStr = rawBuf.subarray(0, idx).toString('latin1');
-          const lines = headStr.split('\r\n');
-          const status = Number(((lines[0] || '').split(' ')[1]) || 200);
-          const hdrs = [];
-          let isChunked = false;
-          for (let i = 1; i < lines.length; i++) {
-            const c = lines[i].indexOf(':');
-            if (c > 0) {
-              const k = lines[i].slice(0, c).trim();
-              const v = lines[i].slice(c + 1).trim();
-              hdrs.push([k, v]);
-              if (k.toLowerCase() === 'transfer-encoding' && v.toLowerCase().includes('chunked')) isChunked = true;
-            }
-          }
-          let body = rawBuf.subarray(idx + 4);
-          if (isChunked) {
-            const parts = [];
-            let off = 0;
-            while (off < body.length) {
-              const crlf = body.indexOf('\r\n', off);
-              if (crlf < 0) break;
-              const sz = parseInt(body.subarray(off, crlf).toString('ascii').split(';')[0].trim(), 16);
-              if (!Number.isFinite(sz) || sz <= 0) break;
-              off = crlf + 2;
-              parts.push(body.subarray(off, off + sz));
-              off += sz + 2;
-            }
-            body = parts.length > 0 ? BufferCtor.concat(parts) : BufferCtor.alloc(0);
-          }
-          resolve(new HomeResponse(new Uint8Array(body), { status, headers: hdrs, url }));
+        const finished = () => { if (signal) signal.removeEventListener('abort', abort); };
+        const fail = (error) => { finished(); reject(error); };
+
+        const send = () => {
+          const secure = target.protocol === 'https:';
+          const headers = {};
+          for (const [name, value] of headersToPairs(sentHeaders)) headers[name] = value;
+          if (sentBody) headers['content-length'] = String(sentBody.length);
+          request = (secure ? builtins.https : builtins.http).request(target, { ...(secure ? init.tls : {}), agent: false, method: sentMethod, headers });
+          request.on('error', fail);
+          request.on('response', receive);
+          request.end(sentBody || undefined);
         };
-        sock.once('secureConnect', () => {
-          if (settled) return;
-          const pairs = headersToPairs(reqHeaders);
-          const hasHost = pairs.some(([k]) => k.toLowerCase() === 'host');
-          const hasConn = pairs.some(([k]) => k.toLowerCase() === 'connection');
-          const bodyBuf = reqBody ? BufferCtor.from(reqBody) : BufferCtor.alloc(0);
-          let head = `${method} ${(tu.pathname || '/') + (tu.search || '')} HTTP/1.1\r\n`;
-          if (!hasHost) head += `Host: ${tu.host}\r\n`;
-          if (!hasConn) head += `Connection: close\r\n`;
-          for (const [k, v] of pairs) head += `${k}: ${v}\r\n`;
-          if (bodyBuf.length > 0) head += `Content-Length: ${bodyBuf.length}\r\n`;
-          head += '\r\n';
-          sock.write(head);
-          if (bodyBuf.length > 0) sock.write(bodyBuf);
-        });
-        sock.on('data', (chunk) => {
-          rawBuf = BufferCtor.concat([rawBuf, BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk)]);
-        });
-        sock.on('end', finishFromBuf);
-        sock.on('error', doneErr);
+
+        const receive = (response) => {
+          const { statusCode: status, headers } = response;
+          if (redirect !== 'manual' && headers.location && [301, 302, 303, 307, 308].includes(status)) {
+            response.resume();
+            if (redirect === 'error') return fail(new TypeError(`Unexpected redirect from ${target.href}`));
+            redirects += 1;
+            if (redirects > 20) return fail(new TypeError('Too many redirects'));
+            let next;
+            try { next = new URL(headers.location, target); } catch { return fail(new TypeError(`Invalid redirect URL: ${headers.location}`)); }
+            if (next.protocol !== 'https:' && next.protocol !== 'http:') return fail(new TypeError(`Unsupported redirect protocol: ${next.protocol}`));
+            if ((status === 303 && sentMethod !== 'HEAD') || (status < 303 && sentMethod === 'POST')) {
+              sentMethod = 'GET';
+              sentBody = null;
+              for (const name of ['content-type', 'content-length', 'content-encoding', 'content-language', 'content-location']) sentHeaders.delete(name);
+            }
+            if (next.origin !== target.origin) {
+              for (const name of ['authorization', 'cookie', 'proxy-authorization', 'host']) sentHeaders.delete(name);
+            }
+            target = next;
+            return send();
+          }
+
+          let pairs = [];
+          for (let k = 0; k < response.rawHeaders.length; k += 2) pairs.push([response.rawHeaders[k], response.rawHeaders[k + 1]]);
+          const isEmpty = sentMethod === 'HEAD' || status === 204 || status === 205 || status === 304;
+          const zlib = builtins.zlib;
+          const encoding = String(headers['content-encoding'] || '').trim().toLowerCase();
+          const decoder = decompress === false || isEmpty ? undefined
+            : { gzip: zlib.createGunzip, 'x-gzip': zlib.createGunzip, deflate: zlib.createInflate, br: zlib.createBrotliDecompress }[encoding];
+          body = response;
+          if (decoder) {
+            body = decoder();
+            response.on('error', error => body.destroy(error));
+            response.on('aborted', () => body.destroy(Object.assign(new Error('The connection was closed before the response was complete'), { code: 'ECONNRESET' })));
+            response.pipe(body);
+            pairs = pairs.filter(([name]) => !['content-encoding', 'content-length'].includes(name.toLowerCase()));
+          }
+          const describe = { status, statusText: response.statusMessage, headers: pairs, url: target.href, redirected: redirects > 0 };
+          if (isEmpty) {
+            response.resume();
+            finished();
+            return resolve(new HomeResponse(null, describe));
+          }
+          let received = 0;
+          const incoming = body;
+          const stream = new globalThis.ReadableStream({
+            start(controller) {
+              let open = true;
+              const end = (error) => {
+                if (!open) return;
+                open = false;
+                finished();
+                if (error) controller.error(error);
+                else controller.close();
+              };
+              incoming.on('data', (chunk) => {
+                if (!open) return;
+                received += chunk.length;
+                if (maxDecompressedBytes > 0 && received > maxDecompressedBytes) {
+                  end(Object.assign(new RangeError(`Decompressed fetch response (${received} bytes) exceeds maxDecompressedBytes (${maxDecompressedBytes})`), { code: 'ERR_BUFFER_TOO_LARGE' }));
+                  request.destroy();
+                  return;
+                }
+                controller.enqueue(new Uint8Array(chunk));
+                if (controller.desiredSize <= 0) incoming.pause();
+              });
+              incoming.on('end', () => end());
+              incoming.on('error', end);
+              incoming.on('close', () => end(new TypeError('The connection was closed before the response was complete')));
+            },
+            pull() { incoming.resume(); },
+            cancel() { finished(); request.destroy(); },
+          });
+          resolve(new HomeResponse(stream, describe));
+        };
+
+        if (signal) signal.addEventListener('abort', abort, { once: true });
+        try { send(); } catch (error) { fail(error); }
       };
 
       const startNativeFetch = () => {
@@ -2324,17 +2349,9 @@
           startProxyFetch();
           return;
         }
-        if (url.startsWith('https://')) {
-          try {
-            const tu = new URL(url);
-            const tPort = Number(tu.port || 443);
-            const hasExplicitTls = Boolean(init && init.tls && typeof init.tls === 'object');
-            const isLocalBunTls = typeof builtins._hasBunTlsServer === 'function' && builtins._hasBunTlsServer(tPort);
-            if (isLocalBunTls || (hasExplicitTls && (tu.hostname === 'localhost' || tu.hostname === '127.0.0.1' || tu.hostname === '::1'))) {
-              startTlsFetch(tu, tPort);
-              return;
-            }
-          } catch {}
+        if (/^https:/i.test(url) && init && init.tls && typeof init.tls === 'object' && Object.keys(init.tls).length > 0) {
+          startTlsFetch();
+          return;
         }
         const headersJson = JSON.stringify(headersToPairs(reqHeaders));
         const followRedirects = redirect === 'follow';
@@ -2624,9 +2641,17 @@
       }
     };
 
+    // Bun takes a list, for several names, and objects that say nothing for no TLS.
+    const tlsList = (options.tls ? [options.tls].flat() : []).filter((item) => {
+      if (item === null || typeof item !== 'object') throw new TypeError('TLSOptions must be an object');
+      return Object.keys(item).some(name => item[name] !== undefined);
+    });
+    const hasTls = tlsList.length > 0;
+    // Its contexts have to last until the server has them.
+    const secure = hasTls ? builtins.tls[Symbol.for('home.tls.internals')].serveOptions(tlsList) : undefined;
     const rawHandle = unixPath
-      ? (typeof httpServeUnix === 'function' ? httpServeUnix(unixPath, onHttpRequest) : null)
-      : httpServe(hostname, requestedPort, onHttpRequest);
+      ? (typeof httpServeUnix === 'function' ? httpServeUnix(unixPath, onHttpRequest, secure && secure.text) : null)
+      : httpServe(hostname, requestedPort, onHttpRequest, secure && secure.text);
 
     if (rawHandle === null || rawHandle === undefined) {
       const err = new Error(unixPath
@@ -2637,10 +2662,6 @@
     }
     stopHandle = rawHandle;
     const actualPort = unixPath ? undefined : rawHandle;
-    const hasTls = Boolean(options.tls);
-    if (hasTls && actualPort && typeof builtins._registerBunTlsServer === 'function') {
-      try { builtins._registerBunTlsServer(actualPort, options.tls); } catch {}
-    }
 
     const displayHost = hostname === '0.0.0.0' ? 'localhost' : hostname;
     const urlScheme = hasTls ? 'https' : 'http';
@@ -2661,9 +2682,6 @@
         }
       },
       stop(closeActiveConnections) {
-        if (hasTls && actualPort && typeof builtins._unregisterBunTlsServer === 'function') {
-          try { builtins._unregisterBunTlsServer(actualPort); } catch {}
-        }
         if (serverStopped) {
           if (closeActiveConnections && stopHandle !== null) {
             const handle = stopHandle;
@@ -2703,7 +2721,7 @@
         if (!taken) return null;
         reqIds.delete(req);
         finishPending(reqId);
-        return { fd: taken[0], rest: taken[1] };
+        return { fd: taken[0], rest: taken[1], session: taken[2] };
       },
       fetch(reqOrUrl, init) {
         const req = (reqOrUrl instanceof HomeRequest || (typeof globalThis.Request === 'function' && reqOrUrl instanceof globalThis.Request))
