@@ -550,6 +550,8 @@ const HttpConn = struct {
     last_activity_ms: i64 = 0,
     is_head: bool = false,
     keep_alive: bool = false,
+    /// Whether `read_buf` holds bytes of the next request that nobody looked at.
+    has_next: bool = false,
     remote_ip_buf: [64]u8 = @splat(0),
     remote_ip_len: usize = 0,
     remote_port: u16 = 0,
@@ -558,6 +560,8 @@ const HttpConn = struct {
     out_sent: usize = 0,
     /// A file whose contents follow `out`.
     out_file: c_int = -1,
+    /// How much of the file the head of the response promised and is still to come.
+    out_file_left: u64 = 0,
     last_sent_ms: i64 = 0,
     /// Between the socket and everything above, for https.
     tls: ?tls_serve.Connection = null,
@@ -625,13 +629,16 @@ const HttpConn = struct {
             if (self.out_file < 0) break;
             self.out.ensureTotalCapacity(allocator, 64 * 1024) catch return false;
             const space = self.out.allocatedSlice();
-            const n = c.read(self.out_file, space.ptr, space.len);
+            const n = c.read(self.out_file, space.ptr, @min(space.len, self.out_file_left));
             if (n < 0) {
                 if (std.posix.errno(n) == .INTR) continue;
                 return false;
             }
+            // The file got shorter: only a closed connection can say so now.
+            if (n == 0 and self.out_file_left > 0) return false;
             self.out.items.len = @intCast(n);
-            if (n == 0) {
+            self.out_file_left -= @intCast(n);
+            if (self.out_file_left == 0) {
                 _ = c.close(self.out_file);
                 self.out_file = -1;
             }
@@ -647,6 +654,30 @@ const HttpConn = struct {
     /// Closes the connection once the peer has everything.
     fn finish(self: *HttpConn, allocator: std.mem.Allocator) void {
         if (self.hasUnsent()) self.state = .flushing else self.reset(allocator);
+    }
+
+    /// `given` is what the handler has to say about the connection.
+    fn appendConnectionHeader(self: *HttpConn, allocator: std.mem.Allocator, head: *std.ArrayListUnmanaged(u8), given: ?[]const u8) std.mem.Allocator.Error!void {
+        if (given) |value| if (containsIgnoreCase(value, "close")) {
+            self.keep_alive = false;
+        };
+        const value = if (given != null and (self.keep_alive or !containsIgnoreCase(given.?, "keep-alive")))
+            given.?
+        else if (self.keep_alive)
+            return
+        else
+            "close";
+        try head.appendSlice(allocator, "Connection: ");
+        try head.appendSlice(allocator, value);
+        try head.appendSlice(allocator, "\r\n");
+    }
+
+    /// The response is complete: waits for another request if the client may send one.
+    fn answered(self: *HttpConn, host: *Host) void {
+        if (!self.keep_alive) return self.finish(host.allocator);
+        const next_id = host.next_req_id;
+        host.next_req_id += 1;
+        self.reuseForNextRequest(next_id);
     }
 
     /// Sends the last bytes there are and closes the connection.
@@ -676,6 +707,7 @@ const HttpConn = struct {
         self.last_activity_ms = 0;
         self.is_head = false;
         self.keep_alive = false;
+        self.has_next = false;
     }
 
     /// Reuse an open TCP socket for the next HTTP/1.1 keep-alive request.
@@ -695,6 +727,8 @@ const HttpConn = struct {
         self.chunks = null;
         self.is_head = false;
         self.keep_alive = false;
+        self.has_next = self.read_buf.items.len > 0;
+        self.last_activity_ms = nowMs();
     }
 
     fn deinit(self: *HttpConn, allocator: std.mem.Allocator) void {
@@ -1557,6 +1591,17 @@ pub const Host = struct {
         return false;
     }
 
+    /// Without a free place, a new client matters more than the connection that waited longest for another request.
+    fn makeRoom(self: *Host) void {
+        var idlest: ?*HttpConn = null;
+        for (&self.conns) |*conn| {
+            if (conn.state == .free) return;
+            if (conn.state != .reading or conn.read_buf.items.len > 0 or conn.hasUnsent()) continue;
+            if (idlest == null or conn.last_activity_ms < idlest.?.last_activity_ms) idlest = conn;
+        }
+        if (idlest) |conn| conn.reset(self.allocator);
+    }
+
     fn acceptConnections(self: *Host) bool {
         var accepted_any = false;
         for (self.servers, 0..) |srv, srv_idx| {
@@ -1574,6 +1619,7 @@ pub const Host = struct {
                     const nodelay_one: c_int = 1;
                     _ = c.setsockopt(fd, 6, 1, &nodelay_one, @sizeOf(c_int)); // IPPROTO_TCP, TCP_NODELAY
                 }
+                self.makeRoom();
                 var placed = false;
                 for (&self.conns) |*conn| {
                     if (conn.state == .free) {
@@ -1628,6 +1674,13 @@ pub const Host = struct {
         for (&self.conns) |*conn| {
             // The next request waits until the last response is out.
             if (conn.state != .reading or conn.fd < 0 or conn.hasUnsent()) continue;
+            if (conn.has_next) {
+                conn.has_next = false;
+                if (try self.takeRequest(conn, uncaught_handler)) {
+                    progressed = true;
+                    continue;
+                }
+            }
             var got_bytes = false;
             while (true) {
                 const got = conn.read(&tmp);
@@ -1642,46 +1695,9 @@ pub const Host = struct {
                     }
                     try conn.read_buf.appendSlice(self.allocator, tmp[0..count]);
                     progressed = true;
-                    if (conn.header_end == null) {
-                        if (std.mem.indexOf(u8, conn.read_buf.items, "\r\n\r\n")) |idx| {
-                            conn.header_end = idx + 4;
-                            conn.content_length = parseContentLength(conn.read_buf.items[0..idx]);
-                            if (hasChunkedBody(conn.read_buf.items[0..idx])) {
-                                conn.content_length = 0;
-                                conn.chunks = ChunkedBody.init(idx + 4);
-                            }
-                        } else if (conn.read_buf.items.len > MAX_HEADER_BYTES) {
-                            conn.end(self.allocator, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                            break;
-                        }
-                    }
-                    if (conn.header_end) |hend| {
-                        if (conn.chunks) |*chunks| {
-                            const chunk_progress = chunks.advance(&conn.read_buf) catch {
-                                conn.end(self.allocator, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                                break;
-                            };
-                            if (chunk_progress == .incomplete) continue;
-                            conn.content_length = chunks.out - hend;
-                            conn.chunks = null;
-                        }
-                        if (conn.read_buf.items.len >= hend + conn.content_length) {
-                            try self.dispatchHttpConn(conn, uncaught_handler);
-                            // Handlers take time, and only so many connections
-                            // can wait to be accepted before more are refused.
-                            _ = self.acceptConnections();
-                            break;
-                        }
-                    }
+                    if (try self.takeRequest(conn, uncaught_handler)) break;
                 } else if (got == .end) {
-                    // Peer closed before sending a full request.
-                    if (conn.header_end) |hend| {
-                        if (conn.chunks == null and conn.read_buf.items.len >= hend) {
-                            try self.dispatchHttpConn(conn, uncaught_handler);
-                            progressed = true;
-                            break;
-                        }
-                    }
+                    // Whatever is left is not a whole request, and never will be.
                     conn.reset(self.allocator);
                     break;
                 } else {
@@ -1694,6 +1710,48 @@ pub const Host = struct {
             }
         }
         return progressed;
+    }
+
+    /// Handles the first request in `read_buf`, or refuses it. False while some of it is still to come.
+    fn takeRequest(self: *Host, conn: *HttpConn, uncaught_handler: *JSValue) !bool {
+        if (conn.header_end == null) {
+            // Some clients end a body with a line break that they do not count.
+            const blank = std.mem.indexOfNone(u8, conn.read_buf.items, "\r\n") orelse conn.read_buf.items.len;
+            if (blank > 0) conn.read_buf.replaceRangeAssumeCapacity(0, blank, "");
+            const end = std.mem.indexOf(u8, conn.read_buf.items, "\r\n\r\n") orelse {
+                if (conn.read_buf.items.len <= MAX_HEADER_BYTES) return false;
+                conn.end(self.allocator, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return true;
+            };
+            const head = RequestHead.parse(conn.read_buf.items[0..end]) catch |err| {
+                conn.end(self.allocator, switch (err) {
+                    error.InvalidRequest => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    error.BodyTooLarge => "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                });
+                return true;
+            };
+            conn.header_end = end + 4;
+            conn.content_length = head.content_length;
+            conn.chunks = if (head.chunked) ChunkedBody.init(end + 4) else null;
+            // Only the server of node:http tells an old client.
+            conn.keep_alive = head.keep_alive and (!head.old or self.servers[conn.server_idx].handler_raw != null);
+        }
+        const body_start = conn.header_end.?;
+        if (conn.chunks) |*chunks| {
+            const progress = chunks.advance(&conn.read_buf) catch {
+                conn.end(self.allocator, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return true;
+            };
+            if (progress == .incomplete) return false;
+            conn.content_length = chunks.out - body_start;
+            conn.chunks = null;
+        }
+        if (conn.read_buf.items.len < body_start + conn.content_length) return false;
+        try self.dispatchHttpConn(conn, uncaught_handler);
+        // Handlers take time, and only so many connections
+        // can wait to be accepted before more are refused.
+        _ = self.acceptConnections();
+        return true;
     }
 
     /// Sends more of the responses whose peers have made room.
@@ -1740,10 +1798,8 @@ pub const Host = struct {
             var parts = std.mem.splitScalar(u8, req_line, ' ');
             const method = parts.next() orelse "GET";
             const target = parts.next() orelse "/";
-            const proto = parts.next() orelse "HTTP/1.1";
 
             conn.is_head = std.ascii.eqlIgnoreCase(method, "HEAD");
-            conn.keep_alive = requestWantsKeepAlive(proto, raw_headers);
             conn.state = .waiting_js;
 
             const arg_method = makeJsString(self.ctx, method);
@@ -2076,6 +2132,7 @@ pub const Host = struct {
             if (g_pending_signals.load(.acquire) != 0) timeout_ms = 0;
             // The socket has nothing to say about what is decrypted already.
             for (&self.conns) |*conn| if (conn.state == .reading and !conn.hasUnsent()) {
+                if (conn.has_next) timeout_ms = 0;
                 if (conn.tls) |*secure| if (secure.buffered() > 0) {
                     timeout_ms = 0;
                 };
@@ -2098,29 +2155,109 @@ pub const Host = struct {
     }
 };
 
-fn hasChunkedBody(headers: []const u8) bool {
-    var lines = std.mem.splitSequence(u8, headers, "\r\n");
-    _ = lines.next();
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), "transfer-encoding")) continue;
-        if (containsIgnoreCase(line[colon + 1 ..], "chunked")) return true;
+/// What the head of a request says about its body and about what follows it.
+/// On a connection that is used again, a server and a proxy before it have to agree on where each request ends. Anything
+/// they could read in two ways is refused (RFC 9112, sections 6 and 11.2).
+const RequestHead = struct {
+    content_length: usize = 0,
+    chunked: bool = false,
+    keep_alive: bool,
+    /// HTTP/1.0, whose clients have to ask for `keep_alive` and to be told that they got it.
+    old: bool,
+
+    const Error = error{ InvalidRequest, BodyTooLarge };
+
+    fn parse(head: []const u8) Error!RequestHead {
+        var lines = std.mem.splitSequence(u8, head, "\r\n");
+        var parts = std.mem.splitScalar(u8, lines.first(), ' ');
+        const method = parts.next().?;
+        const target = parts.next() orelse return error.InvalidRequest;
+        const version = parts.next() orelse return error.InvalidRequest;
+        if (!isToken(method) or target.len == 0 or parts.next() != null) return error.InvalidRequest;
+        const current = std.mem.eql(u8, version, "HTTP/1.1");
+        if (!current and !std.mem.eql(u8, version, "HTTP/1.0")) return error.InvalidRequest;
+
+        var self: RequestHead = .{ .keep_alive = current, .old = !current };
+        var close = false;
+        var length: ?u64 = null;
+        var encoded = false;
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidRequest;
+            const name = line[0..colon];
+            if (!isToken(name) or std.mem.indexOfAny(u8, line, "\r\n\x00") != null) return error.InvalidRequest;
+            const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                if (value.len == 0) return error.InvalidRequest;
+                for (value) |digit| if (!std.ascii.isDigit(digit)) return error.InvalidRequest;
+                const given = std.fmt.parseInt(u64, value, 10) catch return error.BodyTooLarge;
+                if (length != null and length.? != given) return error.InvalidRequest;
+                length = given;
+            } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                if (encoded or !std.ascii.eqlIgnoreCase(value, "chunked")) return error.InvalidRequest;
+                encoded = true;
+            } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+                var wishes = std.mem.splitScalar(u8, value, ',');
+                while (wishes.next()) |wish| {
+                    const word = std.mem.trim(u8, wish, " \t");
+                    if (std.ascii.eqlIgnoreCase(word, "close")) close = true;
+                    if (std.ascii.eqlIgnoreCase(word, "keep-alive")) self.keep_alive = true;
+                }
+            }
+        }
+        if (encoded and length != null) return error.InvalidRequest;
+        if ((length orelse 0) > MAX_BODY_BYTES) return error.BodyTooLarge;
+        if (close) self.keep_alive = false;
+        self.content_length = @intCast(length orelse 0);
+        self.chunked = encoded;
+        return self;
     }
-    return false;
+
+    fn isToken(text: []const u8) bool {
+        for (text) |byte| switch (byte) {
+            'a'...'z', 'A'...'Z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => {},
+            else => return false,
+        };
+        return text.len > 0;
+    }
+};
+
+test "the head of a request says where it ends" {
+    const expect = std.testing.expect;
+    const plain = try RequestHead.parse("GET / HTTP/1.1\r\nHost: a");
+    try expect(plain.keep_alive and !plain.chunked and plain.content_length == 0);
+    const sized = try RequestHead.parse("POST /a?b HTTP/1.1\r\ncontent-length: 12\r\nContent-Length: 12\r\nConnection: x, Close");
+    try expect(!sized.keep_alive and sized.content_length == 12);
+    const chunked = try RequestHead.parse("PUT / HTTP/1.1\r\nTransfer-Encoding:Chunked ");
+    try expect(chunked.chunked and chunked.keep_alive);
+    const old = try RequestHead.parse("GET / HTTP/1.0\r\nConnection: keep-alive");
+    try expect(old.old and old.keep_alive);
+    try expect(!(try RequestHead.parse("GET / HTTP/1.0")).keep_alive);
+    try expect(!(try RequestHead.parse("GET / HTTP/1.1\r\nConnection: close, keep-alive")).keep_alive);
 }
 
-fn parseContentLength(headers: []const u8) usize {
-    var lines = std.mem.splitSequence(u8, headers, "\r\n");
-    _ = lines.next();
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            return std.fmt.parseInt(usize, val, 10) catch 0;
-        }
+test "a request that could end in two places is refused" {
+    for ([_][]const u8{
+        "GET /",
+        "GET / HTTP/2.0",
+        "GET / a HTTP/1.1",
+        " / HTTP/1.1",
+        "GET / HTTP/1.1\r\nno colon",
+        "GET / HTTP/1.1\r\nContent-Length : 1",
+        "GET / HTTP/1.1\r\nA: b\r\n folded: c",
+        "GET / HTTP/1.1\r\nA: b\nContent-Length: 1",
+        "GET / HTTP/1.1\r\nContent-Length: +1",
+        "GET / HTTP/1.1\r\nContent-Length: 1, 1",
+        "GET / HTTP/1.1\r\nContent-Length:",
+        "GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2",
+        "GET / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked",
+        "GET / HTTP/1.1\r\nTransfer-Encoding: xchunked",
+        "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+    }) |head| try std.testing.expectError(error.InvalidRequest, RequestHead.parse(head));
+    for ([_][]const u8{ "99999999999", "99999999999999999999999" }) |length| {
+        var buf: [64]u8 = undefined;
+        const head = try std.fmt.bufPrint(&buf, "GET / HTTP/1.1\r\nContent-Length: {s}", .{length});
+        try std.testing.expectError(error.BodyTooLarge, RequestHead.parse(head));
     }
-    return 0;
 }
 
 fn currentHost(ctx: *JSContextRef) ?*Host {
@@ -2297,22 +2434,6 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
     }
     return false;
-}
-
-fn requestWantsKeepAlive(proto: []const u8, raw_headers: []const u8) bool {
-    const is_http11 = std.mem.endsWith(u8, proto, "1.1");
-    var pos: usize = 0;
-    while (pos < raw_headers.len) {
-        const line_end = std.mem.indexOfPos(u8, raw_headers, pos, "\r\n") orelse raw_headers.len;
-        const line = raw_headers[pos..line_end];
-        if (line.len > 11 and line[10] == ':' and std.ascii.eqlIgnoreCase(line[0..10], "connection")) {
-            const val = std.mem.trim(u8, line[11..], " \t");
-            if (containsIgnoreCase(val, "close")) return false;
-            if (containsIgnoreCase(val, "keep-alive")) return true;
-        }
-        pos = if (line_end + 2 <= raw_headers.len) line_end + 2 else raw_headers.len;
-    }
-    return is_http11;
 }
 
 fn responseForcesClose(raw_headers: []const u8) bool {
@@ -2492,10 +2613,9 @@ fn httpFinishRawNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
         } else |_| {}
     }
 
-    if (write_ok and keep_open) {
-        const next_id = host.next_req_id;
-        host.next_req_id += 1;
-        conn.reuseForNextRequest(next_id);
+    if (write_ok) {
+        conn.keep_alive = keep_open;
+        conn.answered(host);
         keep_conn = true;
     }
     host.gc_work_ops +|= 1;
@@ -2517,7 +2637,7 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     }
     const conn = target orelse return api.JSValueMakeBoolean(cx, false);
     var sent = false;
-    defer if (sent) conn.finish(host.allocator) else conn.reset(host.allocator);
+    defer if (sent) conn.answered(host) else conn.reset(host.allocator);
     if (conn.fd < 0) return api.JSValueMakeBoolean(cx, false);
 
     const status_f = api.JSValueToNumber(cx, argv[1], null);
@@ -2555,6 +2675,7 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
                 }
             }
         } else {
+            conn.keep_alive = false;
             sent = conn.send(host.allocator, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
             return api.JSValueMakeBoolean(cx, true);
         }
@@ -2572,7 +2693,10 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     hdr_buf.appendSlice(host.allocator, status_line) catch return api.JSValueMakeBoolean(cx, false);
 
     var has_content_length = false;
-    var has_connection = false;
+    var connection: ?[]const u8 = null;
+    // Nothing may follow a response that is not as long as it says.
+    const bodiless = conn.is_head or status == 204 or status == 304;
+    if (status < 200 or (body_len > 0 and (status == 204 or status == 304))) conn.keep_alive = false;
     var arena_state = std.heap.ArenaAllocator.init(host.allocator);
     defer arena_state.deinit();
     if (std.json.parseFromSlice(std.json.Value, arena_state.allocator(), headers_json, .{})) |parsed| {
@@ -2582,8 +2706,15 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
                 const k = if (pair.array.items[0] == .string) pair.array.items[0].string else continue;
                 const v = if (pair.array.items[1] == .string) pair.array.items[1].string else continue;
                 if (std.ascii.eqlIgnoreCase(k, "transfer-encoding")) continue;
-                if (std.ascii.eqlIgnoreCase(k, "content-length")) has_content_length = true;
-                if (std.ascii.eqlIgnoreCase(k, "connection")) has_connection = true;
+                if (std.ascii.eqlIgnoreCase(k, "connection")) {
+                    connection = v;
+                    continue;
+                }
+                if (std.ascii.eqlIgnoreCase(k, "content-length")) {
+                    has_content_length = true;
+                    const given = std.fmt.parseInt(u64, v, 10) catch null;
+                    if (!bodiless and given != body_len) conn.keep_alive = false;
+                }
                 hdr_buf.appendSlice(host.allocator, k) catch continue;
                 hdr_buf.appendSlice(host.allocator, ": ") catch continue;
                 hdr_buf.appendSlice(host.allocator, v) catch continue;
@@ -2597,9 +2728,7 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         const cl = std.fmt.bufPrint(&cl_stack, "Content-Length: {d}\r\n", .{body_len}) catch "Content-Length: 0\r\n";
         hdr_buf.appendSlice(host.allocator, cl) catch return api.JSValueMakeBoolean(cx, false);
     }
-    if (!has_connection) {
-        hdr_buf.appendSlice(host.allocator, "Connection: close\r\n") catch return api.JSValueMakeBoolean(cx, false);
-    }
+    conn.appendConnectionHeader(host.allocator, &hdr_buf, connection) catch return api.JSValueMakeBoolean(cx, false);
     hdr_buf.appendSlice(host.allocator, "\r\n") catch return api.JSValueMakeBoolean(cx, false);
 
     if (conn.is_head) {
@@ -2607,6 +2736,7 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     } else if (file_fd >= 0) {
         sent = conn.send(host.allocator, hdr_buf.items);
         conn.out_file = file_fd;
+        conn.out_file_left = body_len;
         file_fd = -1;
         sent = sent and conn.flush(host.allocator);
     } else {
@@ -2660,7 +2790,9 @@ fn httpStreamStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc
         return api.JSValueMakeBoolean(cx, false);
     };
 
-    var has_connection = false;
+    var connection: ?[]const u8 = null;
+    // These have no body, but what follows would look like one.
+    if (status < 200 or status == 204 or status == 304) conn.keep_alive = false;
     var arena_state = std.heap.ArenaAllocator.init(host.allocator);
     defer arena_state.deinit();
     if (std.json.parseFromSlice(std.json.Value, arena_state.allocator(), headers_json, .{})) |parsed| {
@@ -2670,7 +2802,10 @@ fn httpStreamStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc
                 const k = if (pair.array.items[0] == .string) pair.array.items[0].string else continue;
                 const v = if (pair.array.items[1] == .string) pair.array.items[1].string else continue;
                 if (std.ascii.eqlIgnoreCase(k, "transfer-encoding") or std.ascii.eqlIgnoreCase(k, "content-length")) continue;
-                if (std.ascii.eqlIgnoreCase(k, "connection")) has_connection = true;
+                if (std.ascii.eqlIgnoreCase(k, "connection")) {
+                    connection = v;
+                    continue;
+                }
                 hdr_buf.appendSlice(host.allocator, k) catch continue;
                 hdr_buf.appendSlice(host.allocator, ": ") catch continue;
                 hdr_buf.appendSlice(host.allocator, v) catch continue;
@@ -2683,12 +2818,10 @@ fn httpStreamStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc
         conn.reset(host.allocator);
         return api.JSValueMakeBoolean(cx, false);
     };
-    if (!has_connection) {
-        hdr_buf.appendSlice(host.allocator, "Connection: close\r\n") catch {
-            conn.reset(host.allocator);
-            return api.JSValueMakeBoolean(cx, false);
-        };
-    }
+    conn.appendConnectionHeader(host.allocator, &hdr_buf, connection) catch {
+        conn.reset(host.allocator);
+        return api.JSValueMakeBoolean(cx, false);
+    };
     hdr_buf.appendSlice(host.allocator, "\r\n") catch {
         conn.reset(host.allocator);
         return api.JSValueMakeBoolean(cx, false);
@@ -2699,7 +2832,7 @@ fn httpStreamStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc
         return api.JSValueMakeBoolean(cx, false);
     }
     if (conn.is_head) {
-        conn.finish(host.allocator);
+        conn.answered(host);
         return api.JSValueMakeBoolean(cx, false);
     }
     conn.state = .streaming;
@@ -2748,7 +2881,9 @@ fn httpStreamEndNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
     const req_id: u64 = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
     for (&host.conns) |*conn| {
         if (conn.state == .streaming and conn.req_id == req_id) {
-            conn.end(host.allocator, "0\r\n\r\n");
+            // Without the last chunk the client can tell that the body is not complete.
+            const failed = argc >= 2 and api.JSValueToBoolean(cx, argv[1]);
+            if (failed) conn.finish(host.allocator) else if (conn.send(host.allocator, "0\r\n\r\n")) conn.answered(host) else conn.reset(host.allocator);
             host.gc_work_ops +|= 1;
             return api.JSValueMakeBoolean(cx, true);
         }
