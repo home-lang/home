@@ -95821,6 +95821,7 @@ pub const Checker = struct {
             // and keep only the bindings from a successful alternative.
             const members = self.gpa.dupe(TypeId, self.interner.unionMembers(ext)) catch return error.OutOfMemory;
             defer self.gpa.free(members);
+            if (cf.is_union) return self.matchInferFromUnion(check, members, subs);
             for (members) |member| {
                 if (!self.containsInferTypeParameter(member)) continue;
                 var trial: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
@@ -96012,6 +96013,57 @@ pub const Checker = struct {
             return true;
         }
         return self.matchConcreteInferPart(check, ext);
+    }
+
+    /// `Ok<number> | Err<string>` against `Ok<infer T> | Err<unknown>`: every
+    /// source member must fit a target member, and `T` is the union of what
+    /// they bind. A bare `infer T` takes only what nothing else matches.
+    fn matchInferFromUnion(
+        self: *Checker,
+        check: TypeId,
+        targets: []const TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        const sources = try self.gpa.dupe(TypeId, self.interner.unionMembers(check));
+        defer self.gpa.free(sources);
+        var merged: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer merged.deinit(self.gpa);
+        for (sources) |source| {
+            var own: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+            defer own.deinit(self.gpa);
+            const Pass = enum { concrete, structured, bare };
+            const matched = for ([_]Pass{ .concrete, .structured, .bare }) |pass| {
+                const found = for (targets) |target| {
+                    const target_pass: Pass = if (self.interner.isDirectTypeParameter(target))
+                        .bare
+                    else if (self.containsInferTypeParameter(target))
+                        .structured
+                    else
+                        .concrete;
+                    if (target_pass != pass) continue;
+                    if (pass == .concrete) {
+                        if (try self.matchConcreteInferPart(source, target)) break true;
+                        continue;
+                    }
+                    own.clearRetainingCapacity();
+                    try self.copyInferSubs(subs, &own);
+                    if (try self.matchInfer(source, target, &own)) break true;
+                    own.clearRetainingCapacity();
+                } else false;
+                if (found) break true;
+            } else false;
+            if (!matched) return false;
+            var it = own.iterator();
+            while (it.next()) |entry| {
+                const slot = try merged.getOrPut(self.gpa, entry.key_ptr.*);
+                if (slot.found_existing and slot.value_ptr.* != entry.value_ptr.*) {
+                    const pair = [_]TypeId{ slot.value_ptr.*, entry.value_ptr.* };
+                    slot.value_ptr.* = self.interner.internUnion(&pair) catch return error.OutOfMemory;
+                } else slot.value_ptr.* = entry.value_ptr.*;
+            }
+        }
+        try self.copyInferSubs(&merged, subs);
+        return true;
     }
 
     /// A part of the `extends` type that infers nothing still constrains the
@@ -335051,6 +335103,19 @@ test "checker: a call infers from what this and type parameters extend" {
     const b = try newBoundSetup(
         \\interface Box<T> { v: T; w: T[] } declare function un<T>(b: Box<T>): T; class N implements Box<number> { v = 1; w = [1]; m(): number { return un(this); } } function g<B extends Box<string>>(b: B): string { return un(b); }
         \\class M implements Box<number> { v = 1; w = [1]; m(): string { return un(this); } }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a conditional type infers from every member of a union" {
+    const b = try newBoundSetup(
+        \\type R<T, E> = { ok: true; value: T } | { ok: false; error: E }; type V<X> = [X] extends [R<infer V, unknown>] ? V : never; const a: V<R<number, never>> = 1; declare function all<T extends readonly unknown[]>(t: T): { [K in keyof T]: T[K] extends R<infer V, unknown> ? V : never }; declare const p: [R<number, string>, R<string, string>]; const [b, c] = all(p); const d: number = b; const e: string = c; type W<X> = [X] extends [{ a: infer V } | { b: infer V }] ? V : 0; const f: W<{ a: 1 } | { b: 2 }> = 2; const g: W<{ a: 1 } | { c: 2 }> = 0;
+        \\const h: V<R<number, never>> = "a";
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
