@@ -37063,7 +37063,7 @@ pub const Checker = struct {
         return null;
     }
 
-    /// Whether a literal argument rules an overload out. Only literals are
+    /// Whether an argument rules an overload out. Only literals and names are
     /// read: the callbacks they select a type for are not checked yet.
     fn contextualOverloadRejectsLiteral(self: *Checker, signature: TypeId, args: []const NodeId) CheckError!bool {
         const params = self.interner.signatureParams(signature);
@@ -37071,8 +37071,10 @@ pub const Checker = struct {
         for (args, 0..) |argument, index| {
             if (index >= fixed_count or self.hir.kindOf(argument) == .spread) return false;
             if (self.containsFreeTypeParameter(params[index])) continue;
-            const literal_t = (try self.expressionNarrowLiteralType(argument)) orelse continue;
-            if (!(self.engine.isAssignableTo(literal_t, params[index]) catch true)) return true;
+            const argument_t = (try self.expressionNarrowLiteralType(argument)) orelse
+                if (self.hir.kindOf(argument) == .identifier) try self.comparedReferenceType(argument) else continue;
+            if (argument_t == types.Primitive.none or self.typeIsAnyLike(argument_t) or self.containsFreeTypeParameter(argument_t)) continue;
+            if (!(self.engine.isAssignableTo(argument_t, params[index]) catch true)) return true;
         }
         return false;
     }
@@ -150873,6 +150875,73 @@ pub const Checker = struct {
         }
     }
 
+    const OverloadBeforeCallbacks = union(enum) {
+        /// The other arguments do not settle every type parameter.
+        unknown,
+        rejected,
+        accepted: TypeId,
+    };
+
+    /// `xs.reduce((a, x) => a, start)`: the callback has no parameter types
+    /// until an overload is chosen, so it says nothing about `U` yet. The
+    /// other arguments infer first, as in tsgo's `SkipContextSensitive` pass.
+    fn instantiateOverloadBeforeCallbacks(
+        self: *Checker,
+        call_node: NodeId,
+        sig: TypeId,
+        args: []const NodeId,
+        arg_types: []const TypeId,
+    ) CheckError!OverloadBeforeCallbacks {
+        const declared_params = self.generic_signature_params.get(sig) orelse &.{};
+        const param_count = self.interner.signatureParams(sig).len;
+        const fixed_count = if (self.rest_signatures.contains(sig)) param_count -| 1 else param_count;
+        if (args.len < 2 or args.len != arg_types.len or args.len > fixed_count) return .unknown;
+        const visible_types = try self.gpa.dupe(TypeId, arg_types);
+        defer self.gpa.free(visible_types);
+        var deferred = false;
+        for (args, 0..) |arg, i| {
+            if (self.hir.kindOf(arg) == .spread) return .unknown;
+            if (!self.functionExpressionHasContextSensitiveParameters(arg)) continue;
+            if (!self.interner.isSignature(self.interner.signatureParams(sig)[i])) continue;
+            // Inference skips an argument without a type.
+            visible_types[i] = std.math.maxInt(TypeId);
+            deferred = true;
+        }
+        if (!deferred) return .unknown;
+        var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer subs.deinit(self.gpa);
+        try self.inferCallSubstitutions(sig, args, visible_types, &subs);
+        for (declared_params) |param| if (!subs.contains(param)) return .unknown;
+        try self.normalizeCallInferenceSubstitutions(sig, &subs);
+        if (!try self.inferredSubsSatisfyGenericConstraints(sig, declared_params, args, arg_types, &subs)) return .rejected;
+        const effective_sig = try self.substituteType(sig, &subs);
+        for (args, 0..) |arg, i| {
+            if (visible_types[i] != std.math.maxInt(TypeId)) continue;
+            const target = self.interner.signatureParams(effective_sig)[i];
+            if (!self.interner.isSignature(target)) return .unknown;
+            if (!self.rest_signatures.contains(target) and
+                self.requiredSourceParameterCount(arg) > self.interner.signatureParams(target).len) return .rejected;
+            visible_types[i] = target;
+        }
+        if (!try self.signatureAccepts(call_node, effective_sig, args, visible_types)) return .rejected;
+        // Without type parameters the callback decides, and only now: a body
+        // checked for a rejected overload would keep that overload's types.
+        if (declared_params.len == 0) return .unknown;
+        return .{ .accepted = effective_sig };
+    }
+
+    /// The parameters a function expression needs a caller to pass.
+    fn requiredSourceParameterCount(self: *Checker, function: NodeId) usize {
+        var count: usize = 0;
+        for (hir_mod.fnParams(self.hir, function)) |param| {
+            if (self.hir.kindOf(param) != .parameter or self.isThisParameter(param)) continue;
+            const payload = hir_mod.parameterOf(self.hir, param);
+            if (payload.flags.is_rest or payload.flags.is_optional or payload.default_value != hir_mod.none_node_id) break;
+            count += 1;
+        }
+        return count;
+    }
+
     fn resolveOverloadedObjectCall(
         self: *Checker,
         call_node: NodeId,
@@ -150993,9 +151062,15 @@ pub const Checker = struct {
         var selected_raw_sig: TypeId = types.Primitive.none;
         for (sigs.items) |sig| {
             if (try self.signatureDefinitelyRejectsLiteralArguments(sig, args, arg_types)) continue;
+            const without_callbacks = try self.instantiateOverloadBeforeCallbacks(call_node, sig, args, arg_types);
+            if (without_callbacks == .rejected) continue;
             try self.contextualizeGuardArguments(sig, args, arg_types);
-            const effective_sig = (try self.instantiateSignatureFromArgsIfConstraintsSatisfied(sig, args, arg_types)) orelse continue;
-            if (!try self.signatureAccepts(call_node, effective_sig, args, arg_types)) continue;
+            const effective_sig = if (without_callbacks == .accepted)
+                without_callbacks.accepted
+            else
+                (try self.instantiateSignatureFromArgsIfConstraintsSatisfied(sig, args, arg_types)) orelse continue;
+            if (without_callbacks != .accepted and
+                !try self.signatureAccepts(call_node, effective_sig, args, arg_types)) continue;
             if (preserve_intersection_order or preserve_interface_order) {
                 selected_applicable = effective_sig;
                 selected_raw_sig = sig;
@@ -331038,4 +331113,18 @@ test "checker: comparing two values narrows both" {
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: reduce takes its result from the start value" {
+    const s = try newSetup(
+        \\const m = [{ id: "a", n: 1 }].reduce((m, x) => { m[x.id] = x.n; return m; }, {} as Record<string, number>); m.a.toFixed(); const g = [1].reduce((m, x) => m.set(x, String(x)), new Map<number, string>()); g.get(1)!.trim(); ["a"].reduce((n, s) => n + s.length, 0).toFixed();
+        \\interface A<T> { rd(f: (p: T, c: T) => T): T; rd(f: (p: T, c: T) => T, i: T): T; rd<U>(f: (p: U, c: T) => U, i: U): U; } declare const xs: A<number>; const z = { q: 1 }; xs.rd((a, x) => a, z).q.toFixed();
+        \\[1].reduce((a, x) => a + x, "").nope;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
