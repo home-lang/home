@@ -158908,6 +158908,12 @@ pub const Checker = struct {
                 if (name_kind == .identifier) {
                     const eid = hir_mod.identifierOf(self.hir, ep.name);
                     if (eid.name != target_name) continue;
+                    if (ep.flags.is_rest) {
+                        // `{ a, ...rest }: T` gives `Omit<T, "a">`, which
+                        // the constraint of `T` does not stand in for.
+                        if (self.containsFreeTypeParameter(container_t)) return types.Primitive.any;
+                        return self.objectRestBindingType(pattern_node, container_t) catch types.Primitive.any;
+                    }
                     // Found the binding. Look up the property in
                     // `container_t`. The lowered type for `{ a?: T }`
                     // marks the member optional but stores T directly;
@@ -331269,5 +331275,18 @@ test "checker: Object.freeze keeps the type of its argument" {
     try s.checker.checkSourceFile(s.root);
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.readonly_property, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: the rest of a destructured parameter keeps its type" {
+    const s = try newSetup(
+        \\function f({ a, ...r }: { a: number; b: string }) { return r.b.trim(); } const g = ({ a: { b, ...q }, ...r }: { a: { b: 1; c: 2 }; d: 3 }) => q.c + r.d; [{ a: 1, b: 2 }].map(({ a, ...r }) => r.b.toFixed());
+        \\const h = ({ a, ...r }: { a: number; b: string }) => r.a;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
 }
