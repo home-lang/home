@@ -76328,6 +76328,20 @@ pub const Checker = struct {
         return false;
     }
 
+    fn objectLiteralHasSetterForName(self: *Checker, obj_node: NodeId, name: hir_mod.StringId) bool {
+        for (hir_mod.objectLiteralProps(self.hir, obj_node)) |prop| {
+            if (self.hir.kindOf(prop) != .object_property) continue;
+            const property = hir_mod.objectPropertyOf(self.hir, prop);
+            if (property.value == hir_mod.none_node_id or self.hir.kindOf(property.key) != .identifier or
+                hir_mod.identifierOf(self.hir, property.key).name != name) continue;
+            switch (self.hir.kindOf(property.value)) {
+                .fn_decl, .fn_expr, .arrow_fn => if (hir_mod.fnDeclOf(self.hir, property.value).flags.is_setter) return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
     fn objectLiteralHasAccessorForName(self: *Checker, obj_node: NodeId, name: hir_mod.StringId) bool {
         if (self.hir.kindOf(obj_node) != .object_literal) return false;
         for (hir_mod.objectLiteralProps(self.hir, obj_node)) |prop| {
@@ -138013,7 +138027,8 @@ pub const Checker = struct {
                         .name = k.name,
                         .type = vt,
                         .is_optional = false,
-                        .is_readonly = false,
+                        // A getter without a setter cannot be assigned.
+                        .is_readonly = current_is_accessor and !self.objectLiteralHasSetterForName(node, k.name),
                         .is_method = op_is_method,
                         .decl_node = p,
                     });
@@ -138052,15 +138067,18 @@ pub const Checker = struct {
                 {
                     for (spread_number_index_types.items) |idx| try self.mergeObjectLiteralIndexType(&number_index, idx);
                 }
-                const obj_t = self.interner.internObjectTypeWithIndexAndSymbol(members.items, string_index, number_index, symbol_index) catch return error.OutOfMemory;
+                var obj_t = self.interner.internObjectTypeWithIndexAndSymbol(members.items, string_index, number_index, symbol_index) catch return error.OutOfMemory;
                 if (!self.objectLiteralLikelyHasContextualTarget(node)) {
                     // ÃÂÃÂ§4.A.X Phase 4 #11 ÃÂ¢ÃÂÃÂ when the literal is a return
                     // value, prefer the enclosing function's declared
                     // return type as the contextual target so a
                     // `ThisType<T>` marker on the annotation flips
                     // `this` inside the literal's method bodies.
-                    const ctx_t = self.objectLiteralEnclosingReturnTargetType(node) orelse obj_t;
-                    try self.checkObjectLiteralMethodBodiesWithThis(node, ctx_t);
+                    if (self.objectLiteralEnclosingReturnTargetType(node)) |ctx_t| {
+                        try self.checkObjectLiteralMethodBodiesWithThis(node, ctx_t);
+                    } else {
+                        obj_t = try self.checkObjectLiteralMembersReadingThis(node, obj_t, members.items);
+                    }
                 }
                 try self.reportUnsupportedJsPrototypeObjectThisMembers(node, obj_t);
                 if (generic_spread_parts.items.len > 0) {
@@ -179747,6 +179765,65 @@ pub const Checker = struct {
         i += 1;
         while (i < src.len and (src[i] == ' ' or src[i] == '\t' or src[i] == '\r' or src[i] == '\n')) : (i += 1) {}
         return i < src.len and src[i] == '#';
+    }
+
+    /// Checks the bodies of an object literal's methods and accessors with the
+    /// literal as `this`, and returns the literal's type. What a member returns
+    /// can depend on another member through `this`, so the types settle first.
+    fn checkObjectLiteralMembersReadingThis(
+        self: *Checker,
+        node: NodeId,
+        initial_t: TypeId,
+        members: []types.ObjectMember,
+    ) CheckError!TypeId {
+        var obj_t = initial_t;
+        var round: u8 = 0;
+        while (true) : (round += 1) {
+            const reported = try self.gpa.dupe(Diagnostic, self.diagnostics.items);
+            defer self.gpa.free(reported);
+            try self.checkObjectLiteralMethodBodiesWithThis(node, obj_t);
+            if (round >= 4) return obj_t;
+            var changed = false;
+            for (members) |*member| {
+                const value = self.objectLiteralInferredFunctionValue(node, member.*) orelse continue;
+                const next_t = try self.objectAccessorPropertyType(value, self.hir.typeOf(value));
+                if (next_t == types.Primitive.none or next_t == member.type) continue;
+                member.type = next_t;
+                changed = true;
+            }
+            if (!changed) return obj_t;
+            // The errors of this round relied on types that have changed.
+            self.diagnostics.clearRetainingCapacity();
+            try self.diagnostics.appendSlice(self.gpa, reported);
+            obj_t = self.interner.internObjectTypeWithIndexAndSymbol(
+                members,
+                self.interner.objectStringIndex(obj_t),
+                self.interner.objectNumberIndex(obj_t),
+                self.interner.objectSymbolIndex(obj_t),
+            ) catch return error.OutOfMemory;
+        }
+    }
+
+    /// The method or getter behind `member` when it reads `this` and its return
+    /// type is inferred.
+    fn objectLiteralInferredFunctionValue(self: *Checker, node: NodeId, member: types.ObjectMember) ?NodeId {
+        for (hir_mod.objectLiteralProps(self.hir, node)) |prop| {
+            if (self.hir.kindOf(prop) != .object_property) continue;
+            const property = hir_mod.objectPropertyOf(self.hir, prop);
+            if (property.is_computed or property.value == hir_mod.none_node_id or
+                self.hir.kindOf(property.key) != .identifier or
+                hir_mod.identifierOf(self.hir, property.key).name != member.name) continue;
+            switch (self.hir.kindOf(property.value)) {
+                .fn_decl, .fn_expr => {},
+                else => continue,
+            }
+            const function = hir_mod.fnDeclOf(self.hir, property.value);
+            if (function.flags.is_setter) continue;
+            if (function.return_type != hir_mod.none_node_id or
+                !self.functionContainsThis(property.value)) return null;
+            return property.value;
+        }
+        return null;
     }
 
     fn checkObjectLiteralMethodBodiesWithThis(self: *Checker, node: NodeId, obj_t: TypeId) CheckError!void {
@@ -331832,5 +331909,18 @@ test "checker: instanceof keeps the types a value can still have" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: object literal members read each other through this" {
+    const b = try newBoundSetup(
+        \\const t = { n: "x", get up() { return this.n; }, m() { return this.up; } }; const a: string = t.up; const b: string = t.m(); const c = { n: 1, inc() { this.n++; return this.n; }, twice() { return this.inc() + this.inc(); } }; const d: number = c.twice();
+        \\const e: number = t.m();
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
