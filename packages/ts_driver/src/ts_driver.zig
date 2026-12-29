@@ -7219,6 +7219,25 @@ test "driver: emitWithCache keeps source and config boundaries distinct" {
     try T.expect(!std.mem.eql(u8, first.js, second.js));
 }
 
+test "driver: emitWithCache keys on the file extension and JSX runtime" {
+    var cache = try ts_cache.Cache.init(T.allocator, null);
+    defer cache.deinit();
+
+    const src = "let x = 1;";
+    const variants = [_]CompileOptions{
+        .{},
+        .{ .importer_path = "/a.mts" },
+        .{ .importer_path = "/a.cts" },
+        .{ .emit = .{ .jsx_runtime = .automatic } },
+    };
+    for (variants) |options| {
+        var result = try emitWithCache(T.allocator, src, &cache, "", options);
+        defer result.deinit(T.allocator);
+        try T.expect(!result.from_cache);
+    }
+    try T.expectEqual(@as(u32, variants.len), cache.count());
+}
+
 test "driver: TS2554 argument count mismatch" {
     var c = try compileSource(T.allocator,
         \\function f(a: number): number { return a; }
