@@ -216,7 +216,7 @@ describe('Wave 4: SCM_RIGHTS IPC (#860), fetch hardening (#527-#535), abandoned 
     expect(dt).toBeLessThan(3000);
     expect(res.error).toBeDefined();
     expect((res.error as any).code).toBe('ETIMEDOUT');
-    expect(res.signal).toBe('SIGKILL');
+    expect(res.signal).toBe('SIGTERM');
     expect(res.pid).toBeGreaterThan(0);
     // Verify child is actually reaped (not alive/zombie)
     let alive = true;
