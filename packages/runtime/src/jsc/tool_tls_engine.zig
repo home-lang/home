@@ -112,8 +112,11 @@ fn freeCertificates(list: []const *Certificate) void {
 fn readExtra() Allocator.Error![]const *Certificate {
     const path = env("NODE_EXTRA_CA_CERTS") orelse return &.{};
     var buf: [256]u8 = undefined;
+    // Node's word for a file that is not there, Bun's for one that says nothing useful.
+    var ignoring: []const u8 = "Ignoring";
     const reason = reason: {
         const text = try readFile(path) orelse break :reason std.mem.span(strerror(c._errno().*));
+        ignoring = "ignoring";
         defer gpa.free(text);
         var list: std.ArrayList(*Certificate) = .empty;
         defer {
@@ -132,7 +135,7 @@ fn readExtra() Allocator.Error![]const *Certificate {
         return list.toOwnedSlice(gpa);
     };
     if (!extra_warned.swap(true, .acq_rel)) {
-        std.debug.print("Warning: Ignoring extra certs from `{s}`, load failed: {s}\n", .{ path, reason });
+        std.debug.print("Warning: {s} extra certs from `{s}`, load failed: {s}\n", .{ ignoring, path, reason });
     }
     return &.{};
 }
