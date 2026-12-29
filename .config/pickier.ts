@@ -30,6 +30,7 @@ const config: PickierConfig = {
     '**/file:/**',
     '**/.ts-cloud/**',
     '**/packages/runtime/upstream/**',
+    '**/packages/ts_checker/src/libraries/**',
     '**/packages/runtime/test/**',
     '**/packages/bundler/test/upstream/**',
     '**/docs/docs/bun-port-evidence/**',

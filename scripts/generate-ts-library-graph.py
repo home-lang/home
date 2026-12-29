@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Generate library dependency metadata from pinned, released TypeScript inputs.
+"""Copy the pinned, released TypeScript libraries and generate their metadata.
 
 The inputs are declarations and the pinned compiler option map. No compiler
-runtime or declaration body is copied into Home. Run with --check to verify
-the committed metadata without changing it.
+runtime is copied into Home. Run with --check to verify the committed files
+without changing them.
 """
 import argparse
 import base64
@@ -102,12 +102,13 @@ def main():
         "library_graph.zon": "\n".join(lines).encode(),
         "library_graph.LICENSE": license_data,
         "library_graph.NOTICE": (
-            "TypeScript standard-library dependency and compiler-option metadata\n"
+            "TypeScript standard-library declarations, dependency and compiler-option metadata\n"
             "Copyright (c) Microsoft Corporation. All rights reserved.\n"
             "Derived from TypeScript 7.0.2 declarations and TypeScript-Go option mappings\n"
             f"at https://github.com/microsoft/typescript-go/tree/{COMMIT}.\n"
             "Licensed under Apache-2.0; see library_graph.LICENSE.\n"
-            "Only option names, file names and declared dependency relationships are retained.\n"
+            "The declarations in libraries/ are unmodified copies; the graph retains option names,\n"
+            "file names and declared dependency relationships.\n"
         ).encode(),
     }
     legal_sources = {"LICENSE": LICENSE_SHA}
@@ -131,6 +132,12 @@ def main():
                       for name in ("library_graph.LICENSE", "library_graph.NOTICE")},
     )
     outputs["library_graph.inputs.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
+    outputs.update({"libraries/" + name: path.read_bytes() for name, path in libraries.items()})
+    if args.check:
+        committed = {"libraries/" + p.name for p in (args.output / "libraries").iterdir()}
+        assert committed <= outputs.keys(), committed - outputs.keys()
+    else:
+        (args.output / "libraries").mkdir(exist_ok=True)
     for name, data in outputs.items():
         path = args.output / name
         if args.check:

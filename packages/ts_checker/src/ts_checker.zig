@@ -52,6 +52,7 @@ pub const ScriptObjectExpando = check.ScriptObjectExpando;
 pub const ProgramGlobalBinding = check.ProgramGlobalBinding;
 pub const withDeclaredGlobalType = check.withDeclaredGlobalType;
 pub const LibrarySelection = @import("library_selection.zig").Selection;
+pub const bundled_libraries = @import("bundled_libraries.zig");
 pub const ModuleInterfaceAugmentation = check.ModuleInterfaceAugmentation;
 pub const ProgramExportedClass = check.ProgramExportedClass;
 pub const ProgramClassSchema = check.ProgramClassSchema;

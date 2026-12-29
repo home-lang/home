@@ -1,1 +1,2 @@
 packages/runtime/src/codegen/bake.*.js -whitespace
+packages/ts_checker/src/libraries/** -text -whitespace linguist-vendored

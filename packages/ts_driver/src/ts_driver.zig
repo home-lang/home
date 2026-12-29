@@ -41,6 +41,7 @@ pub const interface_merge = ts_checker.interface_merge;
 pub const ProgramGlobalBinding = ts_checker.ProgramGlobalBinding;
 pub const withDeclaredGlobalType = ts_checker.withDeclaredGlobalType;
 pub const LibrarySelection = ts_checker.LibrarySelection;
+pub const bundled_libraries = ts_checker.bundled_libraries;
 pub const render = ts_checker.render;
 pub const ModuleInterfaceAugmentation = ts_checker.ModuleInterfaceAugmentation;
 pub const ProgramExportedClass = ts_checker.ProgramExportedClass;

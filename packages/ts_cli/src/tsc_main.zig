@@ -16,6 +16,7 @@ const ts_cli = @import("ts_cli");
 const ts_program = @import("ts_program");
 const ts_resolver = @import("ts_resolver");
 const ts_driver = @import("ts_driver");
+const bundled_libraries = ts_driver.bundled_libraries;
 const ts_diagnostics = @import("ts_diagnostics");
 const ts_emit = @import("ts_emit");
 const tsconfig_mod = @import("tsconfig");
@@ -5751,7 +5752,9 @@ fn printCompositeProjectFileListDiagnosticsTracked(
 
 /// Modification time of `path` in nanoseconds, or null if it can't be
 /// stat'd (missing/unreadable). Used by `tsc --build`'s up-to-date check.
+/// Bundled libraries change only with the executable, which is checked itself.
 fn fileMtimeNanos(path: []const u8) ?i128 {
+    if (bundled_libraries.source(path) != null) return 0;
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -6366,6 +6369,8 @@ const ResolverRealFs = struct {
     gpa: std.mem.Allocator,
     threaded: std.Io.Threaded,
     case_sensitive_file_names: bool,
+    /// Tests of other behavior should not each load the browser's types.
+    bundled_libraries: bool = !builtin.is_test,
 
     fn init(gpa: std.mem.Allocator) !*ResolverRealFs {
         const self = try gpa.create(ResolverRealFs);
@@ -6384,7 +6389,12 @@ const ResolverRealFs = struct {
     }
 
     pub fn fs(self: *ResolverRealFs) ts_resolver.FileSystem {
-        return .{ .ptr = self, .vtable = &vt, .use_case_sensitive_file_names = self.case_sensitive_file_names };
+        return .{
+            .ptr = self,
+            .vtable = &vt,
+            .use_case_sensitive_file_names = self.case_sensitive_file_names,
+            .library_directory = if (self.bundled_libraries) bundled_libraries.directory else "",
+        };
     }
 
     const vt: ts_resolver.FileSystem.VTable = .{
@@ -6396,6 +6406,7 @@ const ResolverRealFs = struct {
     };
 
     fn fileExists(ptr: *anyopaque, path: []const u8) bool {
+        if (bundled_libraries.source(path) != null) return true;
         const self: *ResolverRealFs = @ptrCast(@alignCast(ptr));
         const io = self.threaded.io();
         const cwd = std.Io.Dir.cwd();
@@ -6414,6 +6425,7 @@ const ResolverRealFs = struct {
     }
 
     fn readFile(ptr: *anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8 {
+        if (bundled_libraries.source(path)) |text| return gpa.dupe(u8, text);
         const self: *ResolverRealFs = @ptrCast(@alignCast(ptr));
         const bytes = try RealFs.readWithIo(gpa, self.threaded.io(), path);
         return @constCast(bytes);
@@ -6448,6 +6460,7 @@ const ResolverRealFs = struct {
     }
 
     fn realpath(ptr: *anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8 {
+        if (bundled_libraries.source(path) != null) return gpa.dupe(u8, path);
         const self: *ResolverRealFs = @ptrCast(@alignCast(ptr));
         const io = self.threaded.io();
         const cwd = std.Io.Dir.cwd();
@@ -15569,6 +15582,29 @@ test "LspProject: explicit roots retain the latest host spelling" {
     const last = project.program.files.items[project.program.files.items.len - 1];
     try std.testing.expect(std.mem.endsWith(u8, last.path, "/first.ts"));
     try std.testing.expectEqualStrings("export const value = 1;", last.source);
+}
+
+test "tsc_main: the bundled libraries serve a project without TypeScript" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(gpa, arena.allocator(), "{\"compilerOptions\":{\"lib\":[\"es2015.symbol\",\"es2015.iterable\"]}}");
+    cfg.file_path = "/missing/project/tsconfig.json";
+    const fs = try ResolverRealFs.init(gpa);
+    defer fs.deinit();
+    fs.bundled_libraries = true;
+    var resolver = ts_resolver.Resolver.init(gpa, fs.fs(), .{});
+    defer resolver.deinit();
+    var program = ts_program.Program.init(gpa, &resolver);
+    defer program.deinit();
+    _ = try program.add("/missing/project/main.ts", "export {};");
+    var options = ts_driver.optionsFromConfig(&cfg);
+    options.bind_only = true;
+    try std.testing.expectEqual(@as(usize, 2), try program.loadImportClosure(options));
+    const path = bundled_libraries.directory ++ "/lib.es2015.iterable.d.ts";
+    try std.testing.expect(program.lookupPath(path) != null);
+    try std.testing.expect(fileMtimeNanos(path) != null);
+    try std.testing.expect(!fs.fs().fileExists(bundled_libraries.directory ++ "/lib.missing.d.ts"));
 }
 
 test "tsc_main: root selection publishes no partial input list on allocation failure" {

@@ -3885,7 +3885,7 @@ pub fn build(b: *std.Build) void {
         const collision = b.addRunArtifact(home_tsc_exe);
         collision.setCwd(streams_dir);
         collision.clearEnvironment();
-        collision.addArgs(&.{ "--listFilesOnly", "--project", "collision/tsconfig.json" });
+        collision.addArgs(&.{ "--noLib", "--listFilesOnly", "--project", "collision/tsconfig.json" });
         collision.expectStdOutEqual(b.fmt(
             "error TS5055: Cannot write file '{s}' because it would overwrite input file.\n{s}\n",
             .{ collision_abs_path, collision_abs_path },
@@ -3897,7 +3897,7 @@ pub fn build(b: *std.Build) void {
         const allow_js = b.addRunArtifact(home_tsc_exe);
         allow_js.setCwd(streams_dir);
         allow_js.clearEnvironment();
-        allow_js.addArgs(&.{ "--allowJs", "--noEmit", "--listFilesOnly", "--ignoreConfig", "collision/a.js" });
+        allow_js.addArgs(&.{ "--noLib", "--allowJs", "--noEmit", "--listFilesOnly", "--ignoreConfig", "collision/a.js" });
         allow_js.expectStdOutEqual(b.fmt("{s}\n", .{collision_abs_path}));
         allow_js.expectStdErrEqual("");
         allow_js.expectExitCode(0);
@@ -3955,6 +3955,21 @@ pub fn build(b: *std.Build) void {
             mixed_object_index.expectExitCode(1);
             tsc_streams_step.dependOn(&mixed_object_index.step);
         }
+
+        // A project without its own TypeScript checks against the bundled
+        // library files, with neither false nor missed errors.
+        const bundled_libraries_project = b.addWriteFiles();
+        _ = bundled_libraries_project.addCopyDirectory(b.path("packages/ts_cli/testdata/bundled-libraries"), "", .{});
+        // An empty nearest installation keeps this repository's own one out.
+        _ = bundled_libraries_project.add("node_modules/typescript/package.json", "{}");
+        const bundled_libraries = b.addRunArtifact(home_tsc_exe);
+        bundled_libraries.setCwd(bundled_libraries_project.getDirectory());
+        bundled_libraries.clearEnvironment();
+        bundled_libraries.addArgs(&.{ "-p", "tsconfig.json", "--pretty", "false" });
+        bundled_libraries.expectStdOutEqual("");
+        bundled_libraries.expectStdErrEqual("");
+        bundled_libraries.expectExitCode(0);
+        tsc_streams_step.dependOn(&bundled_libraries.step);
 
         // #957: checked and unchecked JavaScript collection exports must
         // retain their generic arguments through both module systems.
