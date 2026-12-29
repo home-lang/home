@@ -497,7 +497,8 @@ const DescriptorStat = if (builtin.os.tag == .linux) std.os.linux.Statx else std
 
 fn descriptorStat(fd: c_int, result: *DescriptorStat) CopyResult {
     const native_linux = builtin.os.tag == .linux;
-    const fields: std.os.linux.STATX = .{ .TYPE = true, .MODE = true, .INO = true };
+    var fields = std.os.linux.STATX.BASIC_STATS;
+    fields.BTIME = true;
     while (true) {
         // Zig 0.18 deliberately omits the libc-specific Linux stat ABI.
         // AT_EMPTY_PATH queries this open handle, including unlinked files;
@@ -512,7 +513,7 @@ fn descriptorStat(fd: c_int, result: *DescriptorStat) CopyResult {
     }
     if (native_linux) {
         const available: u32 = @bitCast(result.mask);
-        const required: u32 = @bitCast(fields);
+        const required: u32 = @bitCast(std.os.linux.STATX.BASIC_STATS);
         if (available & required != required) return .unsupported;
     }
     return .ok;
