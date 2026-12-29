@@ -33891,3 +33891,35 @@ test "Program: a global interface method returns the members of every declaratio
         },
     );
 }
+
+test "Program: anything callable is a Function" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\const a: Function = () => 1; const b: Function = class {}; function named() {} const c: Function = named;
+            \\declare function later(f: string | Function): void; later(() => {}); later(named); const d: { length: number; name: string } = named;
+            \\declare const g: Function; const e: string = g(1, 2); g.name.length; const q = g.call(null, 1); interface F extends Function { x: number }
+            \\const bad1: Function = 1;
+            \\declare function h(f: F): void; h(() => {});
+            \\later(1);
+            },
+            .{ .path = "/proj/lib.d.ts", .source =
+            \\interface Object { toString(): string; }
+            \\interface ObjectConstructor { new (v?: any): Object; }
+            \\declare var Object: ObjectConstructor;
+            \\interface Function { apply(t: any, a?: any): any; call(t: any, ...a: any[]): any; toString(): string; prototype: any; readonly length: number; readonly name: string; }
+            \\interface FunctionConstructor { new (...a: string[]): Function; readonly prototype: Function; }
+            \\declare var Function: FunctionConstructor;
+            \\interface String { readonly length: number; }
+            \\interface Date { getTime(): number; }
+            \\interface DateConstructor { new (): Date; readonly prototype: Date; }
+            \\declare var Date: DateConstructor;
+            },
+        },
+        &.{
+            "a.ts(4,7): TS2322",
+            "a.ts(5,35): TS2345",
+            "a.ts(6,7): TS2345",
+        },
+    );
+}

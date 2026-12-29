@@ -6548,6 +6548,8 @@ pub const Checker = struct {
     /// type pool. Generic declarations additionally require their transferred
     /// parameter metadata and are not published through this slice yet.
     program_global_types: []const ProgramGlobalBinding = &.{},
+    /// `programFunctionInterface`, or `none` when the program has none.
+    program_function_interface: ?TypeId = null,
     /// Program-level namespace roots contributed by `declare global {
     /// namespace X { ... } }` blocks in sibling files. Borrowed from
     /// the driver/program while checking this file.
@@ -7863,6 +7865,9 @@ pub const Checker = struct {
         if (self.engine.primitive_apparent_type) |hook| {
             if (hook.context == @as(*anyopaque, @ptrCast(self))) self.engine.primitive_apparent_type = null;
         }
+        if (self.engine.function_interface) |hook| {
+            if (hook.context == @as(*anyopaque, @ptrCast(self))) self.engine.function_interface = null;
+        }
         self.program_generic_defaults_active.deinit(self.gpa);
         self.program_schema_support.deinit(self.gpa);
         self.free_type_parameter_pending.deinit(self.gpa);
@@ -8812,6 +8817,7 @@ pub const Checker = struct {
         self.engine.indexed_access_write_constraint = .{ .context = self, .resolve = indexedAccessWriteConstraintForEngine };
         self.engine.enum_member_union = .{ .context = self, .resolve = enumMemberUnionForEngine };
         self.engine.primitive_apparent_type = .{ .context = self, .resolve = primitiveApparentTypeForEngine };
+        self.engine.function_interface = .{ .context = self, .matches = isGlobalFunctionForEngine, .resolve = globalFunctionForEngine };
         self.engine.setThisTypeMarkers(&self.this_type_markers);
         self.engine.receiver_binding = .{ .context = self, .bind = bindMemberReceiverForEngine, .owns = typeOwnsReceiverForEngine };
         if (self.source) |src| try self.scanDirectives(src);
@@ -101529,9 +101535,7 @@ pub const Checker = struct {
     fn typeIsBuiltinFunctionObjectDepth(self: *Checker, t: TypeId, depth: u8) bool {
         if (depth >= 16) return false;
         if (t >= self.interner.pool.typeCount()) return false;
-        if (self.builtin_object_names.get(t)) |name| {
-            if (std.mem.eql(u8, name, "Function")) return true;
-        }
+        if (self.isGlobalFunctionInterface(t)) return true;
         if (self.declaredGlobalFunctionType()) |declared| {
             if (t == declared and self.declaredGlobalFunctionIsCallable(declared)) return true;
         }
@@ -108590,9 +108594,12 @@ pub const Checker = struct {
         if (source_t >= self.interner.pool.typeCount() or target_t >= self.interner.pool.typeCount()) return false;
         if (!self.interner.isSignature(source_t)) return false;
         if (!self.interner.pool.flagsOf(target_t).is_object_type) return false;
+        // A function has the members of `Function`, such as `name`.
+        const function_t: ?TypeId = globalFunctionForEngine(self) catch null;
         for (self.interner.objectMembers(target_t)) |tm| {
             if (tm.is_optional) continue;
             if (self.syntheticSignatureMemberName(tm.name)) continue;
+            if (function_t) |surface| if (self.interner.objectMember(surface, tm.name) != null) continue;
             return true;
         }
         return false;
@@ -125169,6 +125176,10 @@ pub const Checker = struct {
         if (target_class == null and
             self.promisePayloadType(target) != null and
             self.promisePayloadType(member) != null) return true;
+        // Whatever can be called or constructed is a `Function`.
+        if (self.isGlobalFunctionInterface(target) and
+            (self.isGlobalFunctionInterface(member) or self.interner.isSignature(member) or
+                self.objectHasCallOrConstructSignature(member))) return true;
         return self.directInstanceofBuiltinMatches(member, target);
     }
 
@@ -129913,6 +129924,46 @@ pub const Checker = struct {
         }
         if (members.items.len < 2) return null;
         return try self.interner.internUnion(members.items);
+    }
+
+    fn isGlobalFunctionForEngine(context: *anyopaque, t: TypeId) bool {
+        const self: *Checker = @ptrCast(@alignCast(context));
+        return self.isGlobalFunctionInterface(t);
+    }
+
+    /// The library's `Function`, or Home's model of it without a library.
+    fn globalFunctionForEngine(context: *anyopaque) anyerror!?TypeId {
+        const self: *Checker = @ptrCast(@alignCast(context));
+        if (try self.programFunctionInterface()) |program_t| return program_t;
+        return self.declaredGlobalFunctionType() orelse self.lowerBuiltinObjectType("Function");
+    }
+
+    /// The library's `Function`. Several files declare it, so its merged type
+    /// has an id of its own.
+    fn programFunctionInterface(self: *Checker) CheckError!?TypeId {
+        if (self.program_function_interface) |resolved| return if (resolved == types.Primitive.none) null else resolved;
+        const name = self.string_interner.intern("Function") catch return error.OutOfMemory;
+        // Preparing the declaration can relate types, which asks again.
+        self.program_function_interface = self.programGlobalType(name) orelse types.Primitive.none;
+        errdefer self.program_function_interface = null;
+        if (try self.importedGlobalNamespaceTypeAtPath(&.{}, name)) |merged| {
+            self.program_function_interface = if (self.interner.genericDefinition(merged) == null)
+                merged
+            else
+                try self.resolveGenericType(try self.interner.internInstantiation(merged, &.{}));
+        }
+        const resolved = self.program_function_interface.?;
+        return if (resolved == types.Primitive.none) null else resolved;
+    }
+
+    fn isGlobalFunctionInterface(self: *Checker, t: TypeId) bool {
+        if (self.builtin_object_names.get(t)) |name| return std.mem.eql(u8, name, "Function");
+        if (self.programFunctionInterface() catch null) |merged| if (t == merged) return true;
+        const name = self.string_interner.lookup("Function") orelse return false;
+        for (self.program_global_types) |binding| {
+            if (binding.name == name) return t == binding.type or t == binding.own_interface_type;
+        }
+        return false;
     }
 
     fn primitiveApparentTypeForEngine(context: *anyopaque, source: TypeId) anyerror!?TypeId {
@@ -135967,7 +136018,9 @@ pub const Checker = struct {
                         {
                             try self.report(node, TsCodes.untyped_function_type_args, "Untyped function calls may not accept type arguments.");
                         }
-                    } else if (!recovered_declared_signature and try self.typeIsFunctionObjectLike(callee_t)) {
+                    } else if (!recovered_declared_signature and !self.objectHasCallOrConstructSignature(callee_t) and
+                        try self.typeIsFunctionObjectLike(callee_t))
+                    {
                         try self.report(node, TsCodes.untyped_function_type_args, "Untyped function calls may not accept type arguments.");
                     } else if (self.interner.isSignature(effective_callee_t)) {
                         var signature_is_generic = self.containsFreeTypeParameter(effective_callee_t);
@@ -136468,6 +136521,14 @@ pub const Checker = struct {
                         } else {
                             try self.report(c.callee, TsCodes.value_only_constructable, "Value of type is not callable. Did you mean to include 'new'?");
                         }
+                    } else if (self.isGlobalFunctionInterface(callee_t) or
+                        (self.engine.function_interface != null and
+                            self.interner.pool.flagsOf(callee_t).is_object_type and
+                            self.typeIsBuiltinFunctionObject(callee_t)))
+                    {
+                        // `isUntypedFunctionCall`: a value known only to be a
+                        // `Function` takes any arguments and returns `any`.
+                        break :blk try self.optionalChainResult(types.Primitive.any, call_is_optional_chain);
                     } else if (self.unionAllMembersCallable(callee_t)) {
                         // Union of call signatures (`F1 | F2 | F3`).
                         // The exact-mode call resolver doesn't model
@@ -208370,6 +208431,14 @@ pub const Checker = struct {
             return self.functionObjectTargetAcceptsArgument(source_t, constraint, depth + 1);
         }
         if (!self.typeIsBuiltinFunctionObject(target_t)) return false;
+        // `interface F extends Function { x: number }` also needs `x`.
+        if (!self.isGlobalFunctionInterface(target_t)) {
+            if (self.programFunctionInterface() catch null) |function_t| {
+                for (self.interner.objectMembers(target_t)) |member| {
+                    if (!member.is_optional and self.interner.objectMember(function_t, member.name) == null) return false;
+                }
+            }
+        }
         return self.typeIsCallableOrConstructable(source_t, depth + 1);
     }
 
@@ -309209,11 +309278,14 @@ test "checker: conditional Function relations recognize the declared callable ob
         \\type ExtractFunction<T> = T extends Function ? T : never;
         \\type Selected = ExtractFunction<() => string>;
         \\declare const fn: () => string;
-        \\const invalid: Selected = fn;
+        \\const valid: Selected = fn;
+        \\const invalid: number = valid;
     );
     defer destroyBoundSetup(empty);
     try empty.base.checker.checkSourceFile(empty.base.root);
+    // A function satisfies an interface without members, whatever its name.
     try T.expectEqual(@as(usize, 1), checkerCountCode(empty.base, TsCodes.type_not_assignable));
+    try expectOnlyDiagnosticOnLine(empty.base, 6);
 }
 
 test "checker: recursive readonly interface instances retain their own index element" {

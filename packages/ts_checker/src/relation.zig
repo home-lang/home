@@ -526,6 +526,13 @@ pub const Engine = struct {
         context: *anyopaque,
         resolve: *const fn (*anyopaque, TypeId) anyerror!?TypeId,
     } = null,
+    /// The global `Function` interface, supplied by the checker. A function has
+    /// its members, and assigns to it whatever the parameters are.
+    function_interface: ?struct {
+        context: *anyopaque,
+        matches: *const fn (*anyopaque, TypeId) bool,
+        resolve: *const fn (*anyopaque) anyerror!?TypeId,
+    } = null,
     /// When true, function-type parameters are checked
     /// contravariantly (sound — matches `strictFunctionTypes`).
     /// When false (TS default for method declarations), parameters
@@ -2197,6 +2204,8 @@ pub const Engine = struct {
         // Object types: structural subtyping. Source must have all
         // properties target requires, and each shared property type
         // must be assignable in the same direction (depth-checked).
+        if (tf.is_object_type and self.isFunctionInterface(target) and
+            (self.isFunctionInterface(source) or self.sourceHasCallOrConstructSignature(source))) return true;
         if (sf.is_signature and tf.is_object_type) {
             return self.computeSignatureAssignableToCallableObject(source, target);
         }
@@ -4381,6 +4390,13 @@ pub const Engine = struct {
             // while the tuple target carries positional "0", "1", …
             // members.
             if (tm.is_optional) continue;
+            if (self.function_interface) |hook| {
+                if (!self.isCallOrConstructMember(tm.name) and self.sourceHasCallOrConstructSignature(source)) {
+                    if (try hook.resolve(hook.context)) |function_t| {
+                        if (function_t != source and try self.functionMemberAssignable(function_t, tm, target)) continue;
+                    }
+                }
+            }
             if (source_num_idx != Primitive.none and self.string_interner != null) {
                 if (self.string_interner.?.getOptional(tm.name)) |name_bytes| if (isNumericName(name_bytes)) {
                     if (!try self.isRelated(source_num_idx, tm.type)) return false;
@@ -4769,12 +4785,24 @@ pub const Engine = struct {
         const target_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(target));
         defer self.gpa.free(target_members);
         const has_synthetic_call = self.objectMembersHaveSyntheticSignature(target_members);
+        const surface: ?TypeId = if (self.function_interface) |hook| try hook.resolve(hook.context) else null;
+        if (surface != null) {
+            if (self.weakTypeNoCommonProperties(source, target)) return false;
+            // A function has no implicit index signature.
+            for ([_]TypeId{ self.interner.objectStringIndex(target), self.interner.objectNumberIndex(target), self.interner.objectSymbolIndex(target) }) |index| {
+                if (index != Primitive.none and !Primitive.isAnyLike(index)) return false;
+            }
+        }
         for (target_members) |tm| {
             if (tm.type >= self.interner.pool.typeCount()) continue;
             if (self.interner.isSignature(tm.type)) signature_member_count += 1;
         }
         for (target_members) |tm| {
             if (tm.type >= self.interner.pool.typeCount()) return false;
+            if (surface) |function_t| if (!self.isCallOrConstructMember(tm.name)) {
+                if (!try self.functionMemberAssignable(function_t, tm, target)) return false;
+                continue;
+            };
             if (self.interner.isSignature(tm.type)) {
                 if (has_synthetic_call and
                     !self.isCallOrConstructMember(tm.name) and
@@ -4796,7 +4824,29 @@ pub const Engine = struct {
             }
             if (!tm.is_optional) return false;
         }
-        return saw_signature_member;
+        return saw_signature_member or surface != null;
+    }
+
+    fn isFunctionInterface(self: *Engine, t: TypeId) bool {
+        const hook = self.function_interface orelse return false;
+        return t >= Primitive.first_dynamic and t < self.pool().typeCount() and hook.matches(hook.context, t);
+    }
+
+    /// Whether a function satisfies `target_member` through the `Function`
+    /// interface, as `{ name: string }` accepts any function.
+    fn functionMemberAssignable(self: *Engine, function_t: TypeId, target_member: types.ObjectMember, target: TypeId) anyerror!bool {
+        const members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(function_t));
+        defer self.gpa.free(members);
+        return switch (try self.matchSourceMemberToTargetFromMembers(
+            members,
+            .{ .container = function_t, .this_type = function_t },
+            target_member,
+            .{ .container = target, .this_type = target },
+        )) {
+            .matched_ok => true,
+            .matched_incompatible => false,
+            .not_found => target_member.is_optional,
+        };
     }
 
     fn objectMembersHaveSyntheticSignature(self: *Engine, members: []const types.ObjectMember) bool {
