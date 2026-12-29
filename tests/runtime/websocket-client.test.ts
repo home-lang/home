@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test'
+import { createServer } from 'node:net'
 
 describe('WebSocket client', () => {
   let served: unknown[] = []
@@ -151,5 +152,20 @@ describe('WebSocket client', () => {
     expect(() => new WebSocket(url, { headers: { a: 'x\r\nInjected: 1' } } as never)).toThrow(TypeError)
     for (const [address, protocols] of [['nope'], ['ftp://x'], [`${url}#part`], [url, ['a', 'a']], [url, 'a b']] as Array<[string, string?]>)
       expect(() => new WebSocket(address, protocols)).toThrow()
+  })
+
+  test('encrypts a wss: connection from its first byte', async () => {
+    let first = -1
+    const listener = createServer(socket => socket.once('data', (data) => {
+      first = data[0]!
+      socket.destroy()
+    }))
+    await new Promise<void>(resolve => listener.listen(0, '127.0.0.1', () => resolve()))
+    const { port } = listener.address() as { port: number }
+    const ws = new WebSocket(`wss://127.0.0.1:${port}/`, { headers: { authorization: 'secret' } } as never)
+    await new Promise<void>((resolve) => { ws.onclose = () => resolve() })
+    listener.close()
+    // 22 opens a TLS handshake; a request sent in the clear opens with G.
+    expect(first).toBe(22)
   })
 })
