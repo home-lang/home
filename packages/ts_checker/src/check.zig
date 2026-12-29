@@ -47717,6 +47717,7 @@ pub const Checker = struct {
         const construct_name = self.string_interner.intern("__construct") catch return error.OutOfMemory;
         const name_name = self.string_interner.intern("name") catch return error.OutOfMemory;
         const prototype_name = self.string_interner.intern("prototype") catch return error.OutOfMemory;
+        const first_new_index = members.items.len;
         for (self.interner.objectMembers(inherited_t)) |inherited| {
             if (is_static and
                 (inherited.name == construct_name or inherited.name == name_name or inherited.name == prototype_name))
@@ -47724,6 +47725,11 @@ pub const Checker = struct {
                 continue;
             }
             if (indices.get(inherited.name)) |index| {
+                if (index >= first_new_index and inherited.is_method) {
+                    // The next overload of the same inherited method.
+                    try members.append(self.gpa, inherited);
+                    continue;
+                }
                 var merged = members.items[index];
                 merged.visibility = intersectionMemberVisibility(merged.visibility, inherited.visibility);
                 members.items[index] = merged;
@@ -47732,6 +47738,38 @@ pub const Checker = struct {
             try indices.put(self.gpa, inherited.name, members.items.len);
             try members.append(self.gpa, inherited);
         }
+    }
+
+    /// The overloads of a class method apply in the order they are declared.
+    fn keepClassOverloadOrder(self: *Checker, class_t: TypeId) CheckError!void {
+        const members = self.interner.objectMembers(class_t);
+        for (members, 0..) |member, index| {
+            if (!member.is_method) continue;
+            for (members[index + 1 ..]) |other| {
+                if (other.name != member.name) continue;
+                try self.ordered_overload_types.put(self.gpa, class_t, class_t);
+                return;
+            }
+        }
+    }
+
+    /// A member the class declares itself replaces every inherited overload
+    /// of that name. The first one's slot already holds the new declaration.
+    fn dropOverriddenInheritedOverloads(
+        members: *std.ArrayListUnmanaged(types.ObjectMember),
+        seed_end: usize,
+        indices: *const std.AutoHashMapUnmanaged(hir_mod.StringId, usize),
+        own_names: *const std.AutoHashMapUnmanaged(hir_mod.StringId, void),
+    ) void {
+        var kept: usize = 0;
+        for (members.items, 0..) |member, index| {
+            if (index < seed_end and own_names.contains(member.name)) {
+                if (indices.get(member.name)) |slot| if (slot != index) continue;
+            }
+            members.items[kept] = member;
+            kept += 1;
+        }
+        members.shrinkRetainingCapacity(kept);
     }
 
     fn mergedInterfaceTypeForClass(
@@ -48671,6 +48709,7 @@ pub const Checker = struct {
                 &temporaries.preseeded_field_indices,
             );
         }
+        const instance_seed_end = temporaries.instance_members.items.len;
         if (parent_static_t) |pt| {
             try self.appendInheritedClassMembers(
                 pt,
@@ -48679,6 +48718,7 @@ pub const Checker = struct {
                 &temporaries.preseeded_static_member_indices,
             );
         }
+        const static_seed_end = temporaries.static_members.items.len;
         for (members) |m| {
             const mk = self.hir.kindOf(m);
             // Field-style class member (`x = 1;` / `x: T;`).
@@ -49502,6 +49542,12 @@ pub const Checker = struct {
                             .public,
                         .decl_node = m,
                     };
+                    if (overload_info_before != null and overload_info_before.?.bodyless_count > 0) {
+                        // A further overload joins the ones before it.
+                        const own_members = if (fn_p.flags.is_static) &temporaries.static_members else &temporaries.instance_members;
+                        try own_members.append(self.gpa, method_member);
+                        continue;
+                    }
                     if (fn_p.flags.is_static) {
                         if (temporaries.preseeded_static_member_indices.get(member_name)) |idx| {
                             temporaries.static_members.items[idx] = method_member;
@@ -49885,6 +49931,15 @@ pub const Checker = struct {
                             },
                             .decl_node = m,
                         };
+                        const own_seen = if (op.is_static) &temporaries.static_method_seen else &temporaries.method_seen;
+                        if (own_seen.get(member_name)) |info| {
+                            // A further overload joins the ones before it.
+                            if (info.bodyless_count > 1) {
+                                const own_members = if (op.is_static) &temporaries.static_members else &temporaries.instance_members;
+                                try own_members.append(self.gpa, method_member);
+                                continue;
+                            }
+                        }
                         if (op.is_static) {
                             if (temporaries.preseeded_static_member_indices.get(member_name)) |idx| {
                                 temporaries.static_members.items[idx] = method_member;
@@ -50505,6 +50560,8 @@ pub const Checker = struct {
             }
         }
         try self.reportMissingOverrideForUnknownLocalBase(node, members, parent_instance_t);
+        dropOverriddenInheritedOverloads(&temporaries.instance_members, instance_seed_end, &temporaries.preseeded_field_indices, &temporaries.instance_member_names_local);
+        dropOverriddenInheritedOverloads(&temporaries.static_members, static_seed_end, &temporaries.preseeded_static_member_indices, &temporaries.static_member_names_local);
 
         // `extends Parent`: prepend any inherited members the child
         // doesn't override. The child's declared members win on
@@ -50585,6 +50642,7 @@ pub const Checker = struct {
 
         var instance_t = self.interner.internObjectTypeWithIndexAndSymbol(temporaries.instance_members.items, string_idx, number_idx, symbol_idx) catch return error.OutOfMemory;
         try self.polymorphic_this_boundaries.put(self.gpa, instance_t, {});
+        try self.keepClassOverloadOrder(instance_t);
         // Heritage checks below relate members through this class's `this`.
         const heritage_this_t = try self.classThisTypeForNode(node, instance_t);
         try self.implicit_index_excluded_types.put(self.gpa, instance_t, {});
@@ -50653,6 +50711,7 @@ pub const Checker = struct {
         }
         var static_t = self.interner.internObjectTypeWithIndexAndSymbol(temporaries.static_members.items, static_string_idx, static_number_idx, static_symbol_idx) catch return error.OutOfMemory;
         if (static_readonly_domains.any()) try self.readonly_index_types.put(self.gpa, static_t, static_readonly_domains);
+        try self.keepClassOverloadOrder(static_t);
         if (parent_static_t) |pst| {
             try self.checkIntersectionFactoryClassStaticSide(node, c.extends, instance_t, pst);
         }
@@ -51617,7 +51676,8 @@ pub const Checker = struct {
         if (has_refinable_method) {
             for (temporaries.instance_members.items) |im| {
             var next = im;
-            if (im.is_method) {
+            const has_overloads = if (temporaries.method_seen.get(im.name)) |info| info.bodyless_count > 0 else false;
+            if (im.is_method and !has_overloads) {
                 for (members) |m| {
                     const k = self.hir.kindOf(m);
                     if (k == .object_property) {
@@ -51659,6 +51719,7 @@ pub const Checker = struct {
         if (has_refinable_method) {
             for (temporaries.static_members.items) |*sm| {
             if (!sm.is_method) continue;
+            if (temporaries.static_method_seen.get(sm.name)) |info| if (info.bodyless_count > 0) continue;
             for (members) |m| {
                 const k = self.hir.kindOf(m);
                 if (k == .object_property) {
@@ -51698,6 +51759,7 @@ pub const Checker = struct {
                 }
             }
             try self.polymorphic_this_boundaries.put(self.gpa, instance_t, {});
+            try self.keepClassOverloadOrder(instance_t);
             const construct_name = self.string_interner.intern("__construct") catch return error.OutOfMemory;
             const empty_params: [0]TypeId = .{};
             const ctor_metadata_sig: ?TypeId = if (has_explicit_ctor) ctor_sig else inherited_ctor_sig;
@@ -51725,6 +51787,7 @@ pub const Checker = struct {
             }
             static_t = self.interner.internObjectTypeWithIndexAndSymbol(temporaries.static_members.items, static_string_idx, static_number_idx, static_symbol_idx) catch return error.OutOfMemory;
             if (static_readonly_domains.any()) try self.readonly_index_types.put(self.gpa, static_t, static_readonly_domains);
+        try self.keepClassOverloadOrder(static_t);
             try self.class_static_type_by_node.put(self.gpa, node, static_t);
             try self.recordMemberPredicatesForReceiver(instance_t, &temporaries.instance_member_predicates);
             if (parent_instance_t) |pt| try self.copyMemberPredicatesFromReceiver(instance_t, pt);
@@ -58950,17 +59013,27 @@ pub const Checker = struct {
                 // them from the final instantiated parent instead; recursive
                 // generic heritage can refine that shape after the pre-scan.
                 if (!own_member_names.contains(pm.name)) {
+                    var overload: usize = 0;
                     for (child_members.items) |*member| {
-                        if (member.name == pm.name) {
-                            member.* = pm;
-                            break;
+                        if (member.name != pm.name) continue;
+                        var remaining = overload;
+                        for (parent_members) |refreshed| {
+                            if (refreshed.name != pm.name) continue;
+                            if (remaining == 0) {
+                                member.* = refreshed;
+                                break;
+                            }
+                            remaining -= 1;
                         }
+                        overload += 1;
                     }
                     continue;
                 }
                 continue;
             }
-            try inherited.append(self.gpa, pm);
+            for (parent_members) |overload| {
+                if (overload.name == pm.name) try inherited.append(self.gpa, overload);
+            }
         }
         const had_deferred = try self.checkExtendedMemberOverridesWithParent(child_node, extends_expr, child_members.items, own_member_names, null, false, parent_t, parent_members);
         if (inherited.items.len == 0) return had_deferred;
@@ -59459,10 +59532,13 @@ pub const Checker = struct {
         if (!flags.is_object_type) return;
         const source_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(source_t));
         defer self.gpa.free(source_members);
+        const first_own = out.items.len;
         for (source_members) |member| {
             var merged = false;
-            for (out.items) |*existing| {
+            for (out.items, 0..) |*existing, index| {
                 if (existing.name != member.name) continue;
+                // One type's overloads stay separate signatures.
+                if (index >= first_own and existing.is_method and member.is_method) continue;
                 // Accessors participate in an instance intersection as their
                 // readable property type, not as the internal getter call
                 // signature. Otherwise a mixin base produces
@@ -59530,6 +59606,12 @@ pub const Checker = struct {
                 {
                     assignable = self.heritageAssignable(pm.type, cm.type) catch false;
                 }
+                // Any overload of the member can cover the base's.
+                if (!assignable and pm.is_method) for (child_members.items) |other| {
+                    if (other.name != pm.name or other.type == cm.type) continue;
+                    assignable = self.heritageAssignable(other.type, pm.type) catch false;
+                    if (assignable) break;
+                };
                 if (!assignable) {
                     if (try self.classDisplayNameFromNode(child_node)) |child_disp| {
                         defer self.gpa.free(child_disp);
@@ -83418,6 +83500,10 @@ pub const Checker = struct {
         var readonly_domains: ReadonlyIndexDomains = .{ .string = false, .number = false, .symbol = false };
         var forward_ctor_sig: ?TypeId = null;
 
+        var instance_overloads: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
+        defer instance_overloads.deinit(self.gpa);
+        var static_overloads: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
+        defer static_overloads.deinit(self.gpa);
         var forward_parent_t: ?TypeId = null;
         if (c.extends != hir_mod.none_node_id) {
             if (try self.classExtendsInstanceType(c.extends)) |parent_t| {
@@ -83554,11 +83640,23 @@ pub const Checker = struct {
                             .public,
                         .decl_node = m,
                     };
-                    if (fp.flags.is_static) {
-                        try self.appendOrReplaceObjectMember(&static_members, member);
-                    } else {
-                        try self.appendOrReplaceObjectMember(&instance_members, member);
+                    const own_members = if (fp.flags.is_static) &static_members else &instance_members;
+                    const own_overloads = if (fp.flags.is_static) &static_overloads else &instance_overloads;
+                    if (own_overloads.contains(member_name)) {
+                        // The implementation is not one of the overloads.
+                        if (fp.body == hir_mod.none_node_id) try own_members.append(self.gpa, member);
+                        continue;
                     }
+                    if (fp.body == hir_mod.none_node_id) try own_overloads.put(self.gpa, member_name, {});
+                    for (own_members.items, 0..) |existing, index| {
+                        if (existing.name != member_name) continue;
+                        own_members.items[index] = member;
+                        var next = index + 1;
+                        while (next < own_members.items.len) {
+                            if (own_members.items[next].name == member_name) _ = own_members.orderedRemove(next) else next += 1;
+                        }
+                        break;
+                    } else try own_members.append(self.gpa, member);
                 },
                 else => {},
             }
@@ -151150,7 +151248,7 @@ pub const Checker = struct {
                 .code = TsCodes.no_overload_expects_n_args_but_others_exist,
                 .message = msg,
             });
-        } else {
+        } else if (!try self.reportOverloadSetBoundaryArity(call_node, args, arg_types, sigs.items)) {
             try self.reportNoOverloadMatchesWithOverloads(call_node, args, arg_types, sigs.items);
         }
         const ret = try self.failedOverloadReturnType(call_node, sigs.items[0], args, arg_types);
@@ -331406,4 +331504,17 @@ test "checker: a path argument is checked against its template" {
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: class methods keep every overload" {
+    const b = try newBoundSetup(
+        \\class A { m(k: string): string; m(k: number): number; m(k: any): any { return k; } static s(k: string): string; static s(k: number): number; static s(k: any): any { return k; } } class B extends A { n() { return this.m("a").length; } } const a = new A(); a.m("a").length; a.m(1).toFixed(); A.s("a").length; A.s(1).toFixed(); const b = new B(); b.m("a").length; b.m(1).toFixed(); B.s("a").length; declare class D { on(e: "a", f: (x: string) => void): void; on(e: "b", f: (x: number) => void): void; } declare const d: D; d.on("a", x => x.length); d.on("b", x => x.toFixed());
+        \\a.m(true);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.no_overload_matches, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
