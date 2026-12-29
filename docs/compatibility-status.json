@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-29 04:15 UTC",
-  "git_sha": "d3b773814",
+  "generated_at": "2026-12-29 04:29 UTC",
+  "git_sha": "484686659",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 176,
+      "passed": 177,
       "skipped": 16,
-      "failed": 73,
-      "pass_rate_pct": 70.68,
-      "coverage_pct": 66.42,
-      "elapsed_sec": 71.6,
+      "failed": 72,
+      "pass_rate_pct": 71.08,
+      "coverage_pct": 66.79,
+      "elapsed_sec": 70.7,
       "categories": {
         "(root)": {
           "passed": 15,
@@ -1337,12 +1337,12 @@
           "coverage_pct": 0.0
         },
         "dns": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 3,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 66.7
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "events": {
           "passed": 1,
@@ -1591,11 +1591,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 45259161 >= 46412595",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected { address: '2a00:<line>:c17::8b', family: 6 } to equal { address: '2a00:<line>:c17::65', family: 6 }",
+          "error": "Error: Expected 45210009 >= 46363443",
           "count": 1
         },
         {
@@ -1633,6 +1629,10 @@
         {
           "error": "Uncaught uncaughtException: RangeError: Array buffer allocation failed",
           "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: RangeError: Invalid string length",
+          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2678,
+      "passed": 2679,
       "skipped": 96,
-      "failed": 44,
-      "pass_rate_pct": 98.38,
-      "coverage_pct": 95.03,
-      "elapsed_sec": 245.6,
+      "failed": 43,
+      "pass_rate_pct": 98.42,
+      "coverage_pct": 95.07,
+      "elapsed_sec": 245.8,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 102,
+          "passed": 104,
           "skipped": 1,
-          "failed": 4,
+          "failed": 2,
           "total": 107,
-          "pass_rate_pct": 96.2,
-          "coverage_pct": 95.3
+          "pass_rate_pct": 98.1,
+          "coverage_pct": 97.2
         },
         "datetime": {
           "passed": 1,
@@ -2273,12 +2273,12 @@
           "coverage_pct": 0.0
         },
         "process": {
-          "passed": 83,
+          "passed": 82,
           "skipped": 1,
-          "failed": 0,
+          "failed": 1,
           "total": 84,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 98.8
+          "pass_rate_pct": 98.8,
+          "coverage_pct": 97.6
         },
         "promise": {
           "passed": 10,
@@ -2639,10 +2639,6 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: RSA key generation failed",
-          "count": 1
-        },
-        {
           "error": "TypeError: The \"val\" argument must be of type boolean. Received type number (1)",
           "count": 1
         },
@@ -2706,7 +2702,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 31.4,
+      "elapsed_sec": 30.8,
       "categories": {
         "buffer": {
           "passed": 0,
