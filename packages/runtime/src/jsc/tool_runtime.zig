@@ -27,6 +27,7 @@ pub const async_context = if (is_windows) struct {} else @import("tool_async_con
 pub const os = if (is_windows) struct {} else @import("tool_os.zig");
 pub const dns = if (is_windows) struct {} else @import("tool_dns.zig");
 pub const sockets = if (is_windows) struct {} else @import("tool_sockets.zig");
+pub const tls = if (is_windows) struct {} else @import("tool_tls_engine.zig");
 pub const vm = if (is_windows) struct {} else @import("tool_vm.zig");
 pub const inspector = if (is_windows) struct {} else @import("tool_inspector.zig");
 pub const glob = @import("tool_glob.zig");

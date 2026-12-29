@@ -19,7 +19,6 @@ globalThis.__home_tool_init_cluster = function(deps) {
       delete globalThis.process.env.HOME_CLUSTER_TLS_TICKET_KEYS;
       delete globalThis.process.env.NODE_UNIQUE_ID;
     }
-    if (!builtins._clusterTlsClientSessions) builtins._clusterTlsClientSessions = new Map();
     let nextWorkerId = 0;
 
     class ClusterWorker extends EventEmitter {
@@ -243,11 +242,6 @@ globalThis.__home_tool_init_cluster = function(deps) {
               pendingSharedQueries.delete(msg.reqId);
               cb(msg.address || null);
             }
-          } else if (msg.act === 'tlsClientSession' && typeof msg.localPort === 'number') {
-            if (builtins._clusterTlsClientSessions) {
-              if (builtins._clusterTlsClientSessions.size > 1024) builtins._clusterTlsClientSessions.clear();
-              builtins._clusterTlsClientSessions.set(msg.localPort, String(msg.ticketKeyHex || ''));
-            }
           }
         };
         globalThis.process._onHomeClusterMsg = handleClusterCtrl;
@@ -313,23 +307,7 @@ globalThis.__home_tool_init_cluster = function(deps) {
       clusterMod.fork = function fork(env) {
         if (!initialized) clusterMod.setupPrimary();
         if (!builtins._homeClusterTlsTicketKeysHex) {
-          const tkBuf = (builtins.crypto && typeof builtins.crypto.randomBytes === 'function')
-            ? builtins.crypto.randomBytes(48)
-            : Buffer.alloc(48, 1);
-          builtins._homeClusterTlsTicketKeysHex = tkBuf.toString('hex');
-        }
-        if (!builtins._broadcastClusterTlsSession) {
-          builtins._broadcastClusterTlsSession = function broadcastClusterTlsSession(localPort, ticketKeyHex) {
-            if (!localPort || !clusterMod.workers) return;
-            for (const wid of Object.keys(clusterMod.workers)) {
-              const wk = clusterMod.workers[wid];
-              if (wk && wk.process && wk.process.connected && typeof wk.process.send === 'function') {
-                try {
-                  wk.process.send({ cmd: 'HOME_CLUSTER', act: 'tlsClientSession', localPort, ticketKeyHex: String(ticketKeyHex || '') });
-                } catch {}
-              }
-            }
-          };
+          builtins._homeClusterTlsTicketKeysHex = builtins.crypto.randomBytes(48).toString('hex');
         }
         const id = ++nextWorkerId;
         const workerEnv = Object.assign({}, globalThis.process ? globalThis.process.env : {}, env || {}, {

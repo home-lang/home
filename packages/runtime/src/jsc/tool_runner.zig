@@ -957,12 +957,14 @@ fn runSourceImpl(
     children.install(global);
     var databases = tool_runtime.sqlite.Host.init(allocator, ctx);
     defer databases.deinit();
+    defer tool_runtime.tls.deinit();
     databases.install(global);
     tool_runtime.util_types.install(ctx, global);
     const enable_app_host = test_mode or is_app;
     const include_compat = test_mode and !is_app;
     if (include_compat) {
         tool_runtime.sockets.install(ctx, global);
+        tool_runtime.tls.install(ctx, global);
         if (g_exec_argv.len > 0) {
             const ea_json = try std.json.Stringify.valueAlloc(allocator, g_exec_argv, .{});
             defer allocator.free(ea_json);
