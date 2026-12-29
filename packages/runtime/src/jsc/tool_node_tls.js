@@ -3480,17 +3480,49 @@ globalThis.__home_tool_init_tls = function(deps) {
             ? Buffer.from(builtins._homeClusterTlsTicketKeysHex, 'hex')
             : (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 1)));
         srv._ticketGeneration = 1;
+        const cleanupHttpsMetaFile = () => {
+          if (srv._httpsPortMetaFile) {
+            const mf = srv._httpsPortMetaFile;
+            srv._httpsPortMetaFile = null;
+            try {
+              const fsM = builtins.fs || builtins['node:fs'];
+              if (fsM && typeof fsM.unlinkSync === 'function') fsM.unlinkSync(mf);
+            } catch {}
+          }
+        };
         const registerHttpsPort = () => {
           const addr = typeof srv.address === 'function' ? srv.address() : null;
           if (addr && addr.port) {
+            srv._httpsRegPort = addr.port;
             httpsServerRegistry.set(addr.port, {
               secureContext: srv.secureContext,
               alpnProtocols: srv.alpnProtocols,
               ticketGeneration: srv._ticketGeneration,
               server: srv,
             });
+            if (srv.secureContext && Array.isArray(srv.secureContext.cert) && srv.secureContext.cert.length > 0) {
+              try {
+                const fsM = builtins.fs || builtins['node:fs'];
+                const osM = builtins.os || builtins['node:os'];
+                const pathM = builtins.path || builtins['node:path'];
+                if (fsM && osM && pathM && typeof fsM.writeFileSync === 'function' && typeof osM.tmpdir === 'function') {
+                  const mf = pathM.join(osM.tmpdir(), `home-tls-port-${addr.port}.json`);
+                  const certStrs = srv.secureContext.cert.map((c) => (Buffer.isBuffer(c) ? c.toString('utf8') : String(c)));
+                  fsM.writeFileSync(mf, JSON.stringify({ pid: globalThis.process ? globalThis.process.pid : 0, cert: certStrs }), 'utf8');
+                  srv._httpsPortMetaFile = mf;
+                  if (!srv._httpsPortExitCleanup && globalThis.process && typeof globalThis.process.once === 'function') {
+                    srv._httpsPortExitCleanup = cleanupHttpsMetaFile;
+                    globalThis.process.once('exit', cleanupHttpsMetaFile);
+                  }
+                }
+              } catch {}
+            }
           }
         };
+        srv.on('close', () => {
+          if (srv._httpsRegPort) httpsServerRegistry.delete(srv._httpsRegPort);
+          cleanupHttpsMetaFile();
+        });
         srv.addContext = (servername, ctx) => TLSServer.prototype.addContext.call(srv, servername, ctx);
         srv.setSecureContext = (nextOpts = {}) => {
           srv.secureContext = createSecureContext(nextOpts);
