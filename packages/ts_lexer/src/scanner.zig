@@ -1337,9 +1337,18 @@ pub const Scanner = struct {
             } else {
                 self.last_close_paren_was_control = false;
             }
-            self.last_significant_kind = tok_.kind;
+            self.last_significant_kind = if (self.isNameHere(tok_.kind)) .identifier else tok_.kind;
         }
         return tok_;
+    }
+
+    /// Whether a keyword just scanned is a plain name because of what comes
+    /// before it: `part.in / 2`, or `of` where no `for (x of …)` can be.
+    fn isNameHere(self: *const Scanner, kind: TokenKind) bool {
+        const prev = self.last_significant_kind;
+        if (kind.isKeyword() and (prev == .dot or prev == .question_dot)) return true;
+        // `for (const { a } of …)` puts a `}` before the real one.
+        return kind == .kw_of and prev != .close_brace and slashStartsRegex(prev);
     }
 
     fn nextRaw(self: *Scanner, gpa: std.mem.Allocator) ScanError!Token {
@@ -1798,14 +1807,6 @@ pub const Scanner = struct {
             .kw_const,
             .kw_default,
             .kw_export,
-            // `as`/`satisfies` introduce a type, not an expression,
-            // but the only thing that can follow them in expression
-            // position is a type — and `/` would be invalid syntax
-            // there anyway. Treat them as expression-allowed so
-            // recovery doesn't blow up scanning regex bodies that
-            // happen to follow a malformed `as`.
-            .kw_as,
-            .kw_satisfies,
             => true,
 
             // Tokens that produce a value — `/` is division.
@@ -1827,6 +1828,50 @@ pub const Scanner = struct {
             .kw_false,
             .kw_null,
             .kw_undefined,
+            // Words that only mean something special in a few places are
+            // ordinary names everywhere else, and no regex can follow the
+            // special meaning of any of these. `(now - from / step) / 2`
+            // divides twice. Minifiers also hand out `as` and `is`.
+            .kw_abstract,
+            .kw_accessor,
+            .kw_any,
+            .kw_as,
+            .kw_asserts,
+            .kw_async,
+            .kw_bigint,
+            .kw_boolean,
+            .kw_constructor,
+            .kw_declare,
+            .kw_from,
+            .kw_get,
+            .kw_global,
+            .kw_implements,
+            .kw_infer,
+            .kw_interface,
+            .kw_is,
+            .kw_keyof,
+            .kw_module,
+            .kw_namespace,
+            .kw_never,
+            .kw_number,
+            .kw_object,
+            .kw_out,
+            .kw_override,
+            .kw_package,
+            .kw_private,
+            .kw_protected,
+            .kw_public,
+            .kw_readonly,
+            .kw_require,
+            .kw_satisfies,
+            .kw_set,
+            .kw_static,
+            .kw_string,
+            .kw_symbol,
+            .kw_type,
+            .kw_unique,
+            .kw_unknown,
+            .kw_using,
             // See the comment in the equality/comparison block above:
             // bare `<` / `>` get the divide treatment so TSX
             // close-tags and generic-arg lists scan correctly. The
@@ -1836,9 +1881,8 @@ pub const Scanner = struct {
             .greater_than,
             => false,
 
-            // Anything not classified above (most TS-only keywords,
-            // declaration keywords like `class`, `function`,
-            // `interface`, …) — treat as expression-allowed. After
+            // Anything not classified above (declaration keywords like
+            // `class`, `function`, …) — treat as expression-allowed. After
             // `function` / `class` a `/` cannot legally start a
             // regex (the next significant token must be a name or
             // `(`/`{`), so the choice doesn't matter; we err on
@@ -2970,6 +3014,43 @@ test "Scanner: slashStartsRegex truth table — sample of operand vs allowed" {
     try t.expect(Scanner.slashStartsRegex(.kw_typeof));
     try t.expect(Scanner.slashStartsRegex(.bang));
     try t.expect(Scanner.slashStartsRegex(.plus));
+}
+
+test "Scanner: a slash after a keyword used as a name divides" {
+    const divisions = [_][]const u8{
+        "Math.floor(from/step)*step,last=hourly?now:midnight/2",
+        "x=number/2+string/3;",
+        "x=as/2+is/3;",
+        "x=of/2+of/3;",
+        "x=type/a.default/b;",
+        "x=part.in/2+part?.return/3;",
+        "x=a.if(b)/2+c/3;",
+    };
+    for (divisions) |source| {
+        var s = Scanner.init(t.allocator, source);
+        defer s.deinit(t.allocator);
+        var toks = try s.tokenize(t.allocator);
+        defer toks.deinit(t.allocator);
+        for (toks.items) |tok| try t.expect(tok.kind != .regex_literal);
+    }
+    const regexes = [_][]const u8{
+        "for (const x of /a/g[Symbol.matchAll](s)) {}",
+        "for (const { index } of /a/g[Symbol.matchAll](s)) {}",
+        "return /a/.test(s)",
+        "x = await /a/.exec(s)",
+        "if (from) /a/.test(s)",
+    };
+    for (regexes) |source| {
+        var s = Scanner.init(t.allocator, source);
+        defer s.deinit(t.allocator);
+        var toks = try s.tokenize(t.allocator);
+        defer toks.deinit(t.allocator);
+        var found: usize = 0;
+        for (toks.items) |tok| {
+            if (tok.kind == .regex_literal) found += 1;
+        }
+        try t.expectEqual(@as(usize, 1), found);
+    }
 }
 
 test "Scanner: postfix non-null bang before slash scans as division while prefix bang scans as regex" {
