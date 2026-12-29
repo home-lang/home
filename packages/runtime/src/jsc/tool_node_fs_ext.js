@@ -2580,31 +2580,75 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
     }
 
     if (typeof fs.lchmodSync !== 'function' && globalThis.process && globalThis.process.platform === 'darwin') {
-      fs.lchmodSync = function lchmodSync(filePath, mode) {
-        const p = (filePath && typeof filePath === 'object' && filePath.protocol === 'file:' && builtins.url && builtins.url.fileURLToPath)
-          ? builtins.url.fileURLToPath(filePath)
-          : (Buffer.isBuffer(filePath) || filePath instanceof Uint8Array ? Buffer.from(filePath).toString('utf8') : String(filePath));
+      const resolveLchmodPath = (filePath) => {
+        if (typeof filePath === 'string') {
+          if (filePath.includes('\0')) throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'path' must be a string, Uint8Array, or URL without null bytes.", TypeError);
+          return filePath;
+        }
+        if (Buffer.isBuffer(filePath) || ArrayBuffer.isView(filePath)) {
+          const s = Buffer.from(filePath.buffer, filePath.byteOffset, filePath.byteLength).toString('utf8');
+          if (s.includes('\0')) throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'path' must be a string, Uint8Array, or URL without null bytes.", TypeError);
+          return s;
+        }
+        if (filePath && typeof filePath === 'object' && filePath.protocol === 'file:' && builtins.url && builtins.url.fileURLToPath) {
+          return builtins.url.fileURLToPath(filePath);
+        }
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string or an instance of Buffer or URL.', TypeError);
+      };
+      const validateLchmodMode = (mode) => {
+        if (typeof mode === 'string') {
+          if (!/^[0-7]+$/.test(mode)) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'mode' is invalid. Received '${mode}'`, TypeError);
+          }
+          const parsed = parseInt(mode, 8);
+          if (parsed < 0 || parsed > 0xffffffff) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be >= 0 and <= 4294967295. Received ${mode}`, RangeError);
+          }
+          return parsed;
+        }
+        if (typeof mode === 'number') {
+          if (!Number.isInteger(mode)) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be an integer. Received ${mode}`, RangeError);
+          }
+          if (mode < 0 || mode > 0xffffffff) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be >= 0 and <= 4294967295. Received ${mode}`, RangeError);
+          }
+          return mode;
+        }
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "mode" argument must be of type number or string.', TypeError);
+      };
+      const applyLchmodSync = (p, m) => {
         const st = fs.lstatSync(p);
         if (!st.isSymbolicLink || !st.isSymbolicLink()) {
-          fs.chmodSync(p, mode);
+          fs.chmodSync(p, m);
         } else {
-          const m = typeof mode === 'string' ? parseInt(mode, 8) : Number(mode);
           const cp = builtins.child_process || (typeof require === 'function' ? require('child_process') : null);
-          if (cp && typeof cp.execFileSync === 'function' && Number.isInteger(m)) {
+          if (cp && typeof cp.execFileSync === 'function') {
             cp.execFileSync('/bin/chmod', ['-h', (m & 0o7777).toString(8), p]);
           }
         }
       };
+      fs.lchmodSync = function lchmodSync(filePath, mode) {
+        const p = resolveLchmodPath(filePath);
+        const m = validateLchmodMode(mode);
+        applyLchmodSync(p, m);
+      };
       fs.lchmod = function lchmod(filePath, mode, cb) {
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        const p = resolveLchmodPath(filePath);
+        const m = validateLchmodMode(mode);
         queueMicrotask(() => {
-          try { fs.lchmodSync(filePath, mode); }
+          try { applyLchmodSync(p, m); }
           catch (e) { cb(e); return; }
           cb(null);
         });
       };
       if (fs.promises) {
-        fs.promises.lchmod = async function lchmodPromise(filePath, mode) { fs.lchmodSync(filePath, mode); };
+        fs.promises.lchmod = async function lchmodPromise(filePath, mode) {
+          const p = resolveLchmodPath(filePath);
+          const m = validateLchmodMode(mode);
+          applyLchmodSync(p, m);
+        };
       }
       if (builtins['node:fs'] && builtins['node:fs'] !== fs) {
         builtins['node:fs'].lchmodSync = fs.lchmodSync;

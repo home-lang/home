@@ -92,6 +92,16 @@ fn errnoCodeName(err: c_int) []const u8 {
         @intFromEnum(c.E.AFNOSUPPORT) => "EAFNOSUPPORT",
         @intFromEnum(c.E.MSGSIZE) => "EMSGSIZE",
         @intFromEnum(c.E.AGAIN) => "EAGAIN",
+        @intFromEnum(c.E.NOTSOCK) => "ENOTSOCK",
+        @intFromEnum(c.E.NAMETOOLONG) => "ENAMETOOLONG",
+        @intFromEnum(c.E.CONNABORTED) => "ECONNABORTED",
+        @intFromEnum(c.E.PROTOTYPE) => "EPROTOTYPE",
+        @intFromEnum(c.E.NOTDIR) => "ENOTDIR",
+        @intFromEnum(c.E.ISDIR) => "EISDIR",
+        @intFromEnum(c.E.LOOP) => "ELOOP",
+        @intFromEnum(c.E.OPNOTSUPP) => "EOPNOTSUPP",
+        @intFromEnum(c.E.PROTONOSUPPORT) => "EPROTONOSUPPORT",
+        @intFromEnum(c.E.FAULT) => "EFAULT",
         else => "EIO",
     };
 }
@@ -347,7 +357,7 @@ fn ipcListen(
 
     var addr: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
     addr.un.family = c.AF.UNIX;
-    if (p.len >= addr.un.path.len) return errnoJson(cx, @intFromEnum(c.E.INVAL));
+    if (p.len >= addr.un.path.len) return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
     @memcpy(addr.un.path[0..p.len], p);
     addr.un.path[p.len] = 0;
 
@@ -509,7 +519,7 @@ fn ipcConnect(
 
     var addr: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
     addr.un.family = c.AF.UNIX;
-    if (p.len >= addr.un.path.len) return errnoJson(cx, @intFromEnum(c.E.INVAL));
+    if (p.len >= addr.un.path.len) return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
     @memcpy(addr.un.path[0..p.len], p);
     addr.un.path[p.len] = 0;
 

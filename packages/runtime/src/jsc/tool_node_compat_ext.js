@@ -3984,6 +3984,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     };
     const assertFn = function assert(value, message) {
+      if (value) return;
       return a.ok.apply(this, arguments);
     };
     copyOwn(a, assertFn);
@@ -3994,6 +3995,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     builtins['node:assert'] = assertFn;
     if (a.strict) {
       const strictFn = function strict(value, message) {
+        if (value) return;
         return a.ok.apply(this, arguments);
       };
       copyOwn(a.strict, strictFn);
@@ -4646,9 +4648,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
     const origCanParse = typeof globalThis.URL.canParse === 'function' ? globalThis.URL.canParse.bind(globalThis.URL) : null;
+    // Fast path for unambiguous pure-ASCII http(s) domain URLs (alphanumeric labels
+    // with an ASCII-letter-leading final label so IPv4/numeric/punycode hosts still
+    // go through the full WHATWG parser, valid u16 port, safe ASCII path/query/hash).
+    const fastHttpUrlRe = /^https?:\/\/(?:[A-Za-z0-9]+\.)+[A-Za-z][A-Za-z0-9]*(?::(?:[0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:\/[A-Za-z0-9._~!$&'()*+,;=:@\/-]*)?(?:\?[A-Za-z0-9._~!$&'()*+,;=:@\/?-]*)?(?:#[A-Za-z0-9._~!$&'()*+,;=:@\/?-]*)?$/;
     globalThis.URL.canParse = function canParse(input, base) {
       if (arguments.length < 1) {
-        throw nodeErr('ERR_MISSING_ARGS', 'The "url" argument must be specified', TypeError);
+        throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
+      }
+      if (base === undefined && typeof input === 'string' && fastHttpUrlRe.test(input)) {
+        return true;
       }
       if (origCanParse) {
         return arguments.length >= 2 ? origCanParse(input, base) : origCanParse(input);
@@ -8154,16 +8163,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // ---- 23. Batch 23: vm.Script/compileFunction/constants/measureMemory, dns.Resolver/lookupService/Bun.dns, process.*, os.priority, URL.canParse ----
-  // 23a. URL.canParse missing-arg validation
+  // ---- 23. Batch 23: vm.Script/compileFunction/constants/measureMemory, dns.Resolver/lookupService/Bun.dns, process.*, os.priority ----
+  // 23a. Ensure builtins.url.URL.canParse stays synced with globalThis.URL.canParse
   if (typeof globalThis.URL === 'function' && typeof globalThis.URL.canParse === 'function') {
-    const origCanParse = globalThis.URL.canParse;
-    globalThis.URL.canParse = function canParse(input, base) {
-      if (arguments.length < 1) {
-        throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
-      }
-      return origCanParse.apply(this, arguments);
-    };
     if (builtins.url && builtins.url.URL) builtins.url.URL.canParse = globalThis.URL.canParse;
   }
 
