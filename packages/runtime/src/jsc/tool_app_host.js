@@ -6156,12 +6156,12 @@
       globalThis.clearTimeout = (t) => origCT(t && typeof t === 'object' && '_id' in t ? t._id : t);
       globalThis.clearInterval = (t) => origCI(t && typeof t === 'object' && '_id' in t ? t._id : t);
       globalThis.setTimeout = (fn, delay, ...args) => {
-        const id = origST(fn, delay, ...args);
+        const id = Reflect.apply(origST, undefined, [fn, delay].concat(args));
         if (id && typeof id === 'object' && typeof id.unref === 'function') return id;
         return { _id: id, [Symbol.toPrimitive]() { return id; }, unref() { return this; }, ref() { return this; } };
       };
       globalThis.setInterval = (fn, delay, ...args) => {
-        const id = origSI(fn, delay, ...args);
+        const id = Reflect.apply(origSI, undefined, [fn, delay].concat(args));
         if (id && typeof id === 'object' && typeof id.unref === 'function') return id;
         return { _id: id, [Symbol.toPrimitive]() { return id; }, unref() { return this; }, ref() { return this; } };
       };
