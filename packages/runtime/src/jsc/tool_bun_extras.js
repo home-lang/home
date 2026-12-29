@@ -355,20 +355,55 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     };
   }
   if (typeof zlibApi.zstdCompressSync === 'function') {
+    const validateBunZstdOptions = (options) => {
+      if (options === undefined || options === null) return undefined;
+      if (typeof options !== 'object') {
+        const err = new TypeError('options must be an object');
+        err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+      }
+      if (options.level !== undefined) {
+        const raw = Number(options.level);
+        const lvl = Number.isFinite(raw) ? Math.trunc(raw) : NaN;
+        if (!Number.isFinite(lvl) || lvl < 1 || lvl > 22) {
+          const err = new TypeError('Compression level must be between 1 and 22');
+          err.code = 'ERR_INVALID_ARG_TYPE';
+          throw err;
+        }
+        return { params: { 100: lvl } };
+      }
+      return undefined;
+    };
+    const mapBunZstdDecompressError = (err) => {
+      if (err && (err.code === 'ERR_INVALID_ARG_TYPE' || err.code === 'ERR_BUFFER_TOO_LARGE')) return err;
+      const reason = err && err.code === 'ZSTD_error_prefix_unknown'
+        ? 'InvalidZstdData'
+        : 'ZstdDecompressionError';
+      const out = new Error(`Decompression failed: ${reason}`);
+      out.code = 'ERR_ZSTD';
+      return out;
+    };
+    const ensureBunBuffer = (buf) => (Buffer.isBuffer(buf) ? buf : Buffer.from(buf));
     bunApi.zstdCompressSync = function zstdCompressSync(data, options) {
-      return new Uint8Array(zlibApi.zstdCompressSync(data, options));
+      const normalized = validateBunZstdOptions(options);
+      return ensureBunBuffer(zlibApi.zstdCompressSync(data, normalized));
     };
     bunApi.zstdDecompressSync = function zstdDecompressSync(data) {
-      return new Uint8Array(zlibApi.zstdDecompressSync(data));
+      try {
+        return ensureBunBuffer(zlibApi.zstdDecompressSync(data));
+      } catch (err) {
+        throw mapBunZstdDecompressError(err);
+      }
     };
     bunApi.zstdCompress = function zstdCompress(data, options) {
+      const normalized = validateBunZstdOptions(options);
       return new Promise((resolve, reject) => {
-        zlibApi.zstdCompress(data, options, (err, buf) => (err ? reject(err) : resolve(new Uint8Array(buf))));
+        zlibApi.zstdCompress(data, normalized, (err, buf) => (err ? reject(err) : resolve(ensureBunBuffer(buf))));
       });
     };
     bunApi.zstdDecompress = function zstdDecompress(data) {
       return new Promise((resolve, reject) => {
-        zlibApi.zstdDecompress(data, (err, buf) => (err ? reject(err) : resolve(new Uint8Array(buf))));
+        zlibApi.zstdDecompress(data, (err, buf) => (err ? reject(mapBunZstdDecompressError(err)) : resolve(ensureBunBuffer(buf))));
       });
     };
   }

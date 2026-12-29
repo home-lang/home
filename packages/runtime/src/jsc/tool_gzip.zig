@@ -345,6 +345,7 @@ const ZstdFns = struct {
     decompress: *const fn ([*]u8, usize, [*]const u8, usize) callconv(.c) usize,
     getFrameContentSize: *const fn ([*]const u8, usize) callconv(.c) u64,
     isError: *const fn (usize) callconv(.c) c_uint,
+    getErrorCode: ?*const fn (usize) callconv(.c) c_uint,
 };
 
 var g_zstd_loaded: bool = false;
@@ -378,12 +379,14 @@ fn loadLibZstd() ?ZstdFns {
         const d_fn = lib.lookup(@TypeOf(@as(ZstdFns, undefined).decompress), "ZSTD_decompress") orelse continue;
         const g_fn = lib.lookup(@TypeOf(@as(ZstdFns, undefined).getFrameContentSize), "ZSTD_getFrameContentSize") orelse continue;
         const e_fn = lib.lookup(@TypeOf(@as(ZstdFns, undefined).isError), "ZSTD_isError") orelse continue;
+        const ec_fn = lib.lookup(*const fn (usize) callconv(.c) c_uint, "ZSTD_getErrorCode");
         g_zstd_fns = .{
             .compress = c_fn,
             .compressBound = cb_fn,
             .decompress = d_fn,
             .getFrameContentSize = g_fn,
             .isError = e_fn,
+            .getErrorCode = ec_fn,
         };
         return g_zstd_fns;
     }
@@ -444,28 +447,45 @@ pub fn zstdCompress(allocator: std.mem.Allocator, input: []const u8, level: c_in
 }
 
 pub fn zstdDecompress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    if (input.len < 4) return error.TruncatedInput;
-    if (!std.mem.eql(u8, input[0..4], &.{ 0x28, 0xb5, 0x2f, 0xfd })) return error.BadHeader;
+    if (input.len == 0) return try allocator.alloc(u8, 0);
+    if (input.len < 4) return error.ZstdBadMagic;
+    const is_std_frame = std.mem.eql(u8, input[0..4], &.{ 0x28, 0xb5, 0x2f, 0xfd });
+    const is_skippable_frame = (input[0] & 0xf0) == 0x50 and input[1] == 0x2a and input[2] == 0x4d and input[3] == 0x18;
+    if (!is_std_frame and !is_skippable_frame) return error.ZstdBadMagic;
     if (loadLibZstd()) |fns| {
-        const content_size = fns.getFrameContentSize(input.ptr, input.len);
         const ZSTD_CONTENTSIZE_UNKNOWN: u64 = std.math.maxInt(u64);
         const ZSTD_CONTENTSIZE_ERROR: u64 = std.math.maxInt(u64) - 1;
-        if (content_size == ZSTD_CONTENTSIZE_ERROR) return error.BadHeader;
+        const ZSTD_ERROR_PREFIX_UNKNOWN: c_uint = 10;
+        const ZSTD_ERROR_DST_SIZE_TOO_SMALL: c_uint = 70;
+        const content_size = fns.getFrameContentSize(input.ptr, input.len);
+        if (content_size == ZSTD_CONTENTSIZE_ERROR) return error.ZstdCorrupt;
         if (content_size != ZSTD_CONTENTSIZE_UNKNOWN) {
             if (content_size > zstd_max_bytes) return error.LimitExceeded;
             const out_len: usize = @intCast(content_size);
-            const dst = try allocator.alloc(u8, @max(out_len, 1));
+            if (out_len == 0) {
+                var dummy: [1]u8 = undefined;
+                const written = fns.decompress(&dummy, 0, input.ptr, input.len);
+                if (fns.isError(written) != 0) {
+                    const ec = if (fns.getErrorCode) |gec| gec(written) else 0;
+                    return if (ec == ZSTD_ERROR_PREFIX_UNKNOWN) error.ZstdBadMagic else error.ZstdCorrupt;
+                }
+                return try allocator.alloc(u8, 0);
+            }
+            const dst = try allocator.alloc(u8, out_len);
             errdefer allocator.free(dst);
             const written = fns.decompress(dst.ptr, out_len, input.ptr, input.len);
-            if (fns.isError(written) != 0) return error.BadHeader;
+            if (fns.isError(written) != 0) {
+                const ec = if (fns.getErrorCode) |gec| gec(written) else 0;
+                return if (ec == ZSTD_ERROR_PREFIX_UNKNOWN) error.ZstdBadMagic else error.ZstdCorrupt;
+            }
             if (written == 0) {
                 allocator.free(dst);
                 return try allocator.alloc(u8, 0);
             }
             return try allocator.realloc(dst, written);
         } else {
-            var cap: usize = @max(input.len * 8, 65536);
-            while (cap <= zstd_max_bytes) {
+            var cap: usize = @min(@max(input.len * 8, 65536), zstd_max_bytes);
+            while (true) {
                 const dst = try allocator.alloc(u8, cap);
                 const written = fns.decompress(dst.ptr, cap, input.ptr, input.len);
                 if (fns.isError(written) == 0) {
@@ -476,7 +496,11 @@ pub fn zstdDecompress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
                     return try allocator.realloc(dst, written);
                 }
                 allocator.free(dst);
-                if (cap == zstd_max_bytes) break;
+                const ec: c_uint = if (fns.getErrorCode) |gec| gec(written) else ZSTD_ERROR_DST_SIZE_TOO_SMALL;
+                if (ec != ZSTD_ERROR_DST_SIZE_TOO_SMALL) {
+                    return if (ec == ZSTD_ERROR_PREFIX_UNKNOWN) error.ZstdBadMagic else error.ZstdCorrupt;
+                }
+                if (cap == zstd_max_bytes) return error.LimitExceeded;
                 cap = @min(cap * 4, zstd_max_bytes);
             }
         }
@@ -487,7 +511,7 @@ pub fn zstdDecompress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var decoder: std.compress.zstd.Decompress = .init(&source, window, .{ .verify_checksum = true });
     return decoder.reader.allocRemaining(allocator, .limited(zstd_max_bytes)) catch |err| {
         if (err == error.StreamTooLong) return error.LimitExceeded;
-        return error.BadHeader;
+        return error.ZstdCorrupt;
     };
 }
 
@@ -659,6 +683,8 @@ fn failure(ctx: *types.JSContextRef, err: anyerror) ?*types.JSValue {
         error.TruncatedInput => "Z_BUF_ERROR",
         error.NeedDictionary => "Z_NEED_DICT",
         error.OutOfMemory => "ERR_HOME_COMPRESSION",
+        error.ZstdBadMagic => "ZSTD_error_prefix_unknown",
+        error.ZstdCorrupt => "ZSTD_error_corruption_detected",
         else => "Z_DATA_ERROR",
     };
     const text = api.JSStringCreateWithUTF8CString(code.ptr) orelse return null;

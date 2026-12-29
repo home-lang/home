@@ -176,7 +176,21 @@ globalThis.__home_tool_zlib_factory = function(nativeGzip, Buffer, Transform, sc
   function zstdDecompressSync(input) {
     const value = bytes(input, 'ZstdDecompress');
     const result = nativeGzip(7, value);
-    if (typeof result === 'string') fail(result, 'Zstd decompression failed', result === 'ERR_BUFFER_TOO_LARGE' ? RangeError : undefined);
+    if (typeof result === 'string') {
+      if (result === 'ZSTD_error_prefix_unknown') {
+        const err = new Error('Unknown frame descriptor');
+        err.code = 'ZSTD_error_prefix_unknown';
+        err.errno = 10;
+        throw err;
+      }
+      if (result === 'ZSTD_error_corruption_detected') {
+        const err = new Error('Data corruption detected');
+        err.code = 'ZSTD_error_corruption_detected';
+        err.errno = 20;
+        throw err;
+      }
+      fail(result, 'Zstd decompression failed', result === 'ERR_BUFFER_TOO_LARGE' ? RangeError : undefined);
+    }
     if (!(result instanceof Uint8Array)) fail('ERR_HOME_COMPRESSION', 'Native zstd decompression did not return bytes');
     return Buffer.from(result);
   }
