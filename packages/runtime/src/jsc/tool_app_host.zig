@@ -4278,8 +4278,15 @@ fn iconvDecodeNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: us
     const bytes = getTypedArraySlice(cx, argv[1]) orelse return api.JSValueMakeUndefined(cx);
     const fatal = argc >= 3 and api.JSValueToBoolean(cx, argv[2]);
     const stream = argc >= 4 and api.JSValueToBoolean(cx, argv[3]);
-    if (bytes.len == 0) return makeJsString(cx, "");
+    const out_consumed_buf: ?[]u8 = if (argc >= 5) getTypedArraySlice(cx, argv[4]) else null;
+    if (bytes.len == 0) {
+        if (out_consumed_buf) |cb| {
+            if (cb.len >= 4) std.mem.writeInt(u32, cb[0..4], 0, .little);
+        }
+        return makeJsString(cx, "");
+    }
 
+    const is_gb18030 = std.ascii.eqlIgnoreCase(enc_raw, "GB18030");
     const enc_z = arena.dupeSentinel(u8, enc_raw, 0) catch return api.JSValueMakeUndefined(cx);
     const cd = IconvApi.open_fn.?("UTF-8", enc_z.ptr);
     const invalid_cd: ?*anyopaque = @ptrFromInt(std.math.maxInt(usize));
@@ -4293,6 +4300,38 @@ fn iconvDecodeNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: us
     var tmp: [4096]u8 = undefined;
 
     while (in_left > 0) {
+        if (is_gb18030) {
+            const p = in_ptr.?;
+            if (p[0] >= 0x81 and p[0] <= 0xFE and in_left >= 2 and p[1] >= 0x30 and p[1] <= 0x39) {
+                if (in_left < 4) {
+                    if (in_left == 3 and !(p[2] >= 0x81 and p[2] <= 0xFE)) {
+                        if (fatal) return api.JSValueMakeNull(cx);
+                        out.appendSlice(arena, "\xef\xbf\xbd") catch return api.JSValueMakeNull(cx);
+                        in_ptr = p + 1;
+                        in_left -= 1;
+                        continue;
+                    }
+                    if (stream) break;
+                    if (fatal) return api.JSValueMakeNull(cx);
+                    out.appendSlice(arena, "\xef\xbf\xbd") catch return api.JSValueMakeNull(cx);
+                    in_ptr = p + 1;
+                    in_left -= 1;
+                    continue;
+                }
+                if (p[2] >= 0x81 and p[2] <= 0xFE and p[3] >= 0x30 and p[3] <= 0x39) {
+                    const pointer: u32 = (((@as(u32, p[0] - 0x81) * 10 + @as(u32, p[1] - 0x30)) * 126) + @as(u32, p[2] - 0x81)) * 10 + @as(u32, p[3] - 0x30);
+                    if (pointer >= 189000 and pointer <= 1237575) {
+                        const cp: u21 = @intCast(pointer - 189000 + 0x10000);
+                        var u8buf: [4]u8 = undefined;
+                        const u8len = std.unicode.utf8Encode(cp, &u8buf) catch 0;
+                        if (u8len > 0) out.appendSlice(arena, u8buf[0..u8len]) catch return api.JSValueMakeNull(cx);
+                        in_ptr = p + 4;
+                        in_left -= 4;
+                        continue;
+                    }
+                }
+            }
+        }
         var out_ptr: ?[*]u8 = &tmp;
         var out_left: usize = tmp.len;
         const rc = IconvApi.conv_fn.?(cd, &in_ptr, &in_left, &out_ptr, &out_left);
@@ -4308,12 +4347,29 @@ fn iconvDecodeNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: us
             if (stream) break;
             if (fatal) return api.JSValueMakeNull(cx);
             out.appendSlice(arena, "\xef\xbf\xbd") catch return api.JSValueMakeNull(cx);
+            in_left = 0;
             break;
         } else {
+            if (is_gb18030 and in_left >= 2) {
+                const p = in_ptr.?;
+                if (p[0] >= 0x81 and p[0] <= 0xFE and p[1] >= 0x30 and p[1] <= 0x39) {
+                    if (in_left < 4) continue;
+                    if (p[2] >= 0x81 and p[2] <= 0xFE and p[3] >= 0x30 and p[3] <= 0x39) {
+                        const pointer: u32 = (((@as(u32, p[0] - 0x81) * 10 + @as(u32, p[1] - 0x30)) * 126) + @as(u32, p[2] - 0x81)) * 10 + @as(u32, p[3] - 0x30);
+                        if (pointer >= 189000 and pointer <= 1237575) continue;
+                    }
+                }
+            }
             if (fatal) return api.JSValueMakeNull(cx);
             out.appendSlice(arena, "\xef\xbf\xbd") catch return api.JSValueMakeNull(cx);
             if (in_ptr) |p| in_ptr = p + 1;
             in_left -= 1;
+        }
+    }
+    if (out_consumed_buf) |cb| {
+        if (cb.len >= 4) {
+            const consumed: u32 = @intCast(bytes.len - in_left);
+            std.mem.writeInt(u32, cb[0..4], consumed, .little);
         }
     }
     return makeJsString(cx, out.items);
