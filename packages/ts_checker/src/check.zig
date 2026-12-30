@@ -202626,7 +202626,7 @@ pub const Checker = struct {
         {
             if (self.firstSignatureType(param_t)) |param_sig| {
                 if (try self.allocObjectTypeShape(display_arg_t)) |arg_text| {
-                    if (try self.allocCallableSignatureName(param_sig)) |param_text| {
+                    if (try self.callableParameterName(param_t, param_sig)) |param_text| {
                         return try std.fmt.allocPrint(
                             self.diag_arena.allocator(),
                             "Argument of type '{s}' is not assignable to parameter of type '{s}'.",
@@ -202788,8 +202788,16 @@ pub const Checker = struct {
         if (self.typeIsBuiltinFunctionObject(param_t)) return null;
         const param_sig = self.firstSignatureType(param_t) orelse return null;
         const arg_text = (try self.allocSimpleTypeName(arg_t)) orelse return null;
-        const param_text = (try self.allocCallableSignatureName(param_sig)) orelse return null;
+        const param_text = (try self.callableParameterName(param_t, param_sig)) orelse return null;
         return .{ .arg = arg_text, .param = param_text };
+    }
+
+    /// A union is named whole, not by its callable member.
+    fn callableParameterName(self: *Checker, param_t: TypeId, param_sig: TypeId) CheckError!?[]const u8 {
+        if (param_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(param_t).is_union) {
+            if (try self.allocSimpleTypeName(param_t)) |name| return name;
+        }
+        return self.allocCallableSignatureName(param_sig);
     }
 
     fn argumentConstructSignatureNames(
@@ -218191,6 +218199,8 @@ pub const Checker = struct {
         for (self.interner.unionMembers(t)) |m| {
             if (m == types.Primitive.undefined_t or m == types.Primitive.void_t or m == types.Primitive.null_t) continue;
             if (m >= self.interner.pool.typeCount()) return null;
+            // A setter's `T[] | ((prev: T[]) => T[])` has one array member.
+            if (self.interner.isSignature(m)) continue;
             const mf = self.interner.pool.flagsOf(m);
             if (!mf.is_object_type or self.interner.objectNumberIndex(m) == types.Primitive.none) return null;
             if (array_t != null) return null;
@@ -336792,4 +336802,18 @@ test "checker: an overloaded method takes a curried helper" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a rejected callback names the whole union parameter" {
+    const b = try newBoundSetup(
+        \\declare function set(v: number | ((p: number) => number)): void; set(1); set(p => p + 1); declare function xs(v: string[] | ((p: string[]) => string[])): void; xs(["a"]); xs(p => [...p, "a"]);
+        \\set(p => `${p}`);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+    try T.expectEqualStrings("Argument of type '(p: number) => string' is not assignable to parameter of type 'number | ((p: number) => number)'.", b.base.checker.diagnostics.items[0].message);
 }
