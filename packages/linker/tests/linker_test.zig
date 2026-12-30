@@ -372,9 +372,13 @@ test "performance: generate multiple scripts" {
 
 // Test file generation
 test "generate to file" {
-    const tmp_path = "/tmp/test_linker_script.ld";
     const io = std.Options.debug_io;
-    defer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(directory);
+    const tmp_path = try std.fs.path.join(testing.allocator, &.{ directory, "test_linker_script.ld" });
+    defer testing.allocator.free(tmp_path);
 
     var script = try linker.LinkerScript.kernelScript(
         testing.allocator,
