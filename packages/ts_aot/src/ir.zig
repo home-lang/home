@@ -377,7 +377,9 @@ pub const FunctionIr = struct {
         return self.appendInst(block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = v });
     }
 
-    pub fn emitCallArgs(self: *FunctionIr, args: []const ValueId) !struct { start: u32, len: u16 } {
+    pub const CallArgs = struct { start: u32, len: u16 };
+
+    pub fn emitCallArgs(self: *FunctionIr, args: []const ValueId) !CallArgs {
         const start: u32 = @intCast(self.call_args.items.len);
         try self.call_args.appendSlice(self.allocator, args);
         return .{ .start = start, .len = @intCast(args.len) };

@@ -1828,6 +1828,380 @@ test "AOT native binary matches Node.js on callbacks, default arguments, undecla
     for (programs) |program| try expectNativeOutput(program.name, program.src, program.expected);
 }
 
+test "AOT native binary matches Node.js on fractions in callbacks and arrays, nullable variables and closures" {
+    if (!can_run_compiled_programs) return error.SkipZigTest;
+    Io.Dir.cwd().access(std.testing.io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+    const programs = [_]struct { name: []const u8, src: []const u8, expected: []const u8 }{
+        .{
+            .name = "fractions-through-callbacks",
+            .src =
+            \\function apply(cb: (n: number) => number, x: number): number { return cb(x); }
+            \\function half(n: number): number { return n / 2; }
+            \\function inc(n: number): number { return n + 1; }
+            \\console.log(apply(half, 3), apply(inc, 1), apply((n) => n * 1.5, 3), apply(half, 0.5));
+            \\const add = 0.25;
+            \\console.log(apply((n) => n + add, 2));
+            \\function twice(f: (n: number) => number): (n: number) => number { return (n: number) => f(f(n)); }
+            \\console.log(twice(half)(5), twice(inc)(5));
+            \\function test(p: (n: number) => boolean, x: number): boolean { return p(x); }
+            \\console.log(test((n) => n > 1.2, 1.5), test((n) => n > 1.2, 1));
+            \\function name(f: (n: number) => string, x: number): string { return f(x); }
+            \\console.log(name((n) => "v" + n, 2.5), name(function (n) { return n.toFixed(1); }, 2));
+            \\function mapAll<T, U>(xs: T[], f: (x: T) => U): U[] { const out: U[] = []; for (const x of xs) out.push(f(x)); return out; }
+            \\const doubled: number[] = mapAll([1, 2, 3], (x: number) => x * 2.5);
+            \\console.log(doubled[0], doubled[1] + doubled[2], doubled.length);
+            \\const names: string[] = mapAll(["a", "b"], (s: string) => s + "!");
+            \\console.log(names[0], names.join(","));
+            \\class R { w: number; constructor(w: number) { this.w = w; } }
+            \\function pick(f: (r: R) => number, r: R): number { return f(r); }
+            \\console.log(pick((r) => r.w, new R(1.5)), pick((r) => r.w * 2, new R(3)));
+            \\function fold(xs: number[], f: (a: number, b: number) => number, init: number): number { let a = init; for (const x of xs) a = f(a, x); return a; }
+            \\console.log(fold([1, 2, 3], (a, b) => a + b, 0), fold([1.5, 2], (a, b) => a * b, 1));
+            \\const cmp = (a: number, b: number) => b - a;
+            \\console.log([1.5, 3, 2].sort(cmp).join(" "), [1, 3, 2].sort((a, b) => { return a - b; }).join(" "));
+            \\const words = ["pear", "fig", "banana"];
+            \\words.sort((a, b) => { const d = a.length - b.length; return d; });
+            \\console.log(words.join(" "));
+            \\let calls = 0;
+            \\function each(f: (n: number) => void): void { f(0.5); f(2); }
+            \\each((n) => { calls += n; });
+            \\console.log(calls);
+            ,
+            .expected =
+            \\1.5 2 4.5 0.25
+            \\2.25
+            \\1.25 7
+            \\true false
+            \\v2.5 2.0
+            \\2.5 12.5 3
+            \\a! a!,b!
+            \\1.5 6
+            \\6 3
+            \\3 2 1.5 1 2 3
+            \\fig pear banana
+            \\2.5
+            \\
+            ,
+        },
+        .{
+            .name = "fractions-in-arrays",
+            .src =
+            \\function frac(xs: number[]): number { return xs[0]; }
+            \\function sum(xs: number[]): number { let s = 0; for (const x of xs) s += x; return s; }
+            \\function mean(xs: number[]): number { return sum(xs) / xs.length; }
+            \\function scale(xs: number[], k: number): number[] { return xs.map((x) => x * k); }
+            \\console.log(frac([1.5]), frac([2]), sum([1.5, 2]), sum([1, 2, 3]), mean([1, 2]));
+            \\const s = scale([1, 2, 3], 0.5);
+            \\console.log(s[0], s[1], s.length, s.join(","));
+            \\const ints = [3, 1, 2];
+            \\ints.push(4);
+            \\console.log(ints[ints[1]], sum(ints), ints.indexOf(4), ints.includes(2), Math.max(...ints));
+            \\ints.sort();
+            \\console.log(ints.join(" "), ints.slice(1, 3).join(" "), ints.concat([9, 8.5]).join(" "));
+            \\const grid: number[][] = [[1, 2], [3, 4.5]];
+            \\function trace(m: number[][]): number { let t = 0; for (let i = 0; i < m.length; i++) t += m[i][i]; return t; }
+            \\console.log(trace(grid), grid[1][1], trace([[1, 0], [0, 1]]));
+            \\const filled: number[] = new Array(3).fill(0);
+            \\filled[1] = 2.5; filled[2] += 7;
+            \\console.log(filled.join(" "), sum(filled));
+            \\const out: number[] = [];
+            \\for (let i = 0; i < 3; i++) out.push(i);
+            \\console.log(sum(out), out[2], out.reduce((a, b) => a + b, 0), out.pop());
+            \\class Box { xs: number[] = []; total: number = 0; add(v: number): void { this.xs.push(v); this.total += v; } avg(): number { return sum(this.xs) / this.xs.length; } }
+            \\const b = new Box(); b.add(1); b.add(2.5); b.add(3);
+            \\console.log(b.xs[1], b.avg(), b.total, b.xs.length);
+            \\const m = new Map<number, string>();
+            \\for (const x of ints) m.set(x, "k" + x);
+            \\console.log(m.get(1), m.has(3), m.has(7), m.size);
+            \\const st = new Set([1, 2, 3]);
+            \\console.log(st.has(2), st.has(5)); for (const v of st) console.log(v);
+            \\const counts = new Map<string, number>();
+            \\for (const w of ["a", "b", "a"]) counts.set(w, (counts.get(w) ?? 0) + 1);
+            \\console.log(counts.get("a"), counts.get("b")); for (const [k, v] of counts) console.log(k, v);
+            \\const byName = new Map([["x", 1.5], ["y", 2]]); console.log(byName.get("x"), byName.get("y"));
+            \\function rest(...xs: number[]): number { return xs[0] + xs.length; }
+            \\console.log(rest(1.5, 2), rest(1));
+            \\const p: [number, number] = [1, 2]; console.log(p[0] + p[1]);
+            \\console.log(String.fromCharCode(...[72, 105]), Buffer.from([72, 105]).toString());
+            \\const u = new Uint8Array([1, 2, 200]); console.log(u[0], u[2]);
+            \\const [q, r] = [5, 6]; console.log(q, r, [...ints, 1.5].length, [...ints, 7].join(""));
+            \\console.log(ints, [1.5, 2]);
+            \\let idx = ints[0]; console.log(ints[idx], "abc"[idx], "abc".charAt(ints[0]), ints.at(-1), "x".repeat(ints[1]));
+            \\const evens = ints.filter((x) => x % 2 === 0).map((x) => x / 4); console.log(evens.join(" "), ints.find((x) => x > 1), ints.findIndex((x) => x === 3));
+            \\switch (ints[0]) { case 1: console.log("one"); break; default: console.log("other"); }
+            ,
+            .expected =
+            \\1.5 2 3.5 6 1.5
+            \\0.5 1 3 0.5,1,1.5
+            \\1 10 3 true 4
+            \\1 2 3 4 2 3 1 2 3 4 9 8.5
+            \\5.5 4.5 2
+            \\0 2.5 7 9.5
+            \\3 2 3 2
+            \\2.5 2.1666666666666665 6.5 3
+            \\k1 true false 4
+            \\true false
+            \\1
+            \\2
+            \\3
+            \\2 1
+            \\a 2
+            \\b 1
+            \\1.5 2
+            \\3.5 2
+            \\3
+            \\Hi Hi
+            \\1 200
+            \\5 6 5 12347
+            \\[ 1, 2, 3, 4 ] [ 1.5, 2 ]
+            \\2 b b 4 xx
+            \\0.5 1 2 2
+            \\one
+            \\
+            ,
+        },
+        .{
+            .name = "built-in-callbacks",
+            .src =
+            \\const a = ["1", "2.5", "x"].map(Number); console.log(a[0], a[1], a[2]);
+            \\const b = [1, 2].map(String); console.log(b[0] + b[1], b.join("-"));
+            \\console.log([0, 1, 2].filter(Boolean).length, ["", "a"].map(Boolean).join(" "));
+            \\console.log(["1", "2", "3"].map(parseInt).join(" "), ["1.5", "2"].map(parseFloat).join(" "));
+            \\console.log([1.5, 2.7].map(Math.floor).join(" "), [4, 9].map(Math.sqrt).join(" "), [-1.5, 2].map(Math.abs).join(" "));
+            \\console.log([1, 2].every(isFinite), ["1", "x"].some(isNaN));
+            \\const t = "3,4,5".split(",").map(Number).reduce((x, y) => x + y, 0); console.log(t);
+            \\function parse(s: string): number[] { return s.split(" ").map(Number); }
+            \\const n = parse("7 8.5"); console.log(n[0], n[1], n[0] + n[1]);
+            \\["a", "b"].forEach((s) => console.log(s)); [1.5, 2].map(String).forEach((s) => console.log(s + "!"));
+            ,
+            .expected =
+            \\1 2.5 NaN
+            \\12 1-2
+            \\2 false true
+            \\1 NaN NaN 1.5 2
+            \\1 2 2 3 1.5 2
+            \\true true
+            \\12
+            \\7 8.5 15.5
+            \\a
+            \\b
+            \\1.5!
+            \\2!
+            \\
+            ,
+        },
+        .{
+            .name = "variables-that-start-empty",
+            .src =
+            \\let u: number | null = null; console.log(u); u = 4; console.log(u); u = 2.5; console.log(u, u + 1);
+            \\let s: string | null = null; s = "x"; console.log(s, s + "y");
+            \\let b: boolean | null = null; b = true; console.log(b); if (b) console.log("yes");
+            \\let z; z = 5; console.log(z);
+            \\let w: number | undefined; console.log(w); w = 7; console.log(w, w * 2);
+            \\function best(xs: number[]): number | null { let m: number | null = null; for (const x of xs) if (m === null || x > m) m = x; return m; }
+            \\console.log(best([3, 9, 4]), best([]), best([1.5, 0.5]));
+            \\function f(): void { let k: number | null = null; for (let i = 0; i < 3; i++) { k = i; } console.log(k); let t: string | null = null; console.log(t === null); t = "q"; console.log(t.length, t); }
+            \\f();
+            \\let g: number | null = null; function setG(v: number): void { g = v; } function getG(): number | null { return g; }
+            \\console.log(getG(), g); setG(6); console.log(getG(), g); setG(1.25); console.log(g);
+            \\class N { v: number; next: N | null; constructor(v: number, next: N | null) { this.v = v; this.next = next; } }
+            \\let head: N | null = null; for (let i = 0; i < 3; i++) head = new N(i, head);
+            \\let c: N | null = head; let total = 0; while (c !== null) { total += c.v; c = c.next; } console.log(total);
+            \\function len(n: N | null): number { let k = 0; while (n) { k++; n = n.next; } return k; } console.log(len(head));
+            \\function count(n: number): number { let k = 0; while (n > 0) { n--; k++; } return k; } console.log(count(5));
+            \\function halve(n: number): number { let k = 0; while (n > 1) { n = n / 2; k++; } return n + k; } console.log(halve(5), halve(8));
+            \\function clamp(n: number): number { if (n < 0) { n = 0; } return n; } console.log(clamp(-3), clamp(4));
+            \\function gcd(a: number, b: number): number { while (b) { const t = b; b = a % b; a = t; } return a; } console.log(gcd(48, 18));
+            ,
+            .expected =
+            \\null
+            \\4
+            \\2.5 3.5
+            \\x xy
+            \\true
+            \\yes
+            \\5
+            \\undefined
+            \\7 14
+            \\9 null 1.5
+            \\2
+            \\true
+            \\1 q
+            \\null null
+            \\6 6
+            \\1.25
+            \\3
+            \\3
+            \\5
+            \\3.625 4
+            \\0 4
+            \\6
+            \\
+            ,
+        },
+        .{
+            .name = "closures-over-changing-variables",
+            .src =
+            \\let k = 3; const cap = (n: number) => n * k; k = 4; console.log([1, 2].map(cap).join(" "), cap(1));
+            \\function f(): void { let a = 1; const g = () => a; a = 2; console.log(g()); a += 1.5; console.log(g(), a); const h = () => { a = 10; }; h(); console.log(a, g()); }
+            \\f();
+            \\function counter(): () => number { let n = 0; return () => { n += 1; return n; }; }
+            \\const c1 = counter(); const c2 = counter(); c1(); console.log(c1(), c2(), c1());
+            \\const fs: (() => number)[] = []; for (let i = 0; i < 3; i++) { let j = i; j = j * 2; fs.push(() => i + j); } console.log(fs.length);
+            \\function shadow(): void { let x = 1; const g = () => x; { let x = 5; const h = () => x; x = 6; console.log(h()); } x = 2; console.log(g(), x); } shadow();
+            \\function late(): string { let s = "a"; const g = () => s; s = "b"; s += "c"; return g(); } console.log(late());
+            \\function arr(): number { let xs = [1, 2]; const g = () => xs.length + xs[0]; xs = [5, 6, 7]; return g(); } console.log(arr());
+            \\function sumTo(n: number): number { let t = 0; [1, 2, 3].forEach((x) => { t += x * n; }); return t; } console.log(sumTo(2));
+            \\function par(n: number): number { const g = () => n; n = n + 1; return g(); } console.log(par(4));
+            \\function m(): number { let mp = new Map<string, number>(); const g = (q: string) => mp.get(q) ?? 0; mp.set("a", 1); mp = new Map<string, number>(); mp.set("a", 7); return g("a"); } console.log(m());
+            \\function tern(): number { let v = 1; const g = () => v; const o = { q: (v = 9) }; return g() + o.q; } console.log(tern());
+            \\function opt(): number | null { let v: number | null = null; const g = () => v; v = 8; return g(); } console.log(opt());
+            ,
+            .expected =
+            \\4 8 4
+            \\2
+            \\3.5 3.5
+            \\10 10
+            \\2 1 3
+            \\3
+            \\6
+            \\2 2
+            \\bc
+            \\8
+            \\12
+            \\5
+            \\7
+            \\18
+            \\8
+            \\
+            ,
+        },
+        .{
+            .name = "nullable-values",
+            .src =
+            \\function show(u: number | null): void { console.log(u); }
+            \\show(4); show(null); show(2.5);
+            \\function showS(s: string | null): void { console.log(s); if (s) console.log(s.length, s.toUpperCase()); }
+            \\showS("ab"); showS(null);
+            \\let a: number | null = 4; console.log(a); a = null; console.log(a, a === null); a = 3; console.log(a + 1);
+            \\let b: string | null = "x"; console.log(b); b = null; console.log(b, b === null); b = "yz"; console.log(b.length, b === "yz", b + "!");
+            \\let c: boolean | undefined = true; c = undefined; console.log(c); c = false; console.log(c);
+            \\function find(xs: string[], q: string): string | null { let r: string | null = null; for (const x of xs) { if (x === q) { r = x; } } return r; }
+            \\console.log(find(["a", "b"], "b"), find(["a"], "z"), find(["a"], "a") === "a");
+            \\function withDefault(n: number | null): number { return n === null ? -1 : n * 2; } console.log(withDefault(null), withDefault(4), withDefault(1.5));
+            \\let d: number[] | null = null; d = [1, 2, 3]; console.log(d.length, d[1]);
+            \\const g: number | null = 7; console.log(g);
+            \\let e: number | null = null; e ??= 5; console.log(e); e += 2; console.log(e); const h = e; console.log(h);
+            \\let t: string | undefined; const lines: string[] = ["q", "r"]; for (const l of lines) { t = l; } console.log(t);
+            ,
+            .expected =
+            \\4
+            \\null
+            \\2.5
+            \\ab
+            \\2 AB
+            \\null
+            \\4
+            \\null true
+            \\4
+            \\x
+            \\null true
+            \\2 true yz!
+            \\undefined
+            \\false
+            \\b null true
+            \\-1 8 3
+            \\3 2
+            \\7
+            \\5
+            \\7
+            \\7
+            \\r
+            \\
+            ,
+        },
+        .{
+            .name = "nullable-strings",
+            .src =
+            \\let s: string | null = null; console.log(s ?? "none", (s ?? "none").length); s = "abc"; console.log(s ?? "none", (s ?? "x").length, s || "e"); const d = s ?? "z"; console.log(d.toUpperCase());
+            \\let n: number | null = null; console.log(n ?? 7); n = 2.5; console.log(n ?? 7, n !== null ? n * 2 : 0); console.log([1, 2].map((x) => x > 1), [1, 2].map((x) => x > 1).join("|"));
+            \\class U { name: string | null = null; age: number | null = null; tags: string[] | null = null; }
+            \\const u = new U(); console.log(u.name, u.age); u.age = 4; console.log(u.age);
+            \\function pick(c: boolean): string | null { return c ? "yes" : null; } console.log(pick(true), pick(false)); const y = pick(true); if (y !== null) console.log(y.length, y + "!");
+            \\function both(a: string | null, b: string | null): boolean { return a === b; } console.log(both("q", "q"), both("q", null), both(null, null), both("q", "r"));
+            \\let last: string | null = null; for (const w of ["k", "k", "l"]) { if (w === last) console.log("same"); last = w; } console.log(last);
+            \\let a: number[] | null = null; function setA(): void { a = [1, 2]; } setA(); if (a) { let t = 0; for (const x of a as number[]) t += x; console.log(t); }
+            \\const run = (f: (() => number) | null): number => f ? f() : -1; console.log(run(null), run(() => 3));
+            \\let e = ""; let q: string | undefined; if (!q) console.log("empty"); q = ""; if (!q) console.log("still"); q = "w"; if (q) console.log(q, e === "", q === "w", q !== "v");
+            \\switch (q) { case "w": console.log("W"); break; default: console.log("D"); }
+            \\let i = 0; let step: (() => void) | null = null; step = () => { i++; }; step(); step(); console.log(i);
+            ,
+            .expected =
+            \\none 4
+            \\abc 3 abc
+            \\ABC
+            \\7
+            \\2.5 5
+            \\[ false, true ] false|true
+            \\null null
+            \\4
+            \\yes null
+            \\3 yes!
+            \\true false true false
+            \\same
+            \\l
+            \\3
+            \\-1 3
+            \\empty
+            \\still
+            \\w true true true
+            \\W
+            \\2
+            \\
+            ,
+        },
+        .{
+            .name = "nullable-values-in-plain-places",
+            .src =
+            \\let u: number | null = null; u = 4; console.log(u === 4, u !== 5, u == 4, u === 5, 4 === u); let z; z = 5; console.log(z === 5, z === 6);
+            \\let s: string | null = null; s = "b"; const list = ["a", "b"]; console.log(list.includes(s), list.indexOf(s), "abc".includes(s), "abc".indexOf(s), "b".startsWith(s)); list.push(s); console.log(list.join(""), [s, "c"].join("-")); list[0] = s; console.log(list[0], list.length);
+            \\const nums: number[] = []; nums.push(u); nums.push(1); console.log(nums[0], nums.join(","), "x".repeat(u), "abcdef".slice(u), Math.max(u, 9), [u, 2][0]);
+            \\const m = new Map<string, number>(); m.set(s, u); console.log(m.get("b"), m.get(s), m.has(s));
+            \\class P { name: string; age: number; constructor(name: string, age: number) { this.name = name; this.age = age; } rename(n: string | null): void { if (n) this.name = n; } }
+            \\const p = new P(s, u); console.log(p.name, p.age); p.rename("zz"); console.log(p.name, p.name.length); p.rename(null); console.log(p.name); p.name = s; console.log(p.name + "!");
+            \\const o = { k: s, v: u }; console.log(o.k, o.v); try { throw new Error(s); } catch (e) { console.log((e as Error).message); }
+            \\switch (u) { case 3: console.log("three"); break; case 4: console.log("four"); break; } function pad(q: string): string { return q.padStart(3, "."); } console.log(pad(s), `${s}${u}`, s.length + u, s < "c");
+            \\function first(xs: string[]): string | undefined { return xs.length > 0 ? xs[0] : undefined; } console.log(first(["k"]), first([])); const f = first(["w"]); if (f !== undefined) console.log(f.toUpperCase(), f === "w"); console.log(JSON.stringify(s), typeof s);
+            \\function twice(n: number): number { return n * 2; } function maybeTwice(n: number | null): number { if (n === null) return 0; return twice(n) + n; } console.log(maybeTwice(4), maybeTwice(null), maybeTwice(1.5), twice(u)); console.log(JSON.stringify({ a: s, b: u, c: null, d: true }), s >= "b", s > "zz");
+            ,
+            .expected =
+            \\true true true false true
+            \\true false
+            \\true 1 true 1 true
+            \\abb b-c
+            \\b 3
+            \\4 4,1 xxxx ef 9 4
+            \\4 4 true
+            \\b 4
+            \\zz 2
+            \\zz
+            \\b!
+            \\b 4
+            \\b
+            \\four
+            \\..b b4 5 true
+            \\k undefined
+            \\W true
+            \\"b" string
+            \\12 0 4.5 8
+            \\{"a":"b","b":4,"c":null,"d":true} true false
+            \\
+            ,
+        },
+    };
+    for (programs) |program| try expectNativeOutput(program.name, program.src, program.expected);
+}
+
 test "linker_driver Wave 12A: cache_salt invalidation, Windows /OPT:REF /SUBSYSTEM:WINDOWS, and Mach-O LC_CODE_SIGNATURE detection" {
     const testing = std.testing;
     const h1 = computeModuleHashWithSalt(.aarch64_macos, .O2, "t=0;e=0;", "console.log(1);");

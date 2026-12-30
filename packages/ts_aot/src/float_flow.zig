@@ -35,6 +35,25 @@ pub const FloatFlow = struct {
     fraction_returns: std.AutoHashMap(FnKey, void),
     /// Variable declarations whose variable may hold a fraction at some point.
     float_decls: std.AutoHashMap(FnKey, void),
+    /// Parameters that are assigned a fraction at some point.
+    float_params: std.AutoHashMap(FnKey, void),
+    /// Functions without a known result type that return something read from an object or a call,
+    /// which may be a pointer.
+    opaque_returns: std.AutoHashMap(FnKey, void),
+    /// Names of parameters and variables that hold something other than a function written there,
+    /// and names used as values rather than called.
+    variables: NameSet,
+    value_names: NameSet,
+    /// Whether a fraction may be an element of a `number[]`. Arrays carry no element kind, and one
+    /// function can receive several, so all number arrays of a program are stored alike.
+    float_arrays: bool = false,
+    /// Whether a fraction may go through a call whose target is not known, as argument or result.
+    float_callbacks: bool = false,
+    /// Whether such a call passes one as argument.
+    float_callback_args: bool = false,
+    /// Whether a function type mentions a type that is not modeled, such as a type parameter.
+    /// Values then go from arrays to callbacks as plain bits, so both need the same number format.
+    opaque_callbacks: bool = false,
     units: std.ArrayListUnmanaged(Unit) = .empty,
     changed: bool = false,
 
@@ -61,6 +80,10 @@ pub const FloatFlow = struct {
             .float_returns = std.AutoHashMap(FnKey, void).init(allocator),
             .fraction_returns = std.AutoHashMap(FnKey, void).init(allocator),
             .float_decls = std.AutoHashMap(FnKey, void).init(allocator),
+            .float_params = std.AutoHashMap(FnKey, void).init(allocator),
+            .opaque_returns = std.AutoHashMap(FnKey, void).init(allocator),
+            .variables = NameSet.init(allocator),
+            .value_names = NameSet.init(allocator),
         };
         errdefer self.deinit();
         for (sema.shapes.items) |*shape| {
@@ -77,8 +100,18 @@ pub const FloatFlow = struct {
         self.changed = true;
         while (self.changed) {
             self.changed = false;
+            const had_float_arrays = self.float_arrays;
             for (self.units.items) |*u| try self.visitUnit(u);
+            if (self.float_callbacks and self.opaque_callbacks) self.raise(&self.float_arrays);
+            if (self.float_arrays and !had_float_arrays) {
+                for (graph.init_order.items) |mod_id| {
+                    const mod = &graph.modules.items[mod_id];
+                    if (mod.kind == .json or mod.root == none or mod.hir.kindOf(mod.root) != .block_stmt) continue;
+                    try self.nameNumberArrays(mod);
+                }
+            }
         }
+        if (self.float_arrays) self.float_callbacks = true;
         return self;
     }
 
@@ -93,6 +126,15 @@ pub const FloatFlow = struct {
         self.float_returns.deinit();
         self.fraction_returns.deinit();
         self.float_decls.deinit();
+        self.float_params.deinit();
+        self.opaque_returns.deinit();
+        self.variables.deinit();
+        self.value_names.deinit();
+    }
+
+    /// Whether `fn_node` may return a pointer without anything saying so.
+    pub fn returnsOpaque(self: *const FloatFlow, mod: *const mg.LoadedModule, fn_node: NodeId) bool {
+        return self.opaque_returns.contains(.{ .module = mod.id, .node = fn_node });
     }
 
     pub fn returnsFloat(self: *const FloatFlow, mod: *const mg.LoadedModule, fn_node: NodeId) bool {
@@ -117,11 +159,61 @@ pub const FloatFlow = struct {
 
     // ---- program structure ----
 
+    fn holdsNumbers(self: *const FloatFlow, mod: *const mg.LoadedModule, annotation: NodeId) !bool {
+        return (try self.types.fromNode(mod, annotation)).holdsNumbers();
+    }
+
+    /// Once number arrays hold f64, reading one gives an f64: note the members and results that are one.
+    fn nameNumberArrays(self: *FloatFlow, mod: *const mg.LoadedModule) !void {
+        const hir = &mod.hir;
+        var id: NodeId = 1;
+        while (id < hir.nodeCount()) : (id += 1) {
+            var name_node: NodeId = none;
+            var annotation: NodeId = none;
+            switch (hir.kindOf(id)) {
+                .interface_member => {
+                    const p = hir_mod.interfaceMemberOf(hir, id);
+                    if (try self.holdsNumbers(mod, p.type_node)) try self.add(&self.names, mod.sint.get(p.name));
+                    continue;
+                },
+                .object_property => {
+                    const p = hir_mod.objectPropertyOf(hir, id);
+                    name_node = p.key;
+                    annotation = if (isFn(hir, p.value)) hir_mod.fnDeclOf(hir, p.value).return_type else p.type_annotation;
+                },
+                .fn_decl, .fn_expr => {
+                    const p = hir_mod.fnDeclOf(hir, id);
+                    name_node = p.name;
+                    annotation = p.return_type;
+                },
+                .parameter => {
+                    const p = hir_mod.parameterOf(hir, id);
+                    if (!p.flags.is_parameter_property) continue;
+                    name_node = p.name;
+                    annotation = p.type_annotation;
+                },
+                else => continue,
+            }
+            if (annotation == none or !try self.holdsNumbers(mod, annotation)) continue;
+            if (lower.identText(hir, &mod.sint, name_node)) |name| try self.add(&self.names, name);
+        }
+    }
+
     /// `number` members of object types are read as f64, like `number` class fields.
     fn collectDeclaredFields(self: *FloatFlow, mod: *const mg.LoadedModule) !void {
         const hir = &mod.hir;
         var id: NodeId = 1;
         while (id < hir.nodeCount()) : (id += 1) {
+            if (hir.kindOf(id) == .fn_type) {
+                const p = hir_mod.fnTypeOf(hir, id);
+                if (hir.kindOf(p.return_type) == .type_ref and try self.types.fromNode(mod, p.return_type) == .unknown) self.opaque_callbacks = true;
+                for (hir.childSlice(p.params_start, p.params_len)) |pid| {
+                    if (hir.kindOf(pid) != .parameter) continue;
+                    const annotation = hir_mod.parameterOf(hir, pid).type_annotation;
+                    if (annotation == none or hir.kindOf(annotation) != .type_ref) continue;
+                    if (try self.types.fromNode(mod, annotation) == .unknown) self.opaque_callbacks = true;
+                }
+            }
             if (hir.kindOf(id) != .interface_member) continue;
             const p = hir_mod.interfaceMemberOf(hir, id);
             const name = mod.sint.get(p.name);
@@ -177,10 +269,40 @@ pub const FloatFlow = struct {
     fn visitUnit(self: *FloatFlow, u: *Unit) !void {
         switch (u.role) {
             .module => try self.walk(u, u.node),
-            .function => try self.visitFn(u, u.node, u.name, &self.arg_masks, false),
+            .function => {
+                try self.visitFn(u, u.node, u.name, &self.arg_masks, false);
+                if (u.name) |name| if (self.value_names.contains(name)) try self.noteCallback(u, u.node, name);
+            },
             .method => try self.visitFn(u, u.node, u.name, &self.member_masks, false),
             .constructor, .setter => try self.visitFn(u, u.node, null, null, true),
         }
+    }
+
+    /// `node` is used as a value, so a call with an unknown target may run it.
+    fn noteCallback(self: *FloatFlow, u: *const Unit, node: NodeId, name: []const u8) !void {
+        if (self.fraction_returns.contains(.{ .module = u.mod.id, .node = node })) self.raise(&self.float_callbacks);
+        if (self.float_callback_args) try self.addMask(&self.arg_masks, name, std.math.maxInt(u64));
+    }
+
+    /// A function that is not the initializer of a variable. Those in expressions share a name.
+    fn visitNestedFn(self: *FloatFlow, u: *Unit, node: NodeId) !void {
+        const hir = &u.mod.hir;
+        const own_name = lower.identText(hir, &u.mod.sint, hir_mod.fnDeclOf(hir, node).name);
+        const name = if (hir.kindOf(node) == .fn_decl) own_name orelse return else lower.anonymous_function;
+        try self.visitFn(u, node, name, &self.arg_masks, false);
+        if (hir.kindOf(node) != .fn_decl or self.value_names.contains(name)) try self.noteCallback(u, node, name);
+    }
+
+    /// Whether what `callee` calls is only known when the program runs.
+    fn isUnknownCallee(self: *const FloatFlow, u: *const Unit, callee: NodeId) bool {
+        const hir = &u.mod.hir;
+        if (callee == none) return false;
+        return switch (hir.kindOf(callee)) {
+            .identifier => self.variables.contains(lower.identText(hir, &u.mod.sint, callee) orelse return false),
+            .call_expr, .conditional, .element_access, .arrow_fn, .fn_expr => true,
+            .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => self.isUnknownCallee(u, hir_mod.asExpressionOf(hir, callee).expr),
+            else => false,
+        };
     }
 
     fn visitFn(self: *FloatFlow, u: *Unit, node: NodeId, name: ?[]const u8, masks: ?*std.StringHashMap(u64), all_float: bool) !void {
@@ -197,31 +319,52 @@ pub const FloatFlow = struct {
                 }
             }
             const mask = if (masks) |m| (if (name) |n| m.get(n) orelse 0 else 0) else 0;
-            const pname = lower.identText(hir, &u.mod.sint, pp.name) orelse continue;
-            const is_number = i < 64 and (numbers >> @intCast(i)) & 1 != 0;
+            if (pp.flags.is_rest and i < 64 and mask >> @intCast(i) != 0) self.raise(&self.float_arrays);
+            const is_float_array = self.float_arrays and try self.holdsNumbers(u.mod, pp.type_annotation);
+            const pname = lower.identText(hir, &u.mod.sint, pp.name) orelse {
+                try self.bind(u, pp.name, is_float_array);
+                continue;
+            };
+            try self.add(&self.variables, pname);
+            if (is_float_array) try self.add(&u.locals, pname);
+            const declared = try self.types.fromNode(u.mod, pp.type_annotation);
+            const is_number = i < 64 and ((numbers >> @intCast(i)) & 1 != 0 or (declared == .maybe and declared.maybe.* == .number));
             const is_float = lower.typeFromHir(hir, &u.mod.sint, pp.type_annotation, self.sema) == .f64_t or
                 (is_number and (all_float or (mask >> @intCast(i)) & 1 != 0));
             if (is_float) try self.add(&u.locals, pname);
         }
         try self.walk(u, fp.body);
+        for (params, 0..) |pid, i| {
+            const pname = lower.identText(hir, &u.mod.sint, hir_mod.parameterOf(hir, pid).name) orelse continue;
+            if (i < 64 and (numbers >> @intCast(i)) & 1 != 0 and u.locals.contains(pname)) try self.float_params.put(.{ .module = u.mod.id, .node = pid }, {});
+        }
         if (fp.body == none or fp.flags.is_async or fp.flags.is_generator or fp.flags.is_constructor or fp.flags.is_setter) return;
         const annotated = fp.return_type != none;
         if (annotated and !lower.isNumberTypeAnnotation(hir, &u.mod.sint, fp.return_type)) return;
         var returns: Returns = .{};
         if (hir.kindOf(fp.body) == .block_stmt) self.scanReturns(u, fp.body, &returns) else self.noteReturn(u, fp.body, &returns);
-        if (returns.fraction) try self.fraction_returns.put(.{ .module = u.mod.id, .node = node }, {});
+        if (returns.fraction) {
+            try self.fraction_returns.put(.{ .module = u.mod.id, .node = node }, {});
+            // The type may depend on variables around the function, so its name counts without one.
+            if (name) |n| if (node != u.node and !std.mem.eql(u8, n, lower.anonymous_function)) try self.add(&self.names, n);
+        }
+        if (returns.is_opaque) try self.opaque_returns.put(.{ .module = u.mod.id, .node = node }, {});
         if (returns.fraction and (annotated or returns.numeric or try self.types.resultOf(u.mod, node, null, 0) == .number)) {
             const entry = try self.float_returns.getOrPut(.{ .module = u.mod.id, .node = node });
             if (!entry.found_existing) self.changed = true;
-            if (name) |n| try self.add(&self.names, n);
+            if (name) |n| if (!std.mem.eql(u8, n, lower.anonymous_function)) try self.add(&self.names, n);
         }
     }
 
-    const Returns = struct { fraction: bool = false, numeric: bool = true };
+    const Returns = struct { fraction: bool = false, numeric: bool = true, is_opaque: bool = false };
 
     fn noteReturn(self: *const FloatFlow, u: *const Unit, value: NodeId, out: *Returns) void {
         if (self.mayBeFraction(u, value)) out.fraction = true;
         if (!self.isNumeric(u, value)) out.numeric = false;
+        if (value != none) switch (u.mod.hir.kindOf(value)) {
+            .member_access, .element_access, .call_expr, .conditional, .logical_op, .await_expr => out.is_opaque = true,
+            else => {},
+        };
     }
 
     fn scanReturns(self: *const FloatFlow, u: *const Unit, id: NodeId, out: *Returns) void {
@@ -258,6 +401,12 @@ pub const FloatFlow = struct {
 
     // ---- facts ----
 
+    fn raise(self: *FloatFlow, flag: *bool) void {
+        if (flag.*) return;
+        flag.* = true;
+        self.changed = true;
+    }
+
     fn add(self: *FloatFlow, set: *NameSet, name: []const u8) !void {
         const entry = try set.getOrPut(name);
         if (!entry.found_existing) self.changed = true;
@@ -284,8 +433,9 @@ pub const FloatFlow = struct {
                 try self.bind(u, pp.name, is_float or own or key or self.mayBeFraction(u, pp.default_value));
             },
             else => {
-                if (!is_float) return;
                 const name = lower.identText(hir, &u.mod.sint, target) orelse return;
+                try self.add(&self.variables, name);
+                if (!is_float) return;
                 try self.add(&u.locals, name);
                 if (self.module_vars.contains(name)) try self.add(&self.float_vars, name);
             },
@@ -303,14 +453,18 @@ pub const FloatFlow = struct {
         switch (hir.kindOf(id)) {
             .export_decl => try self.walk(u, hir_mod.exportOf(hir, id).decl),
             .block_stmt => try self.walkAll(u, hir_mod.blockStmts(hir, id)),
-            .fn_decl, .fn_expr, .arrow_fn => try self.visitFn(u, id, lower.identText(hir, sint, hir_mod.fnDeclOf(hir, id).name), &self.arg_masks, false),
+            .fn_decl, .fn_expr, .arrow_fn => try self.visitNestedFn(u, id),
+            .identifier => if (lower.identText(hir, sint, id)) |name| try self.add(&self.value_names, name),
             .let_decl, .const_decl, .var_decl => {
                 const vp = hir_mod.varDeclOf(hir, id);
                 if (vp.init != none and isFn(hir, vp.init)) {
-                    return self.visitFn(u, vp.init, lower.identText(hir, sint, vp.name), &self.arg_masks, false);
+                    const name = lower.identText(hir, sint, vp.name) orelse return;
+                    try self.visitFn(u, vp.init, name, &self.arg_masks, false);
+                    if (self.value_names.contains(name)) try self.noteCallback(u, vp.init, name);
+                    return;
                 }
                 try self.walk(u, vp.init);
-                try self.bind(u, vp.name, self.mayBeFraction(u, vp.init));
+                try self.bind(u, vp.name, self.mayBeFraction(u, vp.init) or (self.float_arrays and try self.holdsNumbers(u.mod, vp.type_annotation)));
                 // A later assignment can be what adds the fraction; that starts another round.
                 const name = lower.identText(hir, sint, vp.name) orelse return;
                 if (u.locals.contains(name) or self.float_vars.contains(name)) try self.float_decls.put(.{ .module = u.mod.id, .node = id }, {});
@@ -364,10 +518,23 @@ pub const FloatFlow = struct {
                     try self.addMask(&self.arg_masks, name, mask);
                 } else if (callee != none and hir.kindOf(callee) == .member_access) {
                     const mp = hir_mod.memberOf(hir, callee);
-                    try self.addMask(&self.member_masks, sint.get(mp.name), mask);
+                    const name = sint.get(mp.name);
+                    try self.addMask(&self.member_masks, name, mask);
+                    if (any and array_writers.has(name)) {
+                        self.raise(&self.float_arrays);
+                        try self.bind(u, mp.object, true);
+                    }
                     any = any or self.mayBeFraction(u, mp.object);
                 }
-                try self.walk(u, callee);
+                if (mask != 0 and self.isUnknownCallee(u, callee)) {
+                    self.raise(&self.float_callbacks);
+                    self.raise(&self.float_callback_args);
+                }
+                const is_inline = callee != none and hir.kindOf(callee) == .member_access and lower.runsCallbackInline(sint.get(hir_mod.memberOf(hir, callee).name));
+                if (is_inline and mapping_methods.has(sint.get(hir_mod.memberOf(hir, callee).name))) {
+                    for (args) |a| if (self.givesFraction(u, a)) self.raise(&self.float_arrays);
+                }
+                if (callee != none and hir.kindOf(callee) != .identifier) try self.walk(u, callee);
                 for (args) |a| {
                     // So does a function passed by name; `reduce` gives it two such values.
                     if (any) {
@@ -377,7 +544,7 @@ pub const FloatFlow = struct {
                     if (any and isFn(hir, a)) {
                         for (hir_mod.fnParams(hir, a)) |pid| try self.bind(u, hir_mod.parameterOf(hir, pid).name, true);
                     }
-                    try self.walk(u, a);
+                    if (is_inline and isFn(hir, a)) try self.visitFn(u, a, null, &self.arg_masks, false) else try self.walk(u, a);
                 }
             },
             .assignment => {
@@ -387,7 +554,9 @@ pub const FloatFlow = struct {
                     try self.bind(u, p.target, p.op == .div or self.mayBeFraction(u, p.value));
                 } else if (hir.kindOf(p.target) == .element_access) {
                     // Storing a fraction makes the whole array a source of fractions.
-                    try self.bind(u, hir_mod.elementOf(hir, p.target).object, self.mayBeFraction(u, p.value));
+                    const is_float = p.op == .div or self.mayBeFraction(u, p.value);
+                    try self.bind(u, hir_mod.elementOf(hir, p.target).object, is_float);
+                    if (is_float) self.raise(&self.float_arrays);
                 } else if (hir.kindOf(p.target) == .member_access and (p.op == .div or self.mayBeFraction(u, p.value))) {
                     try self.add(&self.names, sint.get(hir_mod.memberOf(hir, p.target).name));
                 }
@@ -413,7 +582,10 @@ pub const FloatFlow = struct {
             },
             .array_literal => {
                 const p = hir_mod.arrayLiteralOf(hir, id);
-                try self.walkAll(u, hir.childSlice(p.elements_start, p.elements_len));
+                for (hir.childSlice(p.elements_start, p.elements_len)) |e| {
+                    try self.walk(u, e);
+                    if (e != none and hir.kindOf(e) != .object_literal and !isFn(hir, e) and self.mayBeFraction(u, e)) self.raise(&self.float_arrays);
+                }
             },
             .object_literal => {
                 const p = hir_mod.objectLiteralOf(hir, id);
@@ -438,7 +610,24 @@ pub const FloatFlow = struct {
         }
     }
 
+    /// Methods that store their arguments in the array they are called on.
+    const array_writers = std.StaticStringMap(void).initComptime(.{ .{"push"}, .{"unshift"}, .{"fill"}, .{"splice"}, .{"with"} });
+    /// Methods that make an array of what a callback returns.
+    const mapping_methods = std.StaticStringMap(void).initComptime(.{ .{"map"}, .{"flatMap"}, .{"from"} });
+
     // ---- expressions ----
+
+    /// Whether the function `id` stands for may return a fraction (or NaN).
+    fn givesFraction(self: *const FloatFlow, u: *const Unit, id: NodeId) bool {
+        const hir = &u.mod.hir;
+        if (isFn(hir, id)) return self.mayBeFraction(u, id);
+        if (id != none and hir.kindOf(id) == .member_access) {
+            return std.mem.eql(u8, lower.identText(hir, &u.mod.sint, hir_mod.memberOf(hir, id).object) orelse "", "Math");
+        }
+        const name = lower.identText(hir, &u.mod.sint, id) orelse return false;
+        if (self.names.contains(name)) return true;
+        return !self.variables.contains(name) and (std.mem.eql(u8, name, "Number") or std.mem.eql(u8, name, "parseFloat") or std.mem.eql(u8, name, "parseInt"));
+    }
 
     /// Whether `id` may evaluate to a number with a fraction, or to a container holding one.
     fn mayBeFraction(self: *const FloatFlow, u: *const Unit, id: NodeId) bool {
@@ -531,8 +720,9 @@ pub const FloatFlow = struct {
                 }
                 for (hir_mod.callArgs(hir, id)) |a| {
                     // The result may come from a function passed by name (`xs.map(half)`).
-                    if (lower.identText(hir, sint, a)) |name| if (self.names.contains(name)) break :blk true;
+                    if (!isFn(hir, a) and self.givesFraction(u, a)) break :blk true;
                 }
+                if (self.float_callbacks and self.isUnknownCallee(u, callee)) break :blk true;
                 break :blk self.mayBeFraction(u, callee) or self.anyFraction(u, hir_mod.callArgs(hir, id));
             },
             .literal_number => lower.subtreeHasFloat(hir, sint, id),
@@ -654,4 +844,6 @@ test "FloatFlow widens only the number parameters and results a fraction can rea
         }
     }
     try testing.expectEqual(cases.len, seen);
+    // No fraction gets into an array or through a callback, so those keep using integers.
+    try testing.expect(!flow.float_arrays and !flow.float_callbacks);
 }
