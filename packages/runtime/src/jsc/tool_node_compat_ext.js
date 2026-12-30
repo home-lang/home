@@ -1531,20 +1531,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
   }
 
-  // ---- 12. Request ReadableStream body without requiring explicit duplex ----
-  if (typeof globalThis.Request === 'function') {
-    const OrigRequest = globalThis.Request;
-    const WrappedRequest = function Request(input, init) {
-      if (init && typeof init === 'object' && init.body instanceof globalThis.ReadableStream && init.duplex === undefined) {
-        init = Object.assign({}, init, { duplex: 'half' });
-      }
-      return new OrigRequest(input, init);
-    };
-    WrappedRequest.prototype = OrigRequest.prototype;
-    Object.setPrototypeOf(WrappedRequest, OrigRequest);
-    globalThis.Request = WrappedRequest;
-  }
-
   // ---- 13. Bun.file().slice/stream/stat/delete, Bun.Transpiler defaults, Bun.$.Shell (lazy-loaded) ----
   if (globalThis.Bun) {
     const origBunFile = typeof globalThis.Bun.file === 'function' ? globalThis.Bun.file : null;
@@ -5382,36 +5368,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof obj.blob !== 'function') obj.blob = async function blob() { return new globalThis.Blob([await consumeStreamBytes(this)]); };
     return obj;
   };
-  if (typeof globalThis.Response === 'function' && globalThis.Response.prototype) {
-    const respProto = globalThis.Response.prototype;
-    const origBodyDesc = Object.getOwnPropertyDescriptor(respProto, 'body');
-    if (origBodyDesc && typeof origBodyDesc.get === 'function') {
-      Object.defineProperty(respProto, 'body', {
-        configurable: true,
-        enumerable: true,
-        get() {
-          if (this._homeCachedBody !== undefined) return this._homeCachedBody;
-          const b = origBodyDesc.get.call(this);
-          if (b && typeof b === 'object') {
-            b._homeOwnerResp = this;
-            attachBodyConsumers(b);
-          }
-          this._homeCachedBody = b;
-          return b;
-        },
-      });
-    }
-    for (const m of ['arrayBuffer', 'text', 'json', 'blob', 'bytes']) {
-      const origM = respProto[m];
-      if (typeof origM === 'function') {
-        respProto[m] = function() {
-          this._homeBodyConsumed = true;
-          if (this._homeCachedBody && typeof this._homeCachedBody === 'object') {
-            this._homeCachedBody._homeBodyConsumed = true;
-          }
-          return origM.apply(this, arguments);
-        };
-      }
+  // ---- 12. Request/Response compat patches (deferred until first Request/Response access) ----
+  const _applyReqRespCompat = () => {
+    const mod = ensureCompatLazy();
+    if (mod && typeof mod.applyReqRespCompat === 'function') mod.applyReqRespCompat(attachBodyConsumers);
+  };
+  {
+    const reqDesc = Object.getOwnPropertyDescriptor(globalThis, 'Request');
+    const respDesc = Object.getOwnPropertyDescriptor(globalThis, 'Response');
+    if ((reqDesc && typeof reqDesc.get === 'function') || (respDesc && typeof respDesc.get === 'function')) {
+      const prevCb = globalThis.__home_app_on_req_resp_loaded;
+      globalThis.__home_app_on_req_resp_loaded = () => {
+        if (typeof prevCb === 'function') prevCb();
+        _applyReqRespCompat();
+      };
+    } else {
+      _applyReqRespCompat();
     }
   }
   if (typeof globalThis.ReadableStream === 'function' && globalThis.ReadableStream.prototype) {

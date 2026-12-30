@@ -8219,6 +8219,60 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
 
   };
 
+
+  let _rrCompatApplied = false;
+  out.applyReqRespCompat = function applyReqRespCompat(attachBodyConsumers) {
+    if (_rrCompatApplied) return;
+    _rrCompatApplied = true;
+  // ---- 12. Request ReadableStream body without requiring explicit duplex ----
+  if (typeof globalThis.Request === 'function') {
+    const OrigRequest = globalThis.Request;
+    const WrappedRequest = function Request(input, init) {
+      if (init && typeof init === 'object' && init.body instanceof globalThis.ReadableStream && init.duplex === undefined) {
+        init = Object.assign({}, init, { duplex: 'half' });
+      }
+      return new OrigRequest(input, init);
+    };
+    WrappedRequest.prototype = OrigRequest.prototype;
+    Object.setPrototypeOf(WrappedRequest, OrigRequest);
+    globalThis.Request = WrappedRequest;
+  }
+
+  if (typeof globalThis.Response === 'function' && globalThis.Response.prototype) {
+    const respProto = globalThis.Response.prototype;
+    const origBodyDesc = Object.getOwnPropertyDescriptor(respProto, 'body');
+    if (origBodyDesc && typeof origBodyDesc.get === 'function') {
+      Object.defineProperty(respProto, 'body', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          if (this._homeCachedBody !== undefined) return this._homeCachedBody;
+          const b = origBodyDesc.get.call(this);
+          if (b && typeof b === 'object') {
+            b._homeOwnerResp = this;
+            attachBodyConsumers(b);
+          }
+          this._homeCachedBody = b;
+          return b;
+        },
+      });
+    }
+    for (const m of ['arrayBuffer', 'text', 'json', 'blob', 'bytes']) {
+      const origM = respProto[m];
+      if (typeof origM === 'function') {
+        respProto[m] = function() {
+          this._homeBodyConsumed = true;
+          if (this._homeCachedBody && typeof this._homeCachedBody === 'object') {
+            this._homeCachedBody._homeBodyConsumed = true;
+          }
+          return origM.apply(this, arguments);
+        };
+      }
+    }
+  }
+
+  };
+
   return out;
 };
 
@@ -11770,4 +11824,817 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
     execSync: childProc ? childProc.execSync : undefined,
     bunSpawn: _bunSpawnImpl,
   };
+};
+
+globalThis.__home_tool_init_app_req_resp = function(deps) {
+  const {
+    BufferCtor, HeadersCtor, concatUint8, decodeUtf8StripBom, encodeUtf8, fs,
+    makeByteStream, makeFileBackingStream, readFileZeroCopy, teeStream, toUint8,
+  } = deps;
+  function isFormDataObj(v) {
+    return Boolean(v && typeof v === 'object' && (
+      (typeof globalThis.FormData === 'function' && v instanceof globalThis.FormData) ||
+      (typeof v.entries === 'function' && typeof v.append === 'function' && typeof v.get === 'function' && !(v instanceof HeadersCtor) && !(typeof URLSearchParams === 'function' && v instanceof URLSearchParams))
+    ));
+  }
+
+  function isBlobLike(v) {
+    return Boolean(v && typeof v === 'object' && (
+      (typeof globalThis.Blob === 'function' && v instanceof globalThis.Blob) ||
+      v._bytes instanceof Uint8Array ||
+      (typeof v.arrayBuffer === 'function' && typeof v.size === 'number' && !isFormDataObj(v))
+    ));
+  }
+
+  function makeFormDataBoundary() {
+    let hex = '';
+    for (let i = 0; i < 32; i++) hex += ((Math.random() * 16) | 0).toString(16);
+    return '----WebKitFormBoundary' + hex;
+  }
+
+  function escapeMultipartParam(s) {
+    return String(s).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
+  }
+
+  function snapshotFormDataEntries(fd) {
+    const entries = [];
+    for (const [k, v] of fd.entries()) entries.push([k, v]);
+    return entries;
+  }
+
+  async function serializeFormDataEntriesAsync(entries, boundary) {
+    const b = boundary || makeFormDataBoundary();
+    const chunks = [];
+    for (let i = 0; i < entries.length; i++) {
+      const [k, v] = entries[i];
+      const safeName = escapeMultipartParam(k);
+      if (v && typeof v === 'object' && (v._bytes instanceof Uint8Array || typeof v.arrayBuffer === 'function')) {
+        const fname = escapeMultipartParam(v.name || 'blob');
+        const ctype = v.type || 'application/octet-stream';
+        const data = v._bytes instanceof Uint8Array ? v._bytes : new Uint8Array(await v.arrayBuffer());
+        chunks.push(encodeUtf8(`--${b}\r\nContent-Disposition: form-data; name="${safeName}"; filename="${fname}"\r\nContent-Type: ${ctype}\r\n\r\n`));
+        chunks.push(data);
+        chunks.push(encodeUtf8('\r\n'));
+      } else {
+        chunks.push(encodeUtf8(`--${b}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${String(v)}\r\n`));
+      }
+    }
+    chunks.push(encodeUtf8(`--${b}--\r\n`));
+    return { bytes: concatUint8(chunks), contentType: `multipart/form-data; boundary=${b}` };
+  }
+
+  async function serializeFormDataAsync(fd, boundary) {
+    return serializeFormDataEntriesAsync(snapshotFormDataEntries(fd), boundary);
+  }
+
+  function makeAsyncBytesStream(produceBytes) {
+    return new globalThis.ReadableStream({
+      async start(controller) {
+        try {
+          const bytes = await produceBytes();
+          if (bytes && bytes.byteLength > 0) controller.enqueue(bytes);
+          controller.close();
+        } catch (err) {
+          controller.error(err);
+        }
+      },
+    });
+  }
+
+  function extractMultipartBoundary(ct) {
+    const m = /(?:^|;)\s*boundary\s*=\s*/i.exec(ct);
+    if (!m) return null;
+    const rest = ct.slice(m.index + m[0].length);
+    if (rest.length === 0) return null;
+    if (rest.charCodeAt(0) === 34) {
+      const endQuote = rest.indexOf('"', 1);
+      if (endQuote <= 1) return null;
+      return rest.slice(1, endQuote);
+    }
+    let end = rest.search(/[;\s]/);
+    if (end === -1) end = rest.length;
+    const token = rest.slice(0, end);
+    if (!token || token.includes('"')) return null;
+    return token;
+  }
+
+  function parseFormDataBytes(bytes, contentType) {
+    const fd = new globalThis.FormData();
+    const ct = String(contentType || '');
+    const ctLower = ct.toLowerCase();
+    if (ctLower.includes('application/x-www-form-urlencoded')) {
+      const params = new URLSearchParams(decodeUtf8StripBom(bytes));
+      for (const [k, v] of params.entries()) fd.append(k, v);
+      return fd;
+    }
+    if (!ctLower.includes('multipart/form-data')) {
+      throw new TypeError(`Invalid FormData Content-Type: ${ct || '(empty)'}`);
+    }
+    const boundary = extractMultipartBoundary(ct);
+    if (!boundary) {
+      throw new TypeError('Invalid multipart/form-data boundary');
+    }
+    const delim = encodeUtf8('--' + boundary);
+    const buf = BufferCtor.from(bytes);
+    let pos = buf.indexOf(delim);
+    while (pos !== -1) {
+      let partStart = pos + delim.length;
+      if (buf[partStart] === 45 && buf[partStart + 1] === 45) break; // '--' end
+      if (buf[partStart] === 13 && buf[partStart + 1] === 10) partStart += 2;
+      else if (buf[partStart] === 10) partStart += 1;
+      const nextPos = buf.indexOf(delim, partStart);
+      if (nextPos === -1) break;
+      let partEnd = nextPos;
+      if (partEnd >= 2 && buf[partEnd - 2] === 13 && buf[partEnd - 1] === 10) partEnd -= 2;
+      else if (partEnd >= 1 && buf[partEnd - 1] === 10) partEnd -= 1;
+      const part = buf.subarray(partStart, partEnd);
+      let hdrEnd = part.indexOf(BufferCtor.from('\r\n\r\n'));
+      let sepLen = 4;
+      if (hdrEnd === -1) { hdrEnd = part.indexOf(BufferCtor.from('\n\n')); sepLen = 2; }
+      if (hdrEnd !== -1) {
+        const hdrText = part.subarray(0, hdrEnd).toString('utf8');
+        const bodySlice = part.subarray(hdrEnd + sepLen);
+        const nameMatch = /name="([^"]*)"/i.exec(hdrText);
+        if (nameMatch) {
+          const fieldName = nameMatch[1];
+          const fileMatch = /filename="([^"]*)"/i.exec(hdrText);
+          if (fileMatch) {
+            const typeMatch = /content-type:\s*([^\r\n]+)/i.exec(hdrText);
+            const f = new globalThis.File([bodySlice], fileMatch[1], { type: typeMatch ? typeMatch[1].trim() : 'application/octet-stream' });
+            fd.append(fieldName, f);
+          } else {
+            fd.append(fieldName, bodySlice.toString('utf8'));
+          }
+        }
+      }
+      pos = nextPos;
+    }
+    return fd;
+  }
+
+  if (typeof globalThis.Blob !== 'function') {
+    class HomeBlob {
+      constructor(parts, opts) {
+        const list = [];
+        if (parts) {
+          for (let i = 0; i < parts.length; i++) {
+            const p = parts[i];
+            list.push(p && p._bytes instanceof Uint8Array ? p._bytes : toUint8(p));
+          }
+        }
+        this._bytes = concatUint8(list);
+        this.type = opts && opts.type ? String(opts.type).toLowerCase() : '';
+      }
+      get size() { return this._bytes.byteLength; }
+      async text() { return decodeUtf8StripBom(this._bytes); }
+      async json() { return JSON.parse(await this.text()); }
+      async formData() { return parseFormDataBytes(this._bytes, this.type || 'application/x-www-form-urlencoded'); }
+      async bytes() { return this._bytes.slice(); }
+      async arrayBuffer() { return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength); }
+      stream() { return makeByteStream(this._bytes); }
+      slice(start, end, type) {
+        const b = new HomeBlob([], { type: type || '' });
+        b._bytes = this._bytes.slice(start, end);
+        return b;
+      }
+    }
+    globalThis.Blob = HomeBlob;
+  } else if (globalThis.Blob.prototype && typeof globalThis.Blob.prototype.stream !== 'function') {
+    globalThis.Blob.prototype.stream = function stream() {
+      const self = this;
+      if (self._bytes instanceof Uint8Array) return makeByteStream(self._bytes);
+      return new globalThis.ReadableStream({
+        async start(controller) {
+          try {
+            const ab = await self.arrayBuffer();
+            const bytes = new Uint8Array(ab);
+            if (bytes.byteLength > 0) controller.enqueue(bytes);
+            controller.close();
+          } catch (err) {
+            controller.error(err);
+          }
+        },
+      });
+    };
+  }
+
+  async function drainStreamToBytes(stream) {
+    const chunks = [];
+    if (typeof stream.getReader === 'function') {
+      const reader = stream.getReader();
+      while (true) {
+        const step = await reader.read();
+        if (step.done) break;
+        if (step.value !== undefined && step.value !== null) chunks.push(toUint8(step.value));
+      }
+      return concatUint8(chunks);
+    }
+    if (typeof stream[Symbol.asyncIterator] === 'function') {
+      for await (const chunk of stream) chunks.push(toUint8(chunk));
+      return concatUint8(chunks);
+    }
+    return new Uint8Array(0);
+  }
+
+  const requestState = new WeakMap();
+  function getReqState(req) {
+    const s = requestState.get(req);
+    if (!s) throw new TypeError('Invalid Request receiver');
+    return s;
+  }
+
+  class Request {
+    constructor(input, init) {
+      const s = {
+        url: '',
+        method: 'GET',
+        headers: null,
+        signal: null,
+        bodyUsed: false,
+        bodyBytes: null,
+        bodyStream: null,
+        bodyFormData: null,
+        bodyBlob: null,
+      };
+      requestState.set(this, s);
+      const assignBody = (body) => {
+        if (body === null || body === undefined) {
+          return;
+        }
+        if (isFormDataObj(body)) {
+          const boundary = makeFormDataBoundary();
+          s.bodyFormData = { entries: snapshotFormDataEntries(body), boundary };
+          if (!s.headers.has('content-type')) s.headers.set('content-type', `multipart/form-data; boundary=${boundary}`);
+        } else if (isBlobLike(body)) {
+          if (body._bytes instanceof Uint8Array) {
+            s.bodyBytes = body._bytes;
+          } else {
+            s.bodyBlob = body;
+          }
+          if (!s.headers.has('content-type') && body.type) s.headers.set('content-type', body.type);
+        } else if (typeof URLSearchParams === 'function' && body instanceof URLSearchParams) {
+          s.bodyBytes = encodeUtf8(body.toString());
+          if (!s.headers.has('content-type')) s.headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
+        } else if (typeof body === 'object' && (typeof body.getReader === 'function' || typeof body[Symbol.asyncIterator] === 'function')) {
+          s.bodyStream = body;
+        } else {
+          s.bodyBytes = toUint8(body);
+        }
+      };
+      if (input instanceof Request) {
+        const is = getReqState(input);
+        s.url = is.url;
+        s.method = (init && init.method ? String(init.method) : is.method).toUpperCase();
+        s.headers = new HeadersCtor((init && init.headers) || is.headers);
+        if (init && init.body !== undefined) {
+          assignBody(init.body);
+        } else {
+          s.bodyBytes = is.bodyBytes;
+          s.bodyStream = is.bodyStream || null;
+          s.bodyFormData = is.bodyFormData ? { entries: is.bodyFormData.entries.slice(), boundary: is.bodyFormData.boundary } : null;
+          s.bodyBlob = is.bodyBlob || null;
+        }
+        s.signal = (init && init.signal) || is.signal || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
+      } else {
+        s.url = typeof input === 'string' ? input : (input && input.href ? String(input.href) : String(input));
+        s.method = (init && init.method ? String(init.method) : 'GET').toUpperCase();
+        s.headers = new HeadersCtor(init && init.headers);
+        if (init && init.body !== undefined && init.body !== null) {
+          assignBody(init.body);
+        }
+        s.signal = (init && init.signal) || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
+      }
+    }
+    get url() { return getReqState(this).url; }
+    get method() { return getReqState(this).method; }
+    get headers() { return getReqState(this).headers; }
+    get signal() { return getReqState(this).signal; }
+    get bodyUsed() { return getReqState(this).bodyUsed; }
+    get body() {
+      const s = getReqState(this);
+      if (s.bodyStream) return s.bodyStream;
+      if (s.bodyFormData) {
+        const fdInfo = s.bodyFormData;
+        s.bodyStream = makeAsyncBytesStream(async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes);
+        return s.bodyStream;
+      }
+      if (s.bodyBlob) {
+        const blob = s.bodyBlob;
+        s.bodyStream = makeAsyncBytesStream(async () => new Uint8Array(await blob.arrayBuffer()));
+        return s.bodyStream;
+      }
+      if (s.bodyBytes) {
+        s.bodyStream = makeByteStream(s.bodyBytes);
+        return s.bodyStream;
+      }
+      return null;
+    }
+    async _consumeBytes() {
+      const s = getReqState(this);
+      if (s.bodyUsed) throw new TypeError('Body already used');
+      s.bodyUsed = true;
+      if (s.bodyStream) return drainStreamToBytes(s.bodyStream);
+      if (s.bodyFormData) {
+        return (await serializeFormDataEntriesAsync(s.bodyFormData.entries, s.bodyFormData.boundary)).bytes;
+      }
+      if (s.bodyBlob) {
+        return new Uint8Array(await s.bodyBlob.arrayBuffer());
+      }
+      return (s.bodyBytes || new Uint8Array(0)).slice();
+    }
+    async arrayBuffer() {
+      const b = await this._consumeBytes();
+      return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+    }
+    async bytes() { return this._consumeBytes(); }
+    async text() { return decodeUtf8StripBom(await this._consumeBytes()); }
+    async json() { return JSON.parse(await this.text()); }
+    async blob() { return new globalThis.Blob([await this.bytes()], { type: this.headers.get('content-type') || '' }); }
+    async formData() { return parseFormDataBytes(await this.bytes(), this.headers.get('content-type') || ''); }
+    clone() {
+      const s = getReqState(this);
+      if (s.bodyUsed) throw new TypeError('Request body has already been used');
+      if (s.bodyStream) {
+        const [b1, b2] = teeStream(s.bodyStream);
+        s.bodyStream = b1;
+        return new Request(s.url, {
+          method: s.method,
+          headers: s.headers,
+          body: b2,
+          signal: s.signal,
+        });
+      }
+      const r = new Request(s.url, {
+        method: s.method,
+        headers: s.headers,
+        body: s.bodyBytes ? s.bodyBytes.slice() : null,
+        signal: s.signal,
+      });
+      const rs = getReqState(r);
+      if (s.bodyFormData) {
+        rs.bodyFormData = { entries: s.bodyFormData.entries.slice(), boundary: s.bodyFormData.boundary };
+      }
+      if (s.bodyBlob) {
+        rs.bodyBlob = s.bodyBlob;
+      }
+      return r;
+    }
+  }
+  const HomeRequest = Request;
+  // Always install Request so FormData, native Blob/File, and ReadableStream bodies work seamlessly
+  globalThis.Request = Request;
+
+  const responseState = new WeakMap();
+  function getRespState(resp) {
+    const s = responseState.get(resp);
+    if (!s) throw new TypeError('Invalid Response receiver');
+    return s;
+  }
+
+  class Response {
+    constructor(body, init) {
+      const opts = init || {};
+      const s = {
+        status: opts.status !== undefined ? Number(opts.status) : 200,
+        statusText: opts.statusText !== undefined ? String(opts.statusText) : '',
+        headers: new HeadersCtor(opts.headers),
+        url: opts.url || '',
+        redirected: Boolean(opts.redirected),
+        type: 'default',
+        bodyUsed: false,
+        homeFilePath: null,
+        bodyFileTemp: null,
+        bodyStream: null,
+        bodyBytes: null,
+        bodyFormData: null,
+        bodyBlob: null,
+        implicitContentType: '',
+      };
+      responseState.set(this, s);
+
+      if (body === null || body === undefined) {
+        s.bodyBytes = new Uint8Array(0);
+      } else if (typeof body === 'object' && typeof body.__homeFilePath === 'string') {
+        s.homeFilePath = body.__homeFilePath;
+        if (!s.headers.has('content-type') && body.type) s.headers.set('content-type', body.type);
+      } else if (isFormDataObj(body)) {
+        const boundary = makeFormDataBoundary();
+        s.bodyFormData = { entries: snapshotFormDataEntries(body), boundary };
+        if (!s.headers.has('content-type')) s.headers.set('content-type', `multipart/form-data; boundary=${boundary}`);
+      } else if (typeof body === 'object' && (typeof body.getReader === 'function' || typeof body[Symbol.asyncIterator] === 'function')) {
+        s.bodyStream = body;
+      } else if (typeof body === 'string') {
+        s.bodyBytes = encodeUtf8(body);
+        s.implicitContentType = 'text/plain;charset=utf-8';
+      } else if (body instanceof Uint8Array) {
+        s.bodyBytes = body;
+        s.implicitContentType = 'application/octet-stream';
+      } else if (ArrayBuffer.isView(body)) {
+        s.bodyBytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+        s.implicitContentType = 'application/octet-stream';
+      } else if (body instanceof ArrayBuffer) {
+        s.bodyBytes = new Uint8Array(body);
+        s.implicitContentType = 'application/octet-stream';
+      } else if (isBlobLike(body)) {
+        if (body._bytes instanceof Uint8Array) {
+          s.bodyBytes = body._bytes;
+        } else {
+          s.bodyBlob = body;
+        }
+        if (!s.headers.has('content-type') && body.type) s.headers.set('content-type', body.type);
+        else if (!body.type) s.implicitContentType = 'text/plain;charset=utf-8';
+      } else if (typeof URLSearchParams === 'function' && body instanceof URLSearchParams) {
+        s.bodyBytes = encodeUtf8(body.toString());
+        if (!s.headers.has('content-type')) s.headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
+      } else {
+        s.bodyBytes = encodeUtf8(String(body));
+        s.implicitContentType = 'text/plain;charset=utf-8';
+      }
+    }
+    get status() { return getRespState(this).status; }
+    get statusText() { return getRespState(this).statusText; }
+    get headers() { return getRespState(this).headers; }
+    get url() { return getRespState(this).url; }
+    get redirected() { return getRespState(this).redirected; }
+    get type() { return getRespState(this).type; }
+    get bodyUsed() { return getRespState(this).bodyUsed; }
+    get ok() { const st = getRespState(this).status; return st >= 200 && st < 300; }
+    get body() {
+      const s = getRespState(this);
+      if (s.bodyStream) return s.bodyStream;
+      if (s.bodyFormData) {
+        const fdInfo = s.bodyFormData;
+        s.bodyStream = makeAsyncBytesStream(async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes);
+        return s.bodyStream;
+      }
+      if (s.bodyBlob) {
+        const blob = s.bodyBlob;
+        s.bodyStream = makeAsyncBytesStream(async () => new Uint8Array(await blob.arrayBuffer()));
+        return s.bodyStream;
+      }
+      if (s.bodyFileTemp) {
+        s.bodyStream = makeFileBackingStream(s.bodyFileTemp, true);
+        return s.bodyStream;
+      }
+      if (s.homeFilePath) {
+        s.bodyStream = makeFileBackingStream(s.homeFilePath, false);
+        return s.bodyStream;
+      }
+      return makeByteStream(s.bodyBytes);
+    }
+    async _consumeBytes() {
+      const s = getRespState(this);
+      if (s.bodyUsed) throw new TypeError('Body already used');
+      s.bodyUsed = true;
+      if (s.bodyStream) return drainStreamToBytes(s.bodyStream);
+      if (s.bodyFormData) {
+        return (await serializeFormDataEntriesAsync(s.bodyFormData.entries, s.bodyFormData.boundary)).bytes;
+      }
+      if (s.bodyBlob) {
+        return new Uint8Array(await s.bodyBlob.arrayBuffer());
+      }
+      if (s.bodyFileTemp) {
+        const fp = s.bodyFileTemp;
+        s.bodyFileTemp = null;
+        try {
+          return readFileZeroCopy(fp);
+        } finally {
+          try { fs.unlinkSync(fp); } catch {}
+        }
+      }
+      if (s.homeFilePath) return readFileZeroCopy(s.homeFilePath);
+      return s.bodyBytes || new Uint8Array(0);
+    }
+    async bytes() { return this._consumeBytes(); }
+    async arrayBuffer() {
+      const b = await this._consumeBytes();
+      return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+    }
+    async text() { return decodeUtf8StripBom(await this._consumeBytes()); }
+    async json() { return JSON.parse(await this.text()); }
+    async blob() {
+      const s = getRespState(this);
+      const b = await this._consumeBytes();
+      return new globalThis.Blob([b], { type: s.headers.get('content-type') || s.implicitContentType || '' });
+    }
+    async formData() { return parseFormDataBytes(await this.bytes(), this.headers.get('content-type') || ''); }
+    clone() {
+      const s = getRespState(this);
+      if (s.bodyUsed) throw new TypeError('Response body has already been used');
+      let clonedBody = s.bodyBytes ? s.bodyBytes.slice() : null;
+      if (s.bodyStream) {
+        const [b1, b2] = teeStream(s.bodyStream);
+        s.bodyStream = b1;
+        clonedBody = b2;
+      }
+      const r = new Response(clonedBody, {
+        status: s.status,
+        statusText: s.statusText,
+        headers: s.headers,
+        url: s.url,
+        redirected: s.redirected,
+      });
+      const rs = getRespState(r);
+      rs.homeFilePath = s.homeFilePath;
+      rs.implicitContentType = s.implicitContentType;
+      if (s.bodyFormData) {
+        rs.bodyBytes = null;
+        rs.bodyFormData = { entries: s.bodyFormData.entries.slice(), boundary: s.bodyFormData.boundary };
+      }
+      if (s.bodyBlob) {
+        rs.bodyBytes = null;
+        rs.bodyBlob = s.bodyBlob;
+      }
+      return r;
+    }
+    static json(data, init) {
+      const opts = Object.assign({}, init);
+      const h = new HeadersCtor(opts.headers);
+      if (!h.has('content-type')) h.set('content-type', 'application/json; charset=utf-8');
+      opts.headers = h;
+      return new Response(JSON.stringify(data), opts);
+    }
+    static redirect(url, status) {
+      return new Response(null, { status: status || 302, headers: { location: String(url) } });
+    }
+    static error() {
+      const r = new Response(null, { status: 0 });
+      getRespState(r).type = 'error';
+      return r;
+    }
+  }
+  const HomeResponse = Response;
+  // Always install Response so Bun.file() and ReadableStream bodies work seamlessly
+  globalThis.Response = Response;
+
+
+  return {
+    HomeRequest, HomeResponse, getReqState, getRespState,
+    requestState, responseState, isFormDataObj, isBlobLike,
+  };
+};
+
+globalThis.__home_tool_init_app_bunfile = function(deps) {
+  const {
+    BufferCtor, bunApi, concatUint8, decodeUtf8, fdWriteFrom, fs,
+    makeFileBackingStream, mimeForPath, pathMod, readFileZeroCopy, serve,
+    toUint8, urlBuilt, writeFileZeroCopy,
+  } = deps;
+    function normalizeBunFilePath(target) {
+      if (typeof target === 'string') return target;
+      if (target && typeof target === 'object') {
+        if (typeof target.__homeFilePath === 'string') return target.__homeFilePath;
+        if ((typeof URL === 'function' && target instanceof URL) ||
+            (typeof target.href === 'string' && typeof target.protocol === 'string' && typeof target.pathname === 'string')) {
+          if (target.protocol !== 'file:') {
+            throw new TypeError('URL must be a non-empty "file:" path');
+          }
+          if (urlBuilt && typeof urlBuilt.fileURLToPath === 'function') {
+            return urlBuilt.fileURLToPath(target);
+          }
+          return decodeURIComponent(target.pathname);
+        }
+        if (ArrayBuffer.isView(target)) {
+          return decodeUtf8(new Uint8Array(target.buffer, target.byteOffset, target.byteLength));
+        }
+        if (target instanceof ArrayBuffer) {
+          return decodeUtf8(new Uint8Array(target));
+        }
+      }
+      return String(target);
+    }
+
+    // Full app-runtime Bun.file(path): zero-copy, unlimited size, Blob subclass tagged for Bun.serve streaming
+    const bunFileState = new WeakMap();
+    function BunFile(filePath, mime, start, end) {
+      bunFileState.set(this, {
+        path: filePath,
+        type: mime,
+        start: start === undefined ? null : start,
+        end: end === undefined ? null : end,
+      });
+    }
+    if (typeof globalThis.Blob === 'function' && globalThis.Blob.prototype) {
+      Object.setPrototypeOf(BunFile.prototype, globalThis.Blob.prototype);
+    }
+    function sliceBoundsFor(s, totalSize) {
+      if (s.start === null && s.end === null) return [0, totalSize];
+      let lo = s.start === null ? 0 : s.start;
+      let hi = s.end === null ? totalSize : s.end;
+      if (lo < 0) lo = Math.max(totalSize + lo, 0);
+      else if (lo > totalSize) lo = totalSize;
+      if (hi < 0) hi = Math.max(totalSize + hi, 0);
+      else if (hi > totalSize) hi = totalSize;
+      if (hi < lo) hi = lo;
+      return [lo, hi];
+    }
+    Object.defineProperties(BunFile.prototype, {
+      __homeFilePath: {
+        get() { const s = bunFileState.get(this); return s && s.start === null && s.end === null ? s.path : undefined; },
+        enumerable: false,
+        configurable: true,
+      },
+      name: {
+        get() { const s = bunFileState.get(this); return s ? s.path : ''; },
+        enumerable: true,
+        configurable: true,
+      },
+      type: {
+        get() { const s = bunFileState.get(this); return s ? s.type : ''; },
+        set(v) { const s = bunFileState.get(this); if (s) s.type = String(v); },
+        enumerable: true,
+        configurable: true,
+      },
+      size: {
+        get() {
+          const s = bunFileState.get(this);
+          if (!s) return 0;
+          try {
+            const total = fs.statSync(s.path).size;
+            const [lo, hi] = sliceBoundsFor(s, total);
+            return hi - lo;
+          } catch { return 0; }
+        },
+        enumerable: true,
+        configurable: true,
+      },
+      lastModified: {
+        get() {
+          const s = bunFileState.get(this);
+          if (!s) return 0;
+          try { return Math.trunc(fs.statSync(s.path).mtimeMs); } catch { return 0; }
+        },
+        enumerable: true,
+        configurable: true,
+      },
+    });
+    function getBunFileState(file) {
+      const s = bunFileState.get(file);
+      if (!s) throw new TypeError('Invalid BunFile receiver');
+      return s;
+    }
+    function readBunFileSlice(file) {
+      const s = getBunFileState(file);
+      const b = readFileZeroCopy(s.path);
+      if (s.start === null && s.end === null) return b;
+      const [lo, hi] = sliceBoundsFor(s, b.byteLength);
+      return b.subarray(lo, hi);
+    }
+    function readBunFileText(file) {
+      const s = decodeUtf8(readBunFileSlice(file));
+      return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
+    }
+    BunFile.prototype.exists = async function exists() {
+      const s = getBunFileState(this);
+      try { return fs.statSync(s.path).isFile(); } catch { return false; }
+    };
+    BunFile.prototype.bytes = async function bytes() {
+      const s = getBunFileState(this);
+      if (s.pendingWrite) await s.pendingWrite;
+      const b = readBunFileSlice(this);
+      return new Uint8Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
+    };
+    BunFile.prototype.arrayBuffer = async function arrayBuffer() {
+      const s = getBunFileState(this);
+      if (s.pendingWrite) await s.pendingWrite;
+      const b = readBunFileSlice(this);
+      return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+    };
+    BunFile.prototype.text = async function text() {
+      const s = getBunFileState(this);
+      if (s.pendingWrite) await s.pendingWrite;
+      return readBunFileText(this);
+    };
+    BunFile.prototype.json = async function json() {
+      const s = getBunFileState(this);
+      if (s.pendingWrite) await s.pendingWrite;
+      return JSON.parse(readBunFileText(this));
+    };
+    BunFile.prototype.slice = function slice(start, end, contentType) {
+      const s = getBunFileState(this);
+      const baseStart = s.start === null ? 0 : s.start;
+      const nextStart = start === undefined || start === null ? s.start : (s.start === null ? Number(start) : baseStart + Number(start));
+      const nextEnd = end === undefined || end === null ? s.end : (s.start === null ? Number(end) : baseStart + Number(end));
+      const nextType = contentType !== undefined ? String(contentType) : s.type;
+      return new BunFile(s.path, nextType, nextStart, nextEnd);
+    };
+    BunFile.prototype.delete = async function deleteFile() {
+      const s = getBunFileState(this);
+      if (s.pendingWrite) await s.pendingWrite;
+      fs.unlinkSync(s.path);
+    };
+    BunFile.prototype.unlink = BunFile.prototype.delete;
+    BunFile.prototype.write = function writeFile(data) {
+      const s = getBunFileState(this);
+      const p = bunApi.write(this, data);
+      s.pendingWrite = p;
+      p.then(
+        () => { if (s.pendingWrite === p) s.pendingWrite = null; },
+        () => { if (s.pendingWrite === p) s.pendingWrite = null; },
+      );
+      return p;
+    };
+    BunFile.prototype.stat = async function statFile() {
+      const s = getBunFileState(this);
+      if (s.pendingWrite) await s.pendingWrite;
+      return fs.statSync(s.path);
+    };
+    BunFile.prototype.writer = function fileWriter() {
+      const s = getBunFileState(this);
+      const chunks = [];
+      let ended = false;
+      const flushSync = () => {
+        const total = chunks.reduce((acc, b) => acc + b.byteLength, 0);
+        if (chunks.length > 0 || !ended) {
+          const out = chunks.length > 0 ? concatUint8(chunks) : new Uint8Array(0);
+          fs.writeFileSync(s.path, BufferCtor.from(out.buffer, out.byteOffset, out.byteLength));
+          chunks.length = 0;
+        }
+        return total;
+      };
+      return {
+        write(chunk) {
+          if (chunk === undefined || chunk === null) return 0;
+          const b = toUint8(chunk);
+          chunks.push(b);
+          return b.byteLength;
+        },
+        flush() { return flushSync(); },
+        end() {
+          const n = flushSync();
+          ended = true;
+          return Promise.resolve(n);
+        },
+        ref() {},
+        unref() {},
+      };
+    };
+    if (typeof globalThis.Blob === 'function' && globalThis.Blob.prototype) {
+      const readOnlyErr = () => new Error('Cannot write to a Blob backed by bytes, which are always read-only');
+      if (typeof globalThis.Blob.prototype.write !== 'function') {
+        globalThis.Blob.prototype.write = function write() { throw readOnlyErr(); };
+      }
+      if (typeof globalThis.Blob.prototype.unlink !== 'function') {
+        globalThis.Blob.prototype.unlink = function unlink() { throw readOnlyErr(); };
+      }
+      if (typeof globalThis.Blob.prototype.delete !== 'function') {
+        globalThis.Blob.prototype.delete = function deleteBlob() { throw readOnlyErr(); };
+      }
+      if (typeof globalThis.Blob.prototype.writer !== 'function') {
+        globalThis.Blob.prototype.writer = function writer() { throw readOnlyErr(); };
+      }
+      if (typeof globalThis.Blob.prototype.stat !== 'function') {
+        globalThis.Blob.prototype.stat = async function stat() { return undefined; };
+      }
+      if (typeof globalThis.Blob.prototype.json !== 'function') {
+        globalThis.Blob.prototype.json = async function json() {
+          return JSON.parse(await this.text());
+        };
+      }
+      if (typeof globalThis.Blob.prototype.formData !== 'function') {
+        globalThis.Blob.prototype.formData = async function formData() {
+          const ab = await this.arrayBuffer();
+          return parseFormDataBytes(new Uint8Array(ab), this.type || 'application/x-www-form-urlencoded');
+        };
+      }
+    }
+    BunFile.prototype.stream = function stream() {
+      return makeFileBackingStream(getBunFileState(this).path, false);
+    };
+    const _bunFile = function bunFile(targetPath) {
+      const p = normalizeBunFilePath(targetPath);
+      return new BunFile(p, mimeForPath(p));
+    };
+
+    const _bunWrite = async function bunWrite(dest, data) {
+      let bytes;
+      if (data && typeof data === 'object' && typeof data.__homeFilePath === 'string') {
+        bytes = readFileZeroCopy(data.__homeFilePath);
+      } else if (data && typeof data === 'object' && typeof data.bytes === 'function') {
+        bytes = await data.bytes();
+      } else {
+        bytes = toUint8(data);
+      }
+      if (dest === bunApi.stdout || dest === process.stdout) {
+        return fdWriteFrom(1, bytes, 0, bytes.byteLength);
+      }
+      if (dest === bunApi.stderr || dest === process.stderr) {
+        return fdWriteFrom(2, bytes, 0, bytes.byteLength);
+      }
+      if (typeof dest === 'number') {
+        return fdWriteFrom(dest, bytes, 0, bytes.byteLength);
+      }
+      const p = normalizeBunFilePath(dest);
+      try {
+        return writeFileZeroCopy(p, bytes, false);
+      } catch (err) {
+        if (pathMod) {
+          try { fs.mkdirSync(pathMod.dirname(p), { recursive: true }); } catch {}
+        }
+        return writeFileZeroCopy(p, bytes, false);
+      }
+    };
+
+
+  return { bunFile: _bunFile, bunWrite: _bunWrite };
 };
