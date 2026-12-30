@@ -5908,73 +5908,22 @@
       };
     }
 
-    // Native Bun.secrets (macOS Keychain via `security -i` stdin / Linux Secret Service via `secret-tool`)
-    if (!bunApi.secrets) {
-      const secQuote = (s) => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '') + '"';
-      bunApi.secrets = {
-        async get(opts) {
-          const service = String((opts && opts.service) || '');
-          const name = String((opts && opts.name) || '');
-          if (!service || !name) return null;
-          if (process.platform === 'darwin') {
-            const p = bunApi.spawn(['/usr/bin/security', 'find-generic-password', '-s', service, '-a', name, '-w'], {
-              stdin: 'ignore', stdout: 'pipe', stderr: 'ignore',
-            });
-            const [out, code] = await Promise.all([new HomeResponse(p.stdout).text(), p.exited]);
-            return code === 0 ? out.replace(/\r?\n$/, '') : null;
+    // Native Bun.secrets (lazy-loaded on first Bun.secrets access)
+    if (!Object.getOwnPropertyDescriptor(bunApi, 'secrets')) {
+      Object.defineProperty(bunApi, 'secrets', {
+        configurable: true, enumerable: true,
+        get() {
+          delete bunApi.secrets;
+          if (typeof globalThis.__home_tool_init_bun_secrets !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+            globalThis.__home_tool_eval_lazy('node_compat_lazy');
           }
-          const tool = bunApi.which('secret-tool');
-          if (!tool) return null;
-          const p = bunApi.spawn([tool, 'lookup', 'service', service, 'name', name], {
-            stdin: 'ignore', stdout: 'pipe', stderr: 'ignore',
-          });
-          const [out, code] = await Promise.all([new HomeResponse(p.stdout).text(), p.exited]);
-          return code === 0 ? out.replace(/\r?\n$/, '') : null;
-        },
-        async set(opts) {
-          const service = String((opts && opts.service) || '');
-          const name = String((opts && opts.name) || '');
-          const value = String((opts && opts.value) ?? '');
-          if (!service || !name) throw new TypeError('Bun.secrets.set requires service and name');
-          if (process.platform === 'darwin') {
-            // Pass command over stdin to `security -i` so the secret never appears in argv/ps.
-            const script = `add-generic-password -U -s ${secQuote(service)} -a ${secQuote(name)} -w ${secQuote(value)}\n`;
-            const p = bunApi.spawn(['/usr/bin/security', '-i'], {
-              stdin: encodeUtf8(script), stdout: 'ignore', stderr: 'pipe',
-            });
-            const [err, code] = await Promise.all([new HomeResponse(p.stderr).text(), p.exited]);
-            // `security -i` can exit 0 even when an interactive command fails, writing the error to stderr.
-            if (code !== 0 || err.trim().length > 0) {
-              throw new Error(err.trim() || 'Failed to store secret in macOS Keychain');
-            }
-            return;
+          if (typeof globalThis.__home_tool_init_bun_secrets === 'function') {
+            globalThis.__home_tool_init_bun_secrets(bunApi);
           }
-          const tool = bunApi.which('secret-tool');
-          if (!tool) throw new Error('secret-tool (libsecret) is required to store secrets on Linux');
-          const p = bunApi.spawn([tool, 'store', `--label=${service}`, 'service', service, 'name', name], {
-            stdin: encodeUtf8(value), stdout: 'ignore', stderr: 'pipe',
-          });
-          const [err, code] = await Promise.all([new HomeResponse(p.stderr).text(), p.exited]);
-          if (code !== 0) throw new Error(err.trim() || 'Failed to store secret via secret-tool');
+          return bunApi.secrets;
         },
-        async delete(opts) {
-          const service = String((opts && opts.service) || '');
-          const name = String((opts && opts.name) || '');
-          if (!service || !name) return false;
-          if (process.platform === 'darwin') {
-            const p = bunApi.spawn(['/usr/bin/security', 'delete-generic-password', '-s', service, '-a', name], {
-              stdin: 'ignore', stdout: 'ignore', stderr: 'ignore',
-            });
-            return (await p.exited) === 0;
-          }
-          const tool = bunApi.which('secret-tool');
-          if (!tool) return false;
-          const p = bunApi.spawn([tool, 'clear', 'service', service, 'name', name], {
-            stdin: 'ignore', stdout: 'ignore', stderr: 'ignore',
-          });
-          return (await p.exited) === 0;
-        },
-      };
+        set(v) { Object.defineProperty(bunApi, 'secrets', { value: v, writable: true, enumerable: true, configurable: true }); },
+      });
     }
   }
 
@@ -6508,120 +6457,12 @@
       };
     }
     if (typeof globalThis.Intl === 'undefined') {
-      const MONTHS_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-      const MONTHS_EN_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-      const MONTHS_ES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
-      const WEEKDAYS_EN_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-      const WEEKDAYS_EN_LONG = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-      const pad2 = n => String(n).padStart(2, '0');
-      const resolveLocalTz = () => {
-        if (typeof tzLocalNameNative === 'function') {
-          const z = tzLocalNameNative();
-          if (typeof z === 'string' && z.length > 0) return z;
-        }
-        return (process.env && process.env.TZ) || 'UTC';
-      };
-      const computeTzParts = (dt, tz) => {
-        const ms = dt.getTime();
-        if (!Number.isFinite(ms)) throw new RangeError('Invalid time value');
-        if (typeof tzPartsNative === 'function') {
-          const raw = tzPartsNative(ms, tz);
-          if (typeof raw === 'string' && raw.length > 2) {
-            const arr = JSON.parse(raw);
-            return { y: arr[0], m: arr[1], day: arr[2], h: arr[3], min: arr[4], sec: arr[5], wd: arr[6] };
-          }
-        }
-        return {
-          y: dt.getUTCFullYear(),
-          m: dt.getUTCMonth() + 1,
-          day: dt.getUTCDate(),
-          h: dt.getUTCHours(),
-          min: dt.getUTCMinutes(),
-          sec: dt.getUTCSeconds(),
-          wd: dt.getUTCDay(),
-        };
-      };
-      function DateTimeFormat(locale, opts) {
-        if (!(this instanceof DateTimeFormat)) return new DateTimeFormat(locale, opts);
-        const o = opts && typeof opts === 'object' ? { ...opts } : {};
-        this._locale = Array.isArray(locale) ? (locale[0] || 'en-US') : (locale || 'en-US');
-        this._opts = o;
-        this._tz = o.timeZone ? String(o.timeZone) : resolveLocalTz();
-        if (o.timeZone && typeof tzPartsNative === 'function') {
-          if (tzPartsNative(0, this._tz) === null) {
-            throw new RangeError(`Invalid time zone specified: ${this._tz}`);
-          }
-        }
+      if (typeof globalThis.__home_tool_init_intl_fallback !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('node_compat_lazy');
       }
-      DateTimeFormat.prototype.resolvedOptions = function resolvedOptions() {
-        return { locale: this._locale, timeZone: this._tz, calendar: 'gregory', numberingSystem: 'latn' };
-      };
-      DateTimeFormat.prototype.formatToParts = function formatToParts(d) {
-        const dt = d instanceof Date ? d : new Date(d ?? Date.now());
-        const p = computeTzParts(dt, this._tz);
-        const parts = [];
-        const o = this._opts;
-        if (o.weekday) {
-          parts.push({ type: 'weekday', value: o.weekday === 'long' ? WEEKDAYS_EN_LONG[p.wd] : WEEKDAYS_EN_SHORT[p.wd] });
-          parts.push({ type: 'literal', value: ', ' });
-        }
-        parts.push(
-          { type: 'year', value: String(p.y) }, { type: 'literal', value: '-' },
-          { type: 'month', value: o.month === 'short' ? MONTHS_EN[p.m - 1] : (o.month === 'long' ? MONTHS_EN_LONG[p.m - 1] : pad2(p.m)) }, { type: 'literal', value: '-' },
-          { type: 'day', value: pad2(p.day) }, { type: 'literal', value: ' ' },
-          { type: 'hour', value: pad2(p.h) }, { type: 'literal', value: ':' },
-          { type: 'minute', value: pad2(p.min) }, { type: 'literal', value: ':' },
-          { type: 'second', value: pad2(p.sec) },
-        );
-        return parts;
-      };
-      DateTimeFormat.prototype.format = function format(d) {
-        const dt = d instanceof Date ? d : new Date(d ?? Date.now());
-        const p = computeTzParts(dt, this._tz);
-        const mi = p.m - 1;
-        const o = this._opts;
-        if (o.hour && !o.year && !o.month && !o.day) {
-          return o.minute ? `${pad2(p.h)}:${pad2(p.min)}` : pad2(p.h);
-        }
-        if (o.month === 'short' && o.day) {
-          const isEs = String(this._locale).toLowerCase().startsWith('es');
-          const names = isEs ? MONTHS_ES : MONTHS_EN;
-          const datePart = isEs
-            ? (o.year ? `${p.day} ${names[mi]} ${p.y}` : `${p.day} ${names[mi]}`)
-            : (o.year ? `${names[mi]} ${p.day}, ${p.y}` : `${names[mi]} ${p.day}`);
-          return o.hour ? `${datePart}, ${pad2(p.h)}:${pad2(p.min)}` : datePart;
-        }
-        if (o.year && o.month && o.day) {
-          const base = `${p.y}-${pad2(p.m)}-${pad2(p.day)}`;
-          return o.hour ? `${base}, ${pad2(p.h)}:${pad2(p.min)}` : base;
-        }
-        return dt.toISOString();
-      };
-      class Segmenter {
-        constructor(locale, opts) { this._locale = locale || 'en'; this._opts = opts || {}; }
-        segment(str) {
-          const s = String(str);
-          return {
-            *[Symbol.iterator]() {
-              let i = 0;
-              for (const ch of s) { yield { segment: ch, index: i, input: s }; i += ch.length; }
-            },
-          };
-        }
+      if (typeof globalThis.__home_tool_init_intl_fallback === 'function') {
+        globalThis.__home_tool_init_intl_fallback();
       }
-      function NumberFormat(locale, opts) {
-        if (!(this instanceof NumberFormat)) return new NumberFormat(locale, opts);
-        this._locale = locale || 'en-US';
-        this._opts = opts || {};
-      }
-      NumberFormat.prototype.format = function format(n) { return String(n); };
-      function Collator(locale, opts) {
-        if (!(this instanceof Collator)) return new Collator(locale, opts);
-        this._locale = locale || 'en-US';
-        this._opts = opts || {};
-      }
-      Collator.prototype.compare = function compare(a, b) { return a < b ? -1 : a > b ? 1 : 0; };
-      globalThis.Intl = { DateTimeFormat, Segmenter, NumberFormat, Collator };
     }
   }
 

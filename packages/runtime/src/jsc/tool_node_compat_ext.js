@@ -865,6 +865,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           Object.defineProperty(builtins, 'assert/strict', { value: baseStrict, writable: true, enumerable: true, configurable: true });
           Object.defineProperty(builtins, 'node:assert/strict', { value: baseStrict, writable: true, enumerable: true, configurable: true });
         }
+        if (typeof builtins._ensureAssertBase === 'function') builtins._ensureAssertBase();
         const res = ensureCompatLazy().initAssertExt(nativeStrictEqual, nativeNotStrictEqual);
         assertModVal = res.assertMod;
         strictModVal = res.strictMod;
