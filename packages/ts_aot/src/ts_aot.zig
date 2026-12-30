@@ -40,6 +40,7 @@ pub const lower = @import("lower.zig");
 pub const coroutine_lower = @import("coroutine_lower.zig");
 pub const opt = @import("opt.zig");
 pub const coff = @import("coff.zig");
+pub const gc_slots = @import("gc_slots.zig");
 pub const backend_arm64 = @import("backend_arm64.zig");
 pub const backend_x64 = @import("backend_x64.zig");
 pub const linker_driver = @import("linker_driver.zig");
@@ -2153,6 +2154,7 @@ test {
     _ = coroutine_lower;
     _ = opt;
     _ = coff;
+    _ = gc_slots;
     _ = backend_arm64;
     _ = backend_x64;
     _ = linker_driver;
