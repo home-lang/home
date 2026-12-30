@@ -1512,6 +1512,322 @@ test "AOT native binary matches Node.js on fractional constructor arguments and 
     try testing.expectEqualStrings(expected, aot_run.stdout);
 }
 
+/// Compile `src` for this machine, run it, and compare what it prints with `expected`.
+fn expectNativeOutput(name: []const u8, src: []const u8, expected: []const u8) !void {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const dir = "/tmp/home_aot_native_output_test";
+    Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, dir);
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const entry_path = dir ++ "/entry.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{ .cache_dir = dir ++ "/cache", .runtime_archive = "zig-out/lib/libhome-aot-rt.a" };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+    const exe_out = dir ++ "/bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+    const run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(run.stdout);
+    defer alloc.free(run.stderr);
+    testing.expectEqualStrings(expected, run.stdout) catch |err| {
+        std.debug.print("program: {s}, ended with {any}\n", .{ name, run.term });
+        return err;
+    };
+    try testing.expect(run.term == .exited and run.term.exited == 0);
+}
+
+// Every expected output below is what Node.js prints for the program.
+test "AOT native binary matches Node.js on callbacks, default arguments, undeclared results and plain objects" {
+    if (!can_run_compiled_programs) return error.SkipZigTest;
+    Io.Dir.cwd().access(std.testing.io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+    const programs = [_]struct { name: []const u8, src: []const u8, expected: []const u8 }{
+        .{
+            .name = "callbacks",
+            .src =
+            \\function inc(n: number): number { return n + 1; }
+            \\function half(n: number): number { return n / 2; }
+            \\function even(n: number): boolean { return n % 2 === 0; }
+            \\function tag(n: number): string { return "#" + n; }
+            \\function add(a: number, b: number): number { return a + b; }
+            \\function show(n: number): void { console.log("each", n); }
+            \\const dbl = (n: number): number => n * 2;
+            \\const xs = [1, 2, 3];
+            \\console.log("map", xs.map(inc)); console.log("dbl", xs.map(dbl)); console.log("half", xs.map(half));
+            \\console.log("filter", xs.filter(even)); console.log("tag", xs.map(tag)); console.log("reduce", xs.reduce(add, 0), xs.reduce(add));
+            \\xs.forEach(show); console.log("some", xs.some(even), xs.every(even), xs.find(even), xs.findIndex(even));
+            \\function run(cb: (n: number) => number): number[] { return xs.map(cb); }
+            \\console.log("param", run(inc));
+            ,
+            .expected =
+            \\map [ 2, 3, 4 ]
+            \\dbl [ 2, 4, 6 ]
+            \\half [ 0.5, 1, 1.5 ]
+            \\filter [ 2 ]
+            \\tag [ '#1', '#2', '#3' ]
+            \\reduce 6 6
+            \\each 1
+            \\each 2
+            \\each 3
+            \\some true false 2 1
+            \\param [ 2, 3, 4 ]
+            \\
+            ,
+        },
+        .{
+            .name = "instances",
+            .src =
+            \\class R { w: number; name: string; constructor(w: number, name: string) { this.w = w; this.name = name; } area(): number { return this.w * 2; } }
+            \\const rs = [new R(1.5, "a"), new R(2, "b")];
+            \\console.log("w", rs.map((r) => r.w)); console.log("n", rs.map((r) => r.name)); console.log("m", rs.map((r) => r.area()));
+            \\console.log("typed", rs.map((r: R) => r.w), rs[1].w, rs[0].name);
+            \\console.log("sum", rs.reduce((s, r) => s + r.w, 0)); console.log("flt", rs.filter((r) => r.w > 1.6).length);
+            \\for (const r of rs) console.log("of", r.w, r.name);
+            \\rs.forEach((r) => console.log("fe", r.name)); const f = rs.find((r) => r.name === "b"); console.log("find", f!.w);
+            \\function total(list: R[]): number { let t = 0; for (const r of list) t += r.w; return t; }
+            \\console.log("param", total(rs)); const objs = [{ a: 1, b: "x" }, { a: 2, b: "y" }]; console.log("objs", objs.map((o) => o.a), objs.map((o) => o.b));
+            ,
+            .expected =
+            \\w [ 1.5, 2 ]
+            \\n [ 'a', 'b' ]
+            \\m [ 3, 4 ]
+            \\typed [ 1.5, 2 ] 2 a
+            \\sum 3.5
+            \\flt 1
+            \\of 1.5 a
+            \\of 2 b
+            \\fe a
+            \\fe b
+            \\find 2
+            \\param 3.5
+            \\objs [ 1, 2 ] [ 'x', 'y' ]
+            \\
+            ,
+        },
+        .{
+            .name = "defaults",
+            .src =
+            \\class C { n: number; s: string; constructor(n: number = 2, s: string = "d") { this.n = n; this.s = s; } }
+            \\class D extends C { k: number; constructor(k: number = 0.5) { super(); this.k = k; } }
+            \\class E extends C {}
+            \\class O { v: number; constructor(a: number, b: number = a * 2) { this.v = b; } add(d: number = 1): number { return this.v + d; } static mk(q: number = 4): O { return new O(q); } }
+            \\console.log(new C().n, new C().s, new C(5).n, new C(5).s, new C(1.5, "z").s);
+            \\const d = new D(); console.log(d.n, d.s, d.k, new E().n, new E(7).s);
+            \\console.log(new O(3).v, new O(3, 1).v, new O(1).add(), new O(1).add(5), O.mk().v, O.mk(1).v);
+            ,
+            .expected =
+            \\2 d 5 d z
+            \\2 d 0.5 2 d
+            \\6 1 3 7 8 2
+            \\
+            ,
+        },
+        .{
+            .name = "results",
+            .src =
+            \\const bang = (s: string) => s + "!"; const tpl = (n: number) => `n=${n}`; const yes = (n: number) => n > 2;
+            \\console.log(bang("a"), tpl(3), yes(3), yes(1));
+            \\function greet(s: string) { return "hi " + s; } function pick(b: boolean) { if (b) return "t"; return "f"; }
+            \\console.log(greet("x"), pick(true), pick(false), greet("y").length, bang("b").length);
+            \\class N { s: string; constructor(s: string) { this.s = s; } up() { return this.s.toUpperCase(); } get ex() { return this.s + "?"; } }
+            \\console.log(new N("q").up(), new N("q").ex); function arr() { return [1, 2, 3]; } console.log(arr(), arr().length);
+            \\const k = "z"; function out(): string { const g = (s: string) => s + k; return g("a"); } console.log(out());
+            \\function none(n: number) { console.log("none", n); } none(1); function mkN() { return new N("r"); } console.log(mkN().s);
+            ,
+            .expected =
+            \\a! n=3 true false
+            \\hi x t f 4 2
+            \\Q q?
+            \\[ 1, 2, 3 ] 3
+            \\az
+            \\none 1
+            \\r
+            \\
+            ,
+        },
+        .{
+            .name = "objects",
+            .src =
+            \\function area(p: { w: number; h: number }): number { return p.w * p.h; } console.log("lit", area({ w: 2, h: 3 }), area({ w: 1.5, h: 2 }));
+            \\interface P { x: number; name: string; } type Q = { y: number; s: string };
+            \\function px(p: P): number { return p.x; } function pn(p: P): string { return p.name; } function qy(q: Q): string { return q.s + q.y; }
+            \\console.log("if", px({ x: 1.5, name: "n" }), pn({ x: 1, name: "n" }), qy({ y: 2, s: "s" }));
+            \\function order(p: P): string { return p.name + p.x; } console.log("order", order({ name: "o", x: 4 }));
+            \\function mk(w: number) { return { w: w, t: "k" }; } console.log("mk", mk(2.5).w, mk(1).w, mk(1).t);
+            \\function mkP(x: number): P { return { x, name: "p" }; } const v = mkP(3); console.log("mkP", v.x, v.name, mkP(0.5).x);
+            \\const o = { w: 4, h: 5 }; console.log("var", area(o), o.w); const ps: P[] = [{ x: 1, name: "a" }, { x: 2, name: "b" }]; console.log("arr", ps.map((p) => p.name), ps[1].x);
+            ,
+            .expected =
+            \\lit 6 3
+            \\if 1.5 n s2
+            \\order o4
+            \\mk 2.5 1 k
+            \\mkP 3 p 0.5
+            \\var 20 4
+            \\arr [ 'a', 'b' ] 2
+            \\
+            ,
+        },
+        .{
+            .name = "properties",
+            .src =
+            \\const o = { w: 4, h: 5 }; o.w = 1.5; console.log("static set", o.w);
+            \\function setw(p: { w: number }): void { p.w = 7; p.w += 0.5; } const q = { w: 1.5, n: "a" }; setw(q); console.log("dyn set", q.w);
+            \\function ren(p: { n: string }): void { p.n = p.n + "z"; } ren(q); console.log("dyn str", q.n);
+            \\const a: any = {}; a.x = 5; a.s = "hey"; console.log("any", a.x, a.s);
+            \\function des({ w, n }: { w: number; n: string }): string { return n + w; } console.log("des", des(q), des({ n: "k", w: 2 }));
+            \\function opt({ w = 3 }: { w?: number }): number { return w * 2; } console.log("opt", opt({}), opt({ w: 1.5 }));
+            \\type Node2 = { v: number; next: Node2 | null }; interface Deep { p: { q: string }; xs: string[] }
+            \\function deep(d: Deep): string { return d.p.q + d.xs[1] + d.xs.length; } console.log("deep", deep({ xs: ["a", "b"], p: { q: "q" } }));
+            \\function flag(p: { on: boolean }): string { return p.on ? "on" : "off"; } console.log("flag", flag({ on: true }), flag({ on: false }));
+            ,
+            .expected =
+            \\static set 1.5
+            \\dyn set 7.5
+            \\dyn str az
+            \\any 5 hey
+            \\des az7.5 k2
+            \\opt 6 3
+            \\deep qb2
+            \\flag on off
+            \\
+            ,
+        },
+        .{
+            .name = "containers",
+            .src =
+            \\class A { n: number; constructor(n: number) { this.n = n; } who() { return "A" + this.n; } } class B extends A { who() { return "B" + this.n; } }
+            \\const as = [new A(1), new B(2)]; console.log("poly", as.map((a) => a.who()), as[1].who());
+            \\class Bag { items: A[] = []; add(a: A): void { this.items.push(a); } names() { return this.items.map((i) => i.who()); } total(): number { return this.items.reduce((s, i) => s + i.n, 0); } }
+            \\const bag = new Bag(); bag.add(new A(1.5)); bag.add(new B(2)); console.log("bag", bag.names(), bag.total(), bag.items[0].n);
+            \\const r = 5; { const as = "in"; console.log("shadow", as, r); } function sh(as: string): string { return as + "!"; } console.log(sh("s"), as.length);
+            \\const nested = [[1, 2], [3]]; console.log("nest", nested.map((x) => x.length), nested[0][1]);
+            \\const words = "a b".split(" ").map((w) => w.toUpperCase()); console.log("words", words, words.map((w, i) => w + i));
+            \\let t = 0; for (const { n } of as) t += n; console.log("ofd", t); const m = as.filter((a) => a.n > 1).map((a) => a.n); console.log("chain", m);
+            \\const c = [3, 1].map((x) => ({ k: x })); console.log("objs", c.map((x) => x.k), c[0].k); const gs = as.map((a) => a); function gf(): number { return gs[1].n; } console.log("glob", gf());
+            ,
+            .expected =
+            \\poly [ 'A1', 'B2' ] B2
+            \\bag [ 'A1.5', 'B2' ] 3.5 1.5
+            \\shadow in 5
+            \\s! 2
+            \\nest [ 2, 1 ] 2
+            \\words [ 'A', 'B' ] [ 'A0', 'B1' ]
+            \\ofd 3
+            \\chain [ 2 ]
+            \\objs [ 3, 1 ] 3
+            \\glob 2
+            \\
+            ,
+        },
+        .{
+            .name = "hierarchy",
+            .src =
+            \\class Shape { name: string; constructor(name = "shape") { this.name = name; } area(): number { return 0; } label() { return this.name + ":" + this.area(); } }
+            \\class Sq extends Shape { s: number; constructor(s = 2) { super("sq"); this.s = s; } area(): number { return this.s * this.s; } }
+            \\class Ci extends Shape { r: number; constructor(r: number, name?: string) { super(name); this.r = r; } area(): number { return this.r * 3; } }
+            \\const list: Shape[] = [new Sq(), new Sq(1.5), new Ci(2), new Ci(1, "c")];
+            \\console.log(list.map((s) => s.label())); console.log(list.map((s) => s.area()).reduce((a, b) => a + b, 0));
+            \\function mk(k: number) { if (k > 1) { return new Sq(k); } return new Ci(k); } console.log(mk(3).label(), mk(1).label());
+            \\function longest(xs: string[]) { let best = ""; for (const x of xs) { if (x.length > best.length) best = x; } return best; } console.log(longest(["a", "ccc", "bb"]));
+            \\function count(xs: string[]) { let n = 0; for (const x of xs) n += x.length; return n; } console.log(count(["a", "bcd"]));
+            \\function has(xs: number[], v: number) { return xs.indexOf(v) >= 0; } console.log(has([1, 2], 2), has([1, 2], 5));
+            \\function early(n: number) { if (n < 0) return "neg"; else if (n === 0) return "zero"; else return "pos"; } console.log(early(-1), early(0), early(4));
+            \\function sw(n: number) { switch (n) { case 1: return "one"; case 2: return "two"; default: return "many"; } } console.log(sw(1), sw(2), sw(9));
+            \\const outer = (s: string) => { const inner = (t: string) => s + t; return inner("!") + inner("?"); }; console.log(outer("a"));
+            ,
+            .expected =
+            \\[ 'sq:4', 'sq:2.25', 'shape:6', 'c:3' ]
+            \\15.25
+            \\sq:9 shape:3
+            \\ccc
+            \\4
+            \\true false
+            \\neg zero pos
+            \\one two many
+            \\a!a?
+            \\
+            ,
+        },
+        .{
+            .name = "interfaces",
+            .src =
+            \\interface User { id: number; name: string; tags: string[]; address: { city: string; zip: number } }
+            \\function show(u: User): string { const { name, address } = u; return name + "@" + address.city + "#" + address.zip + ":" + u.tags.join("|"); }
+            \\const users: User[] = [{ id: 1, name: "ann", tags: ["x", "y"], address: { city: "rome", zip: 10 } }, { address: { zip: 20, city: "oslo" }, tags: [], name: "bob", id: 2 }];
+            \\for (const u of users) console.log(show(u)); console.log(users.map((u) => u.name), users.find((u) => u.id === 2)!.name, users.filter((u) => u.tags.length > 0).length);
+            \\function bump(u: User): void { u.id += 1; u.name = u.name.toUpperCase(); u.address.zip = 99; } bump(users[0]); console.log(users[0].id, users[0].name, users[0].address.zip);
+            \\function make(id: number, name: string): User { return { id: id, name: name, tags: [name], address: { city: "c" + id, zip: id * 2 } }; } console.log(show(make(3, "cy")), make(4, "d").address.city);
+            \\type Pt = { x: number; y: number }; function add(a: Pt, b: Pt): Pt { return { x: a.x + b.x, y: a.y + b.y }; } const p = add({ x: 1.5, y: 2 }, { y: 1, x: 1 }); console.log(p.x, p.y);
+            \\function origin() { return { x: 0, y: 0 }; } const o = origin(); o.x += 5; console.log(o.x, o.y); const ps: Pt[] = [origin(), p]; console.log(ps.map((q) => q.x)); let sum = 0; for (const { x, y } of ps) sum += x * y; console.log(sum);
+            \\function idx(ps: Pt[], i: number): number { return ps[i].x; } console.log(idx(ps, 1)); const m = ps.map((q, i) => ({ x: q.x + i, y: i })); console.log(m[1].x, m.length); console.log(ps.some((q) => q.x > 1), ps.every((q) => q.y > 0));
+            \\class Holder { p: Pt; constructor(p: Pt = { x: 7, y: 8 }) { this.p = p; } sum() { return this.p.x + this.p.y; } } console.log(new Holder().sum(), new Holder({ y: 0.5, x: 1 }).sum());
+            ,
+            .expected =
+            \\ann@rome#10:x|y
+            \\bob@oslo#20:
+            \\[ 'ann', 'bob' ] bob 1
+            \\2 ANN 99
+            \\cy@c3#6:cy c4
+            \\2.5 3
+            \\5 0
+            \\[ 0, 2.5 ]
+            \\7.5
+            \\2.5
+            \\3.5 2
+            \\true false
+            \\15 1.5
+            \\
+            ,
+        },
+        .{
+            .name = "arguments",
+            .src =
+            \\function join(a: string, b = "-", c = a + b): string { return a + b + c; } console.log(join("x"), join("x", "y"), join("x", undefined, "z"));
+            \\class M { v: number; constructor(v: number) { this.v = v; } mul(n = 2, s = "m"): string { return s + this.v * n; } plus(n = this.v): number { return this.v + n; } static of(v = 9): M { return new M(v); } }
+            \\const m = new M(1.5); console.log(m.mul(), m.mul(4), m.mul(1, "q"), m.plus(), m.plus(1), M.of().v, M.of(0.5).v); const f = (a: number, b = 10) => a * b; console.log(f(2), f(2, 3), f(1.5));
+            \\const a = 100; function shadow(a: number, b = a + 1): number { return a + b; } console.log(shadow(1), a); function dbl(n: number, i: number): number { return n * 2 + i; } console.log([1, 2, 3].map(dbl), [5, 6].filter(isBig), ["b", "a"].map(up)); function isBig(n: number): boolean { return n > 5; } function up(s: string): string { return s.toUpperCase(); }
+            \\function addAll(a: number, b: number): number { return a + b; } console.log([1, 2, 3].reduce(addAll), [1, 2, 3].reduce(addAll, 0.5)); const cb = (n: number) => n + 100; console.log([1].map(cb));
+            \\let t = 0; const addT = (n: number): void => { t += n; }; [1, 2, 3].forEach(addT); console.log(t); console.log([3, 4].map((x) => x / 2)); function fib(n: number): number { return n < 2 ? n : fib(n - 1) + fib(n - 2); } console.log(fib(20)); const big = [3, 1, 2]; big.sort((a, b) => a - b); console.log(big);
+            \\function nn(s: string | null): string { return s === null ? "null" : s; } console.log(nn(null), nn("v"));
+            ,
+            .expected =
+            \\x-x- xyxy x-z
+            \\m3 m6 q1.5 3 2.5 9 0.5
+            \\20 6 15
+            \\3 100
+            \\[ 2, 5, 8 ] [ 6 ] [ 'B', 'A' ]
+            \\6 6.5
+            \\[ 101 ]
+            \\6
+            \\[ 1.5, 2 ]
+            \\6765
+            \\[ 1, 2, 3 ]
+            \\null v
+            \\
+            ,
+        },
+    };
+    for (programs) |program| try expectNativeOutput(program.name, program.src, program.expected);
+}
+
 test "linker_driver Wave 12A: cache_salt invalidation, Windows /OPT:REF /SUBSYSTEM:WINDOWS, and Mach-O LC_CODE_SIGNATURE detection" {
     const testing = std.testing;
     const h1 = computeModuleHashWithSalt(.aarch64_macos, .O2, "t=0;e=0;", "console.log(1);");

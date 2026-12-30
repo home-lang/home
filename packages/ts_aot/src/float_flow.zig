@@ -11,6 +11,7 @@ const hir_mod = @import("hir");
 const mg = @import("module_graph.zig");
 const sema_mod = @import("sema.zig");
 const lower = @import("lower.zig");
+const StaticTypes = @import("static_types.zig").StaticTypes;
 
 const Hir = hir_mod.Hir;
 const NodeId = hir_mod.NodeId;
@@ -20,15 +21,20 @@ const NameSet = std.StringHashMap(void);
 pub const FloatFlow = struct {
     allocator: std.mem.Allocator,
     sema: *const sema_mod.ProgramSema,
+    types: *StaticTypes,
     /// Parameter masks of functions called by name, and of member functions by member name.
     arg_masks: std.StringHashMap(u64),
     member_masks: std.StringHashMap(u64),
-    /// Fields stored as f64, and functions, methods and getters whose result may have a fraction.
+    /// Fields read as f64, and functions, methods and getters whose result may have a fraction.
     names: NameSet,
     /// Module-level variables, and those of them that may hold a fraction.
     module_vars: NameSet,
     float_vars: NameSet,
     float_returns: std.AutoHashMap(FnKey, void),
+    /// Functions that may return a fraction, even if they may also return something else.
+    fraction_returns: std.AutoHashMap(FnKey, void),
+    /// Variable declarations whose variable may hold a fraction at some point.
+    float_decls: std.AutoHashMap(FnKey, void),
     units: std.ArrayListUnmanaged(Unit) = .empty,
     changed: bool = false,
 
@@ -42,16 +48,19 @@ pub const FloatFlow = struct {
         locals: NameSet,
     };
 
-    pub fn analyze(allocator: std.mem.Allocator, graph: *const mg.ModuleGraph, sema: *const sema_mod.ProgramSema) !FloatFlow {
+    pub fn analyze(allocator: std.mem.Allocator, graph: *const mg.ModuleGraph, sema: *const sema_mod.ProgramSema, types: *StaticTypes) !FloatFlow {
         var self: FloatFlow = .{
             .allocator = allocator,
             .sema = sema,
+            .types = types,
             .arg_masks = std.StringHashMap(u64).init(allocator),
             .member_masks = std.StringHashMap(u64).init(allocator),
             .names = NameSet.init(allocator),
             .module_vars = NameSet.init(allocator),
             .float_vars = NameSet.init(allocator),
             .float_returns = std.AutoHashMap(FnKey, void).init(allocator),
+            .fraction_returns = std.AutoHashMap(FnKey, void).init(allocator),
+            .float_decls = std.AutoHashMap(FnKey, void).init(allocator),
         };
         errdefer self.deinit();
         for (sema.shapes.items) |*shape| {
@@ -63,6 +72,7 @@ pub const FloatFlow = struct {
             const mod = &graph.modules.items[mod_id];
             if (mod.kind == .json or mod.root == none or mod.hir.kindOf(mod.root) != .block_stmt) continue;
             try self.collectUnits(mod);
+            try self.collectDeclaredFields(mod);
         }
         self.changed = true;
         while (self.changed) {
@@ -81,20 +91,45 @@ pub const FloatFlow = struct {
         self.module_vars.deinit();
         self.float_vars.deinit();
         self.float_returns.deinit();
+        self.fraction_returns.deinit();
+        self.float_decls.deinit();
     }
 
     pub fn returnsFloat(self: *const FloatFlow, mod: *const mg.LoadedModule, fn_node: NodeId) bool {
         return self.float_returns.contains(.{ .module = mod.id, .node = fn_node });
     }
 
+    pub fn mayReturnFraction(self: *const FloatFlow, mod: *const mg.LoadedModule, fn_node: NodeId) bool {
+        return self.fraction_returns.contains(.{ .module = mod.id, .node = fn_node });
+    }
+
+    /// Whether the variable `decl` declares may hold a fraction, now or after an assignment.
+    pub fn mayHoldFraction(self: *const FloatFlow, mod: *const mg.LoadedModule, decl: NodeId) bool {
+        return self.float_decls.contains(.{ .module = mod.id, .node = decl });
+    }
+
     /// Bits of the `number` parameters of `fn_node` that need f64. Untyped parameters are left out:
     /// they may also receive strings or objects.
-    pub fn paramMask(self: *const FloatFlow, mod: *const mg.LoadedModule, fn_node: NodeId, name: []const u8, is_member: bool) u64 {
+    pub fn paramMask(self: *const FloatFlow, mod: *const mg.LoadedModule, fn_node: NodeId, name: []const u8, is_member: bool) !u64 {
         const masks = if (is_member) &self.member_masks else &self.arg_masks;
-        return (masks.get(name) orelse 0) & lower.numberParamMask(&mod.hir, &mod.sint, fn_node);
+        return (masks.get(name) orelse 0) & try lower.numberParamMask(self.types, mod, fn_node);
     }
 
     // ---- program structure ----
+
+    /// `number` members of object types are read as f64, like `number` class fields.
+    fn collectDeclaredFields(self: *FloatFlow, mod: *const mg.LoadedModule) !void {
+        const hir = &mod.hir;
+        var id: NodeId = 1;
+        while (id < hir.nodeCount()) : (id += 1) {
+            if (hir.kindOf(id) != .interface_member) continue;
+            const p = hir_mod.interfaceMemberOf(hir, id);
+            const name = mod.sint.get(p.name);
+            // Every string and array has a `length`.
+            if (std.mem.eql(u8, name, "length") or std.mem.eql(u8, name, "size")) continue;
+            if (lower.isNumberTypeAnnotation(hir, &mod.sint, p.type_node)) try self.names.put(name, {});
+        }
+    }
 
     fn addUnit(self: *FloatFlow, mod: *const mg.LoadedModule, node: NodeId, name: ?[]const u8, role: Role) !void {
         try self.units.append(self.allocator, .{ .mod = mod, .node = node, .name = name, .role = role, .locals = NameSet.init(self.allocator) });
@@ -152,6 +187,7 @@ pub const FloatFlow = struct {
         const hir = &u.mod.hir;
         const fp = hir_mod.fnDeclOf(hir, node);
         const params = hir_mod.fnParams(hir, node);
+        const numbers = try lower.numberParamMask(self.types, u.mod, node);
         for (params, 0..) |pid, i| {
             const pp = hir_mod.parameterOf(hir, pid);
             try self.walk(u, pp.default_value);
@@ -162,12 +198,9 @@ pub const FloatFlow = struct {
             }
             const mask = if (masks) |m| (if (name) |n| m.get(n) orelse 0 else 0) else 0;
             const pname = lower.identText(hir, &u.mod.sint, pp.name) orelse continue;
-            const is_float = switch (lower.typeFromHir(hir, &u.mod.sint, pp.type_annotation, self.sema)) {
-                .f64_t => true,
-                .i64_t => lower.isNumberTypeAnnotation(hir, &u.mod.sint, pp.type_annotation) and
-                    (all_float or (i < 64 and (mask >> @intCast(i)) & 1 != 0)),
-                else => false,
-            };
+            const is_number = i < 64 and (numbers >> @intCast(i)) & 1 != 0;
+            const is_float = lower.typeFromHir(hir, &u.mod.sint, pp.type_annotation, self.sema) == .f64_t or
+                (is_number and (all_float or (mask >> @intCast(i)) & 1 != 0));
             if (is_float) try self.add(&u.locals, pname);
         }
         try self.walk(u, fp.body);
@@ -176,7 +209,8 @@ pub const FloatFlow = struct {
         if (annotated and !lower.isNumberTypeAnnotation(hir, &u.mod.sint, fp.return_type)) return;
         var returns: Returns = .{};
         if (hir.kindOf(fp.body) == .block_stmt) self.scanReturns(u, fp.body, &returns) else self.noteReturn(u, fp.body, &returns);
-        if (returns.fraction and (annotated or returns.numeric)) {
+        if (returns.fraction) try self.fraction_returns.put(.{ .module = u.mod.id, .node = node }, {});
+        if (returns.fraction and (annotated or returns.numeric or try self.types.resultOf(u.mod, node, null, 0) == .number)) {
             const entry = try self.float_returns.getOrPut(.{ .module = u.mod.id, .node = node });
             if (!entry.found_existing) self.changed = true;
             if (name) |n| try self.add(&self.names, n);
@@ -277,6 +311,9 @@ pub const FloatFlow = struct {
                 }
                 try self.walk(u, vp.init);
                 try self.bind(u, vp.name, self.mayBeFraction(u, vp.init));
+                // A later assignment can be what adds the fraction; that starts another round.
+                const name = lower.identText(hir, sint, vp.name) orelse return;
+                if (u.locals.contains(name) or self.float_vars.contains(name)) try self.float_decls.put(.{ .module = u.mod.id, .node = id }, {});
             },
             .return_stmt => try self.walk(u, hir_mod.returnOf(hir, id).value),
             .throw_stmt => try self.walk(u, hir_mod.throwOf(hir, id).value),
@@ -332,6 +369,10 @@ pub const FloatFlow = struct {
                 }
                 try self.walk(u, callee);
                 for (args) |a| {
+                    // So does a function passed by name; `reduce` gives it two such values.
+                    if (any) {
+                        if (lower.identText(hir, sint, a)) |cb| try self.addMask(&self.arg_masks, cb, 0b11);
+                    }
                     // An inline callback receives what it is called on (`xs.map((x) => ...)`).
                     if (any and isFn(hir, a)) {
                         for (hir_mod.fnParams(hir, a)) |pid| try self.bind(u, hir_mod.parameterOf(hir, pid).name, true);
@@ -347,6 +388,8 @@ pub const FloatFlow = struct {
                 } else if (hir.kindOf(p.target) == .element_access) {
                     // Storing a fraction makes the whole array a source of fractions.
                     try self.bind(u, hir_mod.elementOf(hir, p.target).object, self.mayBeFraction(u, p.value));
+                } else if (hir.kindOf(p.target) == .member_access and (p.op == .div or self.mayBeFraction(u, p.value))) {
+                    try self.add(&self.names, sint.get(hir_mod.memberOf(hir, p.target).name));
                 }
             },
             .binary_op => {
@@ -375,7 +418,15 @@ pub const FloatFlow = struct {
             .object_literal => {
                 const p = hir_mod.objectLiteralOf(hir, id);
                 for (hir.childSlice(p.props_start, p.props_len)) |prop| {
-                    if (hir.kindOf(prop) == .object_property) try self.walk(u, hir_mod.objectPropertyOf(hir, prop).value) else try self.walk(u, prop);
+                    if (hir.kindOf(prop) != .object_property) {
+                        try self.walk(u, prop);
+                        continue;
+                    }
+                    const op = hir_mod.objectPropertyOf(hir, prop);
+                    try self.walk(u, op.value);
+                    if (!op.is_method and self.mayBeFraction(u, op.value)) {
+                        if (lower.identText(hir, sint, op.key)) |name| try self.add(&self.names, name);
+                    }
                 }
             },
             .template_literal => try self.walkAll(u, hir_mod.templateLiteralExprs(hir, id)),
@@ -478,6 +529,10 @@ pub const FloatFlow = struct {
                     if (std.mem.startsWith(u8, name, "getFloat") or std.mem.startsWith(u8, name, "readFloat") or
                         std.mem.startsWith(u8, name, "readDouble") or std.mem.eql(u8, name, "now")) break :blk true;
                 }
+                for (hir_mod.callArgs(hir, id)) |a| {
+                    // The result may come from a function passed by name (`xs.map(half)`).
+                    if (lower.identText(hir, sint, a)) |name| if (self.names.contains(name)) break :blk true;
+                }
                 break :blk self.mayBeFraction(u, callee) or self.anyFraction(u, hir_mod.callArgs(hir, id));
             },
             .literal_number => lower.subtreeHasFloat(hir, sint, id),
@@ -572,7 +627,9 @@ test "FloatFlow widens only the number parameters and results a fraction can rea
     defer graph.deinit();
     var sema = try sema_mod.ProgramSema.analyze(testing.allocator, &graph);
     defer sema.deinit();
-    var flow = try FloatFlow.analyze(testing.allocator, &graph, &sema);
+    var types = try StaticTypes.init(testing.allocator, &graph, &sema);
+    defer types.deinit();
+    var flow = try FloatFlow.analyze(testing.allocator, &graph, &sema, &types);
     defer flow.deinit();
 
     const Case = struct { name: []const u8, params: u64, returns: bool };

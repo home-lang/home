@@ -14,6 +14,9 @@ const std = @import("std");
 const hir_mod = @import("hir");
 const Hir = hir_mod.Hir;
 const FloatFlow = @import("float_flow.zig").FloatFlow;
+const static_types = @import("static_types.zig");
+const StaticTypes = static_types.StaticTypes;
+const StaticType = static_types.Type;
 const NodeId = hir_mod.NodeId;
 const StringInterner = @import("string_interner").Interner;
 const ts_lexer = @import("ts_lexer");
@@ -150,6 +153,11 @@ pub const LowerContext = struct {
     /// that a function was promoted to f64, so they rely on this one and reach it through an adapter.
     callback_sigs: std.StringHashMap(CallbackSig),
     flow: ?*const FloatFlow = null,
+    types: ?*StaticTypes = null,
+    /// Declarations of the functions, methods, constructors and closures, by symbol.
+    fn_nodes: std.StringHashMap(ClassDeclRef),
+    /// The call in `main` to the function that registers object fields by name.
+    shape_table_call: ?struct { function: usize, inst: ir.ValueId } = null,
     callback_adapters: std.StringHashMap([]const u8),
     owned_param_slices: std.ArrayListUnmanaged([]ir.ValType) = .empty,
     enum_members: std.StringHashMap(EnumConstVal),
@@ -199,6 +207,7 @@ pub const LowerContext = struct {
             .fn_float_param_masks = std.StringHashMap(u64).init(allocator),
             .callback_sigs = std.StringHashMap(CallbackSig).init(allocator),
             .callback_adapters = std.StringHashMap([]const u8).init(allocator),
+            .fn_nodes = std.StringHashMap(ClassDeclRef).init(allocator),
             .enum_members = std.StringHashMap(EnumConstVal).init(allocator),
             .module_globals = std.StringHashMap(ModuleGlobalInfo).init(allocator),
             .class_static_fields = std.StringHashMap(ModuleGlobalInfo).init(allocator),
@@ -218,6 +227,7 @@ pub const LowerContext = struct {
             ctx.fn_float_param_masks.deinit();
             ctx.callback_sigs.deinit();
             ctx.callback_adapters.deinit();
+            ctx.fn_nodes.deinit();
             for (ctx.owned_param_slices.items) |sl| allocator.free(sl);
             ctx.owned_param_slices.deinit(allocator);
             ctx.enum_members.deinit();
@@ -244,7 +254,11 @@ pub const LowerContext = struct {
         }
 
         // `number` parameters and results that a fraction can reach.
-        var flow = try FloatFlow.analyze(allocator, graph, sema);
+        var types = try StaticTypes.init(allocator, graph, sema);
+        defer types.deinit();
+        ctx.types = &types;
+        defer ctx.types = null;
+        var flow = try FloatFlow.analyze(allocator, graph, sema, &types);
         defer flow.deinit();
         ctx.flow = &flow;
         defer ctx.flow = null;
@@ -262,9 +276,10 @@ pub const LowerContext = struct {
                         const fname = identText(&mod.hir, &mod.sint, fp.name) orelse continue;
                         try ctx.fn_decls.put(fname, .{ .mod = mod, .node = s });
                         const base_mask = ctx.fn_float_param_masks.get(fname) orelse 0;
-                        const cb_ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, s, false, sema, base_mask);
+                        const cb_ptys = try computeFnParamTypes(allocator, &types, mod, s, false, base_mask);
                         try ctx.owned_param_slices.append(allocator, cb_ptys);
-                        var rty = inferFnReturnType(&mod.hir, &mod.sint, s, sema);
+                        const result = try ctx.fnResult(mod, s, null, 0);
+                        var rty = result.ty;
                         if (rty == .i64_t and (fp.return_type == hir_mod.none_node_id or isNumberTypeAnnotation(&mod.hir, &mod.sint, fp.return_type))) {
                             for (cb_ptys) |pt| {
                                 if (pt == .f64_t) {
@@ -274,13 +289,14 @@ pub const LowerContext = struct {
                             }
                         }
                         try ctx.callback_sigs.put(fname, .{ .params = cb_ptys, .ret = rty });
-                        const fmask = base_mask | flow.paramMask(mod, s, fname, false);
+                        const fmask = base_mask | try flow.paramMask(mod, s, fname, false);
                         try ctx.fn_float_param_masks.put(fname, fmask);
-                        const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, s, false, sema, fmask);
+                        const ptys = try computeFnParamTypes(allocator, &types, mod, s, false, fmask);
                         try ctx.owned_param_slices.append(allocator, ptys);
                         try ctx.fn_param_types.put(fname, ptys);
+                        try ctx.fn_nodes.put(fname, .{ .mod = mod, .node = s });
                         if (rty == .i64_t and flow.returnsFloat(mod, s)) rty = .f64_t;
-                        try ctx.putFnSig(fname, rty, inferFnReturnShape(&mod.hir, &mod.sint, s, sema));
+                        try ctx.putFnSig(fname, rty, result.shape);
                     },
                     .enum_decl => {
                         const ep = hir_mod.enumOf(&mod.hir, s);
@@ -333,11 +349,12 @@ pub const LowerContext = struct {
                                     try ctx.class_has_ctor.put(cname, true);
                                     const ctor_sym = try std.fmt.allocPrint(allocator, "{s}__ctor", .{cname});
                                     try ctx.owned_keys.append(allocator, ctor_sym);
-                                    const fmask = numberParamMask(&mod.hir, &mod.sint, member) | (ctx.fn_float_param_masks.get(cname) orelse 0);
+                                    const fmask = try numberParamMask(&types, mod, member) | (ctx.fn_float_param_masks.get(cname) orelse 0);
                                     try ctx.fn_float_param_masks.put(ctor_sym, fmask);
-                                    const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, member, true, sema, fmask);
+                                    const ptys = try computeFnParamTypes(allocator, &types, mod, member, true, fmask);
                                     try ctx.owned_param_slices.append(allocator, ptys);
                                     try ctx.fn_param_types.put(ctor_sym, ptys);
+                                    try ctx.fn_nodes.put(ctor_sym, .{ .mod = mod, .node = member });
                                 } else if (identText(&mod.hir, &mod.sint, fp.name)) |mname| {
                                     const sym = if (fp.flags.is_getter)
                                         try std.fmt.allocPrint(allocator, "{s}__get_{s}", .{ cname, mname })
@@ -348,16 +365,18 @@ pub const LowerContext = struct {
                                     else
                                         try std.fmt.allocPrint(allocator, "{s}__{s}", .{ cname, mname });
                                     try ctx.owned_keys.append(allocator, sym);
-                                    const fmask = if (fp.flags.is_setter) numberParamMask(&mod.hir, &mod.sint, member) else flow.paramMask(mod, member, mname, true);
+                                    const fmask = if (fp.flags.is_setter) try numberParamMask(&types, mod, member) else try flow.paramMask(mod, member, mname, true);
                                     try ctx.fn_float_param_masks.put(sym, fmask);
-                                    const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, member, !fp.flags.is_static, sema, fmask);
+                                    const ptys = try computeFnParamTypes(allocator, &types, mod, member, !fp.flags.is_static, fmask);
                                     try ctx.owned_param_slices.append(allocator, ptys);
                                     try ctx.fn_param_types.put(sym, ptys);
-                                    var rty: ir.ValType = if (fp.flags.is_setter) .void_t else inferFnReturnType(&mod.hir, &mod.sint, member, sema);
+                                    try ctx.fn_nodes.put(sym, .{ .mod = mod, .node = member });
+                                    const result = try ctx.fnResult(mod, member, null, if (fp.flags.is_static) 0 else sema.class_to_shape.get(cname) orelse 0);
+                                    var rty: ir.ValType = if (fp.flags.is_setter) .void_t else result.ty;
                                     if (rty == .i64_t and flow.returnsFloat(mod, member)) rty = .f64_t;
                                     try ctx.fn_return_types.put(sym, rty);
                                     if (!fp.flags.is_setter) {
-                                        if (inferFnReturnShape(&mod.hir, &mod.sint, member, sema)) |rs| {
+                                        if (result.shape) |rs| {
                                             try ctx.fn_return_shapes.put(sym, rs);
                                         }
                                     }
@@ -393,11 +412,12 @@ pub const LowerContext = struct {
                                             if (op.value != hir_mod.none_node_id and (mod.hir.kindOf(op.value) == .fn_decl or mod.hir.kindOf(op.value) == .fn_expr)) {
                                                 const ctor_sym = try std.fmt.allocPrint(allocator, "{s}__ctor", .{cname});
                                                 try ctx.owned_keys.append(allocator, ctor_sym);
-                                                const fmask = numberParamMask(&mod.hir, &mod.sint, op.value) | (ctx.fn_float_param_masks.get(cname) orelse 0);
+                                                const fmask = try numberParamMask(&types, mod, op.value) | (ctx.fn_float_param_masks.get(cname) orelse 0);
                                                 try ctx.fn_float_param_masks.put(ctor_sym, fmask);
-                                                const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, op.value, true, sema, fmask);
+                                                const ptys = try computeFnParamTypes(allocator, &types, mod, op.value, true, fmask);
                                                 try ctx.owned_param_slices.append(allocator, ptys);
                                                 try ctx.fn_param_types.put(ctor_sym, ptys);
+                                                try ctx.fn_nodes.put(ctor_sym, .{ .mod = mod, .node = op.value });
                                             }
                                         } else if (op.value != hir_mod.none_node_id and (mod.hir.kindOf(op.value) == .fn_decl or mod.hir.kindOf(op.value) == .fn_expr)) {
                                             const fp = hir_mod.fnDeclOf(&mod.hir, op.value);
@@ -411,16 +431,18 @@ pub const LowerContext = struct {
                                             else
                                                 try std.fmt.allocPrint(allocator, "{s}__{s}", .{ cname, kname });
                                             try ctx.owned_keys.append(allocator, sym);
-                                            const fmask = if (fp.flags.is_setter) numberParamMask(&mod.hir, &mod.sint, op.value) else flow.paramMask(mod, op.value, kname, true);
+                                            const fmask = if (fp.flags.is_setter) try numberParamMask(&types, mod, op.value) else try flow.paramMask(mod, op.value, kname, true);
                                             try ctx.fn_float_param_masks.put(sym, fmask);
-                                            const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, op.value, !is_st, sema, fmask);
+                                            const ptys = try computeFnParamTypes(allocator, &types, mod, op.value, !is_st, fmask);
                                             try ctx.owned_param_slices.append(allocator, ptys);
                                             try ctx.fn_param_types.put(sym, ptys);
-                                            var rty: ir.ValType = if (fp.flags.is_setter) .void_t else inferFnReturnType(&mod.hir, &mod.sint, op.value, sema);
+                                            try ctx.fn_nodes.put(sym, .{ .mod = mod, .node = op.value });
+                                            const result = try ctx.fnResult(mod, op.value, null, if (is_st) 0 else sema.class_to_shape.get(cname) orelse 0);
+                                            var rty: ir.ValType = if (fp.flags.is_setter) .void_t else result.ty;
                                             if (rty == .i64_t and flow.returnsFloat(mod, op.value)) rty = .f64_t;
                                             try ctx.fn_return_types.put(sym, rty);
                                             if (!fp.flags.is_setter) {
-                                                if (inferFnReturnShape(&mod.hir, &mod.sint, op.value, sema)) |rs| {
+                                                if (result.shape) |rs| {
                                                     try ctx.fn_return_shapes.put(sym, rs);
                                                 }
                                             }
@@ -479,7 +501,18 @@ pub const LowerContext = struct {
                     const ik = mod.hir.kindOf(vp.init);
                     if (ik == .arrow_fn or ik == .fn_expr or ik == .literal_regex) continue;
                 }
-                const info = inferModuleGlobalInfo(mod, vp, sema, &ctx.fn_return_types, &ctx.fn_return_shapes, ctx.next_global_slot);
+                var info = inferModuleGlobalInfo(mod, vp, sema, &ctx.fn_return_types, &ctx.fn_return_shapes, ctx.next_global_slot);
+                if (info.ty == .i64_t) {
+                    const t = try types.moduleVariable(.{ .mod = mod, .node = s });
+                    if (pointerType(t)) |ty| {
+                        info.ty = ty;
+                        if (t == .class) info.shape_id = t.class;
+                    } else if (t == .boolean) {
+                        info.ty = .bool_t;
+                    } else if (t == .number and flow.float_vars.contains(vname)) {
+                        info.ty = .f64_t;
+                    }
+                }
                 ctx.next_global_slot += 1;
                 const owned_name = try allocator.dupe(u8, vname);
                 try ctx.owned_keys.append(allocator, owned_name);
@@ -492,7 +525,79 @@ pub const LowerContext = struct {
             if (mod.kind == .json or mod.root == hir_mod.none_node_id) continue;
             try ctx.lowerModule(mod);
         }
+        try ctx.finishShapeTable();
         return ctx.module_ir;
+    }
+
+    const FnResult = struct { ty: ir.ValType, shape: ?sema_mod.ShapeId };
+
+    /// The representation of what `node` returns, from its annotation or else from its body.
+    fn fnResult(self: *LowerContext, mod: *const mg.LoadedModule, node: NodeId, outer: ?*const static_types.Scope, this: sema_mod.ShapeId) !FnResult {
+        var result: FnResult = .{
+            .ty = inferFnReturnType(&mod.hir, &mod.sint, node, self.sema),
+            .shape = inferFnReturnShape(&mod.hir, &mod.sint, node, self.sema),
+        };
+        if (hir_mod.fnDeclOf(&mod.hir, node).return_type != hir_mod.none_node_id) return result;
+        const t = try self.types.?.resultOf(mod, node, outer, this);
+        if (pointerType(t)) |ty| {
+            result.ty = ty;
+            if (t == .class) result.shape = t.class;
+        } else if (t == .boolean) {
+            result.ty = .bool_t;
+        }
+        return result;
+    }
+
+    const shape_table_symbol = "__home_shape_table";
+
+    /// Property reads by name need the field names of compiled objects at run time. Define the
+    /// function that registers them, or drop the call to it when nothing reads by name.
+    fn finishShapeTable(self: *LowerContext) !void {
+        const call = self.shape_table_call orelse return;
+        var used = std.AutoHashMap(sema_mod.ShapeId, void).init(self.allocator);
+        defer used.deinit();
+        var by_name = false;
+        for (self.module_ir.functions.items) |*f| {
+            for (f.insts.items) |inst| switch (inst.op) {
+                .get_prop_ic, .set_prop_ic => by_name = true,
+                .call_static => {
+                    if (inst.symbol) |s| {
+                        if (std.mem.eql(u8, s, "__home_rt_has_prop_str")) by_name = true;
+                    }
+                },
+                .alloc_aot_obj => if (inst.shape_id > 0) try used.put(inst.shape_id, {}),
+                else => {},
+            };
+        }
+        if (!by_name) {
+            const main = &self.module_ir.functions.items[call.function];
+            const insts = &main.blocks.items[0].insts;
+            const at = std.mem.indexOfScalar(ir.InstId, insts.items, call.inst).?;
+            _ = insts.orderedRemove(at);
+            main.insts.items[call.inst].dead = true;
+            return;
+        }
+        var f = try ir.FunctionIr.init(self.allocator, shape_table_symbol, .void_t);
+        errdefer f.deinit();
+        const entry = try f.addBlock();
+        const add = try f.internSymbol("__home_rt_shape_field");
+        // In id order, so the same program always compiles to the same code.
+        for (1..self.sema.shapes.items.len + self.dyn_shapes.items.len + 1) |id| {
+            const sid: sema_mod.ShapeId = @intCast(id);
+            if (!used.contains(sid)) continue;
+            const shape = self.getShape(sid) orelse continue;
+            const sid_v = try f.emit(entry, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = sid });
+            for (shape.fields.items) |field| {
+                const slot = try f.emit(entry, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = field.slot_index });
+                const kind = try f.emit(entry, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @backingInt(field.kind) });
+                const name = try f.emit(entry, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = try self.module_ir.addString(field.name) });
+                const args = try f.emitCallArgs(&.{ sid_v, slot, kind, name });
+                _ = try f.emit(entry, .{ .id = 0, .op = .call_static, .ty = .void_t, .symbol = add, .args_start = args.start, .args_len = args.len });
+            }
+        }
+        const zero = try f.emit(entry, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+        _ = try f.emit(entry, .{ .id = 0, .op = .ret, .ty = .void_t, .a = zero });
+        try self.module_ir.functions.append(self.allocator, f);
     }
 
     fn putFnSig(self: *LowerContext, name: []const u8, rty: ir.ValType, rshape: ?sema_mod.ShapeId) !void {
@@ -620,6 +725,10 @@ pub const LowerContext = struct {
                 .args_start = init_args.start,
                 .args_len = init_args.len,
             });
+            self.shape_table_call = .{
+                .function = self.module_ir.functions.items.len,
+                .inst = try init_fn.emit(builder.cur_block, .{ .id = 0, .op = .call_static, .ty = .void_t, .symbol = try init_fn.internSymbol(shape_table_symbol) }),
+            };
             for (self.non_empty_mod_inits.items) |dep_id| {
                 const dep_sym_owned = try std.fmt.allocPrint(self.allocator, "__mod_init_{d}", .{dep_id});
                 defer self.allocator.free(dep_sym_owned);
@@ -679,6 +788,7 @@ pub const LowerContext = struct {
         if (!mod.is_entry and had_top_stmt) {
             try self.non_empty_mod_inits.append(self.allocator, mod.id);
         }
+        if (self.shape_table_call) |*call| call.function = self.module_ir.functions.items.len;
         try self.module_ir.functions.append(self.allocator, init_fn);
     }
 
@@ -689,22 +799,23 @@ pub const LowerContext = struct {
         fn_id: NodeId,
         class_name: ?[]const u8,
     ) !ir.FunctionIr {
-        return self.lowerFunctionWithCaptures(mod, sym_name, fn_id, class_name, &.{});
+        return self.lowerFunctionWithCaptures(mod, sym_name, fn_id, class_name, &.{}, null);
     }
 
     /// Record the signatures of a function lowered from a closure expression named `tag`.
-    fn declareClosure(self: *LowerContext, mod: *const mg.LoadedModule, sym: []const u8, tag: []const u8, node: NodeId) !void {
-        const ret = inferFnReturnType(&mod.hir, &mod.sint, node, self.sema);
-        const cb_params = try computeFnParamTypes(self.allocator, &mod.hir, &mod.sint, node, false, self.sema, 0);
+    fn declareClosure(self: *LowerContext, mod: *const mg.LoadedModule, sym: []const u8, tag: []const u8, node: NodeId, outer: *const static_types.Scope) !void {
+        const ret = (try self.fnResult(mod, node, outer, 0)).ty;
+        try self.fn_nodes.put(sym, .{ .mod = mod, .node = node });
+        const cb_params = try computeFnParamTypes(self.allocator, self.types.?, mod, node, false, 0);
         {
             errdefer self.allocator.free(cb_params);
             try self.owned_param_slices.append(self.allocator, cb_params);
         }
         try self.callback_sigs.put(sym, .{ .params = cb_params, .ret = ret });
         const flow = self.flow.?;
-        const mask = flow.paramMask(mod, node, tag, false);
+        const mask = try flow.paramMask(mod, node, tag, false);
         try self.fn_float_param_masks.put(sym, mask);
-        const params = try computeFnParamTypes(self.allocator, &mod.hir, &mod.sint, node, false, self.sema, mask);
+        const params = try computeFnParamTypes(self.allocator, self.types.?, mod, node, false, mask);
         {
             errdefer self.allocator.free(params);
             try self.owned_param_slices.append(self.allocator, params);
@@ -766,6 +877,7 @@ pub const LowerContext = struct {
         fn_id: NodeId,
         class_name: ?[]const u8,
         captures: []const CaptureSpec,
+        outer_types: ?*const static_types.Names,
     ) !ir.FunctionIr {
         const fp = hir_mod.fnDeclOf(&mod.hir, fn_id);
         const ret_ty = self.fn_return_types.get(sym_name) orelse inferFnReturnType(&mod.hir, &mod.sint, fn_id, self.sema);
@@ -777,6 +889,11 @@ pub const LowerContext = struct {
         const entry = try f.addBlock();
         var builder = FnBuilder.init(self, mod, &f, entry, class_name);
         defer builder.deinit();
+
+        if (outer_types) |names| {
+            builder.local_types.deinit();
+            builder.local_types = try names.clone();
+        }
 
         // Emit `load_closure_env` FIRST in `entry` so the hidden env register (`x15`/`r11`) is captured before any other op!
         const closure_env_v: ?ir.ValueId = if (captures.len > 0)
@@ -812,7 +929,7 @@ pub const LowerContext = struct {
             const has_float_call_arg = user_pi < 64 and ((float_arg_mask >> @intCast(user_pi)) & 1) != 0;
             // Monomorphic untyped-JS & `: number` float parameter specialization!
             if (!pp.flags.is_rest and !is_pat_param and pp.type_annotation == hir_mod.none_node_id and pty == .nanbox_t) {
-                pty = if (body_uses_floats or has_float_call_arg) .f64_t else .i64_t;
+                pty = untypedParamType(&mod.hir, &mod.sint, pp, try self.types.?.defaultType(mod, fn_id, user_pi), body_uses_floats or has_float_call_arg);
             } else if (!pp.flags.is_rest and !is_pat_param and pty == .i64_t and has_float_call_arg and isNumberTypeAnnotation(&mod.hir, &mod.sint, pp.type_annotation)) {
                 pty = .f64_t;
             }
@@ -832,11 +949,13 @@ pub const LowerContext = struct {
             } else if (pp.flags.is_rest) {
                 try builder.array_elem_types.put(pv, .i64_t);
             }
+            const ptype = try builder.paramType(pp, .unknown);
             if (is_pat_param) {
-                try builder.bindDestructurePattern(pp.name, pv, param_sid, true);
+                try builder.bindDestructurePattern(pp.name, pv, param_sid, ptype, true);
             } else {
                 try builder.env.put(pname, pv);
                 if (param_sid) |sid| try builder.local_shapes.put(pname, sid);
+                try builder.local_types.put(pname, ptype);
             }
             p_idx += 1;
         }
@@ -873,7 +992,7 @@ pub const LowerContext = struct {
             } else {
                 // Arrow expression body: `(x) => x * 2`
                 const raw = try builder.lowerExpr(fp.body);
-                const rv = try emitNumberAs(&f, builder.cur_block, raw, f.return_type);
+                const rv = try builder.coerceReturn(raw, f.return_type);
                 _ = try f.emit(builder.cur_block, .{ .id = 0, .op = .ret, .ty = .void_t, .a = rv });
             }
         }
@@ -928,6 +1047,8 @@ const FnBuilder = struct {
     boxed_cells: std.StringHashMap(ir.ValueId),
     boxed_cell_types: std.StringHashMap(ir.ValType),
     local_shapes: std.StringHashMap(sema_mod.ShapeId),
+    /// Static types of the names in scope. A name that is bound but missing here is `unknown`.
+    local_types: static_types.Names,
     val_shapes: std.AutoHashMap(ir.ValueId, sema_mod.ShapeId),
     array_elem_types: std.AutoHashMap(ir.ValueId, ir.ValType),
     nested_array_elem_types: std.AutoHashMap(ir.ValueId, ir.ValType),
@@ -984,6 +1105,7 @@ const FnBuilder = struct {
             .boxed_cells = std.StringHashMap(ir.ValueId).init(ctx.allocator),
             .boxed_cell_types = std.StringHashMap(ir.ValType).init(ctx.allocator),
             .local_shapes = std.StringHashMap(sema_mod.ShapeId).init(ctx.allocator),
+            .local_types = static_types.Names.init(ctx.allocator),
             .val_shapes = std.AutoHashMap(ir.ValueId, sema_mod.ShapeId).init(ctx.allocator),
             .array_elem_types = std.AutoHashMap(ir.ValueId, ir.ValType).init(ctx.allocator),
             .nested_array_elem_types = std.AutoHashMap(ir.ValueId, ir.ValType).init(ctx.allocator),
@@ -1021,6 +1143,7 @@ const FnBuilder = struct {
         self.boxed_cells.deinit();
         self.boxed_cell_types.deinit();
         self.local_shapes.deinit();
+        self.local_types.deinit();
         self.val_shapes.deinit();
         self.array_elem_types.deinit();
         self.nested_array_elem_types.deinit();
@@ -1079,6 +1202,7 @@ const FnBuilder = struct {
         boxed_cells: std.StringHashMap(ir.ValueId),
         boxed_cell_types: std.StringHashMap(ir.ValType),
         local_shapes: std.StringHashMap(sema_mod.ShapeId),
+        local_types: static_types.Names,
         local_fn_aliases: std.StringHashMap([]const u8),
         prev_depth: u32,
 
@@ -1088,6 +1212,7 @@ const FnBuilder = struct {
             self.boxed_cells.deinit();
             self.boxed_cell_types.deinit();
             self.local_shapes.deinit();
+            self.local_types.deinit();
             self.local_fn_aliases.deinit();
         }
     };
@@ -1099,6 +1224,7 @@ const FnBuilder = struct {
             .boxed_cells = try self.boxed_cells.clone(),
             .boxed_cell_types = try self.boxed_cell_types.clone(),
             .local_shapes = try self.local_shapes.clone(),
+            .local_types = try self.local_types.clone(),
             .local_fn_aliases = try self.local_fn_aliases.clone(),
             .prev_depth = self.scope_depth,
         };
@@ -1125,12 +1251,14 @@ const FnBuilder = struct {
         self.boxed_cells.deinit();
         self.boxed_cell_types.deinit();
         self.local_shapes.deinit();
+        self.local_types.deinit();
         self.local_fn_aliases.deinit();
         self.env = snap.env;
         self.mutable_locals = snap.mutable_locals;
         self.boxed_cells = snap.boxed_cells;
         self.boxed_cell_types = snap.boxed_cell_types;
         self.local_shapes = snap.local_shapes;
+        self.local_types = snap.local_types;
         self.local_fn_aliases = snap.local_fn_aliases;
         self.scope_depth = snap.prev_depth;
     }
@@ -1269,7 +1397,8 @@ const FnBuilder = struct {
             _ = self.mutable_locals.remove(vname);
             _ = self.local_fn_aliases.remove(vname);
         }
-        if (val_shape) |sid| try self.local_shapes.put(vname, sid);
+        if (val_shape) |sid| try self.local_shapes.put(vname, sid) else _ = self.local_shapes.remove(vname);
+        try self.local_types.put(vname, .unknown);
     }
 
     fn lowerStmt(self: *FnBuilder, id: NodeId) anyerror!void {
@@ -1293,6 +1422,7 @@ const FnBuilder = struct {
                         try self.local_fn_aliases.put(fname, clo_res.sym_name);
                     }
                     try self.env.put(fname, clo_res.closure_val);
+                    try self.local_types.put(fname, try self.typeOf(id));
                 }
             },
             .let_decl, .const_decl, .var_decl => {
@@ -1301,13 +1431,15 @@ const FnBuilder = struct {
 
                 // Array or Object destructuring (recursive, supporting renamed `{ a: x }`, defaults, nested patterns, and `...rest`!)
                 if (vp.name != hir_mod.none_node_id and (self.hir.kindOf(vp.name) == .array_pattern or self.hir.kindOf(vp.name) == .object_pattern)) {
+                    const rhs_type = try self.ctx.types.?.variableType(&self.scope(), vp);
                     const rhs = try self.lowerExpr(vp.init);
                     const rhs_sid = self.shapeOfValue(vp.init, rhs);
-                    try self.bindDestructurePattern(vp.name, rhs, rhs_sid, is_mut);
+                    try self.bindDestructurePattern(vp.name, rhs, rhs_sid, rhs_type, is_mut);
                     return;
                 }
 
                 const vname = identText(self.hir, self.sint, vp.name) orelse return;
+                const var_type = try self.ctx.types.?.variableType(&self.scope(), vp);
 
                 // Arrow function / function expression binding (`const f = (x) => ...`), supporting lexical captures!
                 if (vp.init != hir_mod.none_node_id and (self.hir.kindOf(vp.init) == .arrow_fn or self.hir.kindOf(vp.init) == .fn_expr)) {
@@ -1319,6 +1451,7 @@ const FnBuilder = struct {
                         try self.local_fn_aliases.put(vname, clo_res.sym_name);
                     }
                     try self.env.put(vname, clo_res.closure_val);
+                    try self.local_types.put(vname, var_type);
                     return;
                 }
 
@@ -1333,6 +1466,13 @@ const FnBuilder = struct {
                     val = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = val });
                 }
 
+                // The slot of a variable that later holds a fraction has to be f64 from the start.
+                if (var_type == .number and self.f.insts.items[val].ty == .i64_t and self.ctx.flow.?.mayHoldFraction(self.mod, id)) {
+                    val = try self.toF64(val);
+                }
+
+                val = try self.noteType(val, var_type);
+                try self.local_types.put(vname, var_type);
                 const val_shape = self.val_shapes.get(val);
                 const val_arr_ety = self.array_elem_types.get(val);
                 const val_nested_ety = self.nested_array_elem_types.get(val);
@@ -1413,6 +1553,9 @@ const FnBuilder = struct {
                     if (identText(self.hir, self.sint, cp.callee)) |cn| {
                         if (self.sema.class_to_shape.get(cn)) |sid| try self.local_shapes.put(vname, sid);
                     }
+                } else {
+                    // An outer variable of the same name may have had a shape.
+                    _ = self.local_shapes.remove(vname);
                 }
             },
             .if_stmt => {
@@ -1779,7 +1922,8 @@ const FnBuilder = struct {
                     }
                 }
                 const is_str_iter = (self.f.insts.items[arr_v].ty == .js_string_t);
-                const ety: ir.ValType = if (is_str_iter) .js_string_t else (self.array_elem_types.get(arr_v) orelse .i64_t);
+                const elem_type: StaticType = if (pre_arr_v != null) .unknown else (try self.typeOf(fop.source)).element();
+                const ety: ir.ValType = if (is_str_iter) .js_string_t else self.elemValType(arr_v, elem_type);
                 const len_v = try self.f.emit(self.cur_block, .{
                     .id = 0,
                     .op = if (is_str_iter) .str_len else .array_len,
@@ -1815,13 +1959,14 @@ const FnBuilder = struct {
                 try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb, .label = my_label, .finally_depth = self.finally_stack.items.len });
                 self.cur_block = body_bb;
                 const cur_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = idx_slot });
-                const elem_v: ir.ValueId = if (is_arr_keys)
+                const raw_elem_v: ir.ValueId = if (is_arr_keys)
                     cur_i
                 else if (is_str_iter) blk: {
                     const one_c = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
                     const end_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = cur_i, .b = one_c });
                     break :blk try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_substring, .ty = .js_string_t, .a = arr_v, .b = cur_i, .c = end_i });
                 } else try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = ety, .a = arr_v, .b = cur_i });
+                const elem_v = try self.noteType(raw_elem_v, elem_type);
                 if (ety == .js_array_t) {
                     if (self.nested_array_elem_types.get(arr_v)) |nety| {
                         try self.array_elem_types.put(elem_v, nety);
@@ -1838,6 +1983,10 @@ const FnBuilder = struct {
                         try self.env.put(ename, elem_v);
                         _ = self.mutable_locals.remove(ename);
                     }
+                    try self.local_types.put(ename, if (is_str_iter) .string else elem_type);
+                    if (self.val_shapes.get(elem_v)) |sid| try self.local_shapes.put(ename, sid) else _ = self.local_shapes.remove(ename);
+                } else if (target_name_node != hir_mod.none_node_id and self.hir.kindOf(target_name_node) == .object_pattern) {
+                    try self.bindDestructurePattern(target_name_node, elem_v, self.val_shapes.get(elem_v), elem_type, is_mutable_target);
                 } else if (target_name_node != hir_mod.none_node_id and self.hir.kindOf(target_name_node) == .array_pattern) {
                     const pat_elems = hir_mod.patternElements(self.hir, target_name_node);
                     if (is_arr_entries) {
@@ -2088,6 +2237,7 @@ const FnBuilder = struct {
                             if (identText(self.hir, self.sint, tp.catch_param)) |ep_name| {
                                 _ = self.mutable_locals.remove(ep_name);
                                 try self.env.put(ep_name, exc_val);
+                                try self.local_types.put(ep_name, if (caught_shape) |csid| .{ .class = csid } else .unknown);
                                 if (caught_shape) |csid| {
                                     try self.local_shapes.put(ep_name, csid);
                                 }
@@ -2186,11 +2336,7 @@ const FnBuilder = struct {
                     }
                     return;
                 }
-                if (self.f.return_type == .f64_t and self.f.insts.items[val].ty == .i64_t) {
-                    val = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = val });
-                } else if (self.f.return_type == .i64_t and self.f.insts.items[val].ty == .f64_t) {
-                    val = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = val });
-                }
+                val = try self.coerceReturn(val, self.f.return_type);
                 try self.emitActiveFinallyBlocks(0);
                 if (!self.blockHasTerminator(self.cur_block)) {
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .ret, .ty = .void_t, .a = val });
@@ -2203,6 +2349,317 @@ const FnBuilder = struct {
     }
 
     fn lowerExpr(self: *FnBuilder, id: NodeId) anyerror!ir.ValueId {
+        const v = try self.lowerExprValue(id);
+        if (id == hir_mod.none_node_id) return v;
+        return switch (self.hir.kindOf(id)) {
+            .identifier, .member_access, .element_access, .call_expr => self.noteType(v, try self.typeOf(id)),
+            else => v,
+        };
+    }
+
+    // ---- static types ----
+
+    fn scope(self: *const FnBuilder) static_types.Scope {
+        return .{
+            .mod = self.mod,
+            .names = &self.local_types,
+            .this = self.local_shapes.get("this") orelse 0,
+            .bound = .{ .context = self, .contains = isLocalName },
+        };
+    }
+
+    fn isLocalName(context: *const anyopaque, name: []const u8) bool {
+        const self: *const FnBuilder = @ptrCast(@alignCast(context));
+        return self.env.contains(name) or self.mutable_locals.contains(name) or self.boxed_cells.contains(name);
+    }
+
+    fn typeOf(self: *FnBuilder, id: NodeId) !StaticType {
+        return self.ctx.types.?.expression(&self.scope(), id);
+    }
+
+    /// The type of a parameter: its annotation, else what it is given, else its default value.
+    fn paramType(self: *FnBuilder, pp: hir_mod.ParameterPayload, given: StaticType) !StaticType {
+        if (pp.type_annotation != hir_mod.none_node_id) return self.ctx.types.?.fromNode(self.mod, pp.type_annotation);
+        return if (given == .unknown) self.typeOf(pp.default_value) else given;
+    }
+
+    /// Record what `t` says about `v`, a value whose own type may only be "64 bits".
+    fn noteType(self: *FnBuilder, v: ir.ValueId, t: StaticType) !ir.ValueId {
+        const inst = &self.f.insts.items[v];
+        if (inst.ty == .i64_t) switch (inst.op) {
+            // These are typed by an array element or a callback, which defaults to i64.
+            .get_packed_elem, .call_closure, .load_local => {
+                if (pointerType(t)) |ty| inst.ty = ty;
+                if (t == .boolean and inst.op == .call_closure) inst.ty = .bool_t;
+            },
+            else => {},
+        };
+        switch (t) {
+            .class => |sid| {
+                const is_pointer = switch (inst.ty) {
+                    .aot_obj_t => true,
+                    .nanbox_t => inst.op == .param or inst.op == .load_local,
+                    else => false,
+                };
+                if (is_pointer and !self.val_shapes.contains(v)) try self.val_shapes.put(v, sid);
+            },
+            .array => |elem| if (inst.ty == .js_array_t and (self.array_elem_types.get(v) orelse .i64_t) == .i64_t) {
+                if (elem.* == .string) try self.array_elem_types.put(v, .js_string_t);
+                if (elem.* == .array) {
+                    try self.array_elem_types.put(v, .js_array_t);
+                    if (!self.nested_array_elem_types.contains(v)) {
+                        try self.nested_array_elem_types.put(v, if (elem.array.* == .string) .js_string_t else .i64_t);
+                    }
+                }
+            },
+            else => {},
+        }
+        return v;
+    }
+
+    /// How the elements of array `arr` are read, given their static type.
+    fn elemValType(self: *const FnBuilder, arr: ir.ValueId, elem: StaticType) ir.ValType {
+        const known = self.array_elem_types.get(arr) orelse .i64_t;
+        return if (known == .i64_t) pointerType(elem) orelse known else known;
+    }
+
+    fn unboxPtr(self: *FnBuilder, v: ir.ValueId, ty: ir.ValType) !ir.ValueId {
+        const args = try self.f.emitCallArgs(&.{v});
+        return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = ty, .symbol = try self.f.internSymbol("__home_rt_unbox_ptr"), .args_start = args.start, .args_len = args.len });
+    }
+
+    /// Unbox a property value of static type `t`. It stays boxed when the type is not known.
+    fn unboxAs(self: *FnBuilder, v: ir.ValueId, t: StaticType) !ir.ValueId {
+        if (self.f.insts.items[v].ty != .nanbox_t) return v;
+        if (pointerType(t)) |ty| return self.noteType(try self.unboxPtr(v, ty), t);
+        return switch (t) {
+            .number => self.toF64(v),
+            .boolean => self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_bool, .ty = .bool_t, .a = v }),
+            else => v,
+        };
+    }
+
+    /// Box `v` as a JavaScript value, tagging pointers. `t` tells pointers held as i64 from numbers.
+    fn boxValue(self: *FnBuilder, v: ir.ValueId, t: StaticType) !ir.ValueId {
+        const have = self.f.insts.items[v].ty;
+        const ty = if (have == .i64_t) pointerType(t) orelse have else have;
+        const tag: i64 = switch (ty) {
+            .aot_obj_t => 1,
+            .js_string_t => 2,
+            .js_closure_t => 6,
+            .js_array_t => 7,
+            else => return self.boxToNanbox(v),
+        };
+        const tag_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = tag });
+        const args = try self.f.emitCallArgs(&.{ v, tag_v });
+        return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .nanbox_t, .symbol = try self.f.internSymbol("__home_rt_box_ptr"), .args_start = args.start, .args_len = args.len });
+    }
+
+    /// Read a property by name, from an object whose layout is not known here.
+    fn readProp(self: *FnBuilder, obj: ir.ValueId, name: []const u8, t: StaticType) !ir.ValueId {
+        const str_id = try self.ctx.module_ir.addString(name);
+        const v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_prop_ic, .ty = .nanbox_t, .a = obj, .imm_i64 = str_id });
+        return self.unboxAs(v, t);
+    }
+
+    fn writeProp(self: *FnBuilder, obj: ir.ValueId, name: []const u8, v: ir.ValueId, t: StaticType) !void {
+        const boxed = try self.boxValue(v, t);
+        const str_id = try self.ctx.module_ir.addString(name);
+        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .set_prop_ic, .ty = .void_t, .a = obj, .b = boxed, .imm_i64 = str_id });
+    }
+
+    /// Convert a returned value to the representation callers expect.
+    fn coerceReturn(self: *FnBuilder, v: ir.ValueId, want: ir.ValType) !ir.ValueId {
+        const inst = self.f.insts.items[v];
+        if (inst.ty == .nanbox_t) {
+            if (inst.op == .const_undef) return v;
+            switch (want) {
+                .js_string_t, .js_array_t, .aot_obj_t => return self.unboxPtr(v, want),
+                .f64_t => if (inst.op == .get_prop_ic) return self.toF64(v),
+                .bool_t => if (inst.op == .get_prop_ic) return self.unboxAs(v, .boolean),
+                else => {},
+            }
+        }
+        return emitNumberAs(self.f, self.cur_block, v, want);
+    }
+
+    // ---- calls by symbol ----
+
+    /// Add the default values of the parameters a call leaves out or passes `undefined` for.
+    fn fillDefaults(self: *FnBuilder, sym: []const u8, args: *std.ArrayListUnmanaged(ir.ValueId), args_hir: []const NodeId, has_this: bool) !void {
+        const decl = self.ctx.fn_nodes.get(sym) orelse return;
+        for (args_hir) |a| if (self.hir.kindOf(a) == .spread) return;
+        const hir = &decl.mod.hir;
+        const params = hir_mod.fnParams(hir, decl.node);
+        const base: usize = @intFromBool(has_this);
+        var needed: usize = 0;
+        for (params, 0..) |pid, i| {
+            if (hir_mod.parameterOf(hir, pid).flags.is_rest) break;
+            needed = i + 1;
+        }
+        const param_types = self.ctx.fn_param_types.get(sym) orelse return;
+        for (params[0..needed], 0..) |pid, i| {
+            const pp = hir_mod.parameterOf(hir, pid);
+            const at = base + i;
+            const given = at < args.items.len;
+            if (given and pp.default_value == hir_mod.none_node_id) continue;
+            if (given and self.f.insts.items[args.items[at]].op != .const_undef) {
+                // An optional parameter passed on may be missing too. A pointer is null then.
+                const have = self.f.insts.items[args.items[at]].ty;
+                const may_be_missing = (have == .js_string_t or have == .js_array_t or have == .aot_obj_t) and
+                    i < args_hir.len and switch (self.hir.kindOf(args_hir[i])) {
+                    .identifier, .member_access, .element_access, .call_expr, .conditional => true,
+                    else => false,
+                };
+                if (may_be_missing) args.items[at] = try self.defaultIfNull(decl, i, args.items, has_this, at);
+                continue;
+            }
+            const value = (try self.lowerDefault(decl, i, args.items, has_this)) orelse switch (param_types[at]) {
+                .nanbox_t => try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t }),
+                .f64_t => try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = std.math.nan(f64) }),
+                else => try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 }),
+            };
+            if (given) args.items[at] = value else try args.append(self.allocator, value);
+        }
+    }
+
+    fn defaultIfNull(self: *FnBuilder, decl: ClassDeclRef, index: usize, args: []const ir.ValueId, has_this: bool, at: usize) !ir.ValueId {
+        const v = args[at];
+        const ty = self.f.insts.items[v].ty;
+        const slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = ty, .imm_i64 = 1 });
+        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = v });
+        const default_bb = try self.f.addBlock();
+        const merge_bb = try self.f.addBlock();
+        const zero = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+        const is_null = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = v, .b = zero });
+        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = is_null, .target_block = default_bb, .else_block = merge_bb });
+        self.cur_block = default_bb;
+        const value = (try self.lowerDefault(decl, index, args, has_this)) orelse v;
+        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = value });
+        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = merge_bb });
+        self.cur_block = merge_bb;
+        return self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = ty, .a = slot });
+    }
+
+    /// Evaluate the default value of parameter `index` where it is declared: it sees the parameters
+    /// before it and `this`, not the variables of the caller.
+    fn lowerDefault(self: *FnBuilder, decl: ClassDeclRef, index: usize, args: []const ir.ValueId, has_this: bool) !?ir.ValueId {
+        const hir = &decl.mod.hir;
+        const params = hir_mod.fnParams(hir, decl.node);
+        const value = hir_mod.parameterOf(hir, params[index]).default_value;
+        if (value == hir_mod.none_node_id) return null;
+        if (decl.mod != self.mod) return self.lowerCrossModConst(hir, &decl.mod.sint, value);
+        switch (hir.kindOf(value)) {
+            .literal_number, .literal_string, .literal_bool => return try self.lowerExpr(value),
+            else => {},
+        }
+        var snap = try self.saveScope();
+        defer self.restoreScope(&snap);
+        self.env.clearRetainingCapacity();
+        self.mutable_locals.clearRetainingCapacity();
+        self.boxed_cells.clearRetainingCapacity();
+        self.local_shapes.clearRetainingCapacity();
+        self.local_types.clearRetainingCapacity();
+        const base: usize = @intFromBool(has_this);
+        if (has_this) {
+            try self.env.put("this", args[0]);
+            if (self.val_shapes.get(args[0])) |sid| try self.local_shapes.put("this", sid);
+        }
+        for (params[0..index], args[base..][0..index]) |pid, arg| {
+            const pp = hir_mod.parameterOf(hir, pid);
+            const name = identText(hir, &decl.mod.sint, pp.name) orelse continue;
+            const t = try self.paramType(pp, .unknown);
+            try self.env.put(name, try self.noteType(arg, t));
+            try self.local_types.put(name, t);
+            if (self.val_shapes.get(arg)) |sid| try self.local_shapes.put(name, sid);
+        }
+        return try self.lowerExpr(value);
+    }
+
+    /// Call the function `sym` directly with `args`.
+    fn callSymbol(self: *FnBuilder, sym: []const u8, args: []ir.ValueId) !ir.ValueId {
+        try self.coerceCallArgs(sym, args);
+        const span = try self.f.emitCallArgs(args);
+        const v = try self.f.emit(self.cur_block, .{
+            .id = 0,
+            .op = .call_static,
+            .ty = self.ctx.fn_return_types.get(sym) orelse .i64_t,
+            .symbol = try self.f.internSymbol(sym),
+            .args_start = span.start,
+            .args_len = span.len,
+            .catch_block = self.active_catch_block,
+        });
+        if (self.ctx.fn_return_shapes.get(sym)) |sid| try self.val_shapes.put(v, sid);
+        return v;
+    }
+
+    /// The function a callback name stands for, when a direct call can reach it.
+    fn callbackTarget(self: *FnBuilder, name: []const u8) ?[]const u8 {
+        if (self.local_fn_aliases.get(name)) |sym| return sym;
+        if (isLocalName(self, name) and !self.ctx.fn_return_types.contains(name)) return null;
+        return if (self.ctx.fn_decls.contains(name)) name else null;
+    }
+
+    /// Whether `node` names a function or closure that `callNamedCallback` can call.
+    fn isNamedCallback(self: *FnBuilder, node: NodeId) !bool {
+        const name = identText(self.hir, self.sint, node) orelse return false;
+        if (self.callbackTarget(name)) |sym| {
+            const decl = self.ctx.fn_nodes.get(sym) orelse return false;
+            const params = hir_mod.fnParams(&decl.mod.hir, decl.node);
+            return params.len == 0 or !hir_mod.parameterOf(&decl.mod.hir, params[params.len - 1]).flags.is_rest;
+        }
+        return isLocalName(self, name) and try self.typeOf(node) == .function;
+    }
+
+    fn callNamedCallback(self: *FnBuilder, node: NodeId, given: []const ir.ValueId) !ir.ValueId {
+        const name = identText(self.hir, self.sint, node).?;
+        var args: std.ArrayListUnmanaged(ir.ValueId) = .empty;
+        defer args.deinit(self.allocator);
+        try args.appendSlice(self.allocator, given);
+        if (self.callbackTarget(name)) |sym| {
+            // A callback receives more arguments than it usually declares.
+            args.shrinkRetainingCapacity(@min(given.len, self.ctx.fn_param_types.get(sym).?.len));
+            try self.fillDefaults(sym, &args, &.{}, false);
+            return self.callSymbol(sym, args.items);
+        }
+        var closure = try self.lowerExpr(node);
+        var ty: ir.ValType = .i64_t;
+        if (self.known_closures.get(closure)) |known| {
+            args.shrinkRetainingCapacity(@min(given.len, self.ctx.fn_param_types.get(known.symbol).?.len));
+            try self.coerceCallArgs(known.symbol, args.items);
+            ty = self.ctx.fn_return_types.get(known.symbol) orelse .i64_t;
+            closure = known.direct;
+        }
+        const span = try self.f.emitCallArgs(args.items);
+        return self.f.emit(self.cur_block, .{
+            .id = 0,
+            .op = .call_closure,
+            .ty = ty,
+            .a = closure,
+            .args_start = span.start,
+            .args_len = span.len,
+            .catch_block = self.active_catch_block,
+        });
+    }
+
+    /// Whether the callback `node` returns f64.
+    fn callbackReturnsFloat(self: *FnBuilder, node: NodeId) bool {
+        if (identText(self.hir, self.sint, node)) |name| {
+            const sym = self.callbackTarget(name) orelse return false;
+            return self.ctx.fn_return_types.get(sym) == .f64_t;
+        }
+        return self.ctx.flow.?.mayReturnFraction(self.mod, node) or
+            subtreeHasFloat(self.hir, self.sint, hir_mod.fnDeclOf(self.hir, node).body);
+    }
+
+    /// Run a callback on `args`, whose static types are `types`: inline when it is written in place.
+    fn evalCallback(self: *FnBuilder, node: NodeId, args: []const ir.ValueId, types: []const StaticType, default_ret_ty: ir.ValType) anyerror!ir.ValueId {
+        if (self.hir.kindOf(node) != .identifier) return self.evalInlineCallback(node, args, types, default_ret_ty);
+        const v = try self.callNamedCallback(node, args);
+        return self.noteType(v, try self.ctx.types.?.callbackResult(&self.scope(), node, types));
+    }
+
+    fn lowerExprValue(self: *FnBuilder, id: NodeId) anyerror!ir.ValueId {
         if (id == hir_mod.none_node_id) {
             return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
         }
@@ -2633,7 +3090,9 @@ const FnBuilder = struct {
                             owned_name = true;
                         }
                     }
-                    const pv = try self.lowerExpr(op.value);
+                    var pv = try self.lowerExpr(op.value);
+                    if (pname != null and self.f.insts.items[pv].ty == .i64_t and self.ctx.flow.?.names.contains(pname.?) and
+                        try self.typeOf(op.value) == .number) pv = try self.toF64(pv);
                     const pty = self.f.insts.items[pv].ty;
                     const fkind = valTypeToFieldKind(pty);
                     const nsh = self.shapeOfValue(op.value, pv);
@@ -3754,6 +4213,7 @@ const FnBuilder = struct {
                     for (args_hir) |a| try call_vals.append(self.allocator, try self.lowerExpr(a));
                     const ctor_sym = try std.fmt.allocPrint(self.allocator, "{s}__ctor", .{ctor_cls});
                     defer self.allocator.free(ctor_sym);
+                    try self.fillDefaults(ctor_sym, &call_vals, args_hir, true);
                     try self.coerceCallArgs(ctor_sym, call_vals.items);
                     const arg_span = try self.f.emitCallArgs(call_vals.items);
                     const interned = try self.f.internSymbol(ctor_sym);
@@ -4170,14 +4630,7 @@ const FnBuilder = struct {
                         }
                     }
                 }
-                const str_id = try self.ctx.module_ir.addString(fname);
-                return self.f.emit(self.cur_block, .{
-                    .id = 0,
-                    .op = .get_prop_ic,
-                    .ty = .nanbox_t,
-                    .a = obj,
-                    .imm_i64 = str_id,
-                });
+                return self.readProp(obj, fname, try self.typeOf(id));
             },
             .assignment => {
                 const ap = hir_mod.assignmentOf(self.hir, id);
@@ -4452,10 +4905,10 @@ const FnBuilder = struct {
                         }
                     }
                     const cb_kind = self.hir.kindOf(args_hir[0]);
-                    if ((cb_kind == .arrow_fn or cb_kind == .fn_expr) and isInlineArrayHof(mname)) {
+                    if (isInlineArrayHof(mname) and (cb_kind == .arrow_fn or cb_kind == .fn_expr or try self.isNamedCallback(args_hir[0]))) {
                         const recv = try self.lowerExpr(mp.object);
                         if (self.f.insts.items[recv].ty == .js_array_t) {
-                            return self.lowerInlineArrayHof(recv, mname, args_hir);
+                            return self.lowerInlineArrayHof(recv, try self.typeOf(mp.object), mname, args_hir);
                         }
                         if (std.mem.eql(u8, mname, "forEach") and self.f.insts.items[recv].ty == .raw_ptr_t and self.map_val_types.contains(recv)) {
                             // Zero-closure inlined `map.forEach((v, k) => ...)` / `set.forEach((v) => ...)`!
@@ -4481,7 +4934,7 @@ const FnBuilder = struct {
                             const ci = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = i_slot });
                             const kv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = kty, .a = keys_arr, .b = ci });
                             const vv = if (is_set_r) kv else try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = vty, .a = vals_arr, .b = ci });
-                            _ = try self.evalInlineCallback(args_hir[0], &.{ vv, kv, recv }, .i64_t);
+                            _ = try self.evalCallback(args_hir[0], &.{ vv, kv, recv }, &.{}, .i64_t);
                             const ni = try self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ci, .b = c1 });
                             _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = i_slot, .b = ni });
                             const more = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = ni, .b = len_v });
@@ -4514,7 +4967,7 @@ const FnBuilder = struct {
                             _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = got_v });
                             _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
                             self.cur_block = miss_bb;
-                            const comp_v = try self.evalInlineCallback(args_hir[1], &.{k}, vty);
+                            const comp_v = try self.evalInlineCallback(args_hir[1], &.{k}, &.{}, vty);
                             const sp_s = try self.f.emitCallArgs(&.{ recv_m, k, comp_v, is_str_k });
                             _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .raw_ptr_t, .symbol = try self.f.internSymbol("__home_rt_map_set"), .args_start = sp_s.start, .args_len = sp_s.len });
                             _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = comp_v });
@@ -6115,6 +6568,7 @@ const FnBuilder = struct {
                             const skey = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ oname, mname });
                             defer self.allocator.free(skey);
                             if (self.ctx.class_static_methods.get(skey)) |static_sym| {
+                                try self.fillDefaults(static_sym, &lowered_args, args_hir, false);
                                 try self.coerceCallArgs(static_sym, lowered_args.items);
                                 const sp = try self.f.emitCallArgs(lowered_args.items);
                                 const rty = self.ctx.fn_return_types.get(static_sym) orelse .i64_t;
@@ -6144,6 +6598,7 @@ const FnBuilder = struct {
                                                 defer m_args.deinit(self.allocator);
                                                 try m_args.append(self.allocator, this_v);
                                                 try m_args.appendSlice(self.allocator, lowered_args.items);
+                                                try self.fillDefaults(m_sym_owned, &m_args, args_hir, true);
                                                 try self.coerceCallArgs(m_sym_owned, m_args.items);
                                                 const m_span = try self.f.emitCallArgs(m_args.items);
                                                 const m_sym = try self.f.internSymbol(m_sym_owned);
@@ -7866,10 +8321,11 @@ const FnBuilder = struct {
                                         const eq_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = rt_sid, .b = ov_id_v });
                                         _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = eq_v, .target_block = match_bb, .else_block = next_bb });
                                         self.cur_block = match_bb;
-                                        const ov_args = try self.allocator.dupe(ir.ValueId, m_args.items);
-                                        defer self.allocator.free(ov_args);
-                                        try self.coerceCallArgs(ov.sym, ov_args);
-                                        const ov_span = try self.f.emitCallArgs(ov_args);
+                                        var ov_args = try m_args.clone(self.allocator);
+                                        defer ov_args.deinit(self.allocator);
+                                        try self.fillDefaults(ov.sym, &ov_args, args_hir, true);
+                                        try self.coerceCallArgs(ov.sym, ov_args.items);
+                                        const ov_span = try self.f.emitCallArgs(ov_args.items);
                                         const ov_rty = self.ctx.fn_return_types.get(ov.sym) orelse rty;
                                         var ov_v = try self.f.emit(self.cur_block, .{
                                             .id = 0,
@@ -7890,6 +8346,7 @@ const FnBuilder = struct {
                                         self.cur_block = next_bb;
                                     }
                                     // Fallback to base class method implementation.
+                                    try self.fillDefaults(base_sym_owned, &m_args, args_hir, true);
                                     try self.coerceCallArgs(base_sym_owned, m_args.items);
                                     const base_span = try self.f.emitCallArgs(m_args.items);
                                     var base_v = try self.f.emit(self.cur_block, .{
@@ -7916,6 +8373,7 @@ const FnBuilder = struct {
                                 }
                             }
 
+                            try self.fillDefaults(base_sym_owned, &m_args, args_hir, true);
                             try self.coerceCallArgs(base_sym_owned, m_args.items);
                             const m_span = try self.f.emitCallArgs(m_args.items);
                             const m_sym = try self.f.internSymbol(base_sym_owned);
@@ -7952,6 +8410,7 @@ const FnBuilder = struct {
                                                 try c_args.appendSlice(self.allocator, lowered_args.items);
                                                 const ctor_sym = try std.fmt.allocPrint(self.allocator, "{s}__ctor", .{p_ctor_cls});
                                                 defer self.allocator.free(ctor_sym);
+                                                try self.fillDefaults(ctor_sym, &c_args, args_hir, true);
                                                 try self.coerceCallArgs(ctor_sym, c_args.items);
                                                 const c_span = try self.f.emitCallArgs(c_args.items);
                                                 const interned = try self.f.internSymbol(ctor_sym);
@@ -8096,6 +8555,7 @@ const FnBuilder = struct {
                     }
                     // Direct call to local arrow function alias -> zero indirect call overhead!
                     if (self.local_fn_aliases.get(fname)) |alias_sym| {
+                        try self.fillDefaults(alias_sym, &lowered_args, args_hir, false);
                         try self.coerceCallArgs(alias_sym, lowered_args.items);
                         const arg_span = try self.f.emitCallArgs(lowered_args.items);
                         const sym = try self.f.internSymbol(alias_sym);
@@ -8204,17 +8664,7 @@ const FnBuilder = struct {
                             lowered_args.shrinkRetainingCapacity(rest_idx);
                             try lowered_args.append(self.allocator, rest_arr);
                         } else {
-                            var pi = lowered_args.items.len;
-                            while (pi < params.len) : (pi += 1) {
-                                const pp = hir_mod.parameterOf(&fref.mod.hir, params[pi]);
-                                if (pp.default_value != hir_mod.none_node_id) {
-                                    const dv: ?ir.ValueId = if (fref.mod == self.mod)
-                                        try self.lowerExpr(pp.default_value)
-                                    else
-                                        try self.lowerCrossModConst(&fref.mod.hir, &fref.mod.sint, pp.default_value);
-                                    if (dv) |v| try lowered_args.append(self.allocator, v);
-                                }
-                            }
+                            try self.fillDefaults(fname, &lowered_args, args_hir, false);
                         }
                     }
                     try self.coerceCallArgs(fname, lowered_args.items);
@@ -8359,8 +8809,8 @@ const FnBuilder = struct {
         const sym_owned = try std.fmt.allocPrint(self.allocator, "__fn_{s}_{d}", .{ tag, self.ctx.anon_fn_counter });
         self.ctx.anon_fn_counter += 1;
         try self.ctx.owned_keys.append(self.allocator, sym_owned);
-        try self.ctx.declareClosure(self.mod, sym_owned, tag, fn_node);
-        var anon_f = try self.ctx.lowerFunctionWithCaptures(self.mod, sym_owned, fn_node, null, cap_specs.items);
+        try self.ctx.declareClosure(self.mod, sym_owned, tag, fn_node, &self.scope());
+        var anon_f = try self.ctx.lowerFunctionWithCaptures(self.mod, sym_owned, fn_node, null, cap_specs.items, &self.local_types);
         errdefer anon_f.deinit();
         try self.ctx.module_ir.functions.append(self.allocator, anon_f);
 
@@ -8690,7 +9140,7 @@ const FnBuilder = struct {
                 self.cur_block = body_bb;
                 const ci = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = i_slot });
                 const undef_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
-                const mapped = try self.evalInlineCallback(cb_node, &.{ undef_v, ci }, .i64_t);
+                const mapped = try self.evalInlineCallback(cb_node, &.{ undef_v, ci }, &.{ .nothing, .number }, .i64_t);
                 const mty = self.f.insts.items[mapped].ty;
                 try self.array_elem_types.put(out_arr, mty);
                 _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = out_arr, .b = mapped });
@@ -8718,7 +9168,7 @@ const FnBuilder = struct {
             try self.array_elem_types.put(src, kty);
         }
         const cb_slice = [_]NodeId{cb_node};
-        return self.lowerInlineArrayHof(src, "map", &cb_slice);
+        return self.lowerInlineArrayHof(src, try self.typeOf(src_node), "map", &cb_slice);
     }
 
     fn lowerMapGroupBy(self: *FnBuilder, src_node: NodeId, cb_node: NodeId) anyerror!ir.ValueId {
@@ -8753,7 +9203,7 @@ const FnBuilder = struct {
         self.cur_block = body_bb;
         const ci = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = i_slot });
         const ev = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = ety, .a = src, .b = ci });
-        const kv = try self.evalInlineCallback(cb_node, &.{ ev, ci }, .i64_t);
+        const kv = try self.evalInlineCallback(cb_node, &.{ ev, ci }, &.{}, .i64_t);
         const kty = self.f.insts.items[kv].ty;
         try self.map_key_types.put(out_map, kty);
         const is_sk = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = if (kty == .js_string_t) 1 else 0 });
@@ -8838,6 +9288,7 @@ const FnBuilder = struct {
         self: *FnBuilder,
         cb_node: NodeId,
         param_vals: []const ir.ValueId,
+        given: []const StaticType,
         default_ret_ty: ir.ValType,
     ) anyerror!ir.ValueId {
         var snap = try self.saveScope();
@@ -8849,11 +9300,17 @@ const FnBuilder = struct {
             if (pi >= param_vals.len) break;
             const pp = hir_mod.parameterOf(self.hir, pid);
             const pnk = if (pp.name != hir_mod.none_node_id) self.hir.kindOf(pp.name) else .identifier;
+            const ptype = try self.paramType(pp, if (pi < given.len) given[pi] else .unknown);
+            const arg = try self.noteType(param_vals[pi], ptype);
             if (pnk == .array_pattern or pnk == .object_pattern) {
-                try self.bindDestructurePattern(pp.name, param_vals[pi], self.val_shapes.get(param_vals[pi]), true);
+                try self.bindDestructurePattern(pp.name, arg, self.val_shapes.get(arg), ptype, true);
             } else if (identText(self.hir, self.sint, pp.name)) |pname| {
-                try self.env.put(pname, param_vals[pi]);
+                try self.env.put(pname, arg);
                 _ = self.mutable_locals.remove(pname);
+                _ = self.boxed_cells.remove(pname);
+                _ = self.local_fn_aliases.remove(pname);
+                try self.local_types.put(pname, ptype);
+                if (self.val_shapes.get(arg)) |sid| try self.local_shapes.put(pname, sid) else _ = self.local_shapes.remove(pname);
             }
         }
 
@@ -8894,9 +9351,11 @@ const FnBuilder = struct {
         return self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = if (rty == .nanbox_t) .i64_t else rty, .a = rslot });
     }
 
-    fn lowerInlineArrayHof(self: *FnBuilder, recv: ir.ValueId, mname: []const u8, args_hir: []const NodeId) anyerror!ir.ValueId {
+    fn lowerInlineArrayHof(self: *FnBuilder, recv: ir.ValueId, recv_type: StaticType, mname: []const u8, args_hir: []const NodeId) anyerror!ir.ValueId {
         const cb_node = args_hir[0];
-        const ety = self.array_elem_types.get(recv) orelse .i64_t;
+        const elem_type = recv_type.element();
+        const ety = self.elemValType(recv, elem_type);
+        const cb_types = [_]StaticType{ elem_type, .number, recv_type };
         const len_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = recv });
         const z0 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
         const c1 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
@@ -8921,25 +9380,25 @@ const FnBuilder = struct {
 
         if (is_map or is_flat_map or is_filter) {
             out_arr = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_packed_array, .ty = .js_array_t, .imm_i64 = 8 });
-            try self.array_elem_types.put(out_arr, ety);
+            try self.array_elem_types.put(out_arr, if (ety == .aot_obj_t) .i64_t else ety);
         } else if (is_reduce) {
             if (args_hir.len >= 2) {
                 var init_v = try self.lowerExpr(args_hir[1]);
                 // Pre-promote integer initial accumulator to f64 if callback produces floats
                 // so we never mutate `res_slot.ty` mid-loop and reinterpret int bits as f64!
-                const cb_body = hir_mod.fnDeclOf(self.hir, cb_node).body;
-                if (self.f.insts.items[init_v].ty == .i64_t and (ety == .f64_t or subtreeHasFloat(self.hir, self.sint, cb_body))) {
+                if (self.f.insts.items[init_v].ty == .i64_t and (ety == .f64_t or (try self.typeOf(args_hir[1]) == .number and self.callbackReturnsFloat(cb_node)))) {
                     init_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = init_v });
                 }
                 res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = self.f.insts.items[init_v].ty, .imm_i64 = 1 });
                 _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = init_v });
             } else {
                 const seed_idx = if (is_reverse) start_idx else z0;
-                const init_z = if (ety == .f64_t)
+                const acc_ty: ir.ValType = if (ety == .i64_t and elem_type == .number and self.callbackReturnsFloat(cb_node)) .f64_t else ety;
+                const init_z = if (acc_ty == .f64_t)
                     try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = 0.0 })
                 else
                     try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
-                res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = ety, .imm_i64 = 1 });
+                res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = acc_ty, .imm_i64 = 1 });
                 _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = init_z });
                 // Guard empty array before reading `recv[seed_idx]`!
                 const seed_bb = try self.f.addBlock();
@@ -8947,7 +9406,7 @@ const FnBuilder = struct {
                 const has_elem = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_gt, .ty = .bool_t, .a = len_v, .b = z0 });
                 _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = has_elem, .target_block = seed_bb, .else_block = after_seed_bb });
                 self.cur_block = seed_bb;
-                const first_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = ety, .a = recv, .b = seed_idx });
+                const first_v = try emitNumberAs(self.f, self.cur_block, try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = ety, .a = recv, .b = seed_idx }), acc_ty);
                 _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = first_v });
                 _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = after_seed_bb });
                 self.cur_block = after_seed_bb;
@@ -8991,7 +9450,8 @@ const FnBuilder = struct {
         if (is_reduce) {
             const acc_ty = self.f.insts.items[res_slot].ty;
             const acc_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = acc_ty, .a = res_slot });
-            var next_acc = try self.evalInlineCallback(cb_node, &.{ acc_v, elem_v, cur_i, recv }, acc_ty);
+            const acc_type = if (args_hir.len >= 2) try self.typeOf(args_hir[1]) else elem_type;
+            var next_acc = try self.evalCallback(cb_node, &.{ acc_v, elem_v, cur_i, recv }, &.{ acc_type, elem_type, .number, recv_type }, acc_ty);
             if (acc_ty == .f64_t and self.f.insts.items[next_acc].ty == .i64_t) {
                 next_acc = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = next_acc });
             } else if (acc_ty == .i64_t and self.f.insts.items[next_acc].ty == .f64_t) {
@@ -8999,7 +9459,7 @@ const FnBuilder = struct {
             }
             _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = next_acc });
         } else if (is_map) {
-            const mapped = try self.evalInlineCallback(cb_node, &.{ elem_v, cur_i, recv }, .nanbox_t);
+            const mapped = try self.evalCallback(cb_node, &.{ elem_v, cur_i, recv }, &cb_types, .nanbox_t);
             const mty = self.f.insts.items[mapped].ty;
             try self.array_elem_types.put(out_arr, if (mty == .f64_t) .f64_t else if (mty == .js_string_t) .js_string_t else if (mty == .js_array_t) .js_array_t else .i64_t);
             if (mty == .js_array_t) {
@@ -9007,7 +9467,7 @@ const FnBuilder = struct {
             }
             _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = out_arr, .b = mapped });
         } else if (is_flat_map) {
-            const mapped = try self.evalInlineCallback(cb_node, &.{ elem_v, cur_i, recv }, .nanbox_t);
+            const mapped = try self.evalCallback(cb_node, &.{ elem_v, cur_i, recv }, &cb_types, .nanbox_t);
             const mty = self.f.insts.items[mapped].ty;
             if (mty == .js_array_t) {
                 const sub_ety = self.array_elem_types.get(mapped) orelse .i64_t;
@@ -9033,7 +9493,7 @@ const FnBuilder = struct {
                 _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = out_arr, .b = mapped });
             }
         } else if (is_filter) {
-            const pred = try self.toBranchCond(try self.evalInlineCallback(cb_node, &.{ elem_v, cur_i, recv }, .bool_t));
+            const pred = try self.toBranchCond(try self.evalCallback(cb_node, &.{ elem_v, cur_i, recv }, &cb_types, .bool_t));
             const push_bb = try self.f.addBlock();
             const cont_bb = try self.f.addBlock();
             _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = pred, .target_block = push_bb, .else_block = cont_bb });
@@ -9042,7 +9502,7 @@ const FnBuilder = struct {
             _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = cont_bb });
             self.cur_block = cont_bb;
         } else if (is_every or is_some or is_find or is_find_idx) {
-            const pred = try self.toBranchCond(try self.evalInlineCallback(cb_node, &.{ elem_v, cur_i, recv }, .bool_t));
+            const pred = try self.toBranchCond(try self.evalCallback(cb_node, &.{ elem_v, cur_i, recv }, &cb_types, .bool_t));
             const hit_bb = try self.f.addBlock();
             const cont_bb = try self.f.addBlock();
             if (is_every) {
@@ -9066,7 +9526,7 @@ const FnBuilder = struct {
             self.cur_block = cont_bb;
         } else {
             // `forEach`
-            _ = try self.evalInlineCallback(cb_node, &.{ elem_v, cur_i, recv }, .i64_t);
+            _ = try self.evalCallback(cb_node, &.{ elem_v, cur_i, recv }, &cb_types, .i64_t);
         }
 
         const next_i = try self.f.emit(self.cur_block, .{
@@ -9095,7 +9555,7 @@ const FnBuilder = struct {
         ident: []const u8,
         elem: struct { arr: ir.ValueId, idx: ir.ValueId, ety: ir.ValType },
         static_field: ModuleGlobalInfo,
-        member: struct { obj: ir.ValueId, sid: ?sema_mod.ShapeId, fname: []const u8 },
+        member: struct { obj: ir.ValueId, sid: ?sema_mod.ShapeId, fname: []const u8, type: StaticType },
         other: NodeId,
     };
 
@@ -9126,7 +9586,7 @@ const FnBuilder = struct {
             }
             const obj = try self.lowerExpr(mp.object);
             const sid = self.shapeOfValue(mp.object, obj);
-            return .{ .member = .{ .obj = obj, .sid = sid, .fname = fname } };
+            return .{ .member = .{ .obj = obj, .sid = sid, .fname = fname, .type = try self.typeOf(target) } };
         }
         return .{ .other = target };
     }
@@ -9179,8 +9639,7 @@ const FnBuilder = struct {
                         }
                     }
                 }
-                const str_id = try self.ctx.module_ir.addString(mb.fname);
-                return self.f.emit(self.cur_block, .{ .id = 0, .op = .get_prop_ic, .ty = .nanbox_t, .a = mb.obj, .imm_i64 = str_id });
+                return self.readProp(mb.obj, mb.fname, mb.type);
             },
             .other => |node| return self.lowerExpr(node),
         }
@@ -9272,8 +9731,7 @@ const FnBuilder = struct {
                         }
                     }
                 }
-                const str_id = try self.ctx.module_ir.addString(mb.fname);
-                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .set_prop_ic, .ty = .void_t, .a = mb.obj, .b = rhs, .imm_i64 = str_id });
+                try self.writeProp(mb.obj, mb.fname, rhs, mb.type);
             },
             .other => |node| try self.storeAssignTarget(node, rhs),
         }
@@ -9378,8 +9836,7 @@ const FnBuilder = struct {
                     }
                 }
             }
-            const str_id = try self.ctx.module_ir.addString(fname);
-            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .set_prop_ic, .ty = .void_t, .a = obj, .b = rhs, .imm_i64 = str_id });
+            try self.writeProp(obj, fname, rhs, try self.typeOf(target));
         }
     }
 
@@ -9769,12 +10226,14 @@ const FnBuilder = struct {
         pat_node: NodeId,
         rhs: ir.ValueId,
         rhs_sid: ?sema_mod.ShapeId,
+        rhs_type: StaticType,
         is_mut: bool,
     ) anyerror!void {
         const pkind = self.hir.kindOf(pat_node);
         if (pkind == .array_pattern) {
             const rhs_ty = self.f.insts.items[rhs].ty;
-            const ety = self.array_elem_types.get(rhs) orelse .i64_t;
+            const elem_type = rhs_type.element();
+            const ety = self.elemValType(rhs, elem_type);
             const elems = hir_mod.patternElements(self.hir, pat_node);
             for (elems, 0..) |elem_id, ei| {
                 if (elem_id == hir_mod.none_node_id or self.hir.kindOf(elem_id) != .parameter) continue;
@@ -9784,8 +10243,9 @@ const FnBuilder = struct {
                     const ename = identText(self.hir, self.sint, pp.name) orelse continue;
                     const len_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = rhs });
                     const sliced = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_slice, .ty = .js_array_t, .a = rhs, .b = idx_v, .c = len_v });
-                    try self.array_elem_types.put(sliced, ety);
+                    try self.array_elem_types.put(sliced, if (ety == .aot_obj_t) .i64_t else ety);
                     try self.bindLocalValue(ename, sliced, is_mut);
+                    try self.local_types.put(ename, rhs_type);
                 } else if (rhs_ty == .js_string_t) {
                     const ename = identText(self.hir, self.sint, pp.name) orelse continue;
                     const end_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intCast(ei + 1) });
@@ -9797,6 +10257,7 @@ const FnBuilder = struct {
                     else
                         ety;
                     var ev = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = elem_ety, .a = rhs, .b = idx_v });
+                    ev = try self.noteType(ev, elem_type);
                     if (elem_ety == .js_array_t) {
                         if (self.nested_array_elem_types.get(rhs)) |nety| {
                             try self.array_elem_types.put(ev, nety);
@@ -9841,9 +10302,10 @@ const FnBuilder = struct {
                     }
                     const nk = if (pp.name != hir_mod.none_node_id) self.hir.kindOf(pp.name) else .identifier;
                     if (nk == .array_pattern or nk == .object_pattern) {
-                        try self.bindDestructurePattern(pp.name, ev, self.val_shapes.get(ev), is_mut);
+                        try self.bindDestructurePattern(pp.name, ev, self.val_shapes.get(ev), elem_type, is_mut);
                     } else if (identText(self.hir, self.sint, pp.name)) |ename| {
                         try self.bindLocalValue(ename, ev, is_mut);
+                        try self.local_types.put(ename, elem_type);
                     }
                 }
             }
@@ -9962,6 +10424,7 @@ const FnBuilder = struct {
                     prop_name = identText(self.hir, self.sint, pp.name);
                 }
                 const pname = prop_name orelse continue;
+                const prop_type = try self.ctx.types.?.member(rhs_type, pname);
                 try extracted.append(self.allocator, pname);
 
                 var loaded_val: ?ir.ValueId = null;
@@ -10023,7 +10486,7 @@ const FnBuilder = struct {
                     // Dynamic / unshaped object: always emit `get_prop_ic` first, then lazily fallback on `undefined`!
                     const str_id = try self.ctx.module_ir.addString(pname);
                     const dyn_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_prop_ic, .ty = .nanbox_t, .a = rhs, .imm_i64 = str_id });
-                    if (target_pp.default_value == hir_mod.none_node_id) break :blk_dyn dyn_v;
+                    if (target_pp.default_value == hir_mod.none_node_id) break :blk_dyn try self.unboxAs(dyn_v, prop_type);
                     const sp_u = try self.f.emitCallArgs(&.{dyn_v});
                     const is_undef = try self.f.emit(self.cur_block, .{
                         .id = 0,
@@ -10039,19 +10502,23 @@ const FnBuilder = struct {
                     const merge_bb = try self.f.addBlock();
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = is_undef, .target_block = def_bb, .else_block = merge_bb });
                     self.cur_block = def_bb;
-                    const def_v = try self.lowerExpr(target_pp.default_value);
+                    const def_type = try self.typeOf(target_pp.default_value);
+                    const def_v = try self.boxValue(try self.lowerExpr(target_pp.default_value), def_type);
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = res_slot, .b = def_v });
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = merge_bb });
                     self.cur_block = merge_bb;
-                    break :blk_dyn try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .nanbox_t, .a = res_slot });
+                    // An optional property has no type of its own; its default value tells it.
+                    const loaded = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .nanbox_t, .a = res_slot });
+                    break :blk_dyn try self.unboxAs(loaded, if (prop_type == .unknown) def_type else prop_type);
                 };
 
                 const tnk = if (target_pp.name != hir_mod.none_node_id) self.hir.kindOf(target_pp.name) else .identifier;
                 if (tnk == .object_pattern or tnk == .array_pattern) {
-                    try self.bindDestructurePattern(target_pp.name, final_v, loaded_sid orelse self.val_shapes.get(final_v), is_mut);
+                    try self.bindDestructurePattern(target_pp.name, final_v, loaded_sid orelse self.val_shapes.get(final_v), prop_type, is_mut);
                 } else if (identText(self.hir, self.sint, target_pp.name)) |bind_name| {
                     try self.bindLocalValue(bind_name, final_v, is_mut);
                     if (loaded_sid) |lsid| try self.local_shapes.put(bind_name, lsid);
+                    try self.local_types.put(bind_name, if (target_pp.default_value == hir_mod.none_node_id) prop_type else .unknown);
                 }
             }
         }
@@ -10909,26 +11376,51 @@ pub fn isNumberTypeAnnotation(hir: *const Hir, sint: *const StringInterner, tid:
     return std.mem.eql(u8, name, "number");
 }
 
-/// Bits of the parameters annotated `number`. Constructors and setters take all of these as f64,
+/// How a value of static type `t` is held when it is a pointer; `null` when it is not one.
+fn pointerType(t: StaticType) ?ir.ValType {
+    return switch (t) {
+        .string => .js_string_t,
+        .array => .js_array_t,
+        .class, .declared, .literal => .aot_obj_t,
+        else => null,
+    };
+}
+
+/// The representation of a parameter without an annotation, which its default value may tell.
+fn untypedParamType(hir: *const Hir, sint: *const StringInterner, pp: hir_mod.ParameterPayload, default: StaticType, is_float: bool) ir.ValType {
+    if (pointerType(default)) |ty| return ty;
+    if (default == .boolean) return .bool_t;
+    return if (is_float or subtreeHasFloat(hir, sint, pp.default_value)) .f64_t else .i64_t;
+}
+
+/// Bits of the parameters that are `number`, by annotation or default value. Constructors and setters take all of these as f64,
 /// because `number` fields are stored that way.
-pub fn numberParamMask(hir: *const Hir, sint: *const StringInterner, fn_id: NodeId) u64 {
+pub fn numberParamMask(types: *StaticTypes, mod: *const mg.LoadedModule, fn_id: NodeId) !u64 {
+    const hir = &mod.hir;
     var mask: u64 = 0;
     for (hir_mod.fnParams(hir, fn_id), 0..) |pid, i| {
         if (i >= 64) break;
-        if (isNumberTypeAnnotation(hir, sint, hir_mod.parameterOf(hir, pid).type_annotation)) mask |= @as(u64, 1) << @intCast(i);
+        const pp = hir_mod.parameterOf(hir, pid);
+        const is_number = if (pp.type_annotation != hir_mod.none_node_id)
+            isNumberTypeAnnotation(hir, &mod.sint, pp.type_annotation)
+        else
+            try types.defaultType(mod, fn_id, i) == .number;
+        if (is_number) mask |= @as(u64, 1) << @intCast(i);
     }
     return mask;
 }
 
 fn computeFnParamTypes(
     allocator: std.mem.Allocator,
-    hir: *const Hir,
-    sint: *const StringInterner,
+    types: *StaticTypes,
+    mod: *const mg.LoadedModule,
     fn_id: NodeId,
     has_this: bool,
-    sema: *const sema_mod.ProgramSema,
     float_arg_mask: u64,
 ) ![]ir.ValType {
+    const hir = &mod.hir;
+    const sint = &mod.sint;
+    const sema = types.sema;
     const fp = hir_mod.fnDeclOf(hir, fn_id);
     const body_uses_floats = subtreeHasFloat(hir, sint, fp.body);
     const params = hir_mod.fnParams(hir, fn_id);
@@ -10951,7 +11443,7 @@ fn computeFnParamTypes(
             typeFromHir(hir, sint, pp.type_annotation, sema);
         const has_float_call_arg = user_pi < 64 and ((float_arg_mask >> @intCast(user_pi)) & 1) != 0;
         if (!pp.flags.is_rest and !is_pat_param and pp.type_annotation == hir_mod.none_node_id and pty == .nanbox_t) {
-            pty = if (body_uses_floats or has_float_call_arg) .f64_t else .i64_t;
+            pty = untypedParamType(hir, sint, pp, try types.defaultType(mod, fn_id, user_pi), body_uses_floats or has_float_call_arg);
         } else if (!pp.flags.is_rest and !is_pat_param and pty == .i64_t and has_float_call_arg and isNumberTypeAnnotation(hir, sint, pp.type_annotation)) {
             pty = .f64_t;
         }

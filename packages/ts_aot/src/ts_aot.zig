@@ -41,6 +41,7 @@ pub const coroutine_lower = @import("coroutine_lower.zig");
 pub const opt = @import("opt.zig");
 pub const coff = @import("coff.zig");
 pub const float_flow = @import("float_flow.zig");
+pub const static_types = @import("static_types.zig");
 pub const gc_slots = @import("gc_slots.zig");
 pub const backend_arm64 = @import("backend_arm64.zig");
 pub const backend_x64 = @import("backend_x64.zig");
@@ -2163,6 +2164,7 @@ test {
     _ = opt;
     _ = coff;
     _ = float_flow;
+    _ = static_types;
     _ = gc_slots;
     _ = backend_arm64;
     _ = backend_x64;
