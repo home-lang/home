@@ -8,6 +8,7 @@
 // Integration with AFL/libFuzzer is supported through external harness.
 
 const std = @import("std");
+pub const diff_fuzz = @import("diff_fuzz.zig");
 
 /// Fuzzing configuration
 pub const FuzzConfig = struct {

@@ -3,6 +3,8 @@ const Io = std.Io;
 pub const tape = @import("tape.zig");
 pub const verify = @import("verify.zig");
 pub const sim = @import("sim.zig");
+pub const expect_markers = @import("expect_markers.zig");
+pub const gen_service = @import("gen_service.zig");
 
 /// Comprehensive testing framework with coverage, benchmarking, and property testing
 pub const TestFramework = struct {

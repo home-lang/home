@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const abba_strobe = @import("abba_strobe.zig");
 
 /// Performance metrics and instrumentation framework
 ///
