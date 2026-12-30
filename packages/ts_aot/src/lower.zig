@@ -13,6 +13,7 @@
 const std = @import("std");
 const hir_mod = @import("hir");
 const Hir = hir_mod.Hir;
+const FloatFlow = @import("float_flow.zig").FloatFlow;
 const NodeId = hir_mod.NodeId;
 const StringInterner = @import("string_interner").Interner;
 const ts_lexer = @import("ts_lexer");
@@ -145,11 +146,10 @@ pub const LowerContext = struct {
     fn_return_shapes: std.StringHashMap(sema_mod.ShapeId),
     fn_param_types: std.StringHashMap([]const ir.ValType),
     fn_float_param_masks: std.StringHashMap(u64),
-    /// Names of fields stored as f64 and of functions, methods and getters returning f64.
-    float_names: std.StringHashMap(void),
     /// Signature a top-level function has when called through a closure. `call_closure` sites cannot see
     /// that a function was promoted to f64, so they rely on this one and reach it through an adapter.
     callback_sigs: std.StringHashMap(CallbackSig),
+    flow: ?*const FloatFlow = null,
     callback_adapters: std.StringHashMap([]const u8),
     owned_param_slices: std.ArrayListUnmanaged([]ir.ValType) = .empty,
     enum_members: std.StringHashMap(EnumConstVal),
@@ -197,7 +197,6 @@ pub const LowerContext = struct {
             .fn_return_shapes = std.StringHashMap(sema_mod.ShapeId).init(allocator),
             .fn_param_types = std.StringHashMap([]const ir.ValType).init(allocator),
             .fn_float_param_masks = std.StringHashMap(u64).init(allocator),
-            .float_names = std.StringHashMap(void).init(allocator),
             .callback_sigs = std.StringHashMap(CallbackSig).init(allocator),
             .callback_adapters = std.StringHashMap([]const u8).init(allocator),
             .enum_members = std.StringHashMap(EnumConstVal).init(allocator),
@@ -217,7 +216,6 @@ pub const LowerContext = struct {
             ctx.fn_return_shapes.deinit();
             ctx.fn_param_types.deinit();
             ctx.fn_float_param_masks.deinit();
-            ctx.float_names.deinit();
             ctx.callback_sigs.deinit();
             ctx.callback_adapters.deinit();
             for (ctx.owned_param_slices.items) |sl| allocator.free(sl);
@@ -245,14 +243,11 @@ pub const LowerContext = struct {
             try collectFloatCallArgMasks(&mod.hir, &mod.sint, mod.root, &ctx.fn_float_param_masks);
         }
 
-        for (sema.shapes.items) |*shape| {
-            for (shape.fields.items) |field| {
-                if (field.kind == .f64_val) try ctx.float_names.put(field.name, {});
-            }
-        }
-        const NumberFn = struct { sym: []const u8, name: []const u8, mod: *const mg.LoadedModule, node: NodeId };
-        var int_fns: std.ArrayListUnmanaged(NumberFn) = .empty;
-        defer int_fns.deinit(allocator);
+        // `number` parameters and results that a fraction can reach.
+        var flow = try FloatFlow.analyze(allocator, graph, sema);
+        defer flow.deinit();
+        ctx.flow = &flow;
+        defer ctx.flow = null;
 
         // Pass 0: collect constructors, function/method return types, param types, and return shapes across all modules.
         for (graph.init_order.items) |mod_id| {
@@ -266,23 +261,26 @@ pub const LowerContext = struct {
                         const fp = hir_mod.fnDeclOf(&mod.hir, s);
                         const fname = identText(&mod.hir, &mod.sint, fp.name) orelse continue;
                         try ctx.fn_decls.put(fname, .{ .mod = mod, .node = s });
-                        const fmask = ctx.fn_float_param_masks.get(fname) orelse 0;
-                        const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, s, false, sema, fmask);
-                        try ctx.owned_param_slices.append(allocator, ptys);
-                        try ctx.fn_param_types.put(fname, ptys);
-                        var rty = inferFnReturnType(&mod.hir, &mod.sint, s, sema, null);
+                        const base_mask = ctx.fn_float_param_masks.get(fname) orelse 0;
+                        const cb_ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, s, false, sema, base_mask);
+                        try ctx.owned_param_slices.append(allocator, cb_ptys);
+                        var rty = inferFnReturnType(&mod.hir, &mod.sint, s, sema);
                         if (rty == .i64_t and (fp.return_type == hir_mod.none_node_id or isNumberTypeAnnotation(&mod.hir, &mod.sint, fp.return_type))) {
-                            for (ptys) |pt| {
+                            for (cb_ptys) |pt| {
                                 if (pt == .f64_t) {
                                     rty = .f64_t;
                                     break;
                                 }
                             }
                         }
-                        try ctx.callback_sigs.put(fname, .{ .params = ptys, .ret = rty });
+                        try ctx.callback_sigs.put(fname, .{ .params = cb_ptys, .ret = rty });
+                        const fmask = base_mask | flow.paramMask(mod, s, fname, false);
+                        try ctx.fn_float_param_masks.put(fname, fmask);
+                        const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, s, false, sema, fmask);
+                        try ctx.owned_param_slices.append(allocator, ptys);
+                        try ctx.fn_param_types.put(fname, ptys);
+                        if (rty == .i64_t and flow.returnsFloat(mod, s)) rty = .f64_t;
                         try ctx.putFnSig(fname, rty, inferFnReturnShape(&mod.hir, &mod.sint, s, sema));
-                        if (rty == .f64_t) try ctx.float_names.put(fname, {});
-                        if (rty == .i64_t) try int_fns.append(allocator, .{ .sym = fname, .name = fname, .mod = mod, .node = s });
                     },
                     .enum_decl => {
                         const ep = hir_mod.enumOf(&mod.hir, s);
@@ -335,7 +333,7 @@ pub const LowerContext = struct {
                                     try ctx.class_has_ctor.put(cname, true);
                                     const ctor_sym = try std.fmt.allocPrint(allocator, "{s}__ctor", .{cname});
                                     try ctx.owned_keys.append(allocator, ctor_sym);
-                                    const fmask = ctorFloatParamMask(&mod.hir, &mod.sint, member) | (ctx.fn_float_param_masks.get(cname) orelse 0);
+                                    const fmask = numberParamMask(&mod.hir, &mod.sint, member) | (ctx.fn_float_param_masks.get(cname) orelse 0);
                                     try ctx.fn_float_param_masks.put(ctor_sym, fmask);
                                     const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, member, true, sema, fmask);
                                     try ctx.owned_param_slices.append(allocator, ptys);
@@ -350,13 +348,14 @@ pub const LowerContext = struct {
                                     else
                                         try std.fmt.allocPrint(allocator, "{s}__{s}", .{ cname, mname });
                                     try ctx.owned_keys.append(allocator, sym);
-                                    const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, member, !fp.flags.is_static, sema, 0);
+                                    const fmask = if (fp.flags.is_setter) numberParamMask(&mod.hir, &mod.sint, member) else flow.paramMask(mod, member, mname, true);
+                                    try ctx.fn_float_param_masks.put(sym, fmask);
+                                    const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, member, !fp.flags.is_static, sema, fmask);
                                     try ctx.owned_param_slices.append(allocator, ptys);
                                     try ctx.fn_param_types.put(sym, ptys);
-                                    const rty = if (fp.flags.is_setter) .void_t else inferFnReturnType(&mod.hir, &mod.sint, member, sema, &ctx.float_names);
+                                    var rty: ir.ValType = if (fp.flags.is_setter) .void_t else inferFnReturnType(&mod.hir, &mod.sint, member, sema);
+                                    if (rty == .i64_t and flow.returnsFloat(mod, member)) rty = .f64_t;
                                     try ctx.fn_return_types.put(sym, rty);
-                                    if (rty == .f64_t) try ctx.float_names.put(mname, {});
-                                    if (rty == .i64_t) try int_fns.append(allocator, .{ .sym = sym, .name = mname, .mod = mod, .node = member });
                                     if (!fp.flags.is_setter) {
                                         if (inferFnReturnShape(&mod.hir, &mod.sint, member, sema)) |rs| {
                                             try ctx.fn_return_shapes.put(sym, rs);
@@ -394,7 +393,7 @@ pub const LowerContext = struct {
                                             if (op.value != hir_mod.none_node_id and (mod.hir.kindOf(op.value) == .fn_decl or mod.hir.kindOf(op.value) == .fn_expr)) {
                                                 const ctor_sym = try std.fmt.allocPrint(allocator, "{s}__ctor", .{cname});
                                                 try ctx.owned_keys.append(allocator, ctor_sym);
-                                                const fmask = ctorFloatParamMask(&mod.hir, &mod.sint, op.value) | (ctx.fn_float_param_masks.get(cname) orelse 0);
+                                                const fmask = numberParamMask(&mod.hir, &mod.sint, op.value) | (ctx.fn_float_param_masks.get(cname) orelse 0);
                                                 try ctx.fn_float_param_masks.put(ctor_sym, fmask);
                                                 const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, op.value, true, sema, fmask);
                                                 try ctx.owned_param_slices.append(allocator, ptys);
@@ -412,13 +411,14 @@ pub const LowerContext = struct {
                                             else
                                                 try std.fmt.allocPrint(allocator, "{s}__{s}", .{ cname, kname });
                                             try ctx.owned_keys.append(allocator, sym);
-                                            const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, op.value, !is_st, sema, 0);
+                                            const fmask = if (fp.flags.is_setter) numberParamMask(&mod.hir, &mod.sint, op.value) else flow.paramMask(mod, op.value, kname, true);
+                                            try ctx.fn_float_param_masks.put(sym, fmask);
+                                            const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, op.value, !is_st, sema, fmask);
                                             try ctx.owned_param_slices.append(allocator, ptys);
                                             try ctx.fn_param_types.put(sym, ptys);
-                                            const rty = if (fp.flags.is_setter) .void_t else inferFnReturnType(&mod.hir, &mod.sint, op.value, sema, &ctx.float_names);
+                                            var rty: ir.ValType = if (fp.flags.is_setter) .void_t else inferFnReturnType(&mod.hir, &mod.sint, op.value, sema);
+                                            if (rty == .i64_t and flow.returnsFloat(mod, op.value)) rty = .f64_t;
                                             try ctx.fn_return_types.put(sym, rty);
-                                            if (rty == .f64_t) try ctx.float_names.put(kname, {});
-                                            if (rty == .i64_t) try int_fns.append(allocator, .{ .sym = sym, .name = kname, .mod = mod, .node = op.value });
                                             if (!fp.flags.is_setter) {
                                                 if (inferFnReturnShape(&mod.hir, &mod.sint, op.value, sema)) |rs| {
                                                     try ctx.fn_return_shapes.put(sym, rs);
@@ -441,22 +441,6 @@ pub const LowerContext = struct {
                     },
                     else => {},
                 }
-            }
-        }
-
-        // A `number` function that calls one returning f64 may return a fraction too: repeat until nothing changes.
-        var promoted = true;
-        while (promoted) {
-            promoted = false;
-            var i: usize = 0;
-            while (i < int_fns.items.len) {
-                const nf = int_fns.items[i];
-                if (inferFnReturnType(&nf.mod.hir, &nf.mod.sint, nf.node, sema, &ctx.float_names) == .f64_t) {
-                    ctx.fn_return_types.getPtr(nf.sym).?.* = .f64_t;
-                    try ctx.float_names.put(nf.name, {});
-                    _ = int_fns.swapRemove(i);
-                    promoted = true;
-                } else i += 1;
             }
         }
 
@@ -708,9 +692,30 @@ pub const LowerContext = struct {
         return self.lowerFunctionWithCaptures(mod, sym_name, fn_id, class_name, &.{});
     }
 
-    /// Symbol to store in a closure for top-level function `name`: the function itself, or an adapter
-    /// with its callback signature when the direct one differs.
-    fn callbackSymbol(self: *LowerContext, name: []const u8) ![]const u8 {
+    /// Record the signatures of a function lowered from a closure expression named `tag`.
+    fn declareClosure(self: *LowerContext, mod: *const mg.LoadedModule, sym: []const u8, tag: []const u8, node: NodeId) !void {
+        const ret = inferFnReturnType(&mod.hir, &mod.sint, node, self.sema);
+        const cb_params = try computeFnParamTypes(self.allocator, &mod.hir, &mod.sint, node, false, self.sema, 0);
+        {
+            errdefer self.allocator.free(cb_params);
+            try self.owned_param_slices.append(self.allocator, cb_params);
+        }
+        try self.callback_sigs.put(sym, .{ .params = cb_params, .ret = ret });
+        const flow = self.flow.?;
+        const mask = flow.paramMask(mod, node, tag, false);
+        try self.fn_float_param_masks.put(sym, mask);
+        const params = try computeFnParamTypes(self.allocator, &mod.hir, &mod.sint, node, false, self.sema, mask);
+        {
+            errdefer self.allocator.free(params);
+            try self.owned_param_slices.append(self.allocator, params);
+        }
+        try self.fn_param_types.put(sym, params);
+        try self.fn_return_types.put(sym, if (ret == .i64_t and flow.returnsFloat(mod, node)) .f64_t else ret);
+    }
+
+    /// Symbol to store in a closure for function `name`: the function itself, or an adapter with its
+    /// callback signature when the direct one differs. The adapter passes a captured environment on.
+    fn callbackSymbol(self: *LowerContext, name: []const u8, has_env: bool) ![]const u8 {
         if (self.callback_adapters.get(name)) |sym| return sym;
         const sig = self.callback_sigs.get(name) orelse return name;
         const params = self.fn_param_types.get(name) orelse return name;
@@ -726,6 +731,8 @@ pub const LowerContext = struct {
         var f = try ir.FunctionIr.init(self.allocator, sym, sig.ret);
         errdefer f.deinit();
         const entry = try f.addBlock();
+        // The environment register must be read before anything can overwrite it.
+        const env = if (has_env) try f.emit(entry, .{ .id = 0, .op = .load_closure_env, .ty = .aot_obj_t }) else ir.NONE_VAL;
         const args = try self.allocator.alloc(ir.ValueId, sig.params.len);
         defer self.allocator.free(args);
         for (sig.params, 0..) |ty, i| {
@@ -733,12 +740,17 @@ pub const LowerContext = struct {
             args[i] = try f.emit(entry, .{ .id = 0, .op = .param, .ty = ty, .imm_i64 = @intCast(i) });
         }
         for (args, params) |*arg, want| arg.* = try emitNumberAs(&f, entry, arg.*, want);
+        const direct = if (has_env)
+            try f.emit(entry, .{ .id = 0, .op = .alloc_closure, .ty = .js_closure_t, .a = env, .symbol = try f.internSymbol(name) })
+        else
+            ir.NONE_VAL;
         const span = try f.emitCallArgs(args);
         const result = try f.emit(entry, .{
             .id = 0,
-            .op = .call_static,
+            .op = if (has_env) .call_closure else .call_static,
             .ty = ret,
-            .symbol = try f.internSymbol(name),
+            .a = direct,
+            .symbol = if (has_env) null else try f.internSymbol(name),
             .args_start = span.start,
             .args_len = span.len,
         });
@@ -756,7 +768,7 @@ pub const LowerContext = struct {
         captures: []const CaptureSpec,
     ) !ir.FunctionIr {
         const fp = hir_mod.fnDeclOf(&mod.hir, fn_id);
-        const ret_ty = self.fn_return_types.get(sym_name) orelse inferFnReturnType(&mod.hir, &mod.sint, fn_id, self.sema, null);
+        const ret_ty = self.fn_return_types.get(sym_name) orelse inferFnReturnType(&mod.hir, &mod.sint, fn_id, self.sema);
         var f = try ir.FunctionIr.init(self.allocator, sym_name, ret_ty);
         errdefer f.deinit();
         f.is_async = fp.flags.is_async;
@@ -873,6 +885,12 @@ pub const LowerContext = struct {
     }
 };
 
+const KnownClosure = struct {
+    symbol: []const u8,
+    /// Closure value that has the function's direct signature, without the adapter.
+    direct: ir.ValueId,
+};
+
 const CallbackSig = struct {
     params: []const ir.ValType,
     ret: ir.ValType,
@@ -936,6 +954,8 @@ const FnBuilder = struct {
     pair_val_types: std.AutoHashMap(ir.ValueId, ir.ValType),
     regex_ids: std.AutoHashMap(ir.ValueId, cp_mod.RegexId),
     local_fn_aliases: std.StringHashMap([]const u8),
+    /// Capturing closures created in this function, so calls by name can use their direct signature.
+    known_closures: std.AutoHashMap(ir.ValueId, KnownClosure),
     loop_stack: std.ArrayListUnmanaged(LoopTarget) = .empty,
     finally_stack: std.ArrayListUnmanaged(FinallyEntry) = .empty,
     pending_label: ?[]const u8 = null,
@@ -990,6 +1010,7 @@ const FnBuilder = struct {
             .pair_val_types = std.AutoHashMap(ir.ValueId, ir.ValType).init(ctx.allocator),
             .regex_ids = std.AutoHashMap(ir.ValueId, cp_mod.RegexId).init(ctx.allocator),
             .local_fn_aliases = std.StringHashMap([]const u8).init(ctx.allocator),
+            .known_closures = std.AutoHashMap(ir.ValueId, KnownClosure).init(ctx.allocator),
             .class_name = class_name,
         };
     }
@@ -1025,6 +1046,7 @@ const FnBuilder = struct {
         self.entry_pair_val_types.deinit();
         self.pair_val_types.deinit();
         self.regex_ids.deinit();
+        self.known_closures.deinit();
         self.local_fn_aliases.deinit();
         self.loop_stack.deinit(self.allocator);
         self.finally_stack.deinit(self.allocator);
@@ -2343,7 +2365,7 @@ const FnBuilder = struct {
                         .id = 0,
                         .op = .alloc_closure,
                         .ty = .js_closure_t,
-                        .symbol = try self.f.internSymbol(try self.ctx.callbackSymbol(name)),
+                        .symbol = try self.f.internSymbol(try self.ctx.callbackSymbol(name, false)),
                     });
                 }
                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
@@ -8091,6 +8113,19 @@ const FnBuilder = struct {
                     // Indirect call through a first-class function parameter / variable (`fn_cb(x)`)!
                     if (!self.ctx.fn_return_types.contains(fname) and (self.env.contains(fname) or self.mutable_locals.contains(fname))) {
                         const clo_v = try self.lowerExpr(cp.callee);
+                        if (self.known_closures.get(clo_v)) |known| {
+                            try self.coerceCallArgs(known.symbol, lowered_args.items);
+                            const span = try self.f.emitCallArgs(lowered_args.items);
+                            return self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .call_closure,
+                                .ty = self.ctx.fn_return_types.get(known.symbol) orelse .i64_t,
+                                .a = known.direct,
+                                .args_start = span.start,
+                                .args_len = span.len,
+                                .catch_block = self.active_catch_block,
+                            });
+                        }
                         const arg_span = try self.f.emitCallArgs(lowered_args.items);
                         return self.f.emit(self.cur_block, .{
                             .id = 0,
@@ -8324,9 +8359,9 @@ const FnBuilder = struct {
         const sym_owned = try std.fmt.allocPrint(self.allocator, "__fn_{s}_{d}", .{ tag, self.ctx.anon_fn_counter });
         self.ctx.anon_fn_counter += 1;
         try self.ctx.owned_keys.append(self.allocator, sym_owned);
+        try self.ctx.declareClosure(self.mod, sym_owned, tag, fn_node);
         var anon_f = try self.ctx.lowerFunctionWithCaptures(self.mod, sym_owned, fn_node, null, cap_specs.items);
         errdefer anon_f.deinit();
-        try self.ctx.fn_return_types.put(sym_owned, anon_f.return_type);
         try self.ctx.module_ir.functions.append(self.allocator, anon_f);
 
         var env_ptr: ir.ValueId = ir.NONE_VAL;
@@ -8353,8 +8388,15 @@ const FnBuilder = struct {
             .op = .alloc_closure,
             .ty = .js_closure_t,
             .a = env_ptr,
-            .symbol = try self.f.internSymbol(sym_owned),
+            .symbol = try self.f.internSymbol(try self.ctx.callbackSymbol(sym_owned, env_ptr != ir.NONE_VAL)),
         });
+        if (env_ptr != ir.NONE_VAL) {
+            const direct = if (self.ctx.callback_adapters.contains(sym_owned))
+                try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_closure, .ty = .js_closure_t, .a = env_ptr, .symbol = try self.f.internSymbol(sym_owned) })
+            else
+                clo;
+            try self.known_closures.put(clo, .{ .symbol = sym_owned, .direct = direct });
+        }
         return .{ .sym_name = sym_owned, .closure_val = clo, .has_captures = cap_vals.items.len > 0 };
     }
 
@@ -9200,7 +9242,9 @@ const FnBuilder = struct {
             .member => |mb| {
                 if (mb.sid) |sid| {
                     if (try self.resolveAccessorSymbol(sid, mb.fname, true)) |set_sym| {
-                        const sp = try self.f.emitCallArgs(&.{ mb.obj, rhs });
+                        var set_args = [_]ir.ValueId{ mb.obj, rhs };
+                        try self.coerceCallArgs(set_sym, &set_args);
+                        const sp = try self.f.emitCallArgs(&set_args);
                         _ = try self.f.emit(self.cur_block, .{
                             .id = 0,
                             .op = .call_static,
@@ -9304,7 +9348,9 @@ const FnBuilder = struct {
             if (self.shapeOfValue(mp.object, obj)) |sid| {
                 // Dispatch class setters (`set prop(v)`) along inheritance chain!
                 if (try self.resolveAccessorSymbol(sid, fname, true)) |set_sym| {
-                    const sp = try self.f.emitCallArgs(&.{ obj, rhs });
+                    var set_args = [_]ir.ValueId{ obj, rhs };
+                    try self.coerceCallArgs(set_sym, &set_args);
+                    const sp = try self.f.emitCallArgs(&set_args);
                     _ = try self.f.emit(self.cur_block, .{
                         .id = 0,
                         .op = .call_static,
@@ -10836,13 +10882,13 @@ fn valTypeToFieldKind(ty: ir.ValType) aot_rt.compiled_shape.FieldKind {
     };
 }
 
-fn unwrapExport(hir: *const Hir, id: NodeId) NodeId {
+pub fn unwrapExport(hir: *const Hir, id: NodeId) NodeId {
     if (id == hir_mod.none_node_id) return id;
     if (hir.kindOf(id) == .export_decl) return hir_mod.exportOf(hir, id).decl;
     return id;
 }
 
-fn identText(hir: *const Hir, sint: *const StringInterner, id: NodeId) ?[]const u8 {
+pub fn identText(hir: *const Hir, sint: *const StringInterner, id: NodeId) ?[]const u8 {
     if (id == hir_mod.none_node_id or hir.kindOf(id) != .identifier) return null;
     return sint.get(hir_mod.identifierOf(hir, id).name);
 }
@@ -10858,14 +10904,14 @@ fn typeRefName(hir: *const Hir, sint: *const StringInterner, id: NodeId) ?[]cons
     return sint.get(hir_mod.typeRefOf(hir, id).name);
 }
 
-fn isNumberTypeAnnotation(hir: *const Hir, sint: *const StringInterner, tid: NodeId) bool {
+pub fn isNumberTypeAnnotation(hir: *const Hir, sint: *const StringInterner, tid: NodeId) bool {
     const name = typeRefName(hir, sint, tid) orelse return false;
     return std.mem.eql(u8, name, "number");
 }
 
-/// `number` fields are stored as f64, so constructors take every `number` parameter as f64 too.
-/// This also covers arguments whose fraction is not visible at the call site (`new Rect(w, h)`).
-fn ctorFloatParamMask(hir: *const Hir, sint: *const StringInterner, fn_id: NodeId) u64 {
+/// Bits of the parameters annotated `number`. Constructors and setters take all of these as f64,
+/// because `number` fields are stored that way.
+pub fn numberParamMask(hir: *const Hir, sint: *const StringInterner, fn_id: NodeId) u64 {
     var mask: u64 = 0;
     for (hir_mod.fnParams(hir, fn_id), 0..) |pid, i| {
         if (i >= 64) break;
@@ -11044,7 +11090,7 @@ fn collectFloatCallArgMasks(
     }
 }
 
-fn typeFromHir(hir: *const Hir, sint: *const StringInterner, tid: NodeId, sema: *const sema_mod.ProgramSema) ir.ValType {
+pub fn typeFromHir(hir: *const Hir, sint: *const StringInterner, tid: NodeId, sema: *const sema_mod.ProgramSema) ir.ValType {
     if (tid == hir_mod.none_node_id) return .nanbox_t;
     if (hir.kindOf(tid) == .array_type) return .js_array_t;
     const name = typeRefName(hir, sint, tid) orelse return .nanbox_t;
@@ -11058,12 +11104,7 @@ fn typeFromHir(hir: *const Hir, sint: *const StringInterner, tid: NodeId, sema: 
     return .nanbox_t;
 }
 
-fn subtreeHasFloat(hir: *const Hir, sint: *const StringInterner, id: NodeId) bool {
-    return subtreeHasFloatOrName(hir, sint, id, null);
-}
-
-/// Like `subtreeHasFloat`, and with `float_names` also true for reading or calling a member or function in it.
-fn subtreeHasFloatOrName(hir: *const Hir, sint: *const StringInterner, id: NodeId, float_names: ?*const std.StringHashMap(void)) bool {
+pub fn subtreeHasFloat(hir: *const Hir, sint: *const StringInterner, id: NodeId) bool {
     if (id == hir_mod.none_node_id) return false;
     return switch (hir.kindOf(id)) {
         .literal_number => blk: {
@@ -11074,55 +11115,55 @@ fn subtreeHasFloatOrName(hir: *const Hir, sint: *const StringInterner, id: NodeI
             const name = sint.get(hir_mod.identifierOf(hir, id).name);
             break :blk std.mem.eql(u8, name, "NaN") or std.mem.eql(u8, name, "Infinity") or std.mem.eql(u8, name, "parseFloat");
         },
-        .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => subtreeHasFloatOrName(hir, sint, hir_mod.asExpressionOf(hir, id).expr, float_names),
+        .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => subtreeHasFloat(hir, sint, hir_mod.asExpressionOf(hir, id).expr),
         .block_stmt => blk: {
             for (hir_mod.blockStmts(hir, id)) |s| {
-                if (subtreeHasFloatOrName(hir, sint, s, float_names)) break :blk true;
+                if (subtreeHasFloat(hir, sint, s)) break :blk true;
             }
             break :blk false;
         },
-        .let_decl, .const_decl, .var_decl => subtreeHasFloatOrName(hir, sint, hir_mod.varDeclOf(hir, id).init, float_names),
-        .return_stmt => subtreeHasFloatOrName(hir, sint, hir_mod.returnOf(hir, id).value, float_names),
+        .let_decl, .const_decl, .var_decl => subtreeHasFloat(hir, sint, hir_mod.varDeclOf(hir, id).init),
+        .return_stmt => subtreeHasFloat(hir, sint, hir_mod.returnOf(hir, id).value),
         .if_stmt => blk: {
             const ip = hir_mod.ifOf(hir, id);
-            break :blk subtreeHasFloatOrName(hir, sint, ip.cond, float_names) or subtreeHasFloatOrName(hir, sint, ip.then_branch, float_names) or subtreeHasFloatOrName(hir, sint, ip.else_branch, float_names);
+            break :blk subtreeHasFloat(hir, sint, ip.cond) or subtreeHasFloat(hir, sint, ip.then_branch) or subtreeHasFloat(hir, sint, ip.else_branch);
         },
         .for_stmt => blk: {
             const fp = hir_mod.forStmtOf(hir, id);
-            break :blk subtreeHasFloatOrName(hir, sint, fp.init, float_names) or subtreeHasFloatOrName(hir, sint, fp.cond, float_names) or subtreeHasFloatOrName(hir, sint, fp.update, float_names) or subtreeHasFloatOrName(hir, sint, fp.body, float_names);
+            break :blk subtreeHasFloat(hir, sint, fp.init) or subtreeHasFloat(hir, sint, fp.cond) or subtreeHasFloat(hir, sint, fp.update) or subtreeHasFloat(hir, sint, fp.body);
         },
         .while_stmt, .do_while_stmt => blk: {
             const wp = hir_mod.whileOf(hir, id);
-            break :blk subtreeHasFloatOrName(hir, sint, wp.cond, float_names) or subtreeHasFloatOrName(hir, sint, wp.body, float_names);
+            break :blk subtreeHasFloat(hir, sint, wp.cond) or subtreeHasFloat(hir, sint, wp.body);
         },
         .for_of_stmt, .for_in_stmt => blk: {
             const fp = hir_mod.forInOf(hir, id);
-            break :blk subtreeHasFloatOrName(hir, sint, fp.source, float_names) or subtreeHasFloatOrName(hir, sint, fp.body, float_names);
+            break :blk subtreeHasFloat(hir, sint, fp.source) or subtreeHasFloat(hir, sint, fp.body);
         },
         .try_stmt => blk: {
             const tp = hir_mod.tryOf(hir, id);
-            break :blk subtreeHasFloatOrName(hir, sint, tp.block, float_names) or subtreeHasFloatOrName(hir, sint, tp.catch_block, float_names) or subtreeHasFloatOrName(hir, sint, tp.finally_block, float_names);
+            break :blk subtreeHasFloat(hir, sint, tp.block) or subtreeHasFloat(hir, sint, tp.catch_block) or subtreeHasFloat(hir, sint, tp.finally_block);
         },
         .switch_stmt => blk: {
             const sp = hir_mod.switchOf(hir, id);
-            if (subtreeHasFloatOrName(hir, sint, sp.discriminant, float_names)) break :blk true;
+            if (subtreeHasFloat(hir, sint, sp.discriminant)) break :blk true;
             for (hir.childSlice(sp.cases_start, sp.cases_len)) |cid| {
                 const cp = hir_mod.switchCaseOf(hir, cid);
-                if (subtreeHasFloatOrName(hir, sint, cp.value, float_names)) break :blk true;
+                if (subtreeHasFloat(hir, sint, cp.value)) break :blk true;
                 for (hir.childSlice(cp.stmts_start, cp.stmts_len)) |st| {
-                    if (subtreeHasFloatOrName(hir, sint, st, float_names)) break :blk true;
+                    if (subtreeHasFloat(hir, sint, st)) break :blk true;
                 }
             }
             break :blk false;
         },
-        .unary_op => subtreeHasFloatOrName(hir, sint, hir_mod.unaryOf(hir, id).operand, float_names),
+        .unary_op => subtreeHasFloat(hir, sint, hir_mod.unaryOf(hir, id).operand),
         .conditional => blk: {
             const cp = hir_mod.conditionalOf(hir, id);
-            break :blk subtreeHasFloatOrName(hir, sint, cp.cond, float_names) or subtreeHasFloatOrName(hir, sint, cp.then_branch, float_names) or subtreeHasFloatOrName(hir, sint, cp.else_branch, float_names);
+            break :blk subtreeHasFloat(hir, sint, cp.cond) or subtreeHasFloat(hir, sint, cp.then_branch) or subtreeHasFloat(hir, sint, cp.else_branch);
         },
         .logical_op => blk: {
             const lp = hir_mod.logicalOf(hir, id);
-            break :blk subtreeHasFloatOrName(hir, sint, lp.lhs, float_names) or subtreeHasFloatOrName(hir, sint, lp.rhs, float_names);
+            break :blk subtreeHasFloat(hir, sint, lp.lhs) or subtreeHasFloat(hir, sint, lp.rhs);
         },
         .binary_op => blk: {
             const bp = hir_mod.binopOf(hir, id);
@@ -11131,17 +11172,14 @@ fn subtreeHasFloatOrName(hir: *const Hir, sint: *const StringInterner, id: NodeI
                 break :blk false;
             }
             if (bp.op == .div) break :blk true;
-            break :blk subtreeHasFloatOrName(hir, sint, bp.lhs, float_names) or subtreeHasFloatOrName(hir, sint, bp.rhs, float_names);
+            break :blk subtreeHasFloat(hir, sint, bp.lhs) or subtreeHasFloat(hir, sint, bp.rhs);
         },
         .assignment => blk: {
             const ap = hir_mod.assignmentOf(hir, id);
-            break :blk (ap.op == .div) or subtreeHasFloatOrName(hir, sint, ap.value, float_names);
+            break :blk (ap.op == .div) or subtreeHasFloat(hir, sint, ap.value);
         },
         .member_access => blk: {
             const mp = hir_mod.memberOf(hir, id);
-            if (float_names) |names| {
-                if (names.contains(sint.get(mp.name))) break :blk true;
-            }
             if (identText(hir, sint, mp.object)) |oname| {
                 const m = sint.get(mp.name);
                 if (std.mem.eql(u8, oname, "Math")) {
@@ -11171,31 +11209,25 @@ fn subtreeHasFloatOrName(hir: *const Hir, sint: *const StringInterner, id: NodeI
                     }
                 }
             }
-            break :blk subtreeHasFloatOrName(hir, sint, mp.object, float_names);
+            break :blk subtreeHasFloat(hir, sint, mp.object);
         },
         .call_expr => blk: {
             const cp = hir_mod.callOf(hir, id);
-            if (float_names) |names| {
-                if (identText(hir, sint, cp.callee)) |callee| {
-                    if (names.contains(callee)) break :blk true;
-                }
-            }
             for (hir_mod.callArgs(hir, id)) |a| {
-                if (subtreeHasFloatOrName(hir, sint, a, float_names)) break :blk true;
+                if (subtreeHasFloat(hir, sint, a)) break :blk true;
             }
-            break :blk subtreeHasFloatOrName(hir, sint, cp.callee, float_names);
+            break :blk subtreeHasFloat(hir, sint, cp.callee);
         },
         else => false,
     };
 }
 
-fn inferFnReturnType(hir: *const Hir, sint: *const StringInterner, fn_id: NodeId, sema: *const sema_mod.ProgramSema, float_names: ?*const std.StringHashMap(void)) ir.ValType {
+fn inferFnReturnType(hir: *const Hir, sint: *const StringInterner, fn_id: NodeId, sema: *const sema_mod.ProgramSema) ir.ValType {
     const fp = hir_mod.fnDeclOf(hir, fn_id);
     if (fp.return_type != hir_mod.none_node_id) {
         const decl = typeFromHir(hir, sint, fp.return_type, sema);
         // TypeScript `number` covers both i64 and IEEE-754 f64; promote to f64 if body uses floats!
         if (decl == .i64_t and subtreeHasFloat(hir, sint, fp.body)) return .f64_t;
-        if (isNumberTypeAnnotation(hir, sint, fp.return_type) and subtreeHasFloatOrName(hir, sint, fp.body, float_names)) return .f64_t;
         return decl;
     }
     if (fp.flags.is_constructor) return .void_t;

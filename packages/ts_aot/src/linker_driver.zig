@@ -1411,6 +1411,36 @@ test "AOT native binary matches Node.js on fractional constructor arguments and 
         \\function applyTo(cb: (r: Rect) => number, r: Rect): number { return cb(r); }
         \\function doubled(r: Rect): number { const k = 2; const g = (q: Rect): number => q.h * k; return g(r); }
         \\console.log(heightOf(new Rect(1, 2.5)), applyTo(heightOf, new Rect(1, 5)), doubled(new Rect(1, 3)));
+        \\class Vec {
+        \\  x: number;
+        \\  constructor(x: number) { this.x = x; }
+        \\  scale(k: number): number { return this.x * k; }
+        \\  echo(k: number): number { return k; }
+        \\  static twice(k: number): number { return k * 2; }
+        \\  set val(v: number) { this.x = v; }
+        \\  get raw() { return this.x; }
+        \\  plus(k: number): Vec { return new Vec(this.x + k); }
+        \\}
+        \\function same(n: number): number { return n; }
+        \\function through(n: number): number { return same(n); }
+        \\function preset(n: number = 1.5): number { return n; }
+        \\function countdown(n: number, acc: number): number { return n === 0 ? acc : countdown(n - 1, acc + 0.5); }
+        \\function upTo(n: number): number { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }
+        \\function label(n: number): string { switch (n) { case 1: return "one"; case 2.5: return "half"; default: return "no" + n; } }
+        \\function letter(s: string, n: number): string { return s.repeat(n) + s.charAt(n) + s.slice(n); }
+        \\function call(cb: (n: number) => number, n: number): number { return cb(n); }
+        \\function inc(n: number): number { return n + 1; }
+        \\function capture(): number { const k = 2; const g = (n: number) => n * k; const y = 1.5; return g(y) + g(1); }
+        \\const third = 1.25;
+        \\const fracs = [1.5, 2.5];
+        \\const dbl = (n: number): number => n * 2;
+        \\const vec = new Vec(2);
+        \\console.log(vec.scale(1.5), vec.scale(third), vec.echo(2.5), Vec.twice(third), vec.plus(0.25).x);
+        \\vec.val = 7; console.log(vec.x, vec.raw); vec.val = 0.5; console.log(vec.x, vec.raw);
+        \\console.log(through(third), same(fracs[1]), preset(), preset(2), countdown(4, 0), upTo(4.5), upTo(3));
+        \\for (const f of fracs) console.log(same(f));
+        \\console.log(label(1), label(2.5), label(7), letter("xyz", 4 / 2));
+        \\console.log(dbl(third), call(dbl, 4), inc(third), call(inc, 4), capture());
     ;
     const entry_path = dir ++ "/ctor_args_entry.ts";
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
@@ -1455,6 +1485,14 @@ test "AOT native binary matches Node.js on fractional constructor arguments and 
         \\30 90 ll 108 abab llo|l 9 5 i=2 2
         \\20 e 90
         \\2.5 5 6
+        \\3 2.5 2.5 2.5 2.25
+        \\7 7
+        \\0.5 0.5
+        \\1.25 2.5 1.5 2 2 10 3
+        \\1.5
+        \\2.5
+        \\one half no7 xyzxyzzz
+        \\2.5 8 2.25 5 5
         \\
     ;
     try testing.expectEqualStrings(expected, aot_run.stdout);
