@@ -695,8 +695,8 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       else if (code === 0x08) out += '\\b';
       else if (code === 0x0c) out += '\\f';
       else if (code === 0x0b) out += '\\v';
-      else if (code < 0x20 || code === 0x7f) {
-        out += '\\x' + code.toString(16).padStart(2, '0');
+      else if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+        out += '\\x' + code.toString(16).toUpperCase().padStart(2, '0');
       } else {
         out += str[i];
       }
@@ -1520,14 +1520,12 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       for (let i = 0; i < limit; i++) hex.push(u8[i].toString(16).padStart(2, '0'));
       const more = u8.length > 50 ? ` ... ${u8.length - 50} more bytes` : '';
       const bytesStr = hex.length === 0 ? '' : `${hex.join(' ')}${more}`;
-      return isShared
-        ? `${ctorName} { [Uint8Contents]: <${bytesStr}>, byteLength: ${u8.byteLength} }`
-        : `${ctorName} { [Uint8Contents]: <${bytesStr}>, [byteLength]: ${u8.byteLength} }`;
+      return `${ctorName} { [Uint8Contents]: <${bytesStr}>, byteLength: ${u8.byteLength} }`;
     }
 
     if (isDataViewValue(val)) {
       const bufStr = utilInspectInternal(val.buffer, opts, depth + 1, seen, circSet, circIds);
-      return `DataView {\n${nextIndent}[byteLength]: ${val.byteLength},\n${nextIndent}[byteOffset]: ${val.byteOffset},\n${nextIndent}[buffer]: ${bufStr}\n${indentStr}}`;
+      return `DataView {\n${nextIndent}byteLength: ${val.byteLength},\n${nextIndent}byteOffset: ${val.byteOffset},\n${nextIndent}buffer: ${bufStr}\n${indentStr}}`;
     }
 
     if (isTypedArrayValue(val)) {
@@ -1548,7 +1546,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         items.push(`[length]: ${utilStylize(StringCtor(val.length), 'number', opts)}`);
         items.push(`[byteLength]: ${utilStylize(StringCtor(val.byteLength), 'number', opts)}`);
         items.push(`[byteOffset]: ${utilStylize(StringCtor(val.byteOffset), 'number', opts)}`);
-        items.push(`[buffer]: ArrayBuffer { [byteLength]: ${utilStylize(StringCtor(val.buffer.byteLength), 'number', opts)} }`);
+        items.push(`[buffer]: ArrayBuffer { byteLength: ${utilStylize(StringCtor(val.buffer.byteLength), 'number', opts)} }`);
         return `${ctorName}(${len}) [\n${nextIndent}${items.join(',\n' + nextIndent)}\n${indentStr}]`;
       }
       const single = `${ctorName}(${len}) [ ${items.join(', ')} ]`;

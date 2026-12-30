@@ -511,7 +511,8 @@ const install_glue =
     \\      this._pathname = cut === -1 ? rawPath : rawPath.slice(0, cut);
     \\      if (this._pathname === "") this._pathname = "/";
     \\      this._hash = f.hash || "";
-    \\      this._searchParams = new URLSearchParams(f.search || "");
+    \\      this._searchStr = f.search || "";
+    \\      this._searchParams = null;
     \\    }
     \\    get protocol() { return this._protocol; }
     \\    set protocol(v) { v = String(v); this._protocol = v.charAt(v.length - 1) === ":" ? v : v + ":"; }
@@ -529,9 +530,17 @@ const install_glue =
     \\    set pathname(v) { v = String(v); this._pathname = v.charAt(0) === "/" ? v : "/" + v; }
     \\    get hash() { var h = this._hash; return h && h.charAt(0) !== "#" ? "#" + h : h; }
     \\    set hash(v) { v = String(v); this._hash = v === "" ? "" : (v.charAt(0) === "#" ? v : "#" + v); }
-    \\    get search() { var s = this._searchParams.toString(); return s ? "?" + s : ""; }
-    \\    set search(v) { this._searchParams = new URLSearchParams(String(v)); }
-    \\    get searchParams() { return this._searchParams; }
+    \\    get search() {
+    \\      if (this._searchParams) { var s = this._searchParams.toString(); return s ? "?" + s : ""; }
+    \\      var raw = this._searchStr;
+    \\      if (!raw || raw === "?") return "";
+    \\      return raw.charAt(0) === "?" ? raw : "?" + raw;
+    \\    }
+    \\    set search(v) { this._searchParams = new URLSearchParams(String(v)); this._searchStr = ""; }
+    \\    get searchParams() {
+    \\      if (!this._searchParams) this._searchParams = new URLSearchParams(this._searchStr);
+    \\      return this._searchParams;
+    \\    }
     \\    get origin() {
     \\      var special = /^(https?|wss?|ftp|file):$/.test(this._protocol);
     \\      if (!special) return "null";
@@ -541,13 +550,12 @@ const install_glue =
     \\    get href() {
     \\      var auth = this._username ? (this._username + (this._password ? ":" + this._password : "") + "@") : "";
     \\      var host = this._hostname + (this._port ? ":" + this._port : "");
-    \\      var s = this._searchParams.toString();
-    \\      var search = s ? "?" + s : "";
+    \\      var search = this.search;
     \\      var h = this._hash;
     \\      var hash = h && h.charAt(0) !== "#" ? "#" + h : h;
     \\      return this._protocol + "//" + auth + host + this._pathname + search + hash;
     \\    }
-    \\    set href(v) { var u = new URL(String(v)); Object.assign(this, { _protocol: u._protocol, _username: u._username, _password: u._password, _hostname: u._hostname, _port: u._port, _pathname: u._pathname, _hash: u._hash, _searchParams: u._searchParams }); }
+    \\    set href(v) { var u = new URL(String(v)); Object.assign(this, { _protocol: u._protocol, _username: u._username, _password: u._password, _hostname: u._hostname, _port: u._port, _pathname: u._pathname, _hash: u._hash, _searchStr: u._searchStr, _searchParams: u._searchParams }); }
     \\    toString() { return this.href; }
     \\    toJSON() { return this.href; }
     \\  }

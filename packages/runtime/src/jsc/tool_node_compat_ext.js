@@ -2322,7 +2322,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let effOff = 0;
         let effLen = this.length;
         let effEnc = 'utf8';
-        if (offset !== undefined && typeof offset !== 'string') {
+        if (offset === undefined) {
+          if (typeof length === 'string' && encoding === undefined) {
+            effEnc = length;
+          } else if (typeof encoding === 'string') {
+            effEnc = encoding;
+          }
+        } else if (typeof offset === 'string' && length === undefined && encoding === undefined) {
+          effEnc = offset;
+        } else {
           if (typeof offset !== 'number') {
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "offset" argument must be of type number.${fmtReceived(offset)}`, TypeError);
           }
@@ -2331,7 +2339,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           effOff = offset;
           effLen = this.length - effOff;
-          if (length !== undefined && typeof length !== 'string') {
+          if (typeof length === 'string' && encoding === undefined) {
+            effEnc = length;
+          } else if (length !== undefined) {
             if (typeof length !== 'number') {
               throw nodeErr('ERR_INVALID_ARG_TYPE', `The "length" argument must be of type number.${fmtReceived(length)}`, TypeError);
             }
@@ -2339,12 +2349,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= 0 and <= ${this.length}. Received ${length}`, RangeError);
             }
             effLen = Math.min(length, this.length - effOff);
-            if (typeof encoding === 'string') effEnc = encoding;
-          } else if (typeof length === 'string') {
-            effEnc = length;
+            if (encoding !== undefined) {
+              if (typeof encoding !== 'string') {
+                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "encoding" argument must be of type string.${fmtReceived(encoding)}`, TypeError);
+              }
+              effEnc = encoding;
+            }
+          } else if (encoding !== undefined) {
+            if (typeof encoding !== 'string') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', `The "encoding" argument must be of type string.${fmtReceived(encoding)}`, TypeError);
+            }
+            effEnc = encoding;
           }
-        } else if (typeof offset === 'string') {
-          effEnc = offset;
         }
         const target = (this instanceof Buffer) ? this : Buffer.from(this.buffer, this.byteOffset, this.byteLength);
         const encLow = effEnc.toLowerCase();
@@ -10736,7 +10752,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       get exceeds() { return this._exceeds; }
       get exceedsBigInt() { return BigInt(this._exceeds); }
       get min() {
-        if (this._samples.length === 0) return Number.MAX_SAFE_INTEGER;
+        if (this._samples.length === 0) return 9223372036854776000;
         let m = this._samples[0];
         for (let i = 1; i < this._samples.length; i++) if (this._samples[i] < m) m = this._samples[i];
         return m;
@@ -10782,6 +10798,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       percentileBigInt(p) { return BigInt(Math.trunc(this.percentile(p))); }
       get percentiles() {
+        if (this._samples.length === 0) return new Map([[100, 0]]);
         const map = new Map();
         for (const p of [50, 75, 90, 99, 99.9, 100]) {
           map.set(p, this.percentile(p));
@@ -10789,6 +10806,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return map;
       }
       get percentilesBigInt() {
+        if (this._samples.length === 0) return new Map([[100, 0n]]);
         const map = new Map();
         for (const p of [50, 75, 90, 99, 99.9, 100]) {
           map.set(p, this.percentileBigInt(p));

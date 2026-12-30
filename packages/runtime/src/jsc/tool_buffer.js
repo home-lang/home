@@ -294,8 +294,11 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
           if (isRawBuffer(val) || ArrayBuffer.isView(val) || Array.isArray(val)) return Buffer.from(val, option, length);
         }
       }
-      if (typeof value.length === 'number') {
-        const n = Math.max(0, Math.floor(value.length));
+      if (value.length !== undefined) {
+        if (typeof value.length !== 'number' || !Number.isFinite(value.length) || value.length <= 0) {
+          return wrap(new Bytes(0));
+        }
+        const n = Math.floor(value.length);
         const out = new Bytes(n);
         for (let i = 0; i < n; i++) out[i] = Number(value[i]) & 0xff;
         return wrap(out);
@@ -1200,9 +1203,8 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
         if (!ArrayBuffer.isView(this)) throw new TypeError('argument must be a buffer');
         const s = start === undefined ? 0 : Math.trunc(Number(start));
         const e = end === undefined ? this.byteLength : Math.trunc(Number(end));
-        if (s < 0 || e < 0) throw new RangeError('Index out of range');
-        if (e > this.byteLength && s < e) throw new RangeError('Index out of range');
-        if (s >= e || s >= this.byteLength) return '';
+        if (s < 0 || e < 0 || s > this.byteLength || e > this.byteLength) fail('ERR_OUT_OF_RANGE', 'Index out of range', RangeError);
+        if (s >= e) return '';
         const view = this instanceof Bytes ? this : new Bytes(this.buffer, this.byteOffset, this.byteLength);
         return Buffer.prototype.toString.call(view, enc, s, e);
       };
