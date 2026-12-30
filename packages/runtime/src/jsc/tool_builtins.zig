@@ -99,6 +99,10 @@ fn evalLazyBuiltin(
         minified_js.tool_spawn
     else if (std.mem.eql(u8, name, "vm_base"))
         minified_js.tool_vm
+    else if (std.mem.eql(u8, name, "net_base"))
+        minified_js.tool_net
+    else if (std.mem.eql(u8, name, "path_win32_base"))
+        minified_js.tool_path_win32
     else if (std.mem.eql(u8, name, "dns_base"))
         minified_js.tool_dns
     else if (std.mem.eql(u8, name, "string_decoder_base"))
@@ -213,8 +217,6 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
         minified_js.tool_async_hooks ++ "\n;\n" ++
         minified_js.tool_performance ++ "\n;\n" ++
         minified_js.tool_timers ++ "\n;\n" ++
-            minified_js.tool_net ++ "\n;\n" ++
-        minified_js.tool_path_win32 ++ "\n;\n" ++
 
         minified_js.tool_node_extras ++ "\n;\n";
 

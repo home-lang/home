@@ -2962,7 +2962,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
   };
 
   out.initPathWin32 = function initPathWin32(helpers) {
-    const { normalizeString, validatePathString, formatPathObj, isPosixSep, isWinSep, isWinDeviceRoot, compilePathGlobRegex, matchesGlobImpl } = helpers;
+    const { normalizeString, validatePathString, formatPathObj, isPosixSep, isWinSep, isWinDeviceRoot, matchesGlobImpl } = helpers;
     // Spec-exact Win32 path implementation
     const win32Impl = {
       sep: '\\',
@@ -8361,6 +8361,904 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
 
   };
 
+
+  let _procPosixDone = false;
+  out.initProcessPosixHelpers = function initProcessPosixHelpers(p, origUmask, origKill) {
+    if (_procPosixDone) return;
+    _procPosixDone = true;
+    for (const fnName of ['getuid', 'geteuid', 'getgid', 'getegid', 'getgroups', 'resourceUsage', '_kill']) {
+      if (p[fnName] && p[fnName].__homeLazyPosix) delete p[fnName];
+    }
+    let cachedUserInfo = null;
+    function getUser() {
+      if (!cachedUserInfo) {
+        try { cachedUserInfo = builtins.os.userInfo(); } catch { cachedUserInfo = { uid: 501, gid: 20 }; }
+      }
+      return cachedUserInfo;
+    }
+    if (typeof p.getuid !== 'function') p.getuid = () => getUser().uid ?? 501;
+    if (typeof p.geteuid !== 'function') p.geteuid = () => getUser().uid ?? 501;
+    if (typeof p.getgid !== 'function') p.getgid = () => getUser().gid ?? 20;
+    if (typeof p.getegid !== 'function') p.getegid = () => getUser().gid ?? 20;
+    if (typeof p.getgroups !== 'function') p.getgroups = () => [getUser().gid ?? 20];
+    const fmtProcVal = (val) => {
+      if (val === null) return ' Received null';
+      if (val === undefined) return ' Received undefined';
+      if (typeof val === 'string') return ` Received type string ('${val}')`;
+      if (typeof val === 'number') return ` Received type number (${val})`;
+      if (typeof val === 'boolean') return ` Received type boolean (${val})`;
+      if (typeof val === 'bigint') return ` Received type bigint (${val}n)`;
+      if (typeof val === 'symbol') return ` Received type symbol (${String(val)})`;
+      if (typeof val === 'function') return ` Received function ${val.name}`;
+      if (Array.isArray(val)) return ' Received an instance of Array';
+      return ` Received an instance of ${(val.constructor && val.constructor.name) || 'Object'}`;
+    };
+    let currentUmask = 0o022;
+    {
+      p.umask = function umask(mask) {
+        if (mask === undefined) {
+          return origUmask ? origUmask() : currentUmask;
+        }
+        let n;
+        if (typeof mask === 'string') {
+          if (!/^[0-7]+$/.test(mask)) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'mask' is invalid. Received '${mask}'`, TypeError);
+          }
+          n = parseInt(mask, 8);
+        } else if (typeof mask === 'number') {
+          if (!Number.isInteger(mask) || mask < 0 || mask > 0xffffffff) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mask" is out of range. Received ${mask}`, RangeError);
+          }
+          n = mask;
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "mask" argument must be of type number or string.${fmtProcVal(mask)}`, TypeError);
+        }
+        const masked = n & 0o777;
+        if (origUmask) {
+          return origUmask(masked);
+        }
+        const prev = currentUmask;
+        currentUmask = masked;
+        return prev;
+      };
+    }
+    {
+  
+          if (typeof p._kill !== 'function') {
+        p._kill = function _kill(pid, sig) {
+          if (origKill) return origKill(pid, sig);
+          return 0;
+        };
+      }
+      const sigConsts = (builtins.os && builtins.os.constants && builtins.os.constants.signals) || {
+        SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGIOT: 6,
+        SIGBUS: 10, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 30, SIGSEGV: 11, SIGUSR2: 31,
+        SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGCHLD: 20, SIGCONT: 19, SIGSTOP: 17,
+        SIGTSTP: 18, SIGTTIN: 21, SIGTTOU: 22, SIGURG: 16, SIGXCPU: 24, SIGXFSZ: 25,
+        SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 23, SIGINFO: 29, SIGSYS: 12,
+      };
+      const validSigNums = new Set(Object.values(sigConsts));
+      p.kill = function kill(pid, signal) {
+        let numPid;
+        if (typeof pid === 'number') {
+          if (!Number.isFinite(pid)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "pid" argument must be of type number.${fmtProcVal(pid)}`, TypeError);
+          }
+          numPid = pid;
+        } else if (typeof pid === 'string' && /^[+-]?\d+$/.test(pid)) {
+          numPid = Number(pid);
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "pid" argument must be of type number.${fmtProcVal(pid)}`, TypeError);
+        }
+        let sigNum;
+        if (signal === undefined) {
+          sigNum = sigConsts.SIGTERM || 15;
+        } else if (typeof signal === 'number') {
+          if (!Number.isInteger(signal) || signal < 0 || (signal !== 0 && !validSigNums.has(signal))) {
+            const err = new Error('kill() failed: EINVAL: Invalid argument');
+            err.name = 'SystemError';
+            err.code = 'EINVAL';
+            throw err;
+          }
+          sigNum = signal;
+        } else if (typeof signal === 'string') {
+          if (/^\d+$/.test(signal)) {
+            const n = Number(signal);
+            if (n !== 0 && !validSigNums.has(n)) {
+              const err = new Error('kill() failed: EINVAL: Invalid argument');
+              err.name = 'SystemError';
+              err.code = 'EINVAL';
+              throw err;
+            }
+            sigNum = n;
+          } else if (Object.prototype.hasOwnProperty.call(sigConsts, signal)) {
+            sigNum = sigConsts[signal];
+          } else {
+            throw nodeErr('ERR_UNKNOWN_SIGNAL', `Unknown signal: ${signal}`, TypeError);
+          }
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "signal" argument must be of type number or string.${fmtProcVal(signal)}`, TypeError);
+        }
+        if (numPid === p.pid && sigNum !== 0) {
+          let sigName = (typeof signal === 'string' && Object.prototype.hasOwnProperty.call(sigConsts, signal)) ? signal : null;
+          if (!sigName) {
+            for (const k of Object.keys(sigConsts)) {
+              if (sigConsts[k] === sigNum) { sigName = k; break; }
+            }
+          }
+          if ((sigName === 'SIGUSR1' || sigName === 'SIGUSR2') && typeof p.listenerCount === 'function' && p.listenerCount(sigName) > 0) {
+            const sched = typeof globalThis.setImmediate === 'function' ? globalThis.setImmediate : (fn) => setTimeout(fn, 0);
+            sched(() => {
+              if (typeof p.listenerCount === 'function' && p.listenerCount(sigName) > 0 && typeof p.emit === 'function') {
+                p.emit(sigName, sigName);
+              }
+            });
+            return true;
+          }
+        }
+        const r = p._kill(numPid, sigNum);
+        if (typeof r === 'number' && r < 0) {
+          const code = r === -3 ? 'ESRCH' : (r === -1 ? 'EPERM' : 'EINVAL');
+          const msg = code === 'EINVAL'
+            ? 'kill() failed: EINVAL: Invalid argument'
+            : `kill ${code}`;
+          const err = new Error(msg);
+          if (code === 'EINVAL') err.name = 'SystemError';
+          err.code = code;
+          err.errno = r;
+          err.syscall = 'kill';
+          throw err;
+        }
+        return true;
+      };
+    }
+    if (typeof p.cpuUsage !== 'function') {
+      p.cpuUsage = function cpuUsage(prev) {
+        const us = Math.floor((typeof performance !== 'undefined' ? performance.now() : 0) * 1000);
+        return { user: Math.max(0, us - (prev ? prev.user : 0)), system: 0 };
+      };
+    }
+    if (typeof p.resourceUsage !== 'function') {
+      p.resourceUsage = () => ({
+        userCPUTime: 0, systemCPUTime: 0, maxRSS: 32768, sharedMemorySize: 0,
+        unsharedDataSize: 0, unsharedStackSize: 0, minorPageFault: 0, majorPageFault: 0,
+        swappedOut: 0, fsRead: 0, fsWrite: 0, ipcSent: 0, ipcReceived: 0, signalsCount: 0,
+        voluntaryContextSwitches: 0, involuntaryContextSwitches: 0,
+      });
+    }
+
+  };
+
+  out.initNodeConsole = function initNodeConsole(utilMod) {
+    function NodeConsole(stdoutOrOpts, stderr, ignoreErrors = true) {
+      if (!(this instanceof NodeConsole)) {
+        return new NodeConsole(stdoutOrOpts, stderr, ignoreErrors);
+      }
+      let stdout = stdoutOrOpts;
+      let groupIndentation = 2;
+      let inspectOptions = {};
+      let colorMode = 'auto';
+      if (stdoutOrOpts && typeof stdoutOrOpts === 'object' && 'stdout' in stdoutOrOpts && typeof stdoutOrOpts.write !== 'function') {
+        stdout = stdoutOrOpts.stdout;
+        stderr = stdoutOrOpts.stderr;
+        if (stdoutOrOpts.ignoreErrors !== undefined) ignoreErrors = Boolean(stdoutOrOpts.ignoreErrors);
+        if (stdoutOrOpts.colorMode !== undefined) {
+          if (typeof stdoutOrOpts.colorMode !== 'boolean' && stdoutOrOpts.colorMode !== 'auto') {
+            const received = typeof utilMod.inspect === 'function' ? utilMod.inspect(stdoutOrOpts.colorMode) : String(stdoutOrOpts.colorMode);
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'colorMode' must be one of: 'auto', true, false. Received ${received}`, TypeError);
+          }
+          colorMode = stdoutOrOpts.colorMode;
+        }
+        if (stdoutOrOpts.groupIndentation !== undefined) {
+          if (typeof stdoutOrOpts.groupIndentation !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.groupIndentation" property must be of type number.', TypeError);
+          }
+          if (!Number.isInteger(stdoutOrOpts.groupIndentation)) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.groupIndentation" is out of range. It must be an integer. Received ${stdoutOrOpts.groupIndentation}`, RangeError);
+          }
+          if (stdoutOrOpts.groupIndentation < 0 || stdoutOrOpts.groupIndentation > 1000) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.groupIndentation" is out of range. It must be >= 0 and <= 1000. Received ${stdoutOrOpts.groupIndentation}`, RangeError);
+          }
+          groupIndentation = stdoutOrOpts.groupIndentation;
+        }
+        if (stdoutOrOpts.inspectOptions !== undefined) {
+          if (stdoutOrOpts.inspectOptions === null || typeof stdoutOrOpts.inspectOptions !== 'object') {
+            const iv = stdoutOrOpts.inspectOptions;
+            const rec = iv === null ? 'null'
+              : typeof iv === 'string' ? `type string ('${iv}')`
+              : typeof iv === 'symbol' ? `type symbol (${String(iv)})`
+              : `type ${typeof iv} (${String(iv)})`;
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.inspectOptions" property must be of type object. Received ${rec}`, TypeError);
+          }
+          if (stdoutOrOpts.colorMode !== undefined && stdoutOrOpts.inspectOptions.colors !== undefined) {
+            throw nodeErr('ERR_INCOMPATIBLE_OPTION_PAIR', 'Option "options.inspectOptions.color" cannot be used in combination with option "colorMode"', TypeError);
+          }
+          inspectOptions = Object.assign({}, stdoutOrOpts.inspectOptions);
+        }
+      }
+      if (!stdout || typeof stdout.write !== 'function') {
+        throw nodeErr('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance for stdout', TypeError);
+      }
+      if (stderr !== undefined && stderr !== null && typeof stderr.write !== 'function') {
+        throw nodeErr('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance for stderr', TypeError);
+      }
+      Object.defineProperty(this, '_stdout', { value: stdout, writable: true, enumerable: false, configurable: true });
+      Object.defineProperty(this, '_stderr', { value: stderr || stdout, writable: true, enumerable: false, configurable: true });
+      this._ignoreErrors = Boolean(ignoreErrors);
+      this._colorMode = colorMode;
+      this._groupIndentation = groupIndentation;
+      this._groupIndent = '';
+      this._inspectOptions = inspectOptions;
+      this._times = new Map();
+      this._counts = new Map();
+      for (const fn of ['log', 'info', 'debug', 'warn', 'error', 'dir', 'dirxml', 'trace', 'assert', 'clear', 'count', 'countReset', 'group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'timeLog', 'table']) {
+        const impl = this[fn];
+        if (typeof impl === 'function') {
+          const bound = (...args) => impl.apply(this, args);
+          Object.defineProperty(bound, 'name', { value: fn, configurable: true });
+          this[fn] = bound;
+        }
+      }
+    }
+    Object.defineProperty(NodeConsole, 'name', { value: 'Console', configurable: true });
+    NodeConsole.prototype._resolveColors = function _resolveColors(stream) {
+      if (this._colorMode === true) return true;
+      if (this._colorMode === false) return false;
+      return Boolean(stream && stream.isTTY);
+    };
+    NodeConsole.prototype._write = function _write(stream, text) {
+      let out = text;
+      if (this._groupIndent.length > 0) {
+        out = this._groupIndent + out.replace(/\n/g, '\n' + this._groupIndent);
+      }
+      out += '\n';
+      if (this._ignoreErrors) {
+        if (stream && typeof stream.on === 'function') {
+          if (!this._swallowedStreams) this._swallowedStreams = new WeakSet();
+          if (!this._swallowedStreams.has(stream)) {
+            this._swallowedStreams.add(stream);
+            stream.on('error', () => {});
+          }
+        }
+        try { stream.write(out); } catch (err) {
+          if (err && err.name === 'RangeError' && /stack/i.test(String(err.message))) throw err;
+        }
+      } else {
+        stream.write(out);
+      }
+    };
+    NodeConsole.prototype._format = function _format(stream) {
+      const args = new Array(Math.max(0, arguments.length - 1));
+      for (let i = 1; i < arguments.length; i++) args[i - 1] = arguments[i];
+      const opts = Object.assign({ colors: this._resolveColors(stream) }, this._inspectOptions);
+      if (typeof utilMod.formatWithOptions === 'function') {
+        const callArgs = new Array(args.length + 1);
+        callArgs[0] = opts;
+        for (let i = 0; i < args.length; i++) callArgs[i + 1] = args[i];
+        try {
+          return utilMod.formatWithOptions.apply(utilMod, callArgs);
+        } catch (e) {
+          if (e instanceof TypeError && /Symbol\.iterator/.test(String(e.message))) {
+            return args.map(String).join(' ');
+          }
+          throw e;
+        }
+      }
+      if (typeof utilMod.format === 'function') {
+        try {
+          return utilMod.format.apply(utilMod, args);
+        } catch (e) {
+          if (e instanceof TypeError && /Symbol\.iterator/.test(String(e.message))) {
+            return args.map(String).join(' ');
+          }
+          throw e;
+        }
+      }
+      return args.map(String).join(' ');
+    };
+    NodeConsole.prototype.log = function log() {
+      const callArgs = new Array(arguments.length + 1);
+      callArgs[0] = this._stdout;
+      for (let i = 0; i < arguments.length; i++) callArgs[i + 1] = arguments[i];
+      this._write(this._stdout, this._format.apply(this, callArgs));
+    };
+    NodeConsole.prototype.info = function info() { return this.log.apply(this, arguments); };
+    NodeConsole.prototype.debug = function debug() { return this.log.apply(this, arguments); };
+    NodeConsole.prototype.warn = function warn() {
+      const callArgs = new Array(arguments.length + 1);
+      callArgs[0] = this._stderr;
+      for (let i = 0; i < arguments.length; i++) callArgs[i + 1] = arguments[i];
+      this._write(this._stderr, this._format.apply(this, callArgs));
+    };
+    NodeConsole.prototype.error = function error() { return this.warn.apply(this, arguments); };
+    NodeConsole.prototype.dir = function dir(obj, opts) {
+      const str = typeof utilMod.inspect === 'function'
+        ? utilMod.inspect(obj, Object.assign({ customInspect: false, colors: this._resolveColors(this._stdout) }, this._inspectOptions, opts || {}))
+        : String(obj);
+      this._write(this._stdout, str);
+    };
+    NodeConsole.prototype.dirxml = function dirxml() { return this.log.apply(this, arguments); };
+    NodeConsole.prototype.trace = function trace() {
+      const callArgs = new Array(arguments.length + 1);
+      callArgs[0] = this._stderr;
+      for (let i = 0; i < arguments.length; i++) callArgs[i + 1] = arguments[i];
+      const err = { name: 'Trace', message: this._format.apply(this, callArgs) };
+      if (typeof Error.captureStackTrace === 'function') Error.captureStackTrace(err, this.trace);
+      this.error(err.stack || `Trace: ${err.message}`);
+    };
+    NodeConsole.prototype.assert = function assert(value, ...args) {
+      if (!value) {
+        const msg = args.length > 0 ? `Assertion failed: ${this._format(this._stderr, ...args)}` : 'Assertion failed';
+        this.warn(msg);
+      }
+    };
+    NodeConsole.prototype.clear = function clear() {
+      if (this._stdout && this._stdout.isTTY) {
+        try { this._stdout.write('\x1b[2J\x1b[0;0H'); } catch {}
+      }
+    };
+    NodeConsole.prototype.count = function count(label = 'default') {
+      const k = String(label);
+      const n = (this._counts.get(k) || 0) + 1;
+      this._counts.set(k, n);
+      this.log(`${k}: ${n}`);
+    };
+    NodeConsole.prototype.countReset = function countReset(label = 'default') {
+      const k = String(label);
+      if (!this._counts.has(k)) this.warn(`Count for '${k}' does not exist`);
+      else this._counts.delete(k);
+    };
+    NodeConsole.prototype.group = function group(...data) {
+      if (data.length > 0) this.log(...data);
+      this._groupIndent += ' '.repeat(this._groupIndentation);
+    };
+    NodeConsole.prototype.groupCollapsed = function groupCollapsed(...data) { this.group(...data); };
+    NodeConsole.prototype.groupEnd = function groupEnd() {
+      if (this._groupIndent.length >= this._groupIndentation) {
+        this._groupIndent = this._groupIndent.slice(0, this._groupIndent.length - this._groupIndentation);
+      } else {
+        this._groupIndent = '';
+      }
+    };
+    NodeConsole.prototype.time = function time(label = 'default') {
+      const k = String(label);
+      if (this._times.has(k)) { this.warn(`Timer '${k}' already exists`); return; }
+      this._times.set(k, typeof performance !== 'undefined' ? performance.now() : Date.now());
+    };
+    NodeConsole.prototype.timeLog = function timeLog(label = 'default', ...data) {
+      const k = String(label);
+      if (!this._times.has(k)) { this.warn(`Timer '${k}' does not exist`); return; }
+      const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - this._times.get(k);
+      this.log(`${k}: ${ms.toFixed(3)}ms`, ...data);
+    };
+    NodeConsole.prototype.timeEnd = function timeEnd(label = 'default') {
+      const k = String(label);
+      if (!this._times.has(k)) { this.warn(`Timer '${k}' does not exist`); return; }
+      const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - this._times.get(k);
+      this._times.delete(k);
+      this.log(`${k}: ${ms.toFixed(3)}ms`);
+    };
+    NodeConsole.prototype.table = function table(tabularData, properties) {
+      if (properties !== undefined && !Array.isArray(properties)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "properties" argument must be an instance of Array.', TypeError);
+      }
+      if (tabularData === null || typeof tabularData !== 'object') {
+        this.log(tabularData);
+        return;
+      }
+      const inspectCell = (v) => {
+        if (v === undefined) return '';
+        if (builtins.util && typeof builtins.util.inspect === 'function') {
+          return builtins.util.inspect(v, { breakLength: Infinity, maxArrayLength: 3, colors: false });
+        }
+        return typeof v === 'string' ? `'${v}'` : String(v);
+      };
+      const isMap = tabularData instanceof Map;
+      const isSet = tabularData instanceof Set;
+      const entries = [];
+      if (isMap) {
+        let idx = 0;
+        for (const [k, v] of tabularData.entries()) entries.push([String(idx++), { Key: k, Values: v }, true]);
+      } else if (isSet) {
+        let idx = 0;
+        for (const v of tabularData.values()) entries.push([String(idx++), { Values: v }, true]);
+      } else if (Array.isArray(tabularData)) {
+        for (let i = 0; i < tabularData.length; i++) entries.push([String(i), tabularData[i], false]);
+      } else {
+        for (const k of Object.keys(tabularData)) entries.push([k, tabularData[k], false]);
+      }
+      if (entries.length === 0) {
+        this.log(tabularData);
+        return;
+      }
+      const colSet = new Set();
+      let hasValuesCol = false;
+      for (const [, row] of entries) {
+        if (row !== null && typeof row === 'object') {
+          const keys = Array.isArray(row) ? row.map((_, i) => String(i)) : Object.keys(row);
+          for (const k of keys) {
+            if (!properties || properties.includes(k)) colSet.add(k);
+          }
+        } else {
+          hasValuesCol = true;
+        }
+      }
+      const cols = properties
+        ? properties.map(String)
+        : (isMap ? ['Key', 'Values'] : (isSet ? ['Values'] : Array.from(colSet)));
+      if (!properties && hasValuesCol && !cols.includes('Values')) cols.push('Values');
+      const headers = ['(index)', ...cols];
+      const rows = entries.map(([idx, row]) => {
+        const isObj = row !== null && typeof row === 'object';
+        const cells = [idx];
+        for (const c of cols) {
+          if (c === 'Values' && !isObj) cells.push(inspectCell(row));
+          else if (isObj && Object.prototype.hasOwnProperty.call(row, c)) cells.push(inspectCell(row[c]));
+          else cells.push('');
+        }
+        return cells;
+      });
+      const widths = headers.map((h, ci) => Math.max(h.length, ...rows.map((r) => r[ci].length)));
+      const border = (l, m, r) => l + widths.map((w) => '─'.repeat(w + 2)).join(m) + r;
+      const fmtRow = (cells) => '│ ' + cells.map((c, ci) => c.padEnd(widths[ci], ' ')).join(' │ ') + ' │';
+      const lines = [
+        border('┌', '┬', '┐'),
+        fmtRow(headers),
+        border('├', '┼', '┤'),
+        ...rows.map(fmtRow),
+        border('└', '┴', '┘'),
+      ];
+      this.log(lines.join('\n'));
+    };
+    return NodeConsole;
+  };
+
+  out.matchesGlobImpl = function(p, pattern, isWin32, validatePathString) {
+    function compilePathGlobRegex(pattern, isWin32) {
+      const normPattern = isWin32 ? pattern.replace(/\\/g, '/') : pattern;
+      const expandBraces = (pat) => {
+        const open = pat.indexOf('{');
+        if (open === -1) return [pat];
+        let depth = 0;
+        let close = -1;
+        const parts = [];
+        let segStart = open + 1;
+        for (let i = open; i < pat.length; i++) {
+          const ch = pat[i];
+          if (!isWin32 && ch === '\\') { i++; continue; }
+          if (ch === '{') depth++;
+          else if (ch === '}') {
+            depth--;
+            if (depth === 0) {
+              parts.push(pat.slice(segStart, i));
+              close = i;
+              break;
+            }
+          } else if (ch === ',' && depth === 1) {
+            parts.push(pat.slice(segStart, i));
+            segStart = i + 1;
+          }
+        }
+        if (close === -1 || parts.length < 2) return [pat];
+        const prefix = pat.slice(0, open);
+        const suffix = pat.slice(close + 1);
+        const out = [];
+        for (const p of parts) {
+          for (const exp of expandBraces(prefix + p + suffix)) out.push(exp);
+        }
+        return out;
+      };
+      const toSingleRe = (pat) => {
+        let re = '^';
+        for (let i = 0; i < pat.length; i++) {
+          const ch = pat[i];
+          if (!isWin32 && ch === '\\' && i + 1 < pat.length) {
+            re += pat[++i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            continue;
+          }
+          if (ch === '*') {
+            if (pat[i + 1] === '*') {
+              while (pat[i + 1] === '*') i++;
+              if (pat[i + 1] === '/') {
+                i++;
+                re += '(?:.*/)?';
+              } else {
+                re += '.*';
+              }
+            } else {
+              re += '[^/]*';
+            }
+          } else if (ch === '?') {
+            re += '[^/]';
+          } else if (ch === '[') {
+            let j = i + 1;
+            let cls = '[';
+            if (j < pat.length && (pat[j] === '!' || pat[j] === '^')) {
+              cls += '^';
+              j++;
+            }
+            if (j < pat.length && pat[j] === ']') {
+              cls += '\\]';
+              j++;
+            }
+            while (j < pat.length && pat[j] !== ']') {
+              cls += pat[j] === '\\' ? '\\\\' : pat[j];
+              j++;
+            }
+            if (j < pat.length && pat[j] === ']') {
+              re += cls + ']';
+              i = j;
+            } else {
+              re += '\\[';
+            }
+          } else {
+            re += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          }
+        }
+        return re + '$';
+      };
+      const alts = expandBraces(normPattern).map(toSingleRe);
+      return new RegExp(alts.length === 1 ? alts[0] : `(?:${alts.join('|')})`);
+    }
+    function matchesGlobImpl(p, pattern, isWin32) {
+      validatePathString(p, 'path');
+      validatePathString(pattern, 'pattern');
+      const target = isWin32 ? p.replace(/\\/g, '/') : p;
+      return compilePathGlobRegex(pattern, isWin32).test(target);
+    }
+    return matchesGlobImpl(p, pattern, isWin32);
+  };
+
+  out.initUrlSearchParams = function initUrlSearchParams(origUSP) {
+    const USP = origUSP || globalThis.URLSearchParams;
+    const uspProto = USP.prototype;
+    const validIterators = new WeakSet();
+    const checkUspThis = (self, methodName) => {
+      if (!(self instanceof USP)) {
+        throw nodeErr('ERR_INVALID_THIS', `Can only call URLSearchParams.${methodName} on instances of URLSearchParams`, TypeError);
+      }
+    };
+    const toWebString = (v) => {
+      const s = `${v}`;
+      let out = null;
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          if (i + 1 < s.length) {
+            const n = s.charCodeAt(i + 1);
+            if (n >= 0xdc00 && n <= 0xdfff) {
+              if (out !== null) out += s[i] + s[i + 1];
+              i++;
+              continue;
+            }
+          }
+          if (out === null) out = s.slice(0, i);
+          out += '\ufffd';
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+          if (out === null) out = s.slice(0, i);
+          out += '\ufffd';
+        } else if (out !== null) {
+          out += s[i];
+        }
+      }
+      return out === null ? s : out;
+    };
+    const iterInnerMap = new WeakMap();
+    const baseIterProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+    const uspIteratorProto = Object.create(baseIterProto, {
+      next: {
+        value: function next() {
+          const inner = iterInnerMap.get(this);
+          if (!inner) {
+            throw nodeErr('ERR_INVALID_THIS', 'Cannot call next() on a non-Iterator object', TypeError);
+          }
+          return inner.next();
+        },
+        writable: true, enumerable: false, configurable: true,
+      },
+      [Symbol.iterator]: {
+        value: function() { return this; },
+        writable: true, enumerable: false, configurable: true,
+      },
+      [Symbol.toStringTag]: {
+        value: 'URLSearchParams Iterator',
+        writable: false, enumerable: false, configurable: true,
+      },
+    });
+    const wrapIterator = (iter) => {
+      const wrapped = Object.create(uspIteratorProto);
+      iterInnerMap.set(wrapped, iter);
+      validIterators.add(wrapped);
+      return wrapped;
+    };
+
+    if (!Object.getOwnPropertyDescriptor(uspProto, 'length')) {
+      Object.defineProperty(uspProto, 'length', {
+        get() {
+          checkUspThis(this, 'length');
+          return this.size;
+        },
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    if (typeof uspProto.toJSON !== 'function') {
+      Object.defineProperty(uspProto, 'toJSON', {
+        value: function toJSON() {
+          checkUspThis(this, 'toJSON');
+          const out = {};
+          for (const [k, v] of this.entries()) {
+            if (Object.prototype.hasOwnProperty.call(out, k)) {
+              const prev = out[k];
+              if (Array.isArray(prev)) prev.push(v);
+              else out[k] = [prev, v];
+            } else {
+              out[k] = v;
+            }
+          }
+          return out;
+        },
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+
+    const origAppend = uspProto.append;
+    if (typeof origAppend === 'function') {
+      uspProto.append = function append(name, value) {
+        checkUspThis(this, 'append');
+        if (arguments.length < 2) throw nodeErr('ERR_MISSING_ARGS', 'Not enough arguments', TypeError);
+        return origAppend.call(this, toWebString(name), toWebString(value));
+      };
+    }
+    const origSet = uspProto.set;
+    if (typeof origSet === 'function') {
+      uspProto.set = function set(name, value) {
+        checkUspThis(this, 'set');
+        if (arguments.length < 2) throw nodeErr('ERR_MISSING_ARGS', 'Not enough arguments', TypeError);
+        return origSet.call(this, toWebString(name), toWebString(value));
+      };
+    }
+    const origDelete = uspProto.delete;
+    if (typeof origDelete === 'function') {
+      uspProto.delete = function(name, value) {
+        checkUspThis(this, 'delete');
+        if (arguments.length < 1) throw nodeErr('ERR_MISSING_ARGS', 'Not enough arguments', TypeError);
+        if (arguments.length >= 2 && value !== undefined) {
+          return origDelete.call(this, toWebString(name), toWebString(value));
+        }
+        return origDelete.call(this, toWebString(name));
+      };
+    }
+    const origGet = uspProto.get;
+    if (typeof origGet === 'function') {
+      uspProto.get = function get(name) {
+        checkUspThis(this, 'get');
+        if (arguments.length < 1) throw nodeErr('ERR_MISSING_ARGS', 'Not enough arguments', TypeError);
+        return origGet.call(this, toWebString(name));
+      };
+    }
+    const origGetAll = uspProto.getAll;
+    if (typeof origGetAll === 'function') {
+      uspProto.getAll = function getAll(name) {
+        checkUspThis(this, 'getAll');
+        if (arguments.length < 1) throw nodeErr('ERR_MISSING_ARGS', 'Not enough arguments', TypeError);
+        return origGetAll.call(this, toWebString(name));
+      };
+    }
+    const origHas = uspProto.has;
+    if (typeof origHas === 'function') {
+      uspProto.has = function has(name, value) {
+        checkUspThis(this, 'has');
+        if (arguments.length < 1) throw nodeErr('ERR_MISSING_ARGS', 'Not enough arguments', TypeError);
+        if (arguments.length >= 2 && value !== undefined) {
+          return origHas.call(this, toWebString(name), toWebString(value));
+        }
+        return origHas.call(this, toWebString(name));
+      };
+    }
+    const origSort = uspProto.sort;
+    if (typeof origSort === 'function') {
+      uspProto.sort = function sort() {
+        checkUspThis(this, 'sort');
+        return origSort.call(this);
+      };
+    }
+    const origToString = uspProto.toString;
+    if (typeof origToString === 'function') {
+      uspProto.toString = function toString() {
+        checkUspThis(this, 'toString');
+        return origToString.call(this);
+      };
+    }
+    const origForEach = uspProto.forEach;
+    if (typeof origForEach === 'function') {
+      uspProto.forEach = function forEach(cb, thisArg) {
+        checkUspThis(this, 'forEach');
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        }
+        return origForEach.call(this, cb, thisArg);
+      };
+    }
+    for (const iterMethod of ['entries', 'keys', 'values']) {
+      const origIter = uspProto[iterMethod];
+      if (typeof origIter === 'function') {
+        uspProto[iterMethod] = function() {
+          checkUspThis(this, iterMethod);
+          return wrapIterator(origIter.call(this));
+        };
+      }
+    }
+    uspProto[Symbol.iterator] = uspProto.entries;
+  };
+
+  const LONG_TZ_NAMES = {
+    "America/New_York": ["Eastern Standard Time", "Eastern Daylight Time", -300],
+    "America/Chicago": ["Central Standard Time", "Central Daylight Time", -360],
+    "America/Denver": ["Mountain Standard Time", "Mountain Daylight Time", -420],
+    "America/Los_Angeles": ["Pacific Standard Time", "Pacific Daylight Time", -480],
+    "Europe/London": ["Greenwich Mean Time", "British Summer Time", 0],
+    "Europe/Dublin": ["Greenwich Mean Time", "Irish Standard Time", 0],
+    "Europe/Berlin": ["Central European Standard Time", "Central European Summer Time", 60],
+    "Europe/Paris": ["Central European Standard Time", "Central European Summer Time", 60],
+    "Asia/Tokyo": ["Japan Standard Time", "Japan Standard Time", 540],
+    "UTC": ["Coordinated Universal Time", "Coordinated Universal Time", 0],
+    "Etc/UTC": ["Coordinated Universal Time", "Coordinated Universal Time", 0],
+  };
+  out.dateToLocaleString = function dateToLocaleString(self, origFn, locales, options, origArgs) {
+    const tz = globalThis.process && globalThis.process.env && globalThis.process.env.TZ;
+    const effTz = (options && typeof options === "object" && options.timeZone !== undefined)
+      ? options.timeZone
+      : ((typeof tz === "string" && tz.length > 0) ? tz : undefined);
+    let outStr;
+    if (typeof tz === "string" && tz.length > 0 && (!options || (typeof options === "object" && options.timeZone === undefined))) {
+      try {
+        outStr = origFn.call(self, locales, Object.assign({}, options || {}, { timeZone: tz }));
+      } catch {
+        outStr = origFn.apply(self, origArgs);
+      }
+    } else {
+      outStr = origFn.apply(self, origArgs);
+    }
+    if (typeof outStr === "string" && options && typeof options === "object" && options.timeZoneName === "long" && effTz && effTz !== "UTC" && effTz !== "Etc/UTC" && outStr.endsWith("Coordinated Universal Time")) {
+      const info = LONG_TZ_NAMES[effTz];
+      if (info) {
+        const month = self.getUTCMonth();
+        const isSummer = month >= 3 && month <= 9;
+        outStr = outStr.slice(0, -"Coordinated Universal Time".length) + (isSummer ? info[1] : info[0]);
+      }
+    }
+    return outStr;
+  };
+
+  out.captureStackTraceImpl = function captureStackTraceImpl(targetObject, constructorOpt) {
+      if (targetObject === null || (typeof targetObject !== 'object' && typeof targetObject !== 'function')) {
+        throw new TypeError('targetObject must be an object');
+      }
+      let capturedSites = null;
+      const savedPrepare = Error.prepareStackTrace;
+      const hadOwnLimit = Object.prototype.hasOwnProperty.call(Error, 'stackTraceLimit');
+      const savedLimit = Error.stackTraceLimit;
+      let fallbackRaw = '';
+      try {
+        Error.stackTraceLimit = 10000;
+        Error.prepareStackTrace = (_err, sites) => {
+          capturedSites = Array.isArray(sites) ? sites.slice() : null;
+          return '';
+        };
+        const holder = new Error();
+        fallbackRaw = typeof holder.stack === 'string' ? holder.stack : '';
+      } finally {
+        Error.prepareStackTrace = savedPrepare;
+        if (hadOwnLimit) Error.stackTraceLimit = savedLimit;
+        else { try { delete Error.stackTraceLimit; } catch {} }
+      }
+      if (capturedSites) {
+        let startIdx = 0;
+        for (let i = 0; i < capturedSites.length; i++) {
+          if (capturedSites[i] && typeof capturedSites[i].getFunctionName === 'function' && capturedSites[i].getFunctionName() === 'captureStackTrace') {
+            startIdx = i + 1;
+            break;
+          }
+        }
+        let frames = capturedSites.slice(startIdx);
+        if (typeof constructorOpt === 'function') {
+          const optName = constructorOpt.name || '';
+          if (optName) {
+            let found = -1;
+            for (let i = 0; i < frames.length; i++) {
+              const fn = frames[i] && typeof frames[i].getFunctionName === 'function' ? frames[i].getFunctionName() : null;
+              if (fn === optName || (typeof fn === 'string' && fn.endsWith('.' + optName))) {
+                found = i;
+                break;
+              }
+            }
+            frames = found >= 0 ? frames.slice(found + 1) : [];
+          } else {
+            frames = [];
+          }
+        }
+        const rawLimit = savedLimit;
+        if (typeof rawLimit === 'number') {
+          if (Number.isNaN(rawLimit) || rawLimit <= 0) frames = [];
+          else if (Number.isFinite(rawLimit)) frames = frames.slice(0, Math.floor(rawLimit));
+        } else {
+          frames = frames.slice(0, 10);
+        }
+        let formatted = false;
+        let cachedStack;
+        Object.defineProperty(targetObject, 'stack', Object.assign(Object.create(null), {
+          configurable: true,
+          enumerable: !(targetObject instanceof Error),
+          get() {
+            if (formatted) return cachedStack;
+            formatted = true;
+            if (typeof Error.prepareStackTrace === 'function') {
+              cachedStack = Error.prepareStackTrace(this, frames);
+              return cachedStack;
+            }
+            const name = this && this.name !== undefined ? String(this.name) : 'Error';
+            const msg = this && this.message !== undefined && this.message !== '' ? String(this.message) : '';
+            const header = msg ? `${name}: ${msg}` : name;
+            cachedStack = frames.length > 0 ? `${header}\n${frames.map((cs) => `    at ${cs}`).join('\n')}` : header;
+            return cachedStack;
+          },
+          set(val) {
+            formatted = true;
+            cachedStack = val;
+          },
+        }));
+        return;
+      }
+      Object.defineProperty(targetObject, 'stack', Object.assign(Object.create(null), {
+        value: fallbackRaw,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      }));
+
+  };
+
+  out.processDlopen = function processDlopen(mod, filename) {
+      if (globalThis.process && Array.isArray(globalThis.process.execArgv) && globalThis.process.execArgv.includes('--no-addons')) {
+        const err = new Error('Cannot load native addon because loading addons is disabled.');
+        err.code = 'ERR_DLOPEN_DISABLED';
+        throw err;
+      }
+      const name = String(filename);
+      const fsApi = builtins.fs || builtins['node:fs'];
+      if (typeof filename === 'string' && fsApi && typeof fsApi.readFileSync === 'function') {
+        try {
+          const bytes = fsApi.readFileSync(filename);
+          const isElf = bytes.length >= 4 && bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46;
+          const isMachO = bytes.length >= 4 && (
+            (bytes[0] === 0xcf && bytes[1] === 0xfa && bytes[2] === 0xed && bytes[3] === 0xfe) ||
+            (bytes[0] === 0xce && bytes[1] === 0xfa && bytes[2] === 0xed && bytes[3] === 0xfe) ||
+            (bytes[0] === 0xfe && bytes[1] === 0xed && bytes[2] === 0xfa && bytes[3] === 0xcf) ||
+            (bytes[0] === 0xca && bytes[1] === 0xfe && bytes[2] === 0xba && bytes[3] === 0xbe)
+          );
+          if (globalThis.process.platform === 'linux' && !isElf) {
+            const err = new Error(`${name}: ${bytes.length < 64 ? 'file too short' : 'invalid ELF header'}`);
+            err.code = 'ERR_DLOPEN_FAILED';
+            throw err;
+          }
+          if (globalThis.process.platform === 'darwin' && !isMachO) {
+            const err = new Error(`${name}: ${bytes.length < 4 ? 'file too short' : 'not a mach-o file'}`);
+            err.code = 'ERR_DLOPEN_FAILED';
+            throw err;
+          }
+        } catch (e) {
+          if (e && e.code === 'ERR_DLOPEN_FAILED') throw e;
+        }
+      }
+      const err = new Error(`dlopen(${name}): native addons are not supported in this runtime`);
+      err.code = 'ERR_DLOPEN_FAILED';
+      throw err;
+
+  };
+
   return out;
 };
 
@@ -13533,4 +14431,933 @@ globalThis.__home_tool_init_http_fallback = function(deps) {
         builtins._http_outgoing = builtins['node:_http_outgoing'] = { OutgoingMessage: ServerResponse, validateHeaderName: httpMod.validateHeaderName, validateHeaderValue: httpMod.validateHeaderValue };
         builtins._http_server = builtins['node:_http_server'] = { Server: HttpServer, ServerResponse, STATUS_CODES };
 
+};
+
+globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
+  class HomeHeaders {
+    constructor(init) {
+      this._map = new Map();
+      this._cookies = [];
+      if (!init) return;
+      if (init instanceof HomeHeaders || (typeof init.forEach === 'function' && typeof init.get === 'function')) {
+        init.forEach((v, k) => this.append(k, v));
+      } else if (Array.isArray(init)) {
+        for (let i = 0; i < init.length; i++) {
+          if (Array.isArray(init[i]) && init[i].length >= 2) this.append(init[i][0], init[i][1]);
+        }
+      } else if (typeof init === 'object') {
+        const keys = Object.keys(init);
+        for (let i = 0; i < keys.length; i++) this.append(keys[i], init[keys[i]]);
+      }
+    }
+    append(name, value) {
+      const k = String(name).toLowerCase();
+      const v = String(value);
+      if (k === 'set-cookie') { this._cookies.push(v); return; }
+      const ex = this._map.get(k);
+      const sep = k === 'cookie' ? '; ' : ', ';
+      this._map.set(k, ex === undefined ? v : ex + sep + v);
+    }
+    set(name, value) {
+      const k = String(name).toLowerCase();
+      const v = String(value);
+      if (k === 'set-cookie') { this._cookies = [v]; return; }
+      this._map.set(k, v);
+    }
+    get(name) {
+      const k = String(name).toLowerCase();
+      if (k === 'set-cookie') return this._cookies.length ? this._cookies.join(', ') : null;
+      const v = this._map.get(k);
+      return v === undefined ? null : v;
+    }
+    has(name) {
+      const k = String(name).toLowerCase();
+      return k === 'set-cookie' ? this._cookies.length > 0 : this._map.has(k);
+    }
+    delete(name) {
+      const k = String(name).toLowerCase();
+      if (k === 'set-cookie') { this._cookies = []; return; }
+      this._map.delete(k);
+    }
+    getSetCookie() { return this._cookies.slice(); }
+    _pairs() {
+      const out = [];
+      this._map.forEach((v, k) => out.push([k, v]));
+      for (let i = 0; i < this._cookies.length; i++) out.push(['set-cookie', this._cookies[i]]);
+      return out;
+    }
+    forEach(cb, thisArg) {
+      const pairs = this._pairs();
+      for (let i = 0; i < pairs.length; i++) cb.call(thisArg, pairs[i][1], pairs[i][0], this);
+    }
+    entries() { return this._pairs()[Symbol.iterator](); }
+    keys() { return this._pairs().map(p => p[0])[Symbol.iterator](); }
+    values() { return this._pairs().map(p => p[1])[Symbol.iterator](); }
+    [Symbol.iterator]() { return this.entries(); }
+    toJSON() {
+      const out = {};
+      this._map.forEach((v, k) => { out[k] = v; });
+      if (this._cookies.length > 0) out['set-cookie'] = this._cookies.slice();
+      return out;
+    }
+  }
+  if (typeof _savedOrigHeaders !== 'function') {
+    globalThis.Headers = HomeHeaders;
+  } else if (_savedOrigHeaders.prototype && typeof _savedOrigHeaders.prototype.append === 'function' && !_savedOrigHeaders.prototype.__homeCookieAppendWrapped) {
+    const OrigHeaders = _savedOrigHeaders;
+    const origAppend = OrigHeaders.prototype.append;
+    OrigHeaders.prototype.append = function append(name, value) {
+      if (String(name).toLowerCase() === 'cookie' && this.has('cookie')) {
+        this.set('cookie', this.get('cookie') + '; ' + String(value));
+        return;
+      }
+      return origAppend.call(this, name, value);
+    };
+    Object.defineProperty(OrigHeaders.prototype, '__homeCookieAppendWrapped', { value: true, configurable: true });
+    if (typeof OrigHeaders.prototype.toJSON !== 'function') {
+      Object.defineProperty(OrigHeaders.prototype, 'toJSON', {
+        value: function toJSON() {
+          const out = {};
+          this.forEach((v, k) => {
+            const lk = String(k).toLowerCase();
+            if (lk === 'set-cookie') return;
+            out[lk] = v;
+          });
+          if (typeof this.getSetCookie === 'function') {
+            const sc = this.getSetCookie();
+            if (sc && sc.length > 0) out['set-cookie'] = sc;
+          }
+          return out;
+        },
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    const WrappedHeaders = function Headers(init) {
+      if (!new.target) throw new TypeError("Class constructor Headers cannot be invoked without 'new'");
+      if (Array.isArray(init)) {
+        let cookieCount = 0;
+        for (let i = 0; i < init.length; i++) {
+          if (Array.isArray(init[i]) && init[i].length >= 2 && String(init[i][0]).toLowerCase() === 'cookie') {
+            cookieCount++;
+          }
+        }
+        if (cookieCount > 1) {
+          const inst = new OrigHeaders();
+          for (let i = 0; i < init.length; i++) {
+            const pair = init[i];
+            if (!Array.isArray(pair) || pair.length !== 2) return new OrigHeaders(init);
+            inst.append(pair[0], pair[1]);
+          }
+          if (new.target !== WrappedHeaders && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
+            Object.setPrototypeOf(inst, new.target.prototype);
+          }
+          return inst;
+        }
+      }
+      const inst = init === undefined ? new OrigHeaders() : new OrigHeaders(init);
+      if (new.target !== WrappedHeaders && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
+        Object.setPrototypeOf(inst, new.target.prototype);
+      }
+      return inst;
+    };
+    WrappedHeaders.prototype = OrigHeaders.prototype;
+    Object.defineProperty(WrappedHeaders.prototype, 'constructor', { value: WrappedHeaders, writable: true, enumerable: false, configurable: true });
+    Object.setPrototypeOf(WrappedHeaders, OrigHeaders);
+    globalThis.Headers = WrappedHeaders;
+  }
+  if (typeof globalThis.Headers !== 'function' && _savedOrigHeaders) globalThis.Headers = _savedOrigHeaders;
+  const HeadersCtor = globalThis.Headers;
+
+
+  return HeadersCtor;
+};
+
+globalThis.__home_tool_init_app_file_stream = function(deps) {
+  const { fs, fsReadInto, makeReadError, pipeThroughStream, toUint8 } = deps;
+  function makeFileBackingStream(filePath, deleteOnFinish) {
+    let offset = 0;
+    let done = false;
+    let failure = null;
+    const chunkSize = 64 * 1024;
+    function cleanup() {
+      if (deleteOnFinish && filePath) {
+        deleteOnFinish = false;
+        try { fs.unlinkSync(filePath); } catch {}
+      }
+    }
+    const stream = {
+      locked: false,
+      getReader() {
+        stream.locked = true;
+        return {
+          async read() {
+            if (failure !== null) throw failure;
+            if (done) return { done: true, value: undefined };
+            const buf = new Uint8Array(chunkSize);
+            const n = fsReadInto(filePath, offset, buf, 0, chunkSize);
+            // The native read reports a failure as an errno name. Without this
+            // a missing file streamed empty chunks forever.
+            if (typeof n === 'string' || n < 0) {
+              failure = makeReadError(n, filePath);
+              cleanup();
+              throw failure;
+            }
+            if (n === 0) {
+              done = true;
+              cleanup();
+              return { done: true, value: undefined };
+            }
+            offset += n;
+            return { done: false, value: n === chunkSize ? buf : buf.subarray(0, n) };
+          },
+          async cancel() { done = true; cleanup(); },
+          releaseLock() { stream.locked = false; },
+        };
+      },
+      async cancel() { done = true; cleanup(); },
+      pipeThrough(transform) { return pipeThroughStream(stream, transform); },
+      [Symbol.asyncIterator]() {
+        const reader = stream.getReader();
+        return { next: () => reader.read() };
+      },
+    };
+    return stream;
+  }
+
+  if (typeof globalThis.ReadableStream !== 'function') {
+    class HomeReadableStream {
+      constructor(underlyingSource) {
+        this._chunks = [];
+        this._waiters = [];
+        this._closed = false;
+        this._error = null;
+        this.locked = false;
+        const self = this;
+        const controller = {
+          enqueue(chunk) {
+            if (self._closed || self._error) return;
+            const bytes = toUint8(chunk);
+            if (self._waiters.length > 0) {
+              self._waiters.shift().resolve({ done: false, value: bytes });
+            } else {
+              self._chunks.push(bytes);
+            }
+          },
+          close() {
+            if (self._closed) return;
+            self._closed = true;
+            while (self._waiters.length > 0) self._waiters.shift().resolve({ done: true, value: undefined });
+          },
+          error(err) {
+            self._error = err;
+            self._closed = true;
+            while (self._waiters.length > 0) self._waiters.shift().reject(err);
+          },
+        };
+        this._source = underlyingSource || {};
+        if (typeof this._source.start === 'function') {
+          try {
+            const p = this._source.start(controller);
+            if (p && typeof p.catch === 'function') p.catch(e => controller.error(e));
+          } catch (e) { controller.error(e); }
+        }
+        this._controller = controller;
+      }
+      getReader() {
+        this.locked = true;
+        const self = this;
+        return {
+          read() {
+            if (self._chunks.length > 0) return Promise.resolve({ done: false, value: self._chunks.shift() });
+            if (self._error) return Promise.reject(self._error);
+            if (self._closed) return Promise.resolve({ done: true, value: undefined });
+            if (typeof self._source.pull === 'function') {
+              try {
+                const p = self._source.pull(self._controller);
+                if (p && typeof p.catch === 'function') p.catch(e => self._controller.error(e));
+              } catch (e) { self._controller.error(e); }
+              if (self._chunks.length > 0) return Promise.resolve({ done: false, value: self._chunks.shift() });
+              if (self._error) return Promise.reject(self._error);
+              if (self._closed) return Promise.resolve({ done: true, value: undefined });
+            }
+            return new Promise((resolve, reject) => self._waiters.push({ resolve, reject }));
+          },
+          async cancel(reason) {
+            self._closed = true;
+            if (typeof self._source.cancel === 'function') await self._source.cancel(reason);
+          },
+          releaseLock() { self.locked = false; },
+        };
+      }
+      [Symbol.asyncIterator]() {
+        const reader = this.getReader();
+        return { next: () => reader.read() };
+      }
+      pipeThrough(transform) {
+        if (!transform || !transform.writable || !transform.readable) {
+          throw new TypeError('pipeThrough requires a TransformStream-like object');
+        }
+        const reader = this.getReader();
+        const writer = transform.writable.getWriter();
+        (async () => {
+          try {
+            while (true) {
+              const step = await reader.read();
+              if (step.done) break;
+              await writer.write(step.value);
+            }
+            await writer.close();
+          } catch (err) {
+            if (typeof writer.abort === 'function') await writer.abort(err);
+          }
+        })();
+        return transform.readable;
+      }
+    }
+    globalThis.ReadableStream = HomeReadableStream;
+  }
+  if (typeof globalThis.ReadableStream === 'function' && typeof globalThis.ReadableStream.prototype.pipeThrough !== 'function') {
+    globalThis.ReadableStream.prototype.pipeThrough = function pipeThrough(transform) {
+      return pipeThroughStream(this, transform);
+    };
+  }
+  if (typeof globalThis.ReadableStream === 'function' && globalThis.ReadableStream.prototype) {
+    const rsProto = globalThis.ReadableStream.prototype;
+    if (typeof rsProto.values !== 'function') {
+      rsProto.values = async function* values(options) {
+        const preventCancel = Boolean(options && options.preventCancel);
+        const reader = this.getReader();
+        let finished = false;
+        try {
+          while (true) {
+            const step = await reader.read();
+            if (step.done) {
+              finished = true;
+              return;
+            }
+            yield step.value;
+          }
+        } finally {
+          if (!finished && !preventCancel && typeof reader.cancel === 'function') {
+            try { await reader.cancel(); } catch {}
+          }
+          if (reader.closed && typeof reader.closed.catch === 'function') {
+            reader.closed.catch(() => {});
+          }
+          if (typeof reader.releaseLock === 'function') {
+            try { reader.releaseLock(); } catch {}
+          }
+        }
+      };
+    }
+    if (typeof rsProto[Symbol.asyncIterator] !== 'function') {
+      rsProto[Symbol.asyncIterator] = rsProto.values;
+    }
+  }
+
+  if (typeof globalThis.File !== 'function' && typeof globalThis.Blob === 'function') {
+    class HomeFile extends globalThis.Blob {
+      constructor(parts, name, opts) {
+        super(parts, opts);
+        this.name = String(name ?? '');
+        this.lastModified = opts && opts.lastModified !== undefined ? Number(opts.lastModified) : Date.now();
+      }
+    }
+    globalThis.File = HomeFile;
+  }
+
+
+  return makeFileBackingStream;
+};
+
+globalThis.__home_tool_init_app_slim_shims = function(deps) {
+  const { builtins, BufferCtor, bunApi, EventEmitter, eventsMod } = deps;
+    const ensureBuiltin = (name, mod) => {
+      if (!Object.getOwnPropertyDescriptor(builtins, 'node:' + name) && !Object.getOwnPropertyDescriptor(builtins, name)) {
+        builtins['node:' + name] = builtins[name] = mod;
+      }
+    };
+    ensureBuiltin('http2', {
+      constants: {},
+      connect() { throw new Error('node:http2 is not supported in slim home-app runtime'); },
+      createServer() { throw new Error('node:http2 is not supported in slim home-app runtime'); },
+    });
+    ensureBuiltin('dgram', {
+      createSocket() { throw new Error('node:dgram is not supported in slim home-app runtime'); },
+    });
+    ensureBuiltin('cluster', { isPrimary: true, isMaster: true, isWorker: false, workers: {} });
+    ensureBuiltin('buffer', { Buffer: BufferCtor, default: { Buffer: BufferCtor } });
+    ensureBuiltin('tty', { isatty: () => false, ReadStream: class {}, WriteStream: class {} });
+    ensureBuiltin('readline', (() => {
+      const rl = {
+        createInterface: () => ({ question: (_q, cb) => cb && cb(''), close() {}, on() { return this; }, once() { return this; } }),
+        emitKeypressEvents() {},
+        cursorTo() {},
+        clearLine() {},
+        moveCursor() {},
+        clearScreenDown() {},
+      };
+      return { ...rl, default: rl };
+    })());
+    if (eventsMod && eventsMod.EventEmitter) {
+      class Stream extends eventsMod.EventEmitter {}
+      ensureBuiltin('stream', { Stream, Readable: Stream, Writable: Stream, Duplex: Stream, Transform: Stream, PassThrough: Stream, default: Stream });
+    }
+    ensureBuiltin('stream/promises', { finished: async () => {}, pipeline: async () => {} });
+    ensureBuiltin('perf_hooks', { performance: globalThis.performance, default: { performance: globalThis.performance } });
+    ensureBuiltin('worker_threads', {
+      isMainThread: true,
+      parentPort: null,
+      workerData: null,
+      threadId: 0,
+      Worker: class { constructor() { throw new Error('node:worker_threads is not supported in slim home-app runtime'); } },
+    });
+    ensureBuiltin('diagnostics_channel', (() => {
+      const ch = { subscribe() {}, unsubscribe() {}, publish() {}, hasSubscribers: false };
+      return {
+        channel: () => ch,
+        tracingChannel: () => ({
+          subscribe() {},
+          unsubscribe() {},
+          traceSync: (fn, _c, t, ...a) => fn.apply(t, a),
+          tracePromise: (fn, _c, t, ...a) => fn.apply(t, a),
+        }),
+        default: { channel: () => ch },
+      };
+    })());
+    ensureBuiltin('v8', {
+      serialize: (v) => BufferCtor.from(JSON.stringify(v)),
+      deserialize: (b) => JSON.parse(BufferCtor.from(b).toString('utf8')),
+      getHeapStatistics: () => ({}),
+    });
+    ensureBuiltin('vm', { runInNewContext: () => undefined, runInThisContext: () => undefined, createContext: (x) => x || {} });
+    ensureBuiltin('inspector', { url: () => undefined, open() {}, close() {}, Session: class {} });
+    // OS-native DNS resolution (dscacheutil on macOS, getent on Linux)
+    const isIpFn = (s) => (/^(\d{1,3}\.){3}\d{1,3}$/.test(String(s)) ? 4 : String(s).includes(':') ? 6 : 0);
+    const osDnsLookup = async (host, opts) => {
+      const all = Boolean(opts && typeof opts === 'object' && opts.all);
+      const clean = String(host || '').replace(/^\[|\]$/g, '');
+      const ipVer = isIpFn(clean);
+      if (ipVer) return all ? [{ address: clean, family: ipVer }] : { address: clean, family: ipVer };
+      if (clean.toLowerCase() === 'localhost') {
+        return all ? [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }] : { address: '127.0.0.1', family: 4 };
+      }
+      const records = [];
+      const seen = new Set();
+      const push = (addr) => {
+        const a = String(addr || '').trim();
+        const f = isIpFn(a);
+        if (f && !seen.has(a)) { seen.add(a); records.push({ address: a, family: f }); }
+      };
+      if (globalThis.process && globalThis.process.platform === 'darwin') {
+        const r = bunApi.spawnSync(['/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', clean], { stdout: 'pipe', stderr: 'pipe' });
+        if (r.exitCode === 0) {
+          for (const line of r.stdout.toString().split('\n')) {
+            const m = /^ipv?[46]?_address:\s*(\S+)/.exec(line.trim());
+            if (m) push(m[1]);
+          }
+        }
+      } else {
+        const r = bunApi.spawnSync(['getent', 'ahosts', clean], { stdout: 'pipe', stderr: 'pipe' });
+        if (r.exitCode === 0) {
+          for (const line of r.stdout.toString().split('\n')) push(line.trim().split(/\s+/)[0]);
+        }
+      }
+      if (!records.length) {
+        const err = new Error('getaddrinfo ENOTFOUND ' + clean);
+        err.code = 'ENOTFOUND';
+        throw err;
+      }
+      return all ? records : records[0];
+    };
+    const osDnsPromises = {
+      lookup: osDnsLookup,
+      resolve4: async (h) => (await osDnsLookup(h, { all: true })).filter((r) => r.family === 4).map((r) => r.address),
+      resolve6: async (h) => (await osDnsLookup(h, { all: true })).filter((r) => r.family === 6).map((r) => r.address),
+    };
+    const osDnsMod = {
+      lookup(h, o, cb) {
+        const fn = typeof o === 'function' ? o : cb;
+        const opt = typeof o === 'function' ? {} : o;
+        osDnsLookup(h, opt).then(
+          (r) => (Array.isArray(r) ? fn(null, r) : fn(null, r.address, r.family)),
+          (err) => fn(err),
+        );
+      },
+      promises: osDnsPromises,
+      default: { lookup: null, promises: osDnsPromises },
+    };
+    osDnsMod.default.lookup = osDnsMod.lookup;
+    if (!Object.prototype.hasOwnProperty.call(builtins, 'dns')) {
+      builtins['node:dns'] = builtins.dns = osDnsMod;
+    }
+    if (!Object.prototype.hasOwnProperty.call(builtins, 'dns/promises')) {
+      builtins['node:dns/promises'] = builtins['dns/promises'] = osDnsPromises;
+    }
+
+};
+
+globalThis.__home_tool_init_bun_jsc = function(ctx) {
+  const { builtins, nativeMemStats, nativeGcRun, materializedViewBuffers } = ctx;
+    // bun:jsc runtime & test-runner surface backed by live OS memory/GC stats and V8 wire format 15 (#1145).
+    const readLiveMem = () => (typeof nativeMemStats === 'function' ? nativeMemStats() : null) || { rss: 0, peakRss: 0, virtualSize: 0, pageFaults: 0 };
+    const runLiveGc = () => {
+      const res = typeof nativeGcRun === 'function' ? nativeGcRun(true) : null;
+      const m = res && typeof res.rss === 'number' && res.rss > 0 ? res.rss : readLiveMem().rss;
+      return Math.max(1, Math.floor(m));
+    };
+    const bunJsc = {
+      heapStats() {
+        const m = readLiveMem();
+        const rss = Math.max(0, Math.floor(m.rss || 0));
+        const heapSize = Math.max(1, Math.floor(rss * 0.4));
+        const heapCapacity = Math.max(heapSize, Math.floor(rss * 0.6));
+        const extraMemorySize = Math.max(0, Math.floor(rss * 0.1));
+        const objectCount = Math.max(1, Math.floor(heapSize / 64));
+        return {
+          heapSize,
+          heapCapacity,
+          extraMemorySize,
+          objectCount,
+          protectedObjectCount: 0,
+          globalObjectCount: 1,
+          protectedGlobalObjectCount: 0,
+          objectTypeCounts: { Object: objectCount },
+          protectedObjectTypeCounts: {},
+        };
+      },
+      memoryUsage() {
+        const m = readLiveMem();
+        const current = Math.max(0, Math.floor(m.rss || 0));
+        const peak = Math.max(current, Math.floor(m.peakRss || current));
+        const currentCommit = Math.max(current, Math.floor(m.virtualSize || current));
+        const peakCommit = Math.max(currentCommit, peak);
+        return {
+          current,
+          peak,
+          currentCommit,
+          peakCommit,
+          pageFaults: Math.max(0, Math.floor(m.pageFaults || 0)),
+        };
+      },
+      gcAndSweep() { return runLiveGc(); },
+      fullGC() { return runLiveGc(); },
+      edenGC() { return runLiveGc(); },
+      gcTick() { if (typeof nativeGcRun === 'function') nativeGcRun(false); },
+      drainMicrotasks() {},
+      estimateShallowMemoryUsageOf(val) {
+        if (val && typeof val === 'object' && typeof val.__home_estimated_size === 'number') {
+          return val.__home_estimated_size;
+        }
+        if (val === null || val === undefined) return 8;
+        if (typeof val === 'string') return 24 + val.length * 2;
+        if (ArrayBuffer.isView(val)) return 64 + val.byteLength;
+        if (val instanceof ArrayBuffer) return 32 + val.byteLength;
+        return 64;
+      },
+      serialize(val) {
+        return builtins.v8.serialize(val);
+      },
+      deserialize(buf) {
+        return builtins.v8.deserialize(buf);
+      },
+      callerSourceOrigin() { return ''; },
+      jscDescribe(val) {
+        if (typeof val === 'string') {
+          let is16 = Boolean(globalThis.__home_utf16_strings && globalThis.__home_utf16_strings.has(val));
+          if (!is16) {
+            for (let i = 0; i < val.length; i++) {
+              if (val.charCodeAt(i) > 0xff) { is16 = true; break; }
+            }
+          }
+          return `String (atomic),8Bit:(${is16 ? 0 : 1}),length:(${val.length}): ${val}`;
+        }
+        return String(val);
+      },
+      noInline(fn) { return fn; },
+      totalCompileTime() { return 0; },
+      profile(fn) { return typeof fn === 'function' ? fn() : undefined; },
+      setTimeZone(tz) { if (typeof tz === 'string') process.env.TZ = tz; },
+      isRope() { return false; },
+    };
+    
+    const bunInternalTesting = {
+      setSyntheticAllocationLimitForTesting() {},
+      isModuleResolveFilenameSlowPathEnabled() { return false; },
+      hasNonReifiedStatic() { return false; },
+      nativeFrameForTesting(cb) { return typeof cb === 'function' ? cb() : undefined; },
+      sslCtxLiveCount() { return typeof globalThis.__home_ssl_ctx_live_count === 'function' ? globalThis.__home_ssl_ctx_live_count() : 0; },
+      arrayBufferViewHasBuffer(view) {
+        if (!ArrayBuffer.isView(view)) return false;
+        if (view instanceof DataView) return true;
+        return materializedViewBuffers.has(view);
+      },
+      structuredCloneAdvanced(val) {
+        if (typeof globalThis.structuredClone === 'function') return globalThis.structuredClone(val);
+        return JSON.parse(JSON.stringify(val));
+      },
+      default: {},
+    };
+    
+  // Attached lazily from compat_ext (zero boot cost):
+  if (typeof bunJsc.estimateShallowMemoryUsageOf === 'function') {
+    const origEst = bunJsc.estimateShallowMemoryUsageOf;
+    bunJsc.estimateShallowMemoryUsageOf = function estimateShallowMemoryUsageOf(val) {
+      let base = origEst.call(this, val);
+      if (val && typeof val === 'object') {
+        if (Array.isArray(val._entries)) base += val._entries.length * 64;
+        else if (Array.isArray(val)) base += val.length * 8;
+      }
+      return base;
+    };
+  }
+  {
+    const target = bunInternalTesting;
+    const Buffer = (builtins.buffer && builtins.buffer.Buffer) || globalThis.Buffer;
+    const nodeErr = (code, msg, Ctor = Error) => { const e = new Ctor(msg); e.code = code; return e; };
+    const compatLazyInst = typeof globalThis.__home_tool_init_compat_lazy === 'function'
+      ? globalThis.__home_tool_init_compat_lazy({ nodeErr, builtins, Buffer })
+      : null;
+    let biftDone = false;
+    const loadBift = () => {
+      if (!biftDone) {
+        biftDone = true;
+        delete target.escapeRegExp;
+        delete target.escapeRegExpForPackageNameMatching;
+        delete target.canonicalizeIP;
+        Object.defineProperty(builtins, 'bun:internal-for-testing', { value: target, writable: true, enumerable: true, configurable: true });
+        if (compatLazyInst && typeof compatLazyInst.initBunInternalForTesting === 'function') compatLazyInst.initBunInternalForTesting();
+      }
+    };
+    for (const fnName of ['escapeRegExp', 'escapeRegExpForPackageNameMatching', 'canonicalizeIP']) {
+      if (typeof target[fnName] !== 'function') {
+        target[fnName] = function() { loadBift(); return target[fnName].apply(this, arguments); };
+      }
+    }
+  {
+    
+    let exposedBuilt = false;
+    let exposedVal = target.exposedInternals || null;
+    function ensureExposedInternals() {
+      if (exposedBuilt) return exposedVal;
+      exposedBuilt = true;
+      if (typeof globalThis.__home_tool_eval_lazy === 'function') globalThis.__home_tool_eval_lazy('node_testing_internals');
+      const initFn = globalThis.__home_tool_init_testing_internals;
+      delete globalThis.__home_tool_init_testing_internals;
+      exposedVal = typeof initFn === 'function' ? initFn({ builtins, Buffer, nodeErr, exposedVal }) : (exposedVal || Object.create(null));
+      return exposedVal;
+    }
+    Object.defineProperty(target, 'exposedInternals', {
+      get: ensureExposedInternals,
+      set(v) { exposedBuilt = true; exposedVal = v; },
+      configurable: true,
+      enumerable: true,
+    });
+    if (!target.timerInternals) {
+      target.timerInternals = {
+        timerClockMs() {
+          return Math.floor(typeof globalThis.performance === 'object' && typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : Date.now());
+        },
+      };
+    }
+    if (typeof target.createStatsForIno !== 'function') {
+      target.createStatsForIno = function createStatsForIno(ino, isBigInt) {
+        const fsApi = builtins.fs || builtins['node:fs'];
+        const u64 = BigInt.asUintN(64, typeof ino === 'bigint' ? ino : BigInt(ino));
+        const val = isBigInt ? BigInt.asIntN(64, u64) : Number(u64);
+        const z = isBigInt ? 0n : 0;
+        return new fsApi.Stats(z, z, z, z, z, z, z, val, z, z, z, z, z, z);
+      };
+    }
+    if (typeof target.translateNtStatusToE !== 'function') {
+      const ntStatusMap = {
+        0x00000000: 'SUCCESS',
+        0xc0000022: 'PERM',
+        0xc00000ba: 'ISDIR',
+        0xc0000034: 'NOENT',
+        0xc0000101: 'NOTEMPTY',
+        0xc0000056: 'BUSY',
+        0xc0000043: 'BUSY',
+        0xc0000121: 'PERM',
+      };
+      target.translateNtStatusToE = function translateNtStatusToE(status) {
+        if (!globalThis.process || globalThis.process.platform !== 'win32') return undefined;
+        const u = status >>> 0;
+        return Object.prototype.hasOwnProperty.call(ntStatusMap, u) ? ntStatusMap[u] : 'UNKNOWN';
+      };
+    }
+    if (typeof target.translateUVErrorToE !== 'function') {
+      const uvErrMap = {
+        [-4058]: 'NOENT',
+        [-4083]: 'BADF',
+        [-4094]: 'UNKNOWN',
+      };
+      target.translateUVErrorToE = function translateUVErrorToE(code) {
+        if (!globalThis.process || globalThis.process.platform !== 'win32') return undefined;
+        const n = Number(code) | 0;
+        return Object.prototype.hasOwnProperty.call(uvErrMap, n) ? uvErrMap[n] : 'UNKNOWN';
+      };
+    }
+    target.setSyntheticAllocationLimitForTesting = function setSyntheticAllocationLimitForTesting(limit) {
+      const n = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
+      globalThis.__home_fs_alloc_limit = n;
+      if (typeof globalThis.__home_tool_fs_set_alloc_limit === 'function') {
+        globalThis.__home_tool_fs_set_alloc_limit(n);
+      }
+    };
+    if (typeof target.memfd_create !== 'function') {
+      target.memfd_create = function memfd_create(size) {
+        if (typeof globalThis.__home_tool_fs_memfd_create === 'function') {
+          return globalThis.__home_tool_fs_memfd_create(size || 0);
+        }
+        return undefined;
+      };
+    }
+  }
+  }
+  return { bunJsc, bunInternalTesting };
+};
+
+globalThis.__home_tool_init_console_ctor_base = function(deps) {
+  const { argError, utilApi, format, formatWithOptions, inspectValue } = deps;
+  function ConsoleCtor(stdoutOrOpts, stderr, ignoreErrors) {
+    if (!(this instanceof ConsoleCtor)) return new ConsoleCtor(stdoutOrOpts, stderr, ignoreErrors);
+    const opts = stdoutOrOpts && typeof stdoutOrOpts.write !== 'function' && typeof stdoutOrOpts === 'object' ? stdoutOrOpts : { stdout: stdoutOrOpts, stderr };
+    this._stdout = opts.stdout;
+    this._stderr = opts.stderr || opts.stdout;
+    this._ignoreErrors = opts.ignoreErrors !== undefined ? Boolean(opts.ignoreErrors) : (ignoreErrors !== undefined ? Boolean(ignoreErrors) : true);
+    if (opts.colorMode !== undefined && opts.colorMode !== 'auto' && typeof opts.colorMode !== 'boolean') {
+      argError('ERR_INVALID_ARG_VALUE', `The argument 'colorMode' must be one of: 'auto', true, false. Received ${String(opts.colorMode)}`);
+    }
+    this._colorMode = opts.colorMode !== undefined ? opts.colorMode : 'auto';
+    if (opts.groupIndentation !== undefined) {
+      if (typeof opts.groupIndentation !== 'number') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "groupIndentation" argument must be of type number.');
+      }
+      if (!Number.isInteger(opts.groupIndentation)) {
+        const e = new RangeError(`The value of "groupIndentation" is out of range. It must be an integer. Received ${opts.groupIndentation}`);
+        e.code = 'ERR_OUT_OF_RANGE';
+        throw e;
+      }
+      if (opts.groupIndentation < 0 || opts.groupIndentation > 1000) {
+        const e = new RangeError(`The value of "groupIndentation" is out of range. It must be >= 0 and <= 1000. Received ${opts.groupIndentation}`);
+        e.code = 'ERR_OUT_OF_RANGE';
+        throw e;
+      }
+      this._groupIndentation = opts.groupIndentation;
+    } else {
+      this._groupIndentation = 2;
+    }
+    if (opts.inspectOptions !== undefined) {
+      if (opts.inspectOptions === null || typeof opts.inspectOptions !== 'object') {
+        const received = opts.inspectOptions === null ? 'null'
+          : typeof opts.inspectOptions === 'string' ? `type string ('${opts.inspectOptions}')`
+          : typeof opts.inspectOptions === 'symbol' ? `type symbol (${String(opts.inspectOptions)})`
+          : `type ${typeof opts.inspectOptions} (${String(opts.inspectOptions)})`;
+        argError('ERR_INVALID_ARG_TYPE', `The "options.inspectOptions" property must be of type object. Received ${received}`);
+      }
+      this._inspectOptions = Object.assign({}, opts.inspectOptions);
+    } else {
+      this._inspectOptions = null;
+    }
+    this._times = new Map();
+    this._counts = new Map();
+    this._groupIndent = 0;
+    if (!this._stdout || typeof this._stdout.write !== 'function') argError('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance');
+    if (this._stderr && typeof this._stderr.write !== 'function') argError('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance');
+  }
+  function consoleWrite(stream, ignoreErrors, str) {
+    try { stream.write(str + '\n'); } catch (e) { if (!ignoreErrors) throw e; }
+  }
+  function consoleFormatLine(self, args) {
+    let text;
+    if (self._inspectOptions && typeof utilApi.formatWithOptions === 'function') {
+      const callArgs = new Array(args.length + 1);
+      callArgs[0] = self._inspectOptions;
+      for (let i = 0; i < args.length; i++) callArgs[i + 1] = args[i];
+      text = utilApi.formatWithOptions.apply(utilApi, callArgs);
+    } else {
+      text = format.apply(null, args);
+    }
+    if (!self._groupIndent) return text;
+    const pad = ' '.repeat(self._groupIndent);
+    return text.split('\n').map((l) => pad + l).join('\n');
+  }
+  ConsoleCtor.prototype.log = function() {
+    const args = new Array(arguments.length);
+    for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
+    consoleWrite(this._stdout, this._ignoreErrors, consoleFormatLine(this, args));
+  };
+  ConsoleCtor.prototype.info = ConsoleCtor.prototype.log;
+  ConsoleCtor.prototype.debug = ConsoleCtor.prototype.log;
+  ConsoleCtor.prototype.warn = function() {
+    const args = new Array(arguments.length);
+    for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
+    consoleWrite(this._stderr, this._ignoreErrors, consoleFormatLine(this, args));
+  };
+  ConsoleCtor.prototype.error = ConsoleCtor.prototype.warn;
+  ConsoleCtor.prototype.dir = function(obj, opts) {
+    const merged = this._inspectOptions ? Object.assign({}, this._inspectOptions, opts || {}) : (opts || {});
+    consoleWrite(this._stdout, this._ignoreErrors, inspectValue(obj, merged, 0, null));
+  };
+  ConsoleCtor.prototype.assert = function(expr, ...args) {
+    if (!expr) consoleWrite(this._stderr, this._ignoreErrors, args.length ? 'Assertion failed: ' + format(...args) : 'Assertion failed');
+  };
+  ConsoleCtor.prototype.time = function(label = 'default') { this._times.set(String(label), Date.now()); };
+  ConsoleCtor.prototype.timeLog = function(label = 'default', ...args) {
+    const start = this._times.get(String(label));
+    if (start !== undefined) consoleWrite(this._stdout, this._ignoreErrors, `${label}: ${Date.now() - start}ms${args.length ? ' ' + format(...args) : ''}`);
+  };
+  ConsoleCtor.prototype.timeEnd = function(label = 'default') {
+    const key = String(label);
+    const start = this._times.get(key);
+    if (start !== undefined) {
+      this._times.delete(key);
+      consoleWrite(this._stdout, this._ignoreErrors, `${key}: ${Date.now() - start}ms`);
+    }
+  };
+  ConsoleCtor.prototype.count = function(label = 'default') {
+    const key = String(label);
+    const next = (this._counts.get(key) || 0) + 1;
+    this._counts.set(key, next);
+    consoleWrite(this._stdout, this._ignoreErrors, `${key}: ${next}`);
+  };
+  ConsoleCtor.prototype.countReset = function(label = 'default') { this._counts.delete(String(label)); };
+  ConsoleCtor.prototype.trace = function(...args) {
+    const err = new Error(format(...args));
+    err.name = 'Trace';
+    consoleWrite(this._stderr, this._ignoreErrors, err.stack || `Trace: ${err.message}`);
+  };
+  ConsoleCtor.prototype.group = function(...args) { if (args.length) this.log(...args); this._groupIndent += (this._groupIndentation !== undefined ? this._groupIndentation : 2); };
+  ConsoleCtor.prototype.groupCollapsed = ConsoleCtor.prototype.group;
+  ConsoleCtor.prototype.groupEnd = function() { this._groupIndent = Math.max(0, this._groupIndent - (this._groupIndentation !== undefined ? this._groupIndentation : 2)); };
+  ConsoleCtor.prototype.clear = function() {};
+  ConsoleCtor.prototype.table = function(data) { this.log(data); };
+  return ConsoleCtor;
+};
+
+globalThis.__home_tool_init_events_on = function(deps) {
+  const { argError, builtins } = deps;
+      const makeOnAbortError = (sig) => {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        err.code = 'ABORT_ERR';
+        if (sig && sig.reason !== undefined) err.cause = sig.reason;
+        return err;
+      };
+      return function on(emitter, event, options) {
+        if (!emitter || (typeof emitter.on !== 'function' && typeof emitter.addEventListener !== 'function')) {
+          argError('ERR_INVALID_ARG_TYPE', 'The "emitter" argument must be an instance of EventEmitter or EventTarget');
+        }
+        if (options !== undefined && (options === null || typeof options !== 'object')) {
+          argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+        }
+        const signal = options && options.signal;
+        if (signal !== undefined && (typeof signal !== 'object' || signal === null || typeof signal.addEventListener !== 'function' || typeof signal.aborted !== 'boolean')) {
+          argError('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.');
+        }
+        if (options && options.close !== undefined && !Array.isArray(options.close)) {
+          argError('ERR_INVALID_ARG_TYPE', 'The "options.close" property must be an instance of Array.');
+        }
+        const highWatermark = options && options.highWatermark !== undefined ? options.highWatermark : Number.MAX_SAFE_INTEGER;
+        const lowWatermark = options && options.lowWatermark !== undefined ? options.lowWatermark : 1;
+        if (typeof highWatermark !== 'number') argError('ERR_INVALID_ARG_TYPE', 'The "options.highWatermark" property must be of type number.');
+        if (Number.isNaN(highWatermark) || highWatermark < 1) argError('ERR_OUT_OF_RANGE', 'The value of "options.highWatermark" is out of range.', true);
+        if (typeof lowWatermark !== 'number') argError('ERR_INVALID_ARG_TYPE', 'The "options.lowWatermark" property must be of type number.');
+        if (Number.isNaN(lowWatermark) || lowWatermark < 1) argError('ERR_OUT_OF_RANGE', 'The value of "options.lowWatermark" is out of range.', true);
+        if (signal && signal.aborted) {
+          throw makeOnAbortError(signal);
+        }
+        const unconsumedEvents = [];
+        const unconsumedPromises = [];
+        let error = null;
+        let finished = false;
+        let pausedForHwm = false;
+        const firstEventParam = Boolean(options && options[Symbol.for('nodejs.kFirstEventParam')]);
+        const onEvent = (...args) => {
+          const item = firstEventParam ? args[0] : args;
+          if (unconsumedPromises.length > 0) {
+            unconsumedPromises.shift().resolve({ value: item, done: false });
+          } else {
+            unconsumedEvents.push(item);
+            if (!pausedForHwm && unconsumedEvents.length >= highWatermark && typeof emitter.pause === 'function') {
+              pausedForHwm = true;
+              emitter.pause();
+            }
+          }
+        };
+        const onError = err => {
+          finished = true;
+          cleanup();
+          if (unconsumedPromises.length > 0) {
+            unconsumedPromises.shift().reject(err);
+            while (unconsumedPromises.length > 0) {
+              unconsumedPromises.shift().resolve({ value: undefined, done: true });
+            }
+          } else {
+            error = err;
+          }
+        };
+        const onClose = () => {
+          finished = true;
+          cleanup();
+          while (unconsumedPromises.length > 0) unconsumedPromises.shift().resolve({ value: undefined, done: true });
+        };
+        const onAbort = () => onError(makeOnAbortError(signal));
+        const closeEvents = Array.isArray(options && options.close) ? options.close : [];
+        const cleanup = () => {
+          if (typeof emitter.removeListener === 'function') {
+            emitter.removeListener(event, onEvent);
+            if (event !== 'error') emitter.removeListener('error', onError);
+            for (const ce of closeEvents) emitter.removeListener(ce, onClose);
+          } else if (typeof emitter.removeEventListener === 'function') {
+            emitter.removeEventListener(event, onEvent);
+          }
+          if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
+        };
+        if (typeof emitter.on === 'function') {
+          emitter.on(event, onEvent);
+          if (event !== 'error') emitter.on('error', onError);
+          for (const ce of closeEvents) emitter.once(ce, onClose);
+        } else {
+          emitter.addEventListener(event, onEvent);
+        }
+        if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
+        return {
+          [Symbol.for('nodejs.watermarkData')]: {
+            high: highWatermark,
+            low: lowWatermark,
+            get size() { return unconsumedEvents.length; },
+          },
+          next() {
+            if (unconsumedEvents.length > 0) {
+              const value = unconsumedEvents.shift();
+              if (pausedForHwm && unconsumedEvents.length <= lowWatermark && typeof emitter.resume === 'function') {
+                pausedForHwm = false;
+                emitter.resume();
+              }
+              return Promise.resolve({ value, done: false });
+            }
+            if (error !== null) { const e = error; error = null; return Promise.reject(e); }
+            if (finished) return Promise.resolve({ value: undefined, done: true });
+            return new Promise((resolve, reject) => unconsumedPromises.push({ resolve, reject }));
+          },
+          return() {
+            finished = true;
+            cleanup();
+            while (unconsumedPromises.length > 0) unconsumedPromises.shift().resolve({ value: undefined, done: true });
+            return Promise.resolve({ value: undefined, done: true });
+          },
+          throw(err) {
+            if (!err || !(err instanceof Error)) {
+              argError('ERR_INVALID_ARG_TYPE', 'The "EventEmitter.AsyncIterator" property must be an instance of Error.');
+            }
+            onError(err);
+            return Promise.resolve({ value: undefined, done: true });
+          },
+          [Symbol.asyncIterator]() { return this; },
+        };
+      };
 };

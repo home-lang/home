@@ -570,140 +570,27 @@
     globalThis.AbortController = AbortController;
   }
 
-  class HomeHeaders {
-    constructor(init) {
-      this._map = new Map();
-      this._cookies = [];
-      if (!init) return;
-      if (init instanceof HomeHeaders || (typeof init.forEach === 'function' && typeof init.get === 'function')) {
-        init.forEach((v, k) => this.append(k, v));
-      } else if (Array.isArray(init)) {
-        for (let i = 0; i < init.length; i++) {
-          if (Array.isArray(init[i]) && init[i].length >= 2) this.append(init[i][0], init[i][1]);
-        }
-      } else if (typeof init === 'object') {
-        const keys = Object.keys(init);
-        for (let i = 0; i < keys.length; i++) this.append(keys[i], init[keys[i]]);
+  // Lazy-loaded Headers wrapper
+  let _appHeadersCtor = null;
+  function ensureAppHeaders() {
+    if (!_appHeadersCtor) {
+      const origH = Object.getOwnPropertyDescriptor(globalThis, 'Headers');
+      if (origH && typeof origH.get === 'function') delete globalThis.Headers;
+      if (typeof globalThis.__home_tool_init_app_headers !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('node_compat_lazy');
       }
+      _appHeadersCtor = typeof globalThis.__home_tool_init_app_headers === 'function'
+        ? globalThis.__home_tool_init_app_headers(_savedOrigHeaders)
+        : _savedOrigHeaders;
     }
-    append(name, value) {
-      const k = String(name).toLowerCase();
-      const v = String(value);
-      if (k === 'set-cookie') { this._cookies.push(v); return; }
-      const ex = this._map.get(k);
-      const sep = k === 'cookie' ? '; ' : ', ';
-      this._map.set(k, ex === undefined ? v : ex + sep + v);
-    }
-    set(name, value) {
-      const k = String(name).toLowerCase();
-      const v = String(value);
-      if (k === 'set-cookie') { this._cookies = [v]; return; }
-      this._map.set(k, v);
-    }
-    get(name) {
-      const k = String(name).toLowerCase();
-      if (k === 'set-cookie') return this._cookies.length ? this._cookies.join(', ') : null;
-      const v = this._map.get(k);
-      return v === undefined ? null : v;
-    }
-    has(name) {
-      const k = String(name).toLowerCase();
-      return k === 'set-cookie' ? this._cookies.length > 0 : this._map.has(k);
-    }
-    delete(name) {
-      const k = String(name).toLowerCase();
-      if (k === 'set-cookie') { this._cookies = []; return; }
-      this._map.delete(k);
-    }
-    getSetCookie() { return this._cookies.slice(); }
-    _pairs() {
-      const out = [];
-      this._map.forEach((v, k) => out.push([k, v]));
-      for (let i = 0; i < this._cookies.length; i++) out.push(['set-cookie', this._cookies[i]]);
-      return out;
-    }
-    forEach(cb, thisArg) {
-      const pairs = this._pairs();
-      for (let i = 0; i < pairs.length; i++) cb.call(thisArg, pairs[i][1], pairs[i][0], this);
-    }
-    entries() { return this._pairs()[Symbol.iterator](); }
-    keys() { return this._pairs().map(p => p[0])[Symbol.iterator](); }
-    values() { return this._pairs().map(p => p[1])[Symbol.iterator](); }
-    [Symbol.iterator]() { return this.entries(); }
-    toJSON() {
-      const out = {};
-      this._map.forEach((v, k) => { out[k] = v; });
-      if (this._cookies.length > 0) out['set-cookie'] = this._cookies.slice();
-      return out;
-    }
+    return _appHeadersCtor;
   }
-  if (typeof globalThis.Headers !== 'function') {
-    globalThis.Headers = HomeHeaders;
-  } else if (globalThis.Headers.prototype && typeof globalThis.Headers.prototype.append === 'function' && !globalThis.Headers.prototype.__homeCookieAppendWrapped) {
-    const OrigHeaders = globalThis.Headers;
-    const origAppend = OrigHeaders.prototype.append;
-    OrigHeaders.prototype.append = function append(name, value) {
-      if (String(name).toLowerCase() === 'cookie' && this.has('cookie')) {
-        this.set('cookie', this.get('cookie') + '; ' + String(value));
-        return;
-      }
-      return origAppend.call(this, name, value);
-    };
-    Object.defineProperty(OrigHeaders.prototype, '__homeCookieAppendWrapped', { value: true, configurable: true });
-    if (typeof OrigHeaders.prototype.toJSON !== 'function') {
-      Object.defineProperty(OrigHeaders.prototype, 'toJSON', {
-        value: function toJSON() {
-          const out = {};
-          this.forEach((v, k) => {
-            const lk = String(k).toLowerCase();
-            if (lk === 'set-cookie') return;
-            out[lk] = v;
-          });
-          if (typeof this.getSetCookie === 'function') {
-            const sc = this.getSetCookie();
-            if (sc && sc.length > 0) out['set-cookie'] = sc;
-          }
-          return out;
-        },
-        writable: true,
-        enumerable: false,
-        configurable: true,
-      });
-    }
-    const WrappedHeaders = function Headers(init) {
-      if (!new.target) throw new TypeError("Class constructor Headers cannot be invoked without 'new'");
-      if (Array.isArray(init)) {
-        let cookieCount = 0;
-        for (let i = 0; i < init.length; i++) {
-          if (Array.isArray(init[i]) && init[i].length >= 2 && String(init[i][0]).toLowerCase() === 'cookie') {
-            cookieCount++;
-          }
-        }
-        if (cookieCount > 1) {
-          const inst = new OrigHeaders();
-          for (let i = 0; i < init.length; i++) {
-            const pair = init[i];
-            if (!Array.isArray(pair) || pair.length !== 2) return new OrigHeaders(init);
-            inst.append(pair[0], pair[1]);
-          }
-          if (new.target !== WrappedHeaders && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
-            Object.setPrototypeOf(inst, new.target.prototype);
-          }
-          return inst;
-        }
-      }
-      const inst = init === undefined ? new OrigHeaders() : new OrigHeaders(init);
-      if (new.target !== WrappedHeaders && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
-        Object.setPrototypeOf(inst, new.target.prototype);
-      }
-      return inst;
-    };
-    WrappedHeaders.prototype = OrigHeaders.prototype;
-    Object.defineProperty(WrappedHeaders.prototype, 'constructor', { value: WrappedHeaders, writable: true, enumerable: false, configurable: true });
-    Object.setPrototypeOf(WrappedHeaders, OrigHeaders);
-    globalThis.Headers = WrappedHeaders;
-  }
-  const HeadersCtor = globalThis.Headers;
+  const _savedOrigHeaders = typeof globalThis.Headers === 'function' ? globalThis.Headers : null;
+  Object.defineProperty(globalThis, 'Headers', {
+    configurable: true, enumerable: false,
+    get() { ensureAppHeaders(); return globalThis.Headers; },
+    set(v) { _appHeadersCtor = v; Object.defineProperty(globalThis, 'Headers', { value: v, writable: true, enumerable: false, configurable: true }); },
+  });
 
   function headersToPairs(h) {
     if (!h) return [];
@@ -895,196 +782,17 @@
     return stream;
   }
 
+  let _makeFileBackingStreamImpl = null;
   function makeFileBackingStream(filePath, deleteOnFinish) {
-    let offset = 0;
-    let done = false;
-    let failure = null;
-    const chunkSize = 64 * 1024;
-    function cleanup() {
-      if (deleteOnFinish && filePath) {
-        deleteOnFinish = false;
-        try { fs.unlinkSync(filePath); } catch {}
+    if (!_makeFileBackingStreamImpl) {
+      if (typeof globalThis.__home_tool_init_app_file_stream !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('node_compat_lazy');
       }
+      _makeFileBackingStreamImpl = typeof globalThis.__home_tool_init_app_file_stream === 'function'
+        ? globalThis.__home_tool_init_app_file_stream({ fs, fsReadInto, makeReadError, pipeThroughStream, toUint8 })
+        : null;
     }
-    const stream = {
-      locked: false,
-      getReader() {
-        stream.locked = true;
-        return {
-          async read() {
-            if (failure !== null) throw failure;
-            if (done) return { done: true, value: undefined };
-            const buf = new Uint8Array(chunkSize);
-            const n = fsReadInto(filePath, offset, buf, 0, chunkSize);
-            // The native read reports a failure as an errno name. Without this
-            // a missing file streamed empty chunks forever.
-            if (typeof n === 'string' || n < 0) {
-              failure = makeReadError(n, filePath);
-              cleanup();
-              throw failure;
-            }
-            if (n === 0) {
-              done = true;
-              cleanup();
-              return { done: true, value: undefined };
-            }
-            offset += n;
-            return { done: false, value: n === chunkSize ? buf : buf.subarray(0, n) };
-          },
-          async cancel() { done = true; cleanup(); },
-          releaseLock() { stream.locked = false; },
-        };
-      },
-      async cancel() { done = true; cleanup(); },
-      pipeThrough(transform) { return pipeThroughStream(stream, transform); },
-      [Symbol.asyncIterator]() {
-        const reader = stream.getReader();
-        return { next: () => reader.read() };
-      },
-    };
-    return stream;
-  }
-
-  if (typeof globalThis.ReadableStream !== 'function') {
-    class HomeReadableStream {
-      constructor(underlyingSource) {
-        this._chunks = [];
-        this._waiters = [];
-        this._closed = false;
-        this._error = null;
-        this.locked = false;
-        const self = this;
-        const controller = {
-          enqueue(chunk) {
-            if (self._closed || self._error) return;
-            const bytes = toUint8(chunk);
-            if (self._waiters.length > 0) {
-              self._waiters.shift().resolve({ done: false, value: bytes });
-            } else {
-              self._chunks.push(bytes);
-            }
-          },
-          close() {
-            if (self._closed) return;
-            self._closed = true;
-            while (self._waiters.length > 0) self._waiters.shift().resolve({ done: true, value: undefined });
-          },
-          error(err) {
-            self._error = err;
-            self._closed = true;
-            while (self._waiters.length > 0) self._waiters.shift().reject(err);
-          },
-        };
-        this._source = underlyingSource || {};
-        if (typeof this._source.start === 'function') {
-          try {
-            const p = this._source.start(controller);
-            if (p && typeof p.catch === 'function') p.catch(e => controller.error(e));
-          } catch (e) { controller.error(e); }
-        }
-        this._controller = controller;
-      }
-      getReader() {
-        this.locked = true;
-        const self = this;
-        return {
-          read() {
-            if (self._chunks.length > 0) return Promise.resolve({ done: false, value: self._chunks.shift() });
-            if (self._error) return Promise.reject(self._error);
-            if (self._closed) return Promise.resolve({ done: true, value: undefined });
-            if (typeof self._source.pull === 'function') {
-              try {
-                const p = self._source.pull(self._controller);
-                if (p && typeof p.catch === 'function') p.catch(e => self._controller.error(e));
-              } catch (e) { self._controller.error(e); }
-              if (self._chunks.length > 0) return Promise.resolve({ done: false, value: self._chunks.shift() });
-              if (self._error) return Promise.reject(self._error);
-              if (self._closed) return Promise.resolve({ done: true, value: undefined });
-            }
-            return new Promise((resolve, reject) => self._waiters.push({ resolve, reject }));
-          },
-          async cancel(reason) {
-            self._closed = true;
-            if (typeof self._source.cancel === 'function') await self._source.cancel(reason);
-          },
-          releaseLock() { self.locked = false; },
-        };
-      }
-      [Symbol.asyncIterator]() {
-        const reader = this.getReader();
-        return { next: () => reader.read() };
-      }
-      pipeThrough(transform) {
-        if (!transform || !transform.writable || !transform.readable) {
-          throw new TypeError('pipeThrough requires a TransformStream-like object');
-        }
-        const reader = this.getReader();
-        const writer = transform.writable.getWriter();
-        (async () => {
-          try {
-            while (true) {
-              const step = await reader.read();
-              if (step.done) break;
-              await writer.write(step.value);
-            }
-            await writer.close();
-          } catch (err) {
-            if (typeof writer.abort === 'function') await writer.abort(err);
-          }
-        })();
-        return transform.readable;
-      }
-    }
-    globalThis.ReadableStream = HomeReadableStream;
-  }
-  if (typeof globalThis.ReadableStream === 'function' && typeof globalThis.ReadableStream.prototype.pipeThrough !== 'function') {
-    globalThis.ReadableStream.prototype.pipeThrough = function pipeThrough(transform) {
-      return pipeThroughStream(this, transform);
-    };
-  }
-  if (typeof globalThis.ReadableStream === 'function' && globalThis.ReadableStream.prototype) {
-    const rsProto = globalThis.ReadableStream.prototype;
-    if (typeof rsProto.values !== 'function') {
-      rsProto.values = async function* values(options) {
-        const preventCancel = Boolean(options && options.preventCancel);
-        const reader = this.getReader();
-        let finished = false;
-        try {
-          while (true) {
-            const step = await reader.read();
-            if (step.done) {
-              finished = true;
-              return;
-            }
-            yield step.value;
-          }
-        } finally {
-          if (!finished && !preventCancel && typeof reader.cancel === 'function') {
-            try { await reader.cancel(); } catch {}
-          }
-          if (reader.closed && typeof reader.closed.catch === 'function') {
-            reader.closed.catch(() => {});
-          }
-          if (typeof reader.releaseLock === 'function') {
-            try { reader.releaseLock(); } catch {}
-          }
-        }
-      };
-    }
-    if (typeof rsProto[Symbol.asyncIterator] !== 'function') {
-      rsProto[Symbol.asyncIterator] = rsProto.values;
-    }
-  }
-
-  if (typeof globalThis.File !== 'function' && typeof globalThis.Blob === 'function') {
-    class HomeFile extends globalThis.Blob {
-      constructor(parts, name, opts) {
-        super(parts, opts);
-        this.name = String(name ?? '');
-        this.lastModified = opts && opts.lastModified !== undefined ? Number(opts.lastModified) : Date.now();
-      }
-    }
-    globalThis.File = HomeFile;
+    return _makeFileBackingStreamImpl(filePath, deleteOnFinish);
   }
 
   // Lazy-loaded FormData multipart helpers, Request & Response
@@ -1098,7 +806,7 @@
       }
       _appRR = typeof globalThis.__home_tool_init_app_req_resp === 'function'
         ? globalThis.__home_tool_init_app_req_resp({
-            BufferCtor, HeadersCtor, concatUint8, decodeUtf8StripBom, encodeUtf8, fs,
+            BufferCtor, HeadersCtor: ensureAppHeaders(), concatUint8, decodeUtf8StripBom, encodeUtf8, fs,
             makeByteStream, makeFileBackingStream, readFileZeroCopy, teeStream, toUint8,
           })
         : {};
@@ -1580,7 +1288,7 @@
         ? (() => {
             const rr = ensureAppRequestResponse();
             return globalThis.__home_tool_init_app_fetch_serve({
-              BufferCtor, HTTP_STREAM_HIGH_WATER, HeadersCtor,
+              BufferCtor, HTTP_STREAM_HIGH_WATER, HeadersCtor: ensureAppHeaders(),
               HomeRequest: rr.HomeRequest, HomeResponse: rr.HomeResponse,
               Request: globalThis.Request, Response: globalThis.Response,
               activeFetches, activeHttpStreams, builtins, encodeUtf8, endFetch, fetchStart, headersToPairs,
@@ -3665,127 +3373,13 @@
       defineRedisClientProp(builtins.bun);
       if (builtins.bun !== bunApi) defineRedisProp(builtins.bun);
     }
-    const ensureBuiltin = (name, mod) => {
-      if (!Object.getOwnPropertyDescriptor(builtins, 'node:' + name) && !Object.getOwnPropertyDescriptor(builtins, name)) {
-        builtins['node:' + name] = builtins[name] = mod;
+    if (!Object.prototype.hasOwnProperty.call(builtins, 'dns') || !Object.prototype.hasOwnProperty.call(builtins, 'stream')) {
+      if (typeof globalThis.__home_tool_init_app_slim_shims !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('node_compat_lazy');
       }
-    };
-    ensureBuiltin('http2', {
-      constants: {},
-      connect() { throw new Error('node:http2 is not supported in slim home-app runtime'); },
-      createServer() { throw new Error('node:http2 is not supported in slim home-app runtime'); },
-    });
-    ensureBuiltin('dgram', {
-      createSocket() { throw new Error('node:dgram is not supported in slim home-app runtime'); },
-    });
-    ensureBuiltin('cluster', { isPrimary: true, isMaster: true, isWorker: false, workers: {} });
-    ensureBuiltin('buffer', { Buffer: BufferCtor, default: { Buffer: BufferCtor } });
-    ensureBuiltin('tty', { isatty: () => false, ReadStream: class {}, WriteStream: class {} });
-    ensureBuiltin('readline', (() => {
-      const rl = {
-        createInterface: () => ({ question: (_q, cb) => cb && cb(''), close() {}, on() { return this; }, once() { return this; } }),
-        emitKeypressEvents() {},
-        cursorTo() {},
-        clearLine() {},
-        moveCursor() {},
-        clearScreenDown() {},
-      };
-      return { ...rl, default: rl };
-    })());
-    if (eventsMod && eventsMod.EventEmitter) {
-      class Stream extends eventsMod.EventEmitter {}
-      ensureBuiltin('stream', { Stream, Readable: Stream, Writable: Stream, Duplex: Stream, Transform: Stream, PassThrough: Stream, default: Stream });
-    }
-    ensureBuiltin('stream/promises', { finished: async () => {}, pipeline: async () => {} });
-    ensureBuiltin('perf_hooks', { performance: globalThis.performance, default: { performance: globalThis.performance } });
-    ensureBuiltin('worker_threads', {
-      isMainThread: true,
-      parentPort: null,
-      workerData: null,
-      threadId: 0,
-      Worker: class { constructor() { throw new Error('node:worker_threads is not supported in slim home-app runtime'); } },
-    });
-    ensureBuiltin('diagnostics_channel', (() => {
-      const ch = { subscribe() {}, unsubscribe() {}, publish() {}, hasSubscribers: false };
-      return {
-        channel: () => ch,
-        tracingChannel: () => ({
-          subscribe() {},
-          unsubscribe() {},
-          traceSync: (fn, _c, t, ...a) => fn.apply(t, a),
-          tracePromise: (fn, _c, t, ...a) => fn.apply(t, a),
-        }),
-        default: { channel: () => ch },
-      };
-    })());
-    ensureBuiltin('v8', {
-      serialize: (v) => BufferCtor.from(JSON.stringify(v)),
-      deserialize: (b) => JSON.parse(BufferCtor.from(b).toString('utf8')),
-      getHeapStatistics: () => ({}),
-    });
-    ensureBuiltin('vm', { runInNewContext: () => undefined, runInThisContext: () => undefined, createContext: (x) => x || {} });
-    ensureBuiltin('inspector', { url: () => undefined, open() {}, close() {}, Session: class {} });
-    // OS-native DNS resolution (dscacheutil on macOS, getent on Linux)
-    const isIpFn = (s) => (/^(\d{1,3}\.){3}\d{1,3}$/.test(String(s)) ? 4 : String(s).includes(':') ? 6 : 0);
-    const osDnsLookup = async (host, opts) => {
-      const all = Boolean(opts && typeof opts === 'object' && opts.all);
-      const clean = String(host || '').replace(/^\[|\]$/g, '');
-      const ipVer = isIpFn(clean);
-      if (ipVer) return all ? [{ address: clean, family: ipVer }] : { address: clean, family: ipVer };
-      if (clean.toLowerCase() === 'localhost') {
-        return all ? [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }] : { address: '127.0.0.1', family: 4 };
+      if (typeof globalThis.__home_tool_init_app_slim_shims === 'function') {
+        globalThis.__home_tool_init_app_slim_shims({ builtins, BufferCtor, bunApi, EventEmitter, eventsMod });
       }
-      const records = [];
-      const seen = new Set();
-      const push = (addr) => {
-        const a = String(addr || '').trim();
-        const f = isIpFn(a);
-        if (f && !seen.has(a)) { seen.add(a); records.push({ address: a, family: f }); }
-      };
-      if (globalThis.process && globalThis.process.platform === 'darwin') {
-        const r = bunApi.spawnSync(['/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', clean], { stdout: 'pipe', stderr: 'pipe' });
-        if (r.exitCode === 0) {
-          for (const line of r.stdout.toString().split('\n')) {
-            const m = /^ipv?[46]?_address:\s*(\S+)/.exec(line.trim());
-            if (m) push(m[1]);
-          }
-        }
-      } else {
-        const r = bunApi.spawnSync(['getent', 'ahosts', clean], { stdout: 'pipe', stderr: 'pipe' });
-        if (r.exitCode === 0) {
-          for (const line of r.stdout.toString().split('\n')) push(line.trim().split(/\s+/)[0]);
-        }
-      }
-      if (!records.length) {
-        const err = new Error('getaddrinfo ENOTFOUND ' + clean);
-        err.code = 'ENOTFOUND';
-        throw err;
-      }
-      return all ? records : records[0];
-    };
-    const osDnsPromises = {
-      lookup: osDnsLookup,
-      resolve4: async (h) => (await osDnsLookup(h, { all: true })).filter((r) => r.family === 4).map((r) => r.address),
-      resolve6: async (h) => (await osDnsLookup(h, { all: true })).filter((r) => r.family === 6).map((r) => r.address),
-    };
-    const osDnsMod = {
-      lookup(h, o, cb) {
-        const fn = typeof o === 'function' ? o : cb;
-        const opt = typeof o === 'function' ? {} : o;
-        osDnsLookup(h, opt).then(
-          (r) => (Array.isArray(r) ? fn(null, r) : fn(null, r.address, r.family)),
-          (err) => fn(err),
-        );
-      },
-      promises: osDnsPromises,
-      default: { lookup: null, promises: osDnsPromises },
-    };
-    osDnsMod.default.lookup = osDnsMod.lookup;
-    if (!Object.prototype.hasOwnProperty.call(builtins, 'dns')) {
-      builtins['node:dns'] = builtins.dns = osDnsMod;
-    }
-    if (!Object.prototype.hasOwnProperty.call(builtins, 'dns/promises')) {
-      builtins['node:dns/promises'] = builtins['dns/promises'] = osDnsPromises;
     }
     if (typeof globalThis.Home === 'object' && globalThis.Home && typeof globalThis.Home.createRequire !== 'function') {
       globalThis.Home.createRequire = () => homeRequire;

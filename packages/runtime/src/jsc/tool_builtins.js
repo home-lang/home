@@ -1522,10 +1522,26 @@
     },
   };
   posixPath.posix = posixPath;
-  const win32PathFactory = globalThis.__home_tool_path_win32_factory;
-  delete globalThis.__home_tool_path_win32_factory;
-  const win32Path = win32PathFactory(posixPath);
-  posixPath.win32 = win32Path;
+  let _lazyWin32Path = null;
+  function ensureWin32Path() {
+    if (!_lazyWin32Path) {
+      if (typeof globalThis.__home_tool_path_win32_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('path_win32_base');
+      }
+      const f = globalThis.__home_tool_path_win32_factory;
+      delete globalThis.__home_tool_path_win32_factory;
+      _lazyWin32Path = typeof f === 'function' ? f(posixPath) : {};
+      if (typeof builtins._ensureMiscExt === 'function' && typeof _lazyWin32Path.matchesGlob !== 'function') {
+        _lazyWin32Path.matchesGlob = function matchesGlob(p, pattern) { return builtins._ensureMiscExt().matchesGlob(p, pattern, true); };
+      }
+    }
+    return _lazyWin32Path;
+  }
+  Object.defineProperty(posixPath, 'win32', {
+    configurable: true, enumerable: true,
+    get() { const w = ensureWin32Path(); Object.defineProperty(posixPath, 'win32', { value: w, writable: true, enumerable: true, configurable: true }); return w; },
+    set(v) { Object.defineProperty(posixPath, 'win32', { value: v, writable: true, enumerable: true, configurable: true }); },
+  });
   const ProviderURL = globalThis.URL;
   const intrinsicApply = Reflect.apply;
   const nativeURLHref = typeof ProviderURL === 'function' && Object.getOwnPropertyDescriptor(ProviderURL.prototype, 'href')?.get;
@@ -2055,9 +2071,32 @@
       configurable: true,
     });
   }
-  const netFactory = globalThis.__home_tool_net_factory;
-  delete globalThis.__home_tool_net_factory;
-  const netApi = netFactory();
+  let _lazyNetBase = null;
+  function ensureNetBase() {
+    if (!_lazyNetBase) {
+      if (typeof globalThis.__home_tool_net_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('net_base');
+      }
+      const f = globalThis.__home_tool_net_factory;
+      delete globalThis.__home_tool_net_factory;
+      _lazyNetBase = typeof f === 'function' ? f() : {};
+    }
+    return _lazyNetBase;
+  }
+  const netApi = {
+    isIP(v) { return ensureNetBase().isIP(v); },
+    isIPv4(v) { return ensureNetBase().isIPv4(v); },
+    isIPv6(v) { return ensureNetBase().isIPv6(v); },
+    getDefaultAutoSelectFamily() { return ensureNetBase().getDefaultAutoSelectFamily(); },
+    setDefaultAutoSelectFamily(v) { return ensureNetBase().setDefaultAutoSelectFamily(v); },
+    getDefaultAutoSelectFamilyAttemptTimeout() { return ensureNetBase().getDefaultAutoSelectFamilyAttemptTimeout(); },
+    setDefaultAutoSelectFamilyAttemptTimeout(v) { return ensureNetBase().setDefaultAutoSelectFamilyAttemptTimeout(v); },
+  };
+  Object.defineProperty(netApi, 'BlockList', {
+    configurable: true, enumerable: true,
+    get() { const B = ensureNetBase().BlockList; Object.defineProperty(netApi, 'BlockList', { value: B, writable: true, enumerable: true, configurable: true }); return B; },
+    set(v) { Object.defineProperty(netApi, 'BlockList', { value: v, writable: true, enumerable: true, configurable: true }); },
+  });
   builtins.net = netApi;
   builtins['node:net'] = netApi;
   const nativeDnsLookup = globalThis.__home_tool_dns_lookup;
@@ -2387,8 +2426,13 @@
   }
   builtins['path/posix'] = posixPath;
   builtins['node:path/posix'] = posixPath;
-  builtins['path/win32'] = win32Path;
-  builtins['node:path/win32'] = win32Path;
+  for (const wn of ['path/win32', 'node:path/win32']) {
+    Object.defineProperty(builtins, wn, {
+      configurable: true, enumerable: true,
+      get() { const w = ensureWin32Path(); Object.defineProperty(builtins, 'path/win32', { value: w, writable: true, enumerable: true, configurable: true }); Object.defineProperty(builtins, 'node:path/win32', { value: w, writable: true, enumerable: true, configurable: true }); return w; },
+      set(v) { Object.defineProperty(builtins, wn, { value: v, writable: true, enumerable: true, configurable: true }); },
+    });
+  }
   builtins.url = urlApi;
   builtins['node:url'] = urlApi;
   builtins.child_process = childProcess;
@@ -2955,7 +2999,7 @@
     cryptoApi,
     urlApi,
     posixPath,
-    win32Path,
+    win32Path: null,
     builtins,
     eventsApi,
     childProcess,
@@ -3366,7 +3410,7 @@
         globalThis.__home_tool_eval_lazy('node_compat_lazy');
       }
       if (typeof globalThis.__home_tool_init_test_fallbacks === 'function') {
-        globalThis.__home_tool_init_test_fallbacks({ builtins, win32Path, posixPath, eventsApi });
+        globalThis.__home_tool_init_test_fallbacks({ builtins, win32Path: ensureWin32Path(), posixPath, eventsApi });
       }
     }
     // Lazy-loaded node:sqlite (Node 22+ DatabaseSync & StatementSync backed by native bun:sqlite)
@@ -3417,88 +3461,6 @@
       builtins.dns = dnsSyncMod;
       builtins['node:dns'] = dnsSyncMod;
     }
-    // bun:jsc runtime & test-runner surface backed by live OS memory/GC stats and V8 wire format 15 (#1145).
-    const readLiveMem = () => (typeof nativeMemStats === 'function' ? nativeMemStats() : null) || { rss: 0, peakRss: 0, virtualSize: 0, pageFaults: 0 };
-    const runLiveGc = () => {
-      const res = typeof nativeGcRun === 'function' ? nativeGcRun(true) : null;
-      const m = res && typeof res.rss === 'number' && res.rss > 0 ? res.rss : readLiveMem().rss;
-      return Math.max(1, Math.floor(m));
-    };
-    const bunJsc = {
-      heapStats() {
-        const m = readLiveMem();
-        const rss = Math.max(0, Math.floor(m.rss || 0));
-        const heapSize = Math.max(1, Math.floor(rss * 0.4));
-        const heapCapacity = Math.max(heapSize, Math.floor(rss * 0.6));
-        const extraMemorySize = Math.max(0, Math.floor(rss * 0.1));
-        const objectCount = Math.max(1, Math.floor(heapSize / 64));
-        return {
-          heapSize,
-          heapCapacity,
-          extraMemorySize,
-          objectCount,
-          protectedObjectCount: 0,
-          globalObjectCount: 1,
-          protectedGlobalObjectCount: 0,
-          objectTypeCounts: { Object: objectCount },
-          protectedObjectTypeCounts: {},
-        };
-      },
-      memoryUsage() {
-        const m = readLiveMem();
-        const current = Math.max(0, Math.floor(m.rss || 0));
-        const peak = Math.max(current, Math.floor(m.peakRss || current));
-        const currentCommit = Math.max(current, Math.floor(m.virtualSize || current));
-        const peakCommit = Math.max(currentCommit, peak);
-        return {
-          current,
-          peak,
-          currentCommit,
-          peakCommit,
-          pageFaults: Math.max(0, Math.floor(m.pageFaults || 0)),
-        };
-      },
-      gcAndSweep() { return runLiveGc(); },
-      fullGC() { return runLiveGc(); },
-      edenGC() { return runLiveGc(); },
-      gcTick() { if (typeof nativeGcRun === 'function') nativeGcRun(false); },
-      drainMicrotasks() {},
-      estimateShallowMemoryUsageOf(val) {
-        if (val && typeof val === 'object' && typeof val.__home_estimated_size === 'number') {
-          return val.__home_estimated_size;
-        }
-        if (val === null || val === undefined) return 8;
-        if (typeof val === 'string') return 24 + val.length * 2;
-        if (ArrayBuffer.isView(val)) return 64 + val.byteLength;
-        if (val instanceof ArrayBuffer) return 32 + val.byteLength;
-        return 64;
-      },
-      serialize(val) {
-        return builtins.v8.serialize(val);
-      },
-      deserialize(buf) {
-        return builtins.v8.deserialize(buf);
-      },
-      callerSourceOrigin() { return ''; },
-      jscDescribe(val) {
-        if (typeof val === 'string') {
-          let is16 = Boolean(globalThis.__home_utf16_strings && globalThis.__home_utf16_strings.has(val));
-          if (!is16) {
-            for (let i = 0; i < val.length; i++) {
-              if (val.charCodeAt(i) > 0xff) { is16 = true; break; }
-            }
-          }
-          return `String (atomic),8Bit:(${is16 ? 0 : 1}),length:(${val.length}): ${val}`;
-        }
-        return String(val);
-      },
-      noInline(fn) { return fn; },
-      totalCompileTime() { return 0; },
-      profile(fn) { return typeof fn === 'function' ? fn() : undefined; },
-      setTimeZone(tz) { if (typeof tz === 'string') process.env.TZ = tz; },
-      isRope() { return false; },
-    };
-    builtins['bun:jsc'] = bunJsc;
     const materializedViewBuffers = new WeakSet();
     {
       const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
@@ -3521,24 +3483,26 @@
         }
       }
     }
-    const bunInternalTesting = {
-      setSyntheticAllocationLimitForTesting() {},
-      isModuleResolveFilenameSlowPathEnabled() { return false; },
-      hasNonReifiedStatic() { return false; },
-      nativeFrameForTesting(cb) { return typeof cb === 'function' ? cb() : undefined; },
-      sslCtxLiveCount() { return typeof globalThis.__home_ssl_ctx_live_count === 'function' ? globalThis.__home_ssl_ctx_live_count() : 0; },
-      arrayBufferViewHasBuffer(view) {
-        if (!ArrayBuffer.isView(view)) return false;
-        if (view instanceof DataView) return true;
-        return materializedViewBuffers.has(view);
-      },
-      structuredCloneAdvanced(val) {
-        if (typeof globalThis.structuredClone === 'function') return globalThis.structuredClone(val);
-        return JSON.parse(JSON.stringify(val));
-      },
-      default: {},
-    };
-    builtins['bun:internal-for-testing'] = bunInternalTesting;
+    let _bunJscInitDone = false;
+    function ensureBunJscAndInternal() {
+      if (_bunJscInitDone) return;
+      _bunJscInitDone = true;
+      if (typeof globalThis.__home_tool_init_bun_jsc !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('node_compat_lazy');
+      }
+      if (typeof globalThis.__home_tool_init_bun_jsc === 'function') {
+        const res = globalThis.__home_tool_init_bun_jsc({ builtins, nativeMemStats, nativeGcRun, materializedViewBuffers });
+        Object.defineProperty(builtins, 'bun:jsc', { value: res.bunJsc, writable: true, enumerable: true, configurable: true });
+        Object.defineProperty(builtins, 'bun:internal-for-testing', { value: res.bunInternalTesting, writable: true, enumerable: true, configurable: true });
+      }
+    }
+    for (const bk of ['bun:jsc', 'bun:internal-for-testing']) {
+      Object.defineProperty(builtins, bk, {
+        configurable: true, enumerable: true,
+        get() { ensureBunJscAndInternal(); return builtins[bk]; },
+        set(v) { Object.defineProperty(builtins, bk, { value: v, writable: true, enumerable: true, configurable: true }); },
+      });
+    }
   }
   if (isTestMode || isAppMode) {
     const savedChildSpawnSync = childProcess.spawnSync;

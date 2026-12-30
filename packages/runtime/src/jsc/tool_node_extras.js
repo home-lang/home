@@ -462,122 +462,22 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return prev ? { user: Math.max(0, u - (prev.user || 0)), system: Math.max(0, s - (prev.system || 0)) } : { user: u, system: s };
     };
   }
-  // ---- node:console (Console constructor + global console) ----
-  function ConsoleCtor(stdoutOrOpts, stderr, ignoreErrors) {
-    if (!(this instanceof ConsoleCtor)) return new ConsoleCtor(stdoutOrOpts, stderr, ignoreErrors);
-    const opts = stdoutOrOpts && typeof stdoutOrOpts.write !== 'function' && typeof stdoutOrOpts === 'object' ? stdoutOrOpts : { stdout: stdoutOrOpts, stderr };
-    this._stdout = opts.stdout;
-    this._stderr = opts.stderr || opts.stdout;
-    this._ignoreErrors = opts.ignoreErrors !== undefined ? Boolean(opts.ignoreErrors) : (ignoreErrors !== undefined ? Boolean(ignoreErrors) : true);
-    if (opts.colorMode !== undefined && opts.colorMode !== 'auto' && typeof opts.colorMode !== 'boolean') {
-      argError('ERR_INVALID_ARG_VALUE', `The argument 'colorMode' must be one of: 'auto', true, false. Received ${String(opts.colorMode)}`);
-    }
-    this._colorMode = opts.colorMode !== undefined ? opts.colorMode : 'auto';
-    if (opts.groupIndentation !== undefined) {
-      if (typeof opts.groupIndentation !== 'number') {
-        argError('ERR_INVALID_ARG_TYPE', 'The "groupIndentation" argument must be of type number.');
-      }
-      if (!Number.isInteger(opts.groupIndentation)) {
-        const e = new RangeError(`The value of "groupIndentation" is out of range. It must be an integer. Received ${opts.groupIndentation}`);
-        e.code = 'ERR_OUT_OF_RANGE';
-        throw e;
-      }
-      if (opts.groupIndentation < 0 || opts.groupIndentation > 1000) {
-        const e = new RangeError(`The value of "groupIndentation" is out of range. It must be >= 0 and <= 1000. Received ${opts.groupIndentation}`);
-        e.code = 'ERR_OUT_OF_RANGE';
-        throw e;
-      }
-      this._groupIndentation = opts.groupIndentation;
-    } else {
-      this._groupIndentation = 2;
-    }
-    if (opts.inspectOptions !== undefined) {
-      if (opts.inspectOptions === null || typeof opts.inspectOptions !== 'object') {
-        const received = opts.inspectOptions === null ? 'null'
-          : typeof opts.inspectOptions === 'string' ? `type string ('${opts.inspectOptions}')`
-          : typeof opts.inspectOptions === 'symbol' ? `type symbol (${String(opts.inspectOptions)})`
-          : `type ${typeof opts.inspectOptions} (${String(opts.inspectOptions)})`;
-        argError('ERR_INVALID_ARG_TYPE', `The "options.inspectOptions" property must be of type object. Received ${received}`);
-      }
-      this._inspectOptions = Object.assign({}, opts.inspectOptions);
-    } else {
-      this._inspectOptions = null;
-    }
-    this._times = new Map();
-    this._counts = new Map();
-    this._groupIndent = 0;
-    if (!this._stdout || typeof this._stdout.write !== 'function') argError('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance');
-    if (this._stderr && typeof this._stderr.write !== 'function') argError('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance');
-  }
-  function consoleWrite(stream, ignoreErrors, str) {
-    try { stream.write(str + '\n'); } catch (e) { if (!ignoreErrors) throw e; }
-  }
-  function consoleFormatLine(self, args) {
-    let text;
-    if (self._inspectOptions && typeof utilApi.formatWithOptions === 'function') {
-      const callArgs = new Array(args.length + 1);
-      callArgs[0] = self._inspectOptions;
-      for (let i = 0; i < args.length; i++) callArgs[i + 1] = args[i];
-      text = utilApi.formatWithOptions.apply(utilApi, callArgs);
-    } else {
-      text = format.apply(null, args);
-    }
-    if (!self._groupIndent) return text;
-    const pad = ' '.repeat(self._groupIndent);
-    return text.split('\n').map((l) => pad + l).join('\n');
-  }
-  ConsoleCtor.prototype.log = function() {
-    const args = new Array(arguments.length);
-    for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
-    consoleWrite(this._stdout, this._ignoreErrors, consoleFormatLine(this, args));
-  };
-  ConsoleCtor.prototype.info = ConsoleCtor.prototype.log;
-  ConsoleCtor.prototype.debug = ConsoleCtor.prototype.log;
-  ConsoleCtor.prototype.warn = function() {
-    const args = new Array(arguments.length);
-    for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
-    consoleWrite(this._stderr, this._ignoreErrors, consoleFormatLine(this, args));
-  };
-  ConsoleCtor.prototype.error = ConsoleCtor.prototype.warn;
-  ConsoleCtor.prototype.dir = function(obj, opts) {
-    const merged = this._inspectOptions ? Object.assign({}, this._inspectOptions, opts || {}) : (opts || {});
-    consoleWrite(this._stdout, this._ignoreErrors, inspectValue(obj, merged, 0, null));
-  };
-  ConsoleCtor.prototype.assert = function(expr, ...args) {
-    if (!expr) consoleWrite(this._stderr, this._ignoreErrors, args.length ? 'Assertion failed: ' + format(...args) : 'Assertion failed');
-  };
-  ConsoleCtor.prototype.time = function(label = 'default') { this._times.set(String(label), Date.now()); };
-  ConsoleCtor.prototype.timeLog = function(label = 'default', ...args) {
-    const start = this._times.get(String(label));
-    if (start !== undefined) consoleWrite(this._stdout, this._ignoreErrors, `${label}: ${Date.now() - start}ms${args.length ? ' ' + format(...args) : ''}`);
-  };
-  ConsoleCtor.prototype.timeEnd = function(label = 'default') {
-    const key = String(label);
-    const start = this._times.get(key);
-    if (start !== undefined) {
-      this._times.delete(key);
-      consoleWrite(this._stdout, this._ignoreErrors, `${key}: ${Date.now() - start}ms`);
-    }
-  };
-  ConsoleCtor.prototype.count = function(label = 'default') {
-    const key = String(label);
-    const next = (this._counts.get(key) || 0) + 1;
-    this._counts.set(key, next);
-    consoleWrite(this._stdout, this._ignoreErrors, `${key}: ${next}`);
-  };
-  ConsoleCtor.prototype.countReset = function(label = 'default') { this._counts.delete(String(label)); };
-  ConsoleCtor.prototype.trace = function(...args) {
-    const err = new Error(format(...args));
-    err.name = 'Trace';
-    consoleWrite(this._stderr, this._ignoreErrors, err.stack || `Trace: ${err.message}`);
-  };
-  ConsoleCtor.prototype.group = function(...args) { if (args.length) this.log(...args); this._groupIndent += (this._groupIndentation !== undefined ? this._groupIndentation : 2); };
-  ConsoleCtor.prototype.groupCollapsed = ConsoleCtor.prototype.group;
-  ConsoleCtor.prototype.groupEnd = function() { this._groupIndent = Math.max(0, this._groupIndent - (this._groupIndentation !== undefined ? this._groupIndentation : 2)); };
-  ConsoleCtor.prototype.clear = function() {};
-  ConsoleCtor.prototype.table = function(data) { this.log(data); };
-  if (globalThis.console && typeof globalThis.console.Console !== 'function') {
-    globalThis.console.Console = ConsoleCtor;
+  // ---- node:console (Console constructor + global console, lazy-loaded) ----
+  if (globalThis.console && !Object.getOwnPropertyDescriptor(globalThis.console, 'Console')) {
+    Object.defineProperty(globalThis.console, 'Console', {
+      configurable: true, enumerable: true,
+      get() {
+        if (typeof globalThis.__home_tool_init_console_ctor_base !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+          globalThis.__home_tool_eval_lazy('node_compat_lazy');
+        }
+        const C = typeof globalThis.__home_tool_init_console_ctor_base === 'function'
+          ? globalThis.__home_tool_init_console_ctor_base({ argError, utilApi, format, formatWithOptions, inspectValue })
+          : function Console() {};
+        Object.defineProperty(globalThis.console, 'Console', { value: C, writable: true, enumerable: true, configurable: true });
+        return C;
+      },
+      set(v) { Object.defineProperty(globalThis.console, 'Console', { value: v, writable: true, enumerable: true, configurable: true }); },
+    });
   }
   builtins.console = globalThis.console;
   builtins['node:console'] = globalThis.console;
@@ -1135,125 +1035,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       };
     }
     if (typeof builtins.events.on !== 'function') {
-      const makeOnAbortError = (sig) => {
-        const err = new Error('The operation was aborted.');
-        err.name = 'AbortError';
-        err.code = 'ABORT_ERR';
-        if (sig && sig.reason !== undefined) err.cause = sig.reason;
-        return err;
-      };
+      let _eventsOnImpl = null;
       builtins.events.on = function on(emitter, event, options) {
-        if (!emitter || (typeof emitter.on !== 'function' && typeof emitter.addEventListener !== 'function')) {
-          argError('ERR_INVALID_ARG_TYPE', 'The "emitter" argument must be an instance of EventEmitter or EventTarget');
-        }
-        if (options !== undefined && (options === null || typeof options !== 'object')) {
-          argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
-        }
-        const signal = options && options.signal;
-        if (signal !== undefined && (typeof signal !== 'object' || signal === null || typeof signal.addEventListener !== 'function' || typeof signal.aborted !== 'boolean')) {
-          argError('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.');
-        }
-        if (options && options.close !== undefined && !Array.isArray(options.close)) {
-          argError('ERR_INVALID_ARG_TYPE', 'The "options.close" property must be an instance of Array.');
-        }
-        const highWatermark = options && options.highWatermark !== undefined ? options.highWatermark : Number.MAX_SAFE_INTEGER;
-        const lowWatermark = options && options.lowWatermark !== undefined ? options.lowWatermark : 1;
-        if (typeof highWatermark !== 'number') argError('ERR_INVALID_ARG_TYPE', 'The "options.highWatermark" property must be of type number.');
-        if (Number.isNaN(highWatermark) || highWatermark < 1) argError('ERR_OUT_OF_RANGE', 'The value of "options.highWatermark" is out of range.', true);
-        if (typeof lowWatermark !== 'number') argError('ERR_INVALID_ARG_TYPE', 'The "options.lowWatermark" property must be of type number.');
-        if (Number.isNaN(lowWatermark) || lowWatermark < 1) argError('ERR_OUT_OF_RANGE', 'The value of "options.lowWatermark" is out of range.', true);
-        if (signal && signal.aborted) {
-          throw makeOnAbortError(signal);
-        }
-        const unconsumedEvents = [];
-        const unconsumedPromises = [];
-        let error = null;
-        let finished = false;
-        let pausedForHwm = false;
-        const firstEventParam = Boolean(options && options[Symbol.for('nodejs.kFirstEventParam')]);
-        const onEvent = (...args) => {
-          const item = firstEventParam ? args[0] : args;
-          if (unconsumedPromises.length > 0) {
-            unconsumedPromises.shift().resolve({ value: item, done: false });
-          } else {
-            unconsumedEvents.push(item);
-            if (!pausedForHwm && unconsumedEvents.length >= highWatermark && typeof emitter.pause === 'function') {
-              pausedForHwm = true;
-              emitter.pause();
-            }
+        if (!_eventsOnImpl) {
+          if (typeof globalThis.__home_tool_init_events_on !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+            globalThis.__home_tool_eval_lazy('node_compat_lazy');
           }
-        };
-        const onError = err => {
-          finished = true;
-          cleanup();
-          if (unconsumedPromises.length > 0) {
-            unconsumedPromises.shift().reject(err);
-            while (unconsumedPromises.length > 0) {
-              unconsumedPromises.shift().resolve({ value: undefined, done: true });
-            }
-          } else {
-            error = err;
-          }
-        };
-        const onClose = () => {
-          finished = true;
-          cleanup();
-          while (unconsumedPromises.length > 0) unconsumedPromises.shift().resolve({ value: undefined, done: true });
-        };
-        const onAbort = () => onError(makeOnAbortError(signal));
-        const closeEvents = Array.isArray(options && options.close) ? options.close : [];
-        const cleanup = () => {
-          if (typeof emitter.removeListener === 'function') {
-            emitter.removeListener(event, onEvent);
-            if (event !== 'error') emitter.removeListener('error', onError);
-            for (const ce of closeEvents) emitter.removeListener(ce, onClose);
-          } else if (typeof emitter.removeEventListener === 'function') {
-            emitter.removeEventListener(event, onEvent);
-          }
-          if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
-        };
-        if (typeof emitter.on === 'function') {
-          emitter.on(event, onEvent);
-          if (event !== 'error') emitter.on('error', onError);
-          for (const ce of closeEvents) emitter.once(ce, onClose);
-        } else {
-          emitter.addEventListener(event, onEvent);
+          _eventsOnImpl = globalThis.__home_tool_init_events_on({ argError, builtins });
         }
-        if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
-        return {
-          [Symbol.for('nodejs.watermarkData')]: {
-            high: highWatermark,
-            low: lowWatermark,
-            get size() { return unconsumedEvents.length; },
-          },
-          next() {
-            if (unconsumedEvents.length > 0) {
-              const value = unconsumedEvents.shift();
-              if (pausedForHwm && unconsumedEvents.length <= lowWatermark && typeof emitter.resume === 'function') {
-                pausedForHwm = false;
-                emitter.resume();
-              }
-              return Promise.resolve({ value, done: false });
-            }
-            if (error !== null) { const e = error; error = null; return Promise.reject(e); }
-            if (finished) return Promise.resolve({ value: undefined, done: true });
-            return new Promise((resolve, reject) => unconsumedPromises.push({ resolve, reject }));
-          },
-          return() {
-            finished = true;
-            cleanup();
-            while (unconsumedPromises.length > 0) unconsumedPromises.shift().resolve({ value: undefined, done: true });
-            return Promise.resolve({ value: undefined, done: true });
-          },
-          throw(err) {
-            if (!err || !(err instanceof Error)) {
-              argError('ERR_INVALID_ARG_TYPE', 'The "EventEmitter.AsyncIterator" property must be an instance of Error.');
-            }
-            onError(err);
-            return Promise.resolve({ value: undefined, done: true });
-          },
-          [Symbol.asyncIterator]() { return this; },
-        };
+        return _eventsOnImpl(emitter, event, options);
       };
     }
     if (typeof builtins.events.addAbortListener !== 'function') {
