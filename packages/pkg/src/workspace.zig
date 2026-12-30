@@ -290,7 +290,7 @@ pub const Workspace = struct {
                     const raw_target = try std.fs.path.join(self.allocator, &[_][]const u8{ self.root_dir, dep_path });
                     defer self.allocator.free(raw_target);
                     const link_target = Io.Dir.cwd().realPathFileAlloc(self.io, raw_target, self.allocator) catch
-                        try self.allocator.dupe(u8, raw_target);
+                        try self.allocator.dupeSentinel(u8, raw_target, 0);
                     defer self.allocator.free(link_target);
 
                     const link_path = try std.fs.path.join(self.allocator, &[_][]const u8{ node_modules_path, dep_name });

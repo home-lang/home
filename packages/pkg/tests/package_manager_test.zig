@@ -38,8 +38,12 @@ fn resolveRegisteredVersionsForAllocationFailure(allocator: std.mem.Allocator) !
 }
 
 test "AdvancedDependencyResolver: selects a compatible version and owns registry data" {
+    // The shared testing allocator grows arena blocks in place only sometimes,
+    // so each run would count a different number of allocations.
+    var check_gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer std.debug.assert(check_gpa.deinit() == .ok);
     try testing.checkAllAllocationFailures(
-        testing.allocator,
+        check_gpa.allocator(),
         resolveRegisteredVersionsForAllocationFailure,
         .{},
     );
