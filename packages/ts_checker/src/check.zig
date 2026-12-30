@@ -182335,6 +182335,20 @@ pub const Checker = struct {
         return self.checkContextualGenericCallFunctionArgsMode(node, source_t, target_t, false);
     }
 
+    /// A callback whose result decides `B` has nothing to match yet, so any
+    /// result is fine: `(a: number) => B` becomes `(a: number) => unknown`.
+    fn withOpenResultUnknown(self: *Checker, sig: TypeId, binders: []const TypeId) CheckError!TypeId {
+        const return_t = self.interner.signatureReturn(sig) orelse return sig;
+        if (!try self.containsTypeParameterMatching(return_t, false, binders, null)) return sig;
+        for (self.interner.signatureParams(sig)) |param_t| {
+            if (try self.containsTypeParameterMatching(param_t, false, binders, null)) return sig;
+        }
+        var open: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer open.deinit(self.gpa);
+        for (binders) |binder| try open.put(self.gpa, binder, types.Primitive.unknown);
+        return self.substituteType(sig, &open) catch sig;
+    }
+
     fn checkContextualGenericCallFunctionArgsMode(self: *Checker, node: NodeId, source_t: TypeId, target_t: TypeId, recheck_resolved_context: bool) CheckError!void {
         if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .call_expr) return;
         if (hir_mod.callTypeArgs(self.hir, node).len > 0) return;
@@ -182368,7 +182382,29 @@ pub const Checker = struct {
             if (self.interner.genericDefinition(resolved_ret_t)) |definition| definition.body else resolved_ret_t
         else
             resolved_ret_t;
-        try self.inferFromPair(inference_ret_t, expected_ret, &subs);
+        // What the expected callback receives decides before what it returns:
+        // `then(tap(n => n))` reads `n` from the resolved value.
+        if (self.interner.isSignature(inference_ret_t)) {
+            if (self.firstSignatureType(expected_ret)) |expected_sig| {
+                const result_params = try self.gpa.dupe(TypeId, self.interner.signatureParams(inference_ret_t));
+                defer self.gpa.free(result_params);
+                const expected_params = try self.gpa.dupe(TypeId, self.interner.signatureParams(expected_sig));
+                defer self.gpa.free(expected_params);
+                if (!self.rest_signatures.contains(inference_ret_t) and !self.rest_signatures.contains(expected_sig)) {
+                    const shared = @min(result_params.len, expected_params.len);
+                    for (result_params[0..shared], expected_params[0..shared]) |result_param, expected_param|
+                        try self.inferFromPair(result_param, expected_param, &subs);
+                }
+            }
+        }
+        var from_result: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer from_result.deinit(self.gpa);
+        try self.inferFromPair(inference_ret_t, expected_ret, &from_result);
+        var inferred_results = from_result.iterator();
+        while (inferred_results.next()) |entry| {
+            const slot = try subs.getOrPut(self.gpa, entry.key_ptr.*);
+            if (!slot.found_existing) slot.value_ptr.* = entry.value_ptr.*;
+        }
         if (subs.count() == 0) return;
 
         // `subs` so far holds only what the call's return type pins down. A
@@ -182405,7 +182441,12 @@ pub const Checker = struct {
                 // `inferred_signature_out` and does not write it back to the
                 // argument node, so that out-parameter is the only view of
                 // what the callback resolved to.
-                try self.checkFunctionWithContextualSignatureMode(arg, param_sig, true, &evidence);
+                try self.checkFunctionWithContextualSignatureMode(
+                    arg,
+                    try self.withOpenResultUnknown(param_sig, parameters),
+                    true,
+                    &evidence,
+                );
             } else {
                 // A generic function passed by name (`compose(unbox, unlist)`)
                 // is not rechecked, but it is still evidence: instantiate it
@@ -199073,6 +199114,13 @@ pub const Checker = struct {
             }
             const preserve_optional_spread_display = self.hir.kindOf(args[i]) == .spread and
                 !self.isTupleShapedTarget(arg_types[i]);
+            if (self.hir.kindOf(args[i]) == .call_expr) {
+                // `[1].map(tap(x => x.toFixed()))` types `x` from the callback
+                // that `map` expects.
+                const before_callbacks = self.diagnostics.items.len;
+                try self.checkContextualGenericCallFunctionArgs(args[i], arg_t, param_t);
+                if (!ok and self.diagnostics.items.len > before_callbacks) continue;
+            }
             if (ok) {
                 if (self.strict_flags.exact_optional_property_types) {
                     const display_param_t = if ((union_composite or fixed_pos >= fixed_min_required) and
@@ -336470,5 +336518,19 @@ test "checker: a callback passed by name gives a generic call its type" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a curried call types its callback from the parameter it fills" {
+    const b = try newBoundSetup(
+        \\const tap = <T>(f: (x: T) => void) => (x: T): T => { f(x); return x; }; const by = <T,>(f: (x: T) => number) => (a: T, b: T) => f(a) - f(b); const list = [{ a: "x", n: 1 }]; declare function one<T>(xs: T[], f: (a: T, b: T) => number): T;
+        \\[1].map(tap(x => x.toFixed())); list.sort(by(u => u.n)); one(list, by(u => u.n)).a.length; declare function plain(f: (a: number) => number): void; plain(tap(x => { x.toFixed(); }));
+        \\plain(tap(x => x.zz));
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
 }
