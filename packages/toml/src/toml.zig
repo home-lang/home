@@ -17,6 +17,7 @@
 /// ```
 const std = @import("std");
 const Io = std.Io;
+pub const cst_edit = @import("cst_edit.zig");
 
 fn defaultIo() Io {
     return Io.Threaded.global_single_threaded.io();

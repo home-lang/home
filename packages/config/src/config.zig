@@ -2,6 +2,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const native_os = builtin.os.tag;
 const Io = std.Io;
+pub const redacted_config = @import("redacted_config.zig");
+pub const Redacted = redacted_config.Redacted;
+pub const ConfigErrorCollector = redacted_config.ConfigErrorCollector;
 
 const EnvMutex = struct {
     inner: if (builtin.link_libc and native_os != .windows)

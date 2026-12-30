@@ -3,6 +3,8 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+pub const framer = @import("framer.zig");
+pub const JsonFramer = framer.JsonFramer;
 
 /// JSON Value type - represents any JSON value
 pub const Value = union(enum) {

@@ -20,6 +20,13 @@ pub const NonMaxU32 = slot_map.NonMaxU32;
 pub const soa_and_secure_map = @import("soa_and_secure_map.zig");
 pub const SoA = soa_and_secure_map.SoA;
 pub const SecureMap = soa_and_secure_map.SecureMap;
+pub const worklist = @import("worklist.zig");
+pub const IdSet = worklist.IdSet;
+pub const Worklist = worklist.Worklist;
+pub const sketches = @import("sketches.zig");
+pub const BloomFilter = sketches.BloomFilter;
+pub const CountMinSketch = sketches.CountMinSketch;
+pub const HyperLogLog = sketches.HyperLogLog;
 
 // Export traits
 pub const traits = @import("traits.zig");
