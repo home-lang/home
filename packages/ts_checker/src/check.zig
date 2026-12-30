@@ -199139,7 +199139,8 @@ pub const Checker = struct {
                 )
             else
                 true;
-            const ok = satisfies_context_ok or (structurally_assignable and predicate_assignable);
+            const ok = (satisfies_context_ok or (structurally_assignable and predicate_assignable)) and
+                !try self.genericKeysRejectArgument(args[i], arg_t, param_t);
             if (!ok and !preserve_parameterless_contextual_return) {
                 _ = self.discardCallArgumentContextualReturnDiagnostics(args[i], inferred_generic_callback);
             }
@@ -336721,4 +336722,19 @@ test "checker: a callback that returns the wrong array is rejected" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a method takes only known keys of its own type parameter" {
+    const b = try newBoundSetup(
+        \\class S<T extends { a: number }> { d!: T; get(k: keyof T) { return this.d[k]; } many(...k: (keyof T)[]) { } m(q: keyof T) { this.get("a"); this.get(q); this.many("a", q); (Object.keys(this.d) as (keyof T)[]).forEach(k => this.get(k)); } }
+        \\function g<T extends { a: number; b: string }>(s: S<T>, k: keyof T) { s.get("a"); s.get("b"); s.get(k); } new S<{ a: number; z: 1 }>().get("z");
+        \\function h<T extends { a: number }>(s: S<T>) { s.get("zip"); }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+    try T.expectEqualStrings("Argument of type 'string' is not assignable to parameter of type 'keyof T'.", b.base.checker.diagnostics.items[0].message);
 }
