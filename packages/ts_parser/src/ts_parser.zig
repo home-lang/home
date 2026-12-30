@@ -431,6 +431,9 @@ pub const Parser = struct {
     /// parser. TypeScript uses this shape for malformed index-signature
     /// value types such as `[index: number]: p1 is C;`.
     type_member_list_leave_close: bool = false,
+    /// Depth of variable declarations and argument lists around the cursor.
+    /// A `;` ends those, so it also ends an unclosed parameter list inside.
+    semicolon_ended_list_depth: u32 = 0,
     /// Side-table of `infer_type` node IDs that were synthesised by the
     /// parser as the check slot of an `infer X extends C ? T : F`
     /// shorthand. These bare infer nodes look like they're in the
@@ -1064,7 +1067,19 @@ pub const Parser = struct {
         self.diagnostics.items[self.diagnostics.items.len - 1].is_parse_error = false;
     }
 
-    fn reportCodeAtWithSpan(self: *Parser, pos: u32, line: u32, span_len: u32, code: u32, message: []const u8) ParseError!void {
+    fn reportCodeAtWithSpan(self: *Parser, at: u32, at_line: u32, span_len: u32, code: u32, message: []const u8) ParseError!void {
+        var pos = at;
+        var line = at_line;
+        switch (code) {
+            // tsc reports a missing expression, type or name at the end of
+            // the file right behind the last token.
+            1003, 1109, 1110 => if (self.cursor > 0 and self.peek().kind == .eof and at == self.peek().span.start) {
+                pos = self.tokens[self.cursor - 1].span.end;
+                line = self.lineAt(pos);
+            },
+            else => {},
+        }
+        if (isParserOnlyCode(code) and self.lastSyntaxErrorIsAt(pos)) return;
         const msg = try self.diag_arena.allocator().dupe(u8, message);
         try self.diagnostics.append(self.gpa, .{
             .pos = pos,
@@ -1073,6 +1088,15 @@ pub const Parser = struct {
             .code = code,
             .message = msg,
         });
+    }
+
+    /// Codes that only tsc's parser reports, all through `parseErrorAtRange`,
+    /// so never right after another syntax error at the same position.
+    fn isParserOnlyCode(code: u32) bool {
+        return switch (code) {
+            1003, 1005, 1109, 1110, 1128, 1131, 1138, 1434 => true,
+            else => false,
+        };
     }
 
     /// Emit a TS1005-style primary diagnostic with a TS1007 related-info
@@ -1109,6 +1133,7 @@ pub const Parser = struct {
         open_text: []const u8,
         close_text: []const u8,
     ) ParseError!void {
+        if (isParserOnlyCode(code) and self.lastSyntaxErrorIsAt(pos)) return;
         const msg = try self.diag_arena.allocator().dupe(u8, message);
         const related_msg = try std.fmt.allocPrint(
             self.diag_arena.allocator(),
@@ -1443,6 +1468,7 @@ pub const Parser = struct {
         defer stmts.deinit(self.gpa);
 
         const start = self.peek();
+        errdefer self.suppressTypeMemberGrammarWhenFileHasParseErrors();
         while (self.hasPendingStatement() or self.peek().kind != .eof) {
             const from_pending = self.hasPendingStatement();
             if (!from_pending and self.skipVirtualJsonSection()) continue;
@@ -1487,6 +1513,7 @@ pub const Parser = struct {
             self.suppressOutsidePrivateBrandGrammarWhenFileHasParseErrors();
             self.suppressOptionalParameterInitializerGrammarWhenFileHasParseErrors();
             self.suppressWithUnsupportedWhenFileHasParseErrors();
+            self.suppressTypeMemberGrammarWhenFileHasParseErrors();
             self.suppressJSDocGrammarWhenFileHasParseErrors();
             self.suppressJsxRecoveryCascades();
             try self.normalizeJsxClosingSpreadRecovery();
@@ -1718,6 +1745,28 @@ pub const Parser = struct {
                 _ = self.diagnostics.orderedRemove(i);
             }
         }
+    }
+
+    /// The rules for index signatures and for initializers in type members
+    /// belong to tsc's checker (`grammarErrorOnNode`), which stays quiet in
+    /// a file with syntax errors.
+    fn suppressTypeMemberGrammarWhenFileHasParseErrors(self: *Parser) void {
+        const has_syntax_error = for (self.diagnostics.items) |d| {
+            if (d.code < 2000 and !isTypeMemberGrammarCode(d.code) and diagnosticIsSyntacticParseError(d)) break true;
+        } else false;
+        if (!has_syntax_error) return;
+        var i = self.diagnostics.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (isTypeMemberGrammarCode(self.diagnostics.items[i].code)) _ = self.diagnostics.orderedRemove(i);
+        }
+    }
+
+    fn isTypeMemberGrammarCode(code: u32) bool {
+        return switch (code) {
+            1017, 1018, 1019, 1020, 1021, 1022, 1025, 1096, 1246, 1247 => true,
+            else => false,
+        };
     }
 
     /// TS2410 ("the 'with' statement is not supported") is a checker
@@ -4850,7 +4899,7 @@ pub const Parser = struct {
             const missing = try self.builder.addLiteralUndefined(.{ .start = semi.span.start, .end = semi.span.start });
             return try self.builder.addThrow(.{ .start = start.span.start, .end = semi.span.end }, missing);
         }
-        if (self.peek().flags.preceded_by_newline and self.peek().kind != .eof) {
+        if (self.peek().flags.preceded_by_newline) {
             try self.reportCodeAt(start.span.end, start.line, 1142, "Line break not permitted here.");
             const missing = try self.missingIdentifierAt(start.span.end);
             return try self.builder.addThrow(.{ .start = start.span.start, .end = start.span.end }, missing);
@@ -5275,8 +5324,9 @@ pub const Parser = struct {
             try self.reportCodeAt(arrow_tok.span.start, arrow_tok.line, 1144, "'{' or ';' expected.");
             had_errant_arrow_recovery = true;
         } else {
-            // Ambient declaration `function foo(...);`.
-            try self.consumeStatementTerminator();
+            // Ambient declaration `function foo(...);`. After an unclosed
+            // parameter list, the missing body is not a second error.
+            if (!self.lastSyntaxErrorIsAt(self.peek().span.start)) try self.consumeStatementTerminator();
             if (is_generator) {
                 const diag_pos: u32 = if (asterisk_tok) |at| at.span.start else start.span.start;
                 const diag_line: u32 = if (asterisk_tok) |at| at.line else start.line;
@@ -5425,6 +5475,7 @@ pub const Parser = struct {
     /// Parse a parenthesized parameter list. Allocates the result slice;
     /// caller frees with `gpa.free`.
     fn parseParameterList(self: *Parser) ParseError![]NodeId {
+        const open_paren_cursor = self.cursor;
         const open_paren = try self.expect(.open_paren, "'(' for parameter list");
         var params: std.ArrayListUnmanaged(NodeId) = .empty;
         errdefer params.deinit(self.gpa);
@@ -5439,14 +5490,13 @@ pub const Parser = struct {
             while (true) {
                 var param_start = self.peek();
                 if (param_start.kind == .open_brace and self.peekAt(1).kind == .close_brace and
-                    (self.peekAt(1).flags.preceded_by_newline or self.peekAt(2).kind == .eof) and
-                    !emptyBindingPatternParameterCanContinue(self.peekAt(2).kind))
+                    self.peekAt(2).kind == .eof)
                 {
                     _ = self.advance();
-                    const close = self.peek();
+                    const end = self.peekAt(1);
                     try self.reportCodeAtWithMatchedPair(
-                        close.span.end,
-                        close.line,
+                        end.span.start,
+                        end.line,
                         1005,
                         "')' expected.",
                         open_paren.span.start,
@@ -5461,9 +5511,14 @@ pub const Parser = struct {
                 // Nothing left to parse: report the missing `)` below, or
                 // tsc's list error at the `}` of whatever holds this list.
                 if (param_start.kind == .eof) break;
-                if (param_start.kind == .close_brace) {
-                    try self.reportSyntaxErrorHere(1138, "Parameter declaration expected.");
-                    break;
+                switch (param_start.kind) {
+                    .close_brace, .dot, .semicolon, .equal, .question, .arrow, .comma, .colon, .kw_const => |kind| {
+                        if (kind == .close_brace or self.findMatchingParenEnd(open_paren_cursor) == null) {
+                            if (!try self.skipToTypeParameterListElement()) break;
+                            param_start = self.peek();
+                        }
+                    },
+                    else => {},
                 }
                 if (param_start.kind == .invalid) {
                     const bad = self.advance();
@@ -5972,13 +6027,22 @@ pub const Parser = struct {
                     break;
                 }
                 if (self.peek().kind == .open_brace) {
+                    if ((self.peekAt(1).kind != .close_brace or self.peekAt(2).kind != .eof) and
+                        self.findMatchingParenEnd(open_paren_cursor) == null)
+                    {
+                        // `f(a {` with the `)` still missing: tsc reads the
+                        // braces as one more parameter.
+                        try self.reportSyntaxErrorHere(1005, "',' expected.");
+                        continue;
+                    }
                     const open = self.advance();
                     try self.reportCodeAt(open.span.start, open.line, 1005, "',' expected.");
                     if (self.peek().kind == .close_brace) {
                         const close = self.advance();
+                        const at_end = self.peek().kind == .eof;
                         try self.reportCodeAtWithMatchedPair(
-                            close.span.end,
-                            close.line,
+                            if (at_end) self.peek().span.start else close.span.end,
+                            if (at_end) self.peek().line else close.line,
                             1005,
                             "')' expected.",
                             open_paren.span.start,
@@ -5996,6 +6060,20 @@ pub const Parser = struct {
                     missing_close_reported = true;
                     self.parameter_list_recovered_arrow_missing_close = true;
                     break;
+                }
+                switch (self.peek().kind) {
+                    .comma, .close_paren, .arrow => {},
+                    else => if (self.findMatchingParenEnd(open_paren_cursor) == null) {
+                        // The `)` is still missing, so what follows is read
+                        // as more parameters until something cannot be one.
+                        if (try self.nextUnclosedParameter()) continue;
+                        if (self.expectClosingMatch(.close_paren, "')' to close parameter list", open_paren.span.start, "(", ")")) |_| {} else |err| switch (err) {
+                            error.UnexpectedToken => {},
+                            else => return err,
+                        }
+                        missing_close_reported = true;
+                        break;
+                    },
                 }
                 if (self.parameter_list_arrow_is_comma and self.peek().kind == .arrow) {
                     const arrow_tok = self.advance();
@@ -6020,9 +6098,16 @@ pub const Parser = struct {
                     break;
                 }
                 if (self.peek().kind == .identifier or self.peek().kind.isContextualKeyword()) {
-                    const missing_comma = self.peek();
-                    try self.reportCodeAt(missing_comma.span.start, missing_comma.line, 1005, "',' expected.");
+                    try self.reportSyntaxErrorHere(1005, "',' expected.");
                     continue;
+                }
+                if (self.peek().kind == .close_brace and self.type_member_list_leave_close) {
+                    // `f(x: { a = 1 })`: the type ended at `a`, so its `}`
+                    // is left over in this list.
+                    self.type_member_list_leave_close = false;
+                    try self.reportSyntaxErrorHere(1005, "',' expected.");
+                    _ = self.advance();
+                    if (self.peek().kind == .close_paren) break;
                 }
                 if (!self.match(.comma)) break;
                 if (flags.is_rest and self.peek().kind == .close_paren and self.ambient_depth == 0) {
@@ -6092,13 +6177,6 @@ pub const Parser = struct {
                 try seen_names.put(self.gpa, id.name, name_span);
             }
         }
-    }
-
-    fn emptyBindingPatternParameterCanContinue(kind: TokenKind) bool {
-        return switch (kind) {
-            .close_paren, .comma, .question, .colon, .equal => true,
-            else => false,
-        };
     }
 
     fn legacyJSDocFunctionTypeReference(self: *const Parser, node: NodeId) bool {
@@ -7012,6 +7090,10 @@ pub const Parser = struct {
                         const msg = try std.fmt.allocPrint(self.diag_arena.allocator(), "'{s}' modifier cannot appear on an index signature.", .{mod_name});
                         try self.reportCodeAt(bad.span.start, bad.line, 1071, msg);
                     }
+                    continue;
+                }
+                if (self.bracketStartsIndexSignature() and self.typeMemberBracketIsClosed(0)) {
+                    try self.recoverMalformedIndexSignature();
                     continue;
                 }
                 const member = try self.parseComputedClassMember(member_start, mods, is_generator, class_body_generator_depth);
@@ -11130,6 +11212,8 @@ pub const Parser = struct {
     }
 
     fn parseVarDecl(self: *Parser) ParseError!NodeId {
+        self.semicolon_ended_list_depth += 1;
+        defer self.semicolon_ended_list_depth -= 1;
         const start = self.advance(); // let/const/var
         const recovers_global_module_export_name = self.peek().kind == .kw_export and
             self.peekAt(1).kind == .kw_as and
@@ -12166,6 +12250,12 @@ pub const Parser = struct {
             }
         }
         if (t.kind == .eof or t.kind == .close_brace or t.flags.preceded_by_newline) return;
+        // The statement broke off here, so the missing `;` is not news.
+        if (self.lastSyntaxErrorIsAt(t.span.start) and self.hasDiagnosticAt(1131, t.span.start)) return;
+        if (self.cursor > 0 and canNameIndexParameter(self.tokens[self.cursor - 1].kind)) {
+            const previous = self.tokens[self.cursor - 1].span.start;
+            if (self.lastSyntaxErrorIsAt(previous) and self.hasDiagnosticAt(1131, previous)) return;
+        }
         if (self.hasDiagnosticAt(1135, t.span.start)) {
             // `parseDelimitedList(PCArgumentExpressions)` already owns this
             // recovery point. Leave an outer statement keyword unread so the
@@ -12852,7 +12942,8 @@ pub const Parser = struct {
                 const recover_function_tail = ref_start.kind == .kw_function;
                 var type_args: []NodeId = &.{};
                 var has_type_args = false;
-                if (self.peek().kind == .less_than) {
+                // On its own line, `<` starts the next member instead.
+                if (self.peek().kind == .less_than and !self.peek().flags.preceded_by_newline) {
                     type_args = try self.parseTypeArgumentList();
                     has_type_args = true;
                 }
@@ -13676,7 +13767,7 @@ pub const Parser = struct {
         const open_tok = self.advance();
         const is_zero_arg = self.peek().kind == .close_paren;
 
-        if (is_fn or is_zero_arg) {
+        if (is_fn or is_zero_arg or self.parenStartsParameters(start)) {
             // Reset to before the open paren and parse fn type.
             self.cursor = start;
             return try self.parseFnTypeFromParen(false);
@@ -13692,15 +13783,57 @@ pub const Parser = struct {
         const start = self.peek();
         const params = try self.parseTypeParameterList();
         defer self.gpa.free(params);
-        _ = try self.expect(.arrow, "'=>' in function type");
-        const ret = try self.parseReturnTypeAnnotation(params);
+        const ret = try self.parseFnTypeReturn(params, "'=>' in function type");
         const sp: Span = .{ .start = start.span.start, .end = self.hir.spanOf(ret).end };
         return try self.builder.addFnType(sp, &.{}, params, ret, is_constructor, false);
     }
 
+    /// Parse the `=> T` of a function type. Without the `=>` there is
+    /// usually no return type either, so a missing one becomes `any` and the
+    /// code after it still parses.
+    fn parseFnTypeReturn(self: *Parser, params: []const NodeId, what: []const u8) ParseError!NodeId {
+        if (self.match(.arrow)) return try self.parseReturnTypeAnnotation(params);
+        if (self.expect(.arrow, what)) |_| {} else |err| switch (err) {
+            error.UnexpectedToken => {},
+            else => return err,
+        }
+        switch (self.peek().kind) {
+            .eof => try self.reportMissingNameHere(1110, "Type expected."),
+            .open_paren, .less_than => {
+                if (self.parseReturnTypeAnnotation(params)) |ret| return ret else |err| switch (err) {
+                    error.UnexpectedToken => {},
+                    else => return err,
+                }
+            },
+            // tsc takes any word here, even a reserved one, as a type name.
+            else => |kind| if (kind.isKeyword()) {
+                _ = self.advance();
+            },
+        }
+        const at = self.tokens[self.cursor - 1].span.end;
+        return try self.typeRefName("any", .{ .start = at, .end = at });
+    }
+
+    /// tsc's `nextIsUnambiguouslyStartOfFunctionType`, short of the binding
+    /// patterns: whether the `(` opens parameters rather than a grouped type.
+    fn parenStartsParameters(self: *const Parser, open: u32) bool {
+        var i = open + 1;
+        if (self.tokens[i].kind == .dot_dot_dot) return true;
+        while (i + 1 < self.tokens.len and isParameterPropertyModifier(self.tokens[i].kind) and
+            canNameIndexParameter(self.tokens[i + 1].kind)) i += 1;
+        if (!canNameIndexParameter(self.tokens[i].kind) and self.tokens[i].kind != .kw_this) return false;
+        if (i + 1 >= self.tokens.len) return false;
+        return switch (self.tokens[i + 1].kind) {
+            .colon, .comma, .question, .equal => true,
+            else => false,
+        };
+    }
+
     /// Parse `(p1: T1, p2: T2)` and return parameter HIR nodes.
     fn parseTypeParameterList(self: *Parser) ParseError![]NodeId {
+        const open_paren_cursor = self.cursor;
         const fn_type_open = try self.expect(.open_paren, "'(' for fn-type parameter list");
+        var unclosed = false;
         var params: std.ArrayListUnmanaged(NodeId) = .empty;
         errdefer params.deinit(self.gpa);
         const SeenParam = struct { name: hir_mod.StringId, span: Span };
@@ -13713,7 +13846,11 @@ pub const Parser = struct {
             while (true) {
                 switch (self.peek().kind) {
                     .eof => break,
-                    .close_brace, .semicolon, .comma => if (!try self.skipToTypeParameterListElement()) break,
+                    .close_brace, .semicolon, .comma, .dot => if (!try self.skipToTypeParameterListElement()) break,
+                    .kw_const, .kw_default, .kw_export => if (self.peekAt(1).kind != .colon and self.peekAt(1).kind != .question) {
+                        if (!try self.skipToTypeParameterListElement()) break;
+                        unclosed = true;
+                    },
                     else => {},
                 }
                 const ps = self.peek();
@@ -13759,6 +13896,7 @@ pub const Parser = struct {
                     if (self.match(.colon)) type_ann = try self.parseParameterTypeAnnotation(&flags);
                 } else if (self.peek().kind == .identifier or
                     self.peek().kind == .kw_this or
+                    (unclosed and canNameIndexParameter(self.peek().kind)) or
                     (self.peek().kind.isKeyword() and (self.peekAt(1).kind == .colon or self.peekAt(1).kind == .question)))
                 {
                     const name_tok = self.advance();
@@ -13836,11 +13974,14 @@ pub const Parser = struct {
                 }
                 try params.append(self.gpa, param);
                 if (!self.match(.comma)) {
-                    if (self.peek().kind != .semicolon) break;
-                    // `m(a: string; b: string)`, or a body whose `)` is
+                    // `m(a: string; b: string)`, or a list whose `)` is
                     // still missing: tsc steps over the `;` and goes on.
-                    try self.reportSyntaxErrorHere(1005, "',' expected.");
-                    if (!try self.skipToTypeParameterListElement()) break;
+                    if (self.peek().kind == .close_paren) break;
+                    // So does a name without a comma before it (`(a b)`).
+                    if (self.peek().kind != .semicolon and !canNameIndexParameter(self.peek().kind) and
+                        self.findMatchingParenEnd(open_paren_cursor) != null) break;
+                    if (!try self.nextUnclosedParameter()) break;
+                    unclosed = true;
                     continue;
                 }
                 if (self.peek().kind == .close_paren) break;
@@ -13858,8 +13999,11 @@ pub const Parser = struct {
             }
         }
         if (self.expectClosingMatch(.close_paren, "')' to close fn-type params", fn_type_open.span.start, "(", ")")) |_| {} else |err| switch (err) {
-            // Keep the member when only the end of its body or file follows.
-            error.UnexpectedToken => if (self.peek().kind != .close_brace and self.peek().kind != .eof) return err,
+            // Keep what holds the list when it is never closed.
+            error.UnexpectedToken => {
+                if (self.peek().kind != .close_brace and self.peek().kind != .eof and
+                    self.findMatchingParenEnd(open_paren_cursor) != null) return err;
+            },
             else => return err,
         }
         return try params.toOwnedSlice(self.gpa);
@@ -13969,7 +14113,8 @@ pub const Parser = struct {
             }
             if (next.kind == .template_tail) {
                 _ = self.advance();
-                const slice = self.source[next.span.start + 1 .. next.span.end - 1];
+                // At the end of the file the closing backtick can be missing.
+                const slice = self.source[next.span.start + 1 .. @max(next.span.start + 1, next.span.end - 1)];
                 const id = self.interner.intern(slice) catch return error.OutOfMemory;
                 const lit = try self.builder.addLiteralString(tokenSpan(next), id);
                 try text_parts.append(self.gpa, lit);
@@ -14249,7 +14394,11 @@ pub const Parser = struct {
                 members.items,
             );
         }
-        const close = try self.expectClosingMatch(.close_brace, "'}' to close object type", open.span.start, "{", "}");
+        const close = self.expectClosingMatch(.close_brace, "'}' to close object type", open.span.start, "{", "}") catch |err| switch (err) {
+            // Nothing follows, so keep the members that are there.
+            error.UnexpectedToken => if (self.peek().kind == .eof) self.tokens[self.cursor - 1] else return err,
+            else => return err,
+        };
         return try self.builder.addObjectType(
             .{ .start = open.span.start, .end = close.span.end },
             members.items,
@@ -14344,6 +14493,20 @@ pub const Parser = struct {
                 self.type_member_list_leave_close = true;
                 return true;
             }
+            // TS1131: not the start of a member, such as `var x: T;` or
+            // `a = 1`. A keyword is a fine member name when `:`, `?`, `(` or
+            // the end of the member follows it. If a statement can start
+            // here, tsc ends the body and reads the rest as statements;
+            // otherwise it steps over the token.
+            if (!self.startsTypeMember()) {
+                try self.reportSyntaxErrorHere(1131, "Property or signature expected.");
+                if (self.startsStatement()) {
+                    self.type_member_list_leave_close = true;
+                    return true;
+                }
+                _ = self.advance();
+                continue;
+            }
             // With no trivia between the tokens, `private[k: K]: V` in a
             // type literal is recovered as an index signature by tsc rather
             // than as an accessibility modifier on a type member.
@@ -14418,6 +14581,10 @@ pub const Parser = struct {
                             .type_node = member.type_node,
                         });
                     }
+                    continue;
+                }
+                if (self.bracketStartsIndexSignature()) {
+                    try self.recoverMalformedIndexSignature();
                     continue;
                 }
                 // Not an index signature or supported computed key.
@@ -14531,7 +14698,8 @@ pub const Parser = struct {
             // baselines.
             if (t.kind == .kw_public or t.kind == .kw_private or
                 t.kind == .kw_protected or t.kind == .kw_abstract or
-                t.kind == .kw_accessor)
+                t.kind == .kw_accessor or t.kind == .kw_export or
+                t.kind == .kw_declare or t.kind == .kw_async or t.kind == .kw_static)
             {
                 const next_tok = self.peekAt(1);
                 const next_kind = next_tok.kind;
@@ -14550,6 +14718,16 @@ pub const Parser = struct {
                         self.source[t.span.start..t.span.end]
                     else
                         "modifier";
+                    if (next_kind == .open_bracket) {
+                        _ = self.advance();
+                        const on_index_signature = self.bracketStartsIndexSignature();
+                        try self.reportCodeAt(t.span.start, t.line, if (on_index_signature) 1071 else 1070, try std.fmt.allocPrint(
+                            self.diag_arena.allocator(),
+                            "'{s}' modifier cannot appear on {s}.",
+                            .{ raw_text, if (on_index_signature) "an index signature" else "a type member" },
+                        ));
+                        continue;
+                    }
                     const msg = std.fmt.allocPrint(
                         self.diag_arena.allocator(),
                         "'{s}' modifier cannot appear on a type member.",
@@ -14562,45 +14740,6 @@ pub const Parser = struct {
                         .message = msg,
                     });
                     _ = self.advance(); // consume the modifier and fall through
-                }
-            }
-            // TS1131: a statement-introducing keyword followed by an
-            // identifier (e.g. `var x: T;` inside an interface body) is
-            // a misplaced declaration, not a property whose name happens
-            // to be the keyword. tsc emits TS1131
-            // "Property or signature expected." anchored at the keyword
-            // with a span covering the keyword itself. Mirrors
-            // `instantiateTypeParameter.ts(2,5)`. We DON'T fire when the
-            // next token is `:` / `?` / `(` / `<` / `;` / `,` / `}` —
-            // those are legal continuations for a property whose name
-            // is the contextual keyword (`interface I { var: T; }` is
-            // valid, `interface I { var x: T; }` is not).
-            const peek_now = self.peek();
-            const looks_like_statement_keyword =
-                peek_now.kind == .kw_var or peek_now.kind == .kw_let or
-                peek_now.kind == .kw_const or peek_now.kind == .kw_function or
-                peek_now.kind == .kw_class or peek_now.kind == .kw_enum or
-                peek_now.kind == .kw_import or peek_now.kind == .kw_export or
-                peek_now.kind == .kw_interface or peek_now.kind == .kw_if or
-                peek_now.kind == .kw_while or peek_now.kind == .kw_for or
-                peek_now.kind == .kw_do or peek_now.kind == .kw_switch or
-                peek_now.kind == .kw_try or peek_now.kind == .kw_return or
-                peek_now.kind == .kw_throw;
-            if (looks_like_statement_keyword) {
-                const next = self.peekAt(1).kind;
-                const is_property_continuation = next == .colon or next == .question or
-                    next == .open_paren or next == .less_than or
-                    next == .semicolon or next == .comma or
-                    next == .close_brace;
-                if (!is_property_continuation) {
-                    try self.reportCodeAtWithSpan(
-                        peek_now.span.start,
-                        peek_now.line,
-                        peek_now.span.end - peek_now.span.start,
-                        1131,
-                        "Property or signature expected.",
-                    );
-                    _ = self.advance(); // consume the offending keyword so recovery proceeds
                 }
             }
             var is_readonly = false;
@@ -14714,8 +14853,7 @@ pub const Parser = struct {
                     false,
                     false,
                 );
-                _ = self.match(.semicolon);
-                _ = self.match(.comma);
+                try self.endTypeMember();
                 const member = try self.builder.addInterfaceMember(
                     name_span,
                     name_id,
@@ -14939,8 +15077,7 @@ pub const Parser = struct {
             is_constructor,
             false,
         );
-        _ = self.match(.semicolon);
-        _ = self.match(.comma);
+        try self.endTypeMember();
         const synthetic_name = if (is_constructor) "__construct" else "__call";
         const name_id = self.interner.intern(synthetic_name) catch return error.OutOfMemory;
         return try self.builder.addInterfaceMember(
@@ -14952,6 +15089,90 @@ pub const Parser = struct {
             true,
             false,
         );
+    }
+
+    /// tsc's `parseTypeMemberSemicolon`: a member ends at `;`, `,`, a line
+    /// break, or the end of the body.
+    fn endTypeMember(self: *Parser) ParseError!void {
+        if (self.match(.semicolon) or self.match(.comma)) return;
+        const next = self.peek();
+        if (next.kind == .close_brace or next.kind == .eof or next.flags.preceded_by_newline) return;
+        try self.reportSyntaxErrorHere(1005, "';' expected.");
+    }
+
+    /// tsc's `scanTypeMemberStart`.
+    fn startsTypeMember(self: *const Parser) bool {
+        switch (self.peek().kind) {
+            .open_paren, .less_than, .kw_get, .kw_set => return true,
+            // The scanner error for this one is reported with the member.
+            .invalid => return true,
+            else => {},
+        }
+        var i: u32 = 0;
+        while (isTscModifier(self.peekAt(i).kind)) i += 1;
+        if (self.peekAt(i).kind == .open_bracket) return true;
+        switch (self.peekAt(i).kind) {
+            .identifier, .private_identifier, .string_literal, .bigint_literal => i += 1,
+            .number_literal => {
+                i += 1;
+                // `1.: T` scans as `1` and `.` here.
+                if (self.peekAt(i).kind == .dot and self.peekAt(i + 1).kind == .colon) i += 1;
+            },
+            else => |kind| if (kind.isKeyword()) {
+                i += 1;
+            },
+        }
+        if (i == 0) return false;
+        const next = self.peekAt(i);
+        return switch (next.kind) {
+            .open_paren, .less_than, .question, .colon, .comma, .semicolon, .close_brace, .eof => true,
+            else => next.flags.preceded_by_newline,
+        };
+    }
+
+    /// tsc's `IsModifierKind`.
+    fn isTscModifier(kind: TokenKind) bool {
+        return kind.isModifierKeyword() or kind == .kw_const or kind == .kw_default or kind == .kw_export;
+    }
+
+    /// tsc's `isStartOfStatement`, as used to decide whether an error token
+    /// belongs to the statements around a broken list.
+    fn startsStatement(self: *const Parser) bool {
+        const kind = self.peek().kind;
+        return switch (kind) {
+            .eof,
+            .invalid,
+            .close_paren,
+            .close_bracket,
+            .close_brace,
+            .semicolon,
+            .comma,
+            .colon,
+            .question,
+            .question_dot,
+            .dot,
+            .dot_dot_dot,
+            .arrow,
+            .kw_case,
+            .kw_default,
+            .kw_else,
+            .kw_extends,
+            => false,
+            .kw_public, .kw_private, .kw_protected, .kw_static, .kw_readonly, .kw_accessor => {
+                // Not a statement when it modifies a member name.
+                var i: u32 = 1;
+                while (isTscModifier(self.peekAt(i).kind) and !self.peekAt(i).flags.preceded_by_newline) i += 1;
+                const next = self.peekAt(i);
+                if (next.flags.preceded_by_newline) return i == 1;
+                return switch (next.kind) {
+                    .kw_var, .kw_let, .kw_function, .kw_class, .kw_enum, .kw_interface => true,
+                    .kw_type, .kw_module, .kw_namespace => self.peekAt(i + 1).kind == .identifier,
+                    else => i == 1 and next.kind != .identifier and !next.kind.isKeyword(),
+                };
+            },
+            else => !(@intFromEnum(kind) >= @intFromEnum(TokenKind.equal) and
+                @intFromEnum(kind) <= @intFromEnum(TokenKind.question_question_equal)),
+        };
     }
 
     fn isConstructSignatureStart(self: *const Parser) bool {
@@ -15010,7 +15231,7 @@ pub const Parser = struct {
         const is_index_signature = self.bracketStartsIndexSignature();
         _ = self.advance();
         if (is_index_signature) {
-            try self.recoverIndexSignatureParameters();
+            try self.recoverParameters();
         } else if (self.parseExpression()) |_| {} else |err| switch (err) {
             error.UnexpectedToken => {},
             else => return err,
@@ -15052,6 +15273,25 @@ pub const Parser = struct {
         };
     }
 
+    /// `[...k]: T`, `[k?: K]: T` or `[public k: K]: T`: report what is
+    /// wrong with it and step over it.
+    fn recoverMalformedIndexSignature(self: *Parser) ParseError!void {
+        try self.reportMalformedTypeMemberBracket(self.peek());
+        var depth: u32 = 0;
+        while (self.peek().kind != .eof) {
+            switch (self.advance().kind) {
+                .open_bracket => depth += 1,
+                .close_bracket => {
+                    depth -= 1;
+                    if (depth == 0) break;
+                },
+                else => {},
+            }
+        }
+        if (self.match(.colon)) _ = try self.parseTypeAnnotation();
+        try self.endTypeMember();
+    }
+
     /// tsc's `nextIsUnambiguouslyIndexSignature`: whether the `[` at the
     /// cursor starts an index signature, well formed or not, rather than a
     /// computed member name.
@@ -15059,7 +15299,7 @@ pub const Parser = struct {
         const first = self.peekAt(1).kind;
         if (first == .dot_dot_dot or first == .close_bracket) return true;
         var after: u32 = 2;
-        if (isParameterPropertyModifier(first)) {
+        if (isTscModifier(first)) {
             if (canNameIndexParameter(self.peekAt(2).kind)) return true;
         } else if (!canNameIndexParameter(first)) return false;
         if (self.peekAt(after).kind == .colon or self.peekAt(after).kind == .comma) return true;
@@ -15072,12 +15312,15 @@ pub const Parser = struct {
     }
 
     fn canNameIndexParameter(kind: TokenKind) bool {
-        return kind == .identifier or kind.isContextualKeyword() or isParameterPropertyModifier(kind);
+        // tsc's `isIdentifier` outside strict mode: any word it does not
+        // reserve, which are the keywords from `implements` on.
+        return kind == .identifier or kind == .kw_yield or
+            (kind.isKeyword() and @intFromEnum(kind) >= @intFromEnum(TokenKind.kw_implements));
     }
 
-    /// Parse the parameters of an unclosed index signature for their syntax
-    /// errors only.
-    fn recoverIndexSignatureParameters(self: *Parser) ParseError!void {
+    /// Parse the parameters of an unclosed index signature or arrow function
+    /// for their syntax errors only.
+    fn recoverParameters(self: *Parser) ParseError!void {
         while (true) {
             if (!try self.skipToTypeParameterListElement()) return;
             while (isParameterPropertyModifier(self.peek().kind) and
@@ -15086,7 +15329,7 @@ pub const Parser = struct {
                 _ = self.advance();
             }
             _ = self.match(.dot_dot_dot);
-            if (canNameIndexParameter(self.peek().kind)) {
+            if (canNameIndexParameter(self.peek().kind) or self.peek().kind == .kw_this) {
                 _ = self.advance();
             } else if (self.peek().kind == .open_bracket or self.peek().kind == .open_brace) {
                 if (self.parseBindingPattern()) |_| {} else |err| switch (err) {
@@ -15110,9 +15353,20 @@ pub const Parser = struct {
                 }
             }
             if (self.match(.comma)) continue;
-            if (self.peek().kind == .close_bracket or self.peek().kind == .eof) return;
-            try self.reportSyntaxErrorHere(1005, "',' expected.");
+            if (!try self.nextUnclosedParameter()) return;
         }
+    }
+
+    /// After a parameter with no `,` behind it, in a list that is never
+    /// closed: report the `,` and move to the next parameter. Returns false
+    /// at the end of the list, like `skipToTypeParameterListElement`.
+    fn nextUnclosedParameter(self: *Parser) ParseError!bool {
+        switch (self.peek().kind) {
+            .close_paren, .close_bracket, .eof => return false,
+            else => {},
+        }
+        try self.reportSyntaxErrorHere(1005, "',' expected.");
+        return try self.skipToTypeParameterListElement();
     }
 
     /// Move to the next parameter in the parameter list of a type member.
@@ -15125,19 +15379,111 @@ pub const Parser = struct {
                 .close_paren, .close_bracket, .eof => return false,
                 .close_brace => {
                     try self.reportSyntaxErrorHere(1138, "Parameter declaration expected.");
-                    return false;
+                    if (self.semicolon_ended_list_depth > 0 or self.isInsideBraces()) return false;
+                    _ = self.advance();
                 },
-                .semicolon, .comma, .colon, .equal, .arrow, .question, .dot => {
+                .semicolon, .comma, .colon, .equal, .arrow, .question, .dot => |kind| {
                     try self.reportSyntaxErrorHere(1138, "Parameter declaration expected.");
+                    if (kind == .semicolon and self.semicolon_ended_list_depth > 0) return false;
                     _ = self.advance();
                 },
                 .open_paren, .less_than => {
                     try self.reportSyntaxErrorHere(1138, "Parameter declaration expected.");
                     return false;
                 },
-                else => return true,
+                .kw_const, .kw_default, .kw_export, .kw_in => |kind| {
+                    // tsc lets any modifier start a parameter. Without a
+                    // name after it, this one is a parameter on its own.
+                    const next = self.peekAt(1).kind;
+                    if (kind == .kw_const or (next != .kw_const and !parameterModifierIsFollowedByName(next))) {
+                        try self.reportSyntaxErrorHere(1359, try std.fmt.allocPrint(
+                            self.diag_arena.allocator(),
+                            "Identifier expected. '{s}' is a reserved word that cannot be used here.",
+                            .{self.tokenText(self.peek())},
+                        ));
+                        _ = self.advance();
+                        if (self.match(.comma)) continue;
+                        return try self.nextUnclosedParameter();
+                    }
+                    _ = self.advance();
+                },
+                else => |kind| {
+                    if (!reservedWordInvalidAsParamName(kind)) return true;
+                    try self.reportSyntaxErrorHere(1390, try std.fmt.allocPrint(
+                        self.diag_arena.allocator(),
+                        "'{s}' is not allowed as a parameter name.",
+                        .{self.tokenText(self.peek())},
+                    ));
+                    if (self.startsStatement()) return false;
+                    _ = self.advance();
+                },
             }
         }
+    }
+
+    /// Whether a `{` before the cursor is still open, so that a `}` here
+    /// belongs to it.
+    fn isInsideBraces(self: *const Parser) bool {
+        var depth: u32 = 0;
+        for (self.tokens[0..self.cursor]) |tok| switch (tok.kind) {
+            .open_brace => depth += 1,
+            .close_brace => depth -|= 1,
+            else => {},
+        };
+        return depth > 0;
+    }
+
+    fn tokenText(self: *const Parser, tok: Token) []const u8 {
+        return self.source[tok.span.start..tok.span.end];
+    }
+
+    /// Report a name or type that is missing at the current token. At end of
+    /// file tsc puts it right behind the last token.
+    fn reportMissingNameHere(self: *Parser, code: u32, message: []const u8) ParseError!void {
+        const tok = self.peek();
+        const pos = if (tok.kind == .eof and self.cursor > 0) self.tokens[self.cursor - 1].span.end else tok.span.start;
+        if (self.lastSyntaxErrorIsAt(pos)) return;
+        try self.reportCodeAt(pos, self.lineAt(pos), code, message);
+    }
+
+    /// tsc's `isParenthesizedArrowFunctionExpression` answering "yes":
+    /// `(a: `, `(a?: `, `(...` or `(public a`, with no `)` or no `=>`.
+    fn brokenParenIsArrow(self: *Parser) bool {
+        const first = self.peekAt(1).kind;
+        const is_arrow = first == .dot_dot_dot or
+            (isParameterPropertyModifier(first) and canNameIndexParameter(self.peekAt(2).kind) and
+                self.peekAt(2).kind != .kw_as) or
+            ((canNameIndexParameter(first) or first == .kw_this) and
+                (self.peekAt(2).kind == .colon or
+                    (self.peekAt(2).kind == .question and switch (self.peekAt(3).kind) {
+                        .colon, .comma, .equal => true,
+                        else => false,
+                    })));
+        if (!is_arrow) return false;
+        const after = self.findMatchingParenEnd(self.cursor) orelse return true;
+        return switch (self.tokens[after].kind) {
+            .arrow, .colon, .open_brace => false,
+            else => true,
+        };
+    }
+
+    /// Read an arrow function whose `)` or `=>` is still missing, for its
+    /// syntax errors only.
+    fn recoverBrokenArrow(self: *Parser, start_tok: Token, is_async: bool) ParseError!NodeId {
+        _ = self.advance();
+        try self.recoverParameters();
+        if (!self.match(.close_paren)) try self.reportSyntaxErrorHere(1005, "')' expected.");
+        try self.reportSyntaxErrorHere(1005, "'=>' expected.");
+        if (self.peek().kind == .eof) try self.reportMissingNameHere(1003, "Identifier expected.");
+        const end = self.tokens[self.cursor - 1].span.end;
+        return try self.builder.addFnDecl(
+            .{ .start = start_tok.span.start, .end = end },
+            hir_mod.none_node_id,
+            &.{},
+            hir_mod.none_node_id,
+            try self.missingIdentifierAt(end),
+            .{ .is_arrow = true, .is_async = is_async },
+        );
     }
 
     fn reportInvalidComputedTypeMemberName(self: *Parser, start: Token) ParseError!void {
@@ -15267,8 +15613,7 @@ pub const Parser = struct {
                 false,
                 false,
             );
-            _ = self.match(.semicolon);
-            _ = self.match(.comma);
+            try self.endTypeMember();
             const member = try self.builder.addInterfaceMember(member_span, name_id, fn_t, is_optional, is_readonly, true, false);
             // Preserve the computed key expression on the cold
             // side-table so the checker can scan it for type-parameter
@@ -15866,8 +16211,18 @@ pub const Parser = struct {
             } else {
                 has_multiple_parameters = true;
                 try self.reportCodeAt(id1.span.start, id1.line, 1096, "An index signature must have exactly one parameter.");
-                while (self.peek().kind != .close_bracket and self.peek().kind != .close_brace and self.peek().kind != .eof) {
-                    _ = self.advance();
+                // Brackets inside the other parameters (`...b: V[]`) are not
+                // the end of this list.
+                var depth: u32 = 0;
+                while (self.peek().kind != .eof) : (_ = self.advance()) {
+                    switch (self.peek().kind) {
+                        .open_bracket, .open_brace => depth += 1,
+                        .close_bracket, .close_brace => {
+                            if (depth == 0) break;
+                            depth -= 1;
+                        },
+                        else => {},
+                    }
                 }
             }
         }
@@ -15981,8 +16336,7 @@ pub const Parser = struct {
         defer self.gpa.free(tps);
         const params = try self.parseTypeParameterList();
         defer self.gpa.free(params);
-        _ = try self.expect(.arrow, "'=>' in generic fn type");
-        const ret = try self.parseReturnTypeAnnotation(params);
+        const ret = try self.parseFnTypeReturn(params, "'=>' in generic fn type");
         const sp: Span = .{ .start = start.span.start, .end = self.hir.spanOf(ret).end };
         return try self.builder.addFnType(sp, tps, params, ret, false, false);
     }
@@ -15998,8 +16352,7 @@ pub const Parser = struct {
         defer if (owns_tps) self.gpa.free(tps);
         const params = try self.parseTypeParameterList();
         defer self.gpa.free(params);
-        _ = try self.expect(.arrow, "'=>' in constructor type");
-        const ret = try self.parseReturnTypeAnnotation(params);
+        const ret = try self.parseFnTypeReturn(params, "'=>' in constructor type");
         if (self.hir.kindOf(ret) == .type_predicate_type) {
             const predicate_span = self.hir.spanOf(ret);
             try self.reportCodeAt(predicate_span.start, self.lineAt(predicate_span.start), 1228, "A type predicate is only allowed in return type position for functions and methods.");
@@ -16978,6 +17331,7 @@ pub const Parser = struct {
             if (first_inside != .kw_function and first_inside != .kw_class) {
                 if (try self.tryParseArrowAfterParen(start_tok, is_async, &.{})) |arrow| return arrow;
                 if (try self.tryParseArrowWithMissingCloseParen(start_tok, is_async, &.{})) |arrow| return arrow;
+                if (self.brokenParenIsArrow()) return try self.recoverBrokenArrow(start_tok, is_async);
             }
         }
         // Not an arrow — restore and fall through.
@@ -21133,6 +21487,8 @@ pub const Parser = struct {
     /// Allocates the args slice; caller must `gpa.free` it.
     fn parseArgumentList(self: *Parser) ParseError![]NodeId {
         const arg_list_open = try self.expect(.open_paren, "'(' for argument list");
+        self.semicolon_ended_list_depth += 1;
+        defer self.semicolon_ended_list_depth -= 1;
         // Reset `disallow_arrow_return_type` for argument expressions
         // (a fresh assignment-expression context). Mirrors TS's
         // `parseArgumentExpression` calling
@@ -21775,11 +22131,15 @@ pub const Parser = struct {
                     try self.reportCodeAt(t.span.start, t.line, 1109, "Expression expected.");
                     return try self.parseUnaryExpression();
                 }
+                if (t.kind == .eof) {
+                    // Go on, so that what is still open gets reported too.
+                    try self.reportCodeAt(t.span.start, t.line, 1109, "Expression expected.");
+                    return try self.builder.addLiteralNumber(.{ .start = t.span.start, .end = t.span.start }, 0);
+                }
                 if (t.kind == .close_paren or
                     t.kind == .close_brace or
                     t.kind == .semicolon or
                     t.kind == .colon or
-                    t.kind == .eof or
                     t.kind == .kw_return or
                     t.kind == .kw_case or
                     t.kind == .kw_default or
@@ -23336,9 +23696,21 @@ pub const Parser = struct {
                 if (!self.match(.comma)) break;
                 continue;
             }
+            if (self.peek().kind == .kw_import and switch (self.peekAt(1).kind) {
+                .open_paren, .less_than, .dot => false,
+                else => true,
+            }) {
+                // An import declaration, so the array was never closed.
+                const import_tok = self.peek();
+                try self.reportSyntaxErrorHere(1137, "Expression or comma expected.");
+                return try self.builder.addArrayLiteral(.{ .start = start.span.start, .end = import_tok.span.start }, elements.slice());
+            }
+            const element_cursor = self.cursor;
             const e = try self.parseAssignmentExpression();
             try elements.append(self.gpa, e);
             if (self.match(.comma)) continue;
+            // Never go around again without having read something.
+            if (self.cursor == element_cursor) break;
             if (self.peek().kind == .close_bracket or self.peek().kind == .eof) break;
             if (self.peek().kind == .semicolon) {
                 try self.reportCodeAt(self.peek().span.start, self.peek().line, 1005, "',' expected.");
@@ -26773,16 +27145,29 @@ test "parser: throw newline reports TS1142 and leaves next statement" {
     try T.expect(saw_1142);
 }
 
-test "parser: throw newline eof keeps expression expected diagnostic" {
-    var s = try newTestSetup("throw\n");
-    defer destroyTestSetup(s);
-    try T.expectError(error.UnexpectedToken, s.parser.parseSourceFile());
-    var saw_1109 = false;
-    for (s.parser.diagnostics.items) |d| {
-        if (d.code == 1109) saw_1109 = true;
-        try T.expect(d.code != 1142);
-    }
-    try T.expect(saw_1109);
+test "parser: an import declaration ends an unclosed array" {
+    // These used to go around the element loop forever.
+    try expectSyntaxErrors("[ import b = B;", &.{.{ 1137, 2 }});
+    try expectSyntaxErrors("[ import \"a\";\nconst x: number = 1;\n", &.{.{ 1137, 2 }});
+    try expectSyntaxErrors("x = [1, import { a } from \"b\";\n", &.{.{ 1137, 8 }});
+    try expectSyntaxErrors("x = [1, import(\"a\"), import.meta];", &.{});
+}
+
+test "parser: an error at the end of the file sits behind the last token" {
+    try expectSyntaxErrors("x = \n", &.{.{ 1109, 3 }});
+    try expectSyntaxErrors("x.\n", &.{.{ 1003, 2 }});
+    try expectSyntaxErrors("if (\n", &.{ .{ 1109, 4 }, .{ 1005, 5 } });
+}
+
+test "parser: malformed class index signatures report only their own rule" {
+    try expectSyntaxErrors("class C { [...x]: string }", &.{.{ 1017, 11 }});
+    try expectSyntaxErrors("class C { [a?: string]: string }", &.{.{ 1019, 12 }});
+    try expectSyntaxErrors("class C { [public x: string]: string }", &.{.{ 1018, 18 }});
+}
+
+test "parser: throw at the end of the file needs its expression on the same line" {
+    try expectSyntaxErrors("throw\n", &.{.{ 1142, 5 }});
+    try expectSyntaxErrors("throw", &.{.{ 1109, 5 }});
 }
 
 test "parser: TS1440 fires for variable declaration after throw" {
@@ -39402,11 +39787,18 @@ fn expectSyntaxErrors(source: []const u8, expected: []const [2]u32) !void {
         std.debug.print("source: {s}\n", .{source});
         for (s.parser.diagnostics.items) |d| std.debug.print("  TS{d} at {d}\n", .{ d.code, d.pos });
     }
-    try T.expectEqual(expected.len, s.parser.diagnostics.items.len);
-    for (expected, s.parser.diagnostics.items) |want, got| {
-        try T.expectEqual(want[0], got.code);
-        try T.expectEqual(want[1], got.pos);
+    var got: std.ArrayListUnmanaged([2]u32) = .empty;
+    defer got.deinit(T.allocator);
+    for (s.parser.diagnostics.items) |d| {
+        // Codes from 2000 on are the checker's, not syntax errors.
+        if (d.code < 2000) try got.append(T.allocator, .{ d.code, d.pos });
     }
+    std.mem.sort([2]u32, got.items, {}, struct {
+        fn byPosition(_: void, x: [2]u32, y: [2]u32) bool {
+            return x[1] < y[1];
+        }
+    }.byPosition);
+    try T.expectEqualSlices([2]u32, expected, got.items);
 }
 
 test "parser: unclosed member name before a closing brace keeps the code after it" {
@@ -39465,4 +39857,100 @@ test "parser: a misplaced var or function ends the class body" {
     try expectSyntaxErrors("class C { function [ }", &.{ .{ 1434, 10 }, .{ 1109, 21 } });
     try expectSyntaxErrors("class C { function f() {} }", &.{ .{ 1068, 10 }, .{ 1128, 26 } });
     try expectSyntaxErrors("class C { var: number; function(): void {} }", &.{});
+}
+
+test "parser: an unclosed arrow function in a member name reads its parameters" {
+    try expectSyntaxErrors("type T = { [k = (\n b: string }\nconst x: number = 1;\n", &.{.{ 1005, 29 }});
+    try expectSyntaxErrors("type T = {\n  [k = (\n  b: string;\n}\nconst x: number = 1;\n", &.{ .{ 1005, 31 }, .{ 1138, 33 } });
+    try expectSyntaxErrors("interface I {\n  [k = (\n  b: string;\n}\nconst x: number = 1;\n", &.{ .{ 1005, 34 }, .{ 1138, 36 } });
+    try expectSyntaxErrors("type T = { [k = (a: string\n", &.{ .{ 1003, 26 }, .{ 1005, 27 }, .{ 1005, 27 } });
+    try expectSyntaxErrors("type T = { [k = (\n", &.{ .{ 1109, 17 }, .{ 1005, 18 } });
+    try expectSyntaxErrors("type T = { [k = (a?: string, b\nconst x: number = 1;\n", &.{ .{ 1005, 31 }, .{ 1005, 37 }, .{ 1005, 50 }, .{ 1003, 51 }, .{ 1005, 52 }, .{ 1005, 52 } });
+    try expectSyntaxErrors("type T = { [k = (a: string; b: number }\nconst x: number = 1;\n", &.{ .{ 1005, 26 }, .{ 1005, 38 } });
+    try expectSyntaxErrors("const f = (a: string;\nfoo();\n", &.{.{ 1005, 20 }});
+    try expectSyntaxErrors("const f = (a: string", &.{.{ 1005, 20 }});
+    try expectSyntaxErrors("const f = (a: string\nconst x: number = 1;\n", &.{ .{ 1005, 21 }, .{ 1005, 27 }, .{ 1005, 40 } });
+    try expectSyntaxErrors("foo((a: string;\nbar();\n", &.{.{ 1005, 14 }});
+}
+
+test "parser: a token that cannot start a type member ends the body" {
+    try expectSyntaxErrors("type T = { [k = { }\nconst x: number = 1;\n", &.{ .{ 1005, 20 }, .{ 1005, 26 }, .{ 1005, 41 } });
+    try expectSyntaxErrors("type T = { a = (", &.{ .{ 1131, 11 }, .{ 1109, 16 } });
+    try expectSyntaxErrors("type T = { a = 1 }\nconst x: number = 1;\n", &.{ .{ 1131, 11 }, .{ 1128, 17 } });
+    try expectSyntaxErrors("type T = { a = 1; b: string }\nconst x: number = 1;\n", &.{ .{ 1131, 11 }, .{ 1128, 28 } });
+    try expectSyntaxErrors("type T = { a: string = 1 }\nconst x: number = 1;\n", &.{.{ 1247, 23 }});
+    try expectSyntaxErrors("interface I { a = 1 }\nconst x: number = 1;\n", &.{ .{ 1131, 14 }, .{ 1128, 20 } });
+    try expectSyntaxErrors("interface I { a: string = 1 }\nconst x: number = 1;\n", &.{.{ 1246, 26 }});
+    try expectSyntaxErrors("type T = { b: string; a = 1 }\nconst x: number = 1;\n", &.{ .{ 1131, 22 }, .{ 1128, 28 } });
+    try expectSyntaxErrors("function g() { type T = { a = 1 }; foo(); }\n", &.{ .{ 1131, 26 }, .{ 1128, 42 } });
+    try expectSyntaxErrors("type T = { a b: string }\nconst x: number = 1;\n", &.{ .{ 1131, 11 }, .{ 1128, 23 } });
+    try expectSyntaxErrors("type T = { ; }\nconst x: number = 1;\n", &.{.{ 1131, 11 }});
+    try expectSyntaxErrors("type T = { a: string,, b: number }\nconst x: number = 1;\n", &.{.{ 1131, 21 }});
+    try expectSyntaxErrors("type T = { ) a: string }\nconst x: number = 1;\n", &.{.{ 1131, 11 }});
+    try expectSyntaxErrors("type T = { const x: number; }\nconst x: number = 1;\n", &.{.{ 1005, 17 }});
+    try expectSyntaxErrors("type T = { const x = 1 }\nconst x: number = 1;\n", &.{ .{ 1131, 11 }, .{ 1128, 23 } });
+    try expectSyntaxErrors("type T = { var x: number }\nconst x: number = 1;\n", &.{ .{ 1131, 11 }, .{ 1128, 25 } });
+    try expectSyntaxErrors("type T = { export x: number }\nconst x: number = 1;\n", &.{.{ 1070, 11 }});
+    try expectSyntaxErrors("type T = { public x = 1 }\nconst x: number = 1;\n", &.{ .{ 1131, 11 }, .{ 1131, 18 }, .{ 1128, 24 } });
+    try expectSyntaxErrors("type T = { a: { b = 1 } }\nconst x: number = 1;\n", &.{ .{ 1131, 16 }, .{ 1128, 22 }, .{ 1128, 24 } });
+    try expectSyntaxErrors("type T = { 1 = 2 }\nconst x: number = 1;\n", &.{ .{ 1131, 11 }, .{ 1128, 17 } });
+    try expectSyntaxErrors("type T = { 'a' = 1 }\nconst x: number = 1;\n", &.{ .{ 1131, 11 }, .{ 1128, 19 } });
+}
+
+test "parser: index signature rules stay quiet next to a syntax error" {
+    try expectSyntaxErrors("type T = { []", &.{.{ 1005, 13 }});
+    try expectSyntaxErrors("type T = { []\n", &.{.{ 1005, 14 }});
+    try expectSyntaxErrors("interface I { []", &.{.{ 1005, 16 }});
+    try expectSyntaxErrors("interface I { [] }", &.{.{ 1096, 14 }});
+    try expectSyntaxErrors("type T = { [k?]", &.{.{ 1005, 15 }});
+    try expectSyntaxErrors("type T = { [k: string,]", &.{.{ 1005, 23 }});
+    try expectSyntaxErrors("type T = { [k, j]", &.{.{ 1005, 17 }});
+    try expectSyntaxErrors("type T = { [...k]", &.{.{ 1005, 17 }});
+    try expectSyntaxErrors("type T = { [public k]", &.{.{ 1005, 21 }});
+    try expectSyntaxErrors("type T = { [] \nconst x: number = 1;\n", &.{ .{ 1005, 21 }, .{ 1005, 36 } });
+}
+
+test "parser: an unclosed function type reads on like tsc" {
+    try expectSyntaxErrors("type F = (a: string\nconst x: number = 1;\n", &.{ .{ 1005, 20 }, .{ 1005, 26 }, .{ 1005, 39 }, .{ 1110, 40 }, .{ 1005, 41 } });
+    try expectSyntaxErrors("type F = (a: string", &.{.{ 1005, 19 }});
+    try expectSyntaxErrors("type F = (a: string\n", &.{ .{ 1110, 19 }, .{ 1005, 20 } });
+    try expectSyntaxErrors("type F = (a: string;\nconst x: number = 1;\n", &.{ .{ 1005, 19 }, .{ 1359, 21 }, .{ 1005, 27 }, .{ 1005, 40 }, .{ 1110, 41 }, .{ 1005, 42 } });
+    try expectSyntaxErrors("type F = (a: string\nfoo();\n", &.{ .{ 1005, 20 }, .{ 1005, 23 }, .{ 1005, 25 } });
+    try expectSyntaxErrors("type F = (a, b\nconst x: number = 1;\n", &.{ .{ 1005, 15 }, .{ 1005, 21 }, .{ 1005, 34 }, .{ 1110, 35 }, .{ 1005, 36 } });
+    try expectSyntaxErrors("type F = (a?: string\ninterface I { b: string }\n", &.{ .{ 1005, 21 }, .{ 1005, 31 }, .{ 1005, 33 }, .{ 1110, 46 }, .{ 1005, 47 } });
+    try expectSyntaxErrors("type F = new (a: string\nconst x: number = 1;\n", &.{ .{ 1005, 24 }, .{ 1005, 30 }, .{ 1005, 43 }, .{ 1110, 44 }, .{ 1005, 45 } });
+    try expectSyntaxErrors("type F = <T>(a: T\nconst x: number = 1;\n", &.{ .{ 1005, 18 }, .{ 1005, 24 }, .{ 1005, 37 }, .{ 1110, 38 }, .{ 1005, 39 } });
+    try expectSyntaxErrors("type F = (...a: string[]\nconst x: number = 1;\n", &.{ .{ 1005, 25 }, .{ 1005, 31 }, .{ 1005, 44 }, .{ 1110, 45 }, .{ 1005, 46 } });
+    try expectSyntaxErrors("type F = (a: string\nexport const y = 1;\n", &.{ .{ 1005, 20 }, .{ 1359, 27 }, .{ 1005, 33 }, .{ 1005, 38 }, .{ 1110, 39 }, .{ 1005, 40 } });
+    try expectSyntaxErrors("type F = (a: string\nconst x = 1;\nconst y = 2;\n", &.{ .{ 1005, 20 }, .{ 1005, 26 }, .{ 1005, 31 }, .{ 1359, 33 }, .{ 1005, 39 }, .{ 1005, 44 }, .{ 1110, 45 }, .{ 1005, 46 } });
+    try expectSyntaxErrors("type F = (a: string\nlet z = 1;\n", &.{ .{ 1005, 20 }, .{ 1005, 24 }, .{ 1005, 29 }, .{ 1110, 30 }, .{ 1005, 31 } });
+    try expectSyntaxErrors("type T = { a: (b: string }\nconst x: number = 1;\n", &.{.{ 1005, 25 }});
+    try expectSyntaxErrors("type T = { a: (b: string; c: number }\nconst x: number = 1;\n", &.{ .{ 1005, 24 }, .{ 1005, 36 } });
+    try expectSyntaxErrors("let v: (a: string\nconst x: number = 1;\n", &.{ .{ 1005, 18 }, .{ 1005, 24 }, .{ 1005, 37 } });
+}
+
+test "parser: an unclosed parameter list reads on like tsc" {
+    try expectSyntaxErrors("function f( {}\nconst x: number = 1;\n", &.{ .{ 1005, 15 }, .{ 1005, 21 }, .{ 1005, 34 }, .{ 1005, 36 } });
+    try expectSyntaxErrors("function f(a {}\nconst x: number = 1;\n", &.{ .{ 1005, 13 }, .{ 1005, 16 }, .{ 1005, 22 }, .{ 1005, 35 }, .{ 1005, 37 } });
+    try expectSyntaxErrors("function f({}\nconst x: number = 1;\n", &.{ .{ 1005, 14 }, .{ 1005, 20 }, .{ 1005, 33 }, .{ 1005, 35 } });
+    try expectSyntaxErrors("function f( {\n}\nconst x: number = 1;\n", &.{ .{ 1005, 16 }, .{ 1005, 22 }, .{ 1005, 35 }, .{ 1005, 37 } });
+    try expectSyntaxErrors("function f( {\n}", &.{.{ 1005, 15 }});
+    try expectSyntaxErrors("function f( {\n}\n", &.{.{ 1005, 16 }});
+    try expectSyntaxErrors("function f(a {\n}\n", &.{ .{ 1005, 13 }, .{ 1005, 17 } });
+    try expectSyntaxErrors("function f(a", &.{.{ 1005, 12 }});
+    try expectSyntaxErrors("function f(a\n", &.{.{ 1005, 13 }});
+    try expectSyntaxErrors("function f(a, b\nconst x: number = 1;\n", &.{ .{ 1005, 16 }, .{ 1005, 22 }, .{ 1005, 35 }, .{ 1005, 37 } });
+    try expectSyntaxErrors("function f(a: string\nconst x: number = 1;\n", &.{ .{ 1005, 21 }, .{ 1005, 27 }, .{ 1005, 40 }, .{ 1005, 42 } });
+    try expectSyntaxErrors("function f( {}\nfunction g() {}\n", &.{.{ 1005, 15 }});
+    try expectSyntaxErrors("function f( {}\nif (x) {}\n", &.{.{ 1005, 15 }});
+    try expectSyntaxErrors("function f(a: string;\nconst x: number = 1;\n", &.{ .{ 1005, 20 }, .{ 1359, 22 }, .{ 1005, 28 }, .{ 1005, 41 }, .{ 1005, 43 } });
+    try expectSyntaxErrors("function f( {}\nconst x = 1;\nconst y = 2;\n", &.{ .{ 1005, 15 }, .{ 1005, 21 }, .{ 1005, 26 }, .{ 1359, 28 }, .{ 1005, 34 }, .{ 1005, 39 }, .{ 1005, 41 } });
+    try expectSyntaxErrors("function f( {}\nclass D {}\n", &.{.{ 1005, 15 }});
+    try expectSyntaxErrors("function f( {}\nexport const y = 1;\n", &.{ .{ 1005, 15 }, .{ 1359, 22 }, .{ 1005, 28 }, .{ 1005, 33 }, .{ 1005, 35 } });
+    try expectSyntaxErrors("function f( {}\ninterface I { a: string }\n", &.{ .{ 1005, 15 }, .{ 1005, 25 }, .{ 1005, 27 }, .{ 1005, 41 } });
+    try expectSyntaxErrors("function f( {}\nreturn;\n", &.{.{ 1005, 15 }});
+    try expectSyntaxErrors("class C { constructor( {} }\nconst x: number = 1;\n", &.{.{ 1005, 26 }});
+    try expectSyntaxErrors("const f = function( {}\nconst x: number = 1;\n", &.{ .{ 1005, 23 }, .{ 1005, 29 }, .{ 1005, 42 } });
+    try expectSyntaxErrors("function f( {}\n\nfunction g() {}\nconst x = 1;\n", &.{.{ 1005, 16 }});
+    try expectSyntaxErrors("async function f( {}\nconst x: number = 1;\n", &.{ .{ 1005, 21 }, .{ 1005, 27 }, .{ 1005, 40 }, .{ 1005, 42 } });
 }
