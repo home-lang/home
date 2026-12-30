@@ -909,6 +909,7 @@ pub const Parser = struct {
                 .Import,
                 .Match,
                 .Defer,
+                .Errdefer,
                 .Try,
                 => return,
                 .RightBrace => {
@@ -4052,7 +4053,7 @@ pub const Parser = struct {
         if (self.match(&.{.Switch})) return self.switchStatement();
         if (self.match(&.{.Match})) return self.matchStatement();
         if (self.match(&.{.Try})) return self.tryStatement();
-        if (self.match(&.{.Defer})) return self.deferStatement();
+        if (self.match(&.{ .Defer, .Errdefer })) return self.deferStatement();
         if (self.match(&.{.Break})) return self.breakStatement();
         if (self.match(&.{.Continue})) return self.continueStatement();
         if (self.match(&.{.LeftBrace})) {
@@ -5727,6 +5728,7 @@ pub const Parser = struct {
             body,
             ast.SourceLocation.fromToken(defer_token),
         );
+        stmt.is_errdefer = (defer_token.type == .Errdefer);
 
         // Consume optional semicolon
         try self.optionalSemicolon();

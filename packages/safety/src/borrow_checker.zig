@@ -2,6 +2,9 @@ const std = @import("std");
 const ast = @import("ast");
 const ownership = @import("../../types/src/ownership.zig");
 const Type = @import("../../types/src/type_system.zig").Type;
+pub const linear_and_views = @import("linear_and_views.zig");
+pub const LinearTracker = linear_and_views.LinearTracker;
+pub const FieldViewTracker = linear_and_views.FieldViewTracker;
 
 const inferred_pointee_type: Type = .Inferred;
 

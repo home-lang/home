@@ -2078,10 +2078,12 @@ pub const TryStmt = struct {
     }
 };
 
-/// Defer statement (defer expr)
+/// Defer / errdefer statement (`defer expr` or `errdefer expr`)
 pub const DeferStmt = struct {
     node: Node,
     body: *Expr,
+    /// True for `errdefer` (runs only when exiting via error / `?` unwind; infallible).
+    is_errdefer: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, body: *Expr, loc: SourceLocation) !*DeferStmt {
         const stmt = try allocator.create(DeferStmt);
