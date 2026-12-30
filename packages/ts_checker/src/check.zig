@@ -201058,7 +201058,12 @@ pub const Checker = struct {
             (try self.allocAssignmentDiagnosticTypeName(object_t)) orelse
             (try self.allocSimpleTypeName(object_t)) orelse
             return null;
-        const target_text = (if (object_annotation_name == null) try self.unnamedKeysDiagnosticName(object_t) else null) orelse
+        const keys_t = try self.keyofTypeFromOperand(object_t);
+        // Only the keys of a named type are written `keyof Name`, and a
+        // single key is always written out.
+        const names_keys = object_annotation_name != null and !std.mem.startsWith(u8, object_annotation_name.?, "{") and
+            keys_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(keys_t).is_union;
+        const target_text = (if (!names_keys) try self.unnamedKeysDiagnosticName(object_t) else null) orelse
             try std.fmt.allocPrint(self.diag_arena.allocator(), "keyof {s}", .{object_name});
         const literal_arg_t = self.literalizeForAsConst(arg_node, arg_t) catch arg_t;
         const arg_name = (try self.expressionLiteralUnionDiagnosticNameInSourceOrder(arg_node)) orelse
@@ -337220,6 +337225,20 @@ test "checker: an argument outside a literal constraint is named by its literal"
     const b = try newBoundSetup(
         \\declare function one<K extends "a">(k: K): K; one("a");
         \\one("z");
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+    try T.expectEqualStrings("Argument of type '\"z\"' is not assignable to parameter of type '\"a\"'.", b.base.checker.diagnostics.items[0].message);
+}
+
+test "checker: the keys of an unnamed type are written out in a message" {
+    const b = try newBoundSetup(
+        \\declare function key<T, K extends keyof T>(o: T, k: K): K; const o: { a: number } = { a: 1 }; key(o, "a");
+        \\key(o, "z");
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
