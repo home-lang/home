@@ -190607,6 +190607,18 @@ pub const Checker = struct {
         var logical_ap: std.ArrayListUnmanaged(TypeId) = .empty;
         defer logical_ap.deinit(self.gpa);
         _ = try self.appendLogicalSignatureInferenceParams(arg_t, raw_ap, &logical_ap);
+        if (self.rest_signatures.contains(arg_t) and raw_ap.len > 0 and logical_ap.items.len == raw_ap.len) {
+            // `(...data: any[]) => void` takes an `any` at every position.
+            const rest_element = self.interner.objectNumberIndex(raw_ap[raw_ap.len - 1]);
+            const fixed_positions = if (self.rest_signatures.contains(param_t)) pp.len -| 1 else pp.len;
+            if (rest_element != types.Primitive.none and self.fixedTupleLength(raw_ap[raw_ap.len - 1]) == null and
+                fixed_positions >= raw_ap.len)
+            {
+                const rest_array = logical_ap.pop().?;
+                while (logical_ap.items.len < fixed_positions) try logical_ap.append(self.gpa, rest_element);
+                if (fixed_positions < pp.len) try logical_ap.append(self.gpa, rest_array);
+            }
+        }
         const ap = logical_ap.items;
         try self.inferRestTupleFromSignatureParams(param_t, pp, arg_t, raw_ap, subs);
         const m = @min(pp.len, ap.len);
@@ -337061,6 +337073,19 @@ test "checker: a call infers from the resolved type of a wrapped callback" {
     const b = try newBoundSetup(
         \\interface P<T> { then<R>(f: (v: T) => R): P<R>; } declare const p: P<number>; const tap = <T>(f: (x: T) => void) => (x: T): T => { f(x); return x; }; p.then(tap(x => { x.toFixed(); })).then(n => n + 1); const q: P<number> = p.then(tap(x => { x.toFixed(); }));
         \\const w: P<string> = p.then(tap(x => { x.toFixed(); }));
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a rest of any gives a wrapper its element at each position" {
+    const b = try newBoundSetup(
+        \\interface P<T> { then<R>(f: (v: T) => R): P<R>; } declare const p: P<number>; const tap = <T>(f: (x: T) => void) => (x: T): T => { f(x); return x; }; declare const log: { (...data: any[]): void }; p.then(tap(log)).then(n => n.toFixed());
+        \\const w: number = p.then(tap(log));
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
