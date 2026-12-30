@@ -19,6 +19,11 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   const ObjectIs = _p.ObjectIs || Object.is;
   const ArrayIsArray = _p.ArrayIsArray || Array.isArray;
   const ArrayBufferIsView = _p.ArrayBufferIsView || ArrayBuffer.isView;
+  const TypedArrayProto = ObjectGetPrototypeOf(Uint8Array.prototype);
+  const typedArrayLengthGet = TypedArrayProto && ObjectGetOwnPropertyDescriptor(TypedArrayProto, 'length')?.get;
+  const typedArrayByteLengthGet = TypedArrayProto && ObjectGetOwnPropertyDescriptor(TypedArrayProto, 'byteLength')?.get;
+  const typedArrayByteOffsetGet = TypedArrayProto && ObjectGetOwnPropertyDescriptor(TypedArrayProto, 'byteOffset')?.get;
+  const typedArrayBufferGet = TypedArrayProto && ObjectGetOwnPropertyDescriptor(TypedArrayProto, 'buffer')?.get;
   const NumberIsNaN = _p.NumberIsNaN || Number.isNaN;
   const NumberIsFinite = _p.NumberIsFinite || Number.isFinite;
   const NumberPrototypeValueOf = _p.NumberPrototypeValueOf || Number.prototype.valueOf;
@@ -1358,7 +1363,20 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     if (t === 'number') return utilStylize(formatNumberPlain(val, numericSeparator), 'number', opts);
     if (t === 'bigint') return utilStylize(formatBigIntPlain(val, numericSeparator), 'bigint', opts);
     if (t === 'symbol') return utilStylize(SymbolPrototypeToString.call(val), 'symbol', opts);
-    if (t === 'string') return utilStylize(formatUtilString(val, maxStringLength), 'string', opts);
+    if (t === 'string') {
+      const formatted = formatUtilString(val, maxStringLength);
+      if (opts.compact !== true && val.indexOf('\n') !== -1 && formatted.length > breakLength && (typeof maxStringLength !== 'number' || val.length <= maxStringLength)) {
+        const parts = val.split('\n');
+        const lines = [];
+        for (let i = 0; i < parts.length; i++) {
+          const seg = i < parts.length - 1 ? parts[i] + '\n' : parts[i];
+          if (i === parts.length - 1 && seg === '') continue;
+          lines.push(utilStylize(formatUtilString(seg, Infinity), 'string', opts));
+        }
+        if (lines.length > 1) return lines.join(` +\n${nextIndent}`);
+      }
+      return utilStylize(formatted, 'string', opts);
+    }
     const proxyMap = globalThis.__home_proxy_details;
     const pInfo = proxyMap && (t === 'object' || t === 'function') ? proxyMap.get(val) : null;
     if (pInfo) {
@@ -1520,19 +1538,50 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       for (let i = 0; i < limit; i++) hex.push(u8[i].toString(16).padStart(2, '0'));
       const more = u8.length > 50 ? ` ... ${u8.length - 50} more bytes` : '';
       const bytesStr = hex.length === 0 ? '' : `${hex.join(' ')}${more}`;
-      return `${ctorName} { [Uint8Contents]: <${bytesStr}>, byteLength: ${u8.byteLength} }`;
+      const extraKeys = ObjectKeys(val);
+      if (extraKeys.length === 0) {
+        return `${ctorName} { [Uint8Contents]: <${bytesStr}>, byteLength: ${u8.byteLength} }`;
+      }
+      const parts = [`[Uint8Contents]: <${bytesStr}>`, `byteLength: ${u8.byteLength}`];
+      for (let i = 0; i < extraKeys.length; i++) {
+        const k = extraKeys[i];
+        const kStr = isValidIdentifierKey(k) ? k : formatUtilString(k, maxStringLength);
+        parts.push(`${kStr}: ${utilInspectInternal(val[k], opts, depth + 1, seen, circSet, circIds)}`);
+      }
+      const single = `${ctorName} { ${parts.join(', ')} }`;
+      if (stripAnsi(single).length <= breakLength) return single;
+      return `${ctorName} {\n${nextIndent}${parts.join(',\n' + nextIndent)}\n${indentStr}}`;
     }
 
     if (isDataViewValue(val)) {
       const bufStr = utilInspectInternal(val.buffer, opts, depth + 1, seen, circSet, circIds);
-      return `DataView {\n${nextIndent}byteLength: ${val.byteLength},\n${nextIndent}byteOffset: ${val.byteOffset},\n${nextIndent}buffer: ${bufStr}\n${indentStr}}`;
+      const parts = [
+        `byteLength: ${val.byteLength}`,
+        `byteOffset: ${val.byteOffset}`,
+        `buffer: ${bufStr}`,
+      ];
+      const extraKeys = ObjectKeys(val);
+      for (let i = 0; i < extraKeys.length; i++) {
+        const k = extraKeys[i];
+        const kStr = isValidIdentifierKey(k) ? k : formatUtilString(k, maxStringLength);
+        parts.push(`${kStr}: ${utilInspectInternal(val[k], opts, depth + 1, seen, circSet, circIds)}`);
+      }
+      return `DataView {\n${nextIndent}${parts.join(',\n' + nextIndent)}\n${indentStr}}`;
     }
 
     if (isTypedArrayValue(val)) {
       const ctorName = getConstructorName(val) || 'TypedArray';
       const isBig = ctorName.startsWith('Big');
-      const len = val.length;
-      if (len === 0 && !opts.showHidden) return `${ctorName}(0) []`;
+      let len;
+      try { len = typedArrayLengthGet ? typedArrayLengthGet.call(val) : val.length; } catch { len = val.length; }
+      const extraKeys = [];
+      const ownKeys = ObjectKeys(val);
+      for (let i = 0; i < ownKeys.length; i++) {
+        const k = ownKeys[i];
+        const n = NumberCtor(k);
+        if (!(NumberCtor.isInteger(n) && n >= 0 && n < len && StringCtor(n) === k)) extraKeys.push(k);
+      }
+      if (len === 0 && extraKeys.length === 0 && !opts.showHidden) return `${ctorName}(0) []`;
       const limit = Math.min(len, maxArrayLength);
       const items = [];
       for (let i = 0; i < limit; i++) {
@@ -1541,12 +1590,21 @@ globalThis.__home_tool_inspect_factory = function(deps) {
           : utilStylize(formatNumberPlain(val[i], numericSeparator), 'number', opts));
       }
       if (len > limit) items.push(`... ${len - limit} more items`);
+      for (let i = 0; i < extraKeys.length; i++) {
+        const k = extraKeys[i];
+        const kStr = isValidIdentifierKey(k) ? k : formatUtilString(k, maxStringLength);
+        items.push(`${kStr}: ${utilInspectInternal(val[k], opts, depth + 1, seen, circSet, circIds)}`);
+      }
       if (opts.showHidden) {
+        let bl = val.byteLength, bo = val.byteOffset, buf = val.buffer;
+        try { if (typedArrayByteLengthGet) bl = typedArrayByteLengthGet.call(val); } catch {}
+        try { if (typedArrayByteOffsetGet) bo = typedArrayByteOffsetGet.call(val); } catch {}
+        try { if (typedArrayBufferGet) buf = typedArrayBufferGet.call(val); } catch {}
         items.push(`[BYTES_PER_ELEMENT]: ${utilStylize(StringCtor(val.BYTES_PER_ELEMENT), 'number', opts)}`);
-        items.push(`[length]: ${utilStylize(StringCtor(val.length), 'number', opts)}`);
-        items.push(`[byteLength]: ${utilStylize(StringCtor(val.byteLength), 'number', opts)}`);
-        items.push(`[byteOffset]: ${utilStylize(StringCtor(val.byteOffset), 'number', opts)}`);
-        items.push(`[buffer]: ArrayBuffer { byteLength: ${utilStylize(StringCtor(val.buffer.byteLength), 'number', opts)} }`);
+        items.push(`[length]: ${utilStylize(StringCtor(len), 'number', opts)}`);
+        items.push(`[byteLength]: ${utilStylize(StringCtor(bl), 'number', opts)}`);
+        items.push(`[byteOffset]: ${utilStylize(StringCtor(bo), 'number', opts)}`);
+        items.push(`[buffer]: ArrayBuffer { byteLength: ${utilStylize(StringCtor(buf.byteLength), 'number', opts)} }`);
         return `${ctorName}(${len}) [\n${nextIndent}${items.join(',\n' + nextIndent)}\n${indentStr}]`;
       }
       const single = `${ctorName}(${len}) [ ${items.join(', ')} ]`;
