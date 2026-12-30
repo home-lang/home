@@ -21,14 +21,46 @@ pub fn join(allocator: Allocator, paths: []const []const u8) Allocator.Error![]u
     return normalize(try std.fs.path.join(allocator, paths));
 }
 
+/// Like tsc, a name rooted at `/` is complete: it does not gain the current
+/// drive on Windows, where the native function would add it.
 pub fn resolve(allocator: Allocator, paths: []const []const u8) Allocator.Error![]u8 {
+    if (comptime std.fs.path.sep != '/') {
+        var root: usize = paths.len;
+        for (paths, 0..) |path, index| {
+            if (std.fs.path.isAbsolute(path)) root = index;
+        }
+        if (root != paths.len and isDriveless(paths[root])) {
+            const joined = try join(allocator, paths[root..]);
+            defer allocator.free(joined);
+            return std.fs.path.resolvePosix(allocator, &.{joined});
+        }
+    }
     return normalize(try std.fs.path.resolve(allocator, paths));
 }
 
 /// `cwd` must be absolute. It decides the drive of rooted names on Windows.
 pub fn relative(allocator: Allocator, cwd: []const u8, from: []const u8, to: []const u8) ![]u8 {
+    if (comptime std.fs.path.sep != '/') {
+        if (isDriveless(from) and isDriveless(to)) {
+            const from_name = try resolve(allocator, &.{from});
+            defer allocator.free(from_name);
+            const to_name = try resolve(allocator, &.{to});
+            defer allocator.free(to_name);
+            return std.fs.path.relativePosix(allocator, "/", from_name, to_name);
+        }
+    }
     const native = if (comptime @hasDecl(std.fs.path, "relativeAlloc")) std.fs.path.relativeAlloc else std.fs.path.relative;
     return normalize(try native(allocator, cwd, null, from, to));
+}
+
+/// Whether `path` starts at `/` without naming a drive or a network share.
+fn isDriveless(path: []const u8) bool {
+    if (path.len == 0 or !isSeparator(path[0])) return false;
+    return path.len == 1 or !isSeparator(path[1]);
+}
+
+fn isSeparator(byte: u8) bool {
+    return byte == '/' or byte == std.fs.path.sep;
 }
 
 test "compiler file names use forward slashes on every host" {
@@ -41,9 +73,21 @@ test "compiler file names use forward slashes on every host" {
     defer t.allocator.free(resolved);
     try t.expectEqualStrings("/project/types/index.d.ts", resolved);
 
+    const replaced = try resolve(t.allocator, &.{ if (std.fs.path.sep == '/') "/work" else "D:\\work", "/project/./src" });
+    defer t.allocator.free(replaced);
+    try t.expectEqualStrings("/project/src", replaced);
+
     const between = try relative(t.allocator, "/", "/project/src", "/project/types/index.d.ts");
     defer t.allocator.free(between);
     try t.expectEqualStrings("../types/index.d.ts", between);
+}
+
+test "names on a Windows drive keep it" {
+    if (comptime std.fs.path.sep == '/') return error.SkipZigTest;
+    const t = std.testing;
+    const resolved = try resolve(t.allocator, &.{ "D:\\project\\src", "../types/index.d.ts" });
+    defer t.allocator.free(resolved);
+    try t.expectEqualStrings("D:/project/types/index.d.ts", resolved);
 }
 
 test "a backslash stays part of the name where it is not a separator" {

@@ -7,8 +7,10 @@
 //! (virtual fixture files) share one implementation.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const tsconfig = @import("tsconfig");
 const ts_resolver = @import("ts_resolver");
+const slash_path = ts_resolver.slash_path;
 
 pub const Failure = struct {
     kind: Kind,
@@ -154,10 +156,10 @@ pub const Context = struct {
             if (specifier.len == 0) continue;
             const extended_path = try self.resolveExtendsPath(config_path, specifier) orelse {
                 if (isDirectJsonExtendsPath(specifier)) {
-                    const missing_json_path = if (specifier[0] == '/')
+                    const missing_json_path = if (std.fs.path.isAbsolute(specifier))
                         try canonicalPath(self.arena, specifier)
                     else
-                        try std.fs.path.resolvePosix(self.arena, &.{ dirname(config_path), specifier });
+                        try slash_path.resolve(self.arena, &.{ dirname(config_path), specifier });
                     try self.parse_diagnostics.append(self.arena, .{
                         .code = 5083,
                         .message = try std.fmt.allocPrint(self.arena, "Cannot read file '{s}'.", .{missing_json_path}),
@@ -234,11 +236,11 @@ pub const Context = struct {
         specifier: []const u8,
     ) !?[]const u8 {
         if (specifier.len == 0) return null;
-        if (specifier[0] == '.' or specifier[0] == '/') {
-            const base = if (specifier[0] == '/')
+        if (specifier[0] == '.' or std.fs.path.isAbsolute(specifier)) {
+            const base = if (std.fs.path.isAbsolute(specifier))
                 try canonicalPath(self.arena, specifier)
             else
-                try std.fs.path.resolvePosix(self.arena, &.{ dirname(containing_config), specifier });
+                try slash_path.resolve(self.arena, &.{ dirname(containing_config), specifier });
             return try self.firstConfigCandidate(base);
         }
 
@@ -266,11 +268,11 @@ pub const Context = struct {
         if (split.name.len == 0) return null;
         var directory = dirname(containing_config);
         while (true) {
-            const package_dir = try std.fs.path.resolvePosix(
+            const package_dir = try slash_path.resolve(
                 self.arena,
                 &.{ directory, "node_modules", split.name },
             );
-            const package_json_path = try std.fs.path.resolvePosix(
+            const package_json_path = try slash_path.resolve(
                 self.arena,
                 &.{ package_dir, "package.json" },
             );
@@ -288,7 +290,7 @@ pub const Context = struct {
                         if (split.subpath.len == 0) {
                             if (json.value.object.get("tsconfig")) |value| {
                                 if (value == .string) {
-                                    const target = try std.fs.path.resolvePosix(
+                                    const target = try slash_path.resolve(
                                         self.arena,
                                         &.{ package_dir, value.string },
                                     );
@@ -306,7 +308,7 @@ pub const Context = struct {
                 const target = if (split.subpath.len == 0)
                     package_dir
                 else
-                    try std.fs.path.resolvePosix(self.arena, &.{ package_dir, split.subpath });
+                    try slash_path.resolve(self.arena, &.{ package_dir, split.subpath });
                 if (try self.firstConfigCandidate(target)) |found| return found;
             }
 
@@ -324,7 +326,7 @@ pub const Context = struct {
             const json_path = try std.fmt.allocPrint(self.arena, "{s}.json", .{base});
             if (try self.findFile(json_path) != null) return json_path;
         }
-        const directory_config = try std.fs.path.resolvePosix(self.arena, &.{ base, "tsconfig.json" });
+        const directory_config = try slash_path.resolve(self.arena, &.{ base, "tsconfig.json" });
         if (try self.findFile(directory_config) != null) return directory_config;
         return null;
     }
@@ -382,7 +384,7 @@ pub fn resolve(
 
 fn isDirectJsonExtendsPath(specifier: []const u8) bool {
     if (specifier.len == 0) return false;
-    if (specifier[0] != '.' and specifier[0] != '/') return false;
+    if (specifier[0] != '.' and !std.fs.path.isAbsolute(specifier)) return false;
     if (std.mem.endsWith(u8, specifier, "/")) return false;
     return std.mem.endsWith(u8, specifier, ".json");
 }
@@ -401,10 +403,10 @@ fn formatCycleChain(arena: std.mem.Allocator, stack: []const []const u8, closing
 pub fn formatFailure(gpa: std.mem.Allocator, failure: Failure) ![]u8 {
     return switch (failure.kind) {
         .missing => if (isDirectJsonExtendsPath(failure.path) and failure.containing_path.len != 0) blk: {
-            const missing_json_path = if (failure.path[0] == '/')
+            const missing_json_path = if (std.fs.path.isAbsolute(failure.path))
                 try canonicalPath(gpa, failure.path)
             else
-                try std.fs.path.resolvePosix(gpa, &.{ dirname(failure.containing_path), failure.path });
+                try slash_path.resolve(gpa, &.{ dirname(failure.containing_path), failure.path });
             defer gpa.free(missing_json_path);
             break :blk std.fmt.allocPrint(gpa, "error TS5083: Cannot read file '{s}'.", .{missing_json_path});
         } else std.fmt.allocPrint(gpa, "error TS6053: File '{s}' not found.", .{failure.path}),
@@ -483,9 +485,9 @@ fn rebasePathOption(
     base_path: []const u8,
     child_path: []const u8,
 ) ![]const u8 {
-    if (tsconfig.startsWithConfigDir(value) or std.fs.path.isAbsolutePosix(value)) return value;
-    const absolute = try std.fs.path.resolvePosix(arena, &.{ dirname(base_path), value });
-    return std.fs.path.relativePosix(arena, "/", dirname(child_path), absolute);
+    if (tsconfig.startsWithConfigDir(value) or std.fs.path.isAbsolute(value)) return value;
+    const absolute = try slash_path.resolve(arena, &.{ dirname(base_path), value });
+    return slash_path.relative(arena, "/", dirname(child_path), absolute);
 }
 
 fn resolveFromConfig(
@@ -494,18 +496,20 @@ fn resolveFromConfig(
     value: []const u8,
 ) ![]const u8 {
     // Keep `${configDir}` unexpanded until root config finishes merging.
-    if (tsconfig.startsWithConfigDir(value) or std.fs.path.isAbsolutePosix(value)) return value;
-    return std.fs.path.resolvePosix(arena, &.{ dirname(config_path), value });
+    if (tsconfig.startsWithConfigDir(value) or std.fs.path.isAbsolute(value)) return value;
+    return slash_path.resolve(arena, &.{ dirname(config_path), value });
 }
 
 pub fn canonicalPath(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-    if (std.fs.path.isAbsolutePosix(path)) return std.fs.path.resolvePosix(arena, &.{path});
-    return std.fs.path.resolvePosix(arena, &.{ "/", path });
+    if (std.fs.path.isAbsolute(path)) return slash_path.resolve(arena, &.{path});
+    return slash_path.resolve(arena, &.{ "/", path });
 }
 
 fn dirname(path: []const u8) []const u8 {
     const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return "/";
     if (slash == 0) return "/";
+    // The root of a Windows drive needs its slash: `C:` is the drive's current directory.
+    if (builtin.os.tag == .windows and slash == 2 and path[1] == ':') return path[0..3];
     return path[0..slash];
 }
 

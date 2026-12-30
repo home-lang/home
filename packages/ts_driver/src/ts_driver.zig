@@ -1173,7 +1173,7 @@ fn knownReferencePathExists(
 ) CompileError!bool {
     if (options.known_reference_paths.len == 0) return false;
     const candidate = blk: {
-        if (path.len > 0 and path[0] == '/') {
+        if (std.fs.path.isAbsolute(path)) {
             break :blk std.fs.path.resolvePosix(gpa, &.{path}) catch return error.OutOfMemory;
         }
         if (std.fs.path.dirname(options.importer_path)) |dir| {

@@ -72709,7 +72709,7 @@ pub const Checker = struct {
         }
         if (self.importer_path.len == 0) return null;
         const directory = std.fs.path.dirname(self.importer_path) orelse "";
-        const resolved = std.fs.path.resolve(self.gpa, &.{ directory, spec }) catch return null;
+        const resolved = std.fs.path.resolvePosix(self.gpa, &.{ directory, spec }) catch return null;
         defer self.gpa.free(resolved);
         return self.programCommonJsWholeExportTypeForPath(resolved, null);
     }
@@ -133252,7 +133252,7 @@ pub const Checker = struct {
             }
             if (self.importer_path.len != 0 and !computed.source_is_admitted) {
                 const dir = std.fs.path.dirname(self.importer_path) orelse "";
-                const resolved = std.fs.path.resolve(self.gpa, &[_][]const u8{ dir, spec }) catch null;
+                const resolved = std.fs.path.resolvePosix(self.gpa, &[_][]const u8{ dir, spec }) catch null;
                 if (resolved) |path| {
                     defer self.gpa.free(path);
                     const base = stripProgramModuleExtension(path);

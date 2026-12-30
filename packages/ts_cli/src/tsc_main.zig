@@ -6023,9 +6023,10 @@ pub const LspProject = struct {
             break :blk try slash_path.resolve(self.gpa, &.{ cwd, config_path });
         };
         defer self.gpa.free(absolute);
-        const uri = try std.fmt.allocPrint(self.gpa, "file://{s}", .{absolute});
-        defer self.gpa.free(uri);
-        const body = try ts_lsp_server.encodePublishDiagnosticsStructured(self.gpa, uri, diags);
+        var uri: std.ArrayListUnmanaged(u8) = .empty;
+        defer uri.deinit(self.gpa);
+        try ts_lsp_server.writeFileUri(&uri, self.gpa, absolute);
+        const body = try ts_lsp_server.encodePublishDiagnosticsStructured(self.gpa, uri.items, diags);
         self.pending_diagnostics.append(self.gpa, body) catch |err| {
             self.gpa.free(body);
             return err;
@@ -6175,12 +6176,13 @@ pub const LspProject = struct {
         const changes = params.object.get("changes") orelse return error.InvalidWatchedChanges;
         if (changes != .array) return error.InvalidWatchedChanges;
 
+        var path_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer path_arena.deinit();
         var changed_paths: std.ArrayListUnmanaged([]const u8) = .empty;
         defer changed_paths.deinit(self.gpa);
         var owned_config_path: ?[]u8 = null;
         defer if (owned_config_path) |path| self.gpa.free(path);
         const watched_config_path: ?[]const u8 = if (self.config_path) |path| blk: {
-            if (std.fs.path.isAbsolute(path)) break :blk path;
             const cwd = try std.process.currentPathAlloc(std.Options.debug_io, self.gpa);
             defer self.gpa.free(cwd);
             owned_config_path = try slash_path.resolve(self.gpa, &.{ cwd, path });
@@ -6196,7 +6198,7 @@ pub const LspProject = struct {
             if (kind_value.integer < 1 or kind_value.integer > 3) return error.InvalidWatchedChanges;
             const uri = uri_value.string;
             if (!std.mem.startsWith(u8, uri, "file://")) continue;
-            const path = ts_lsp_server.uriToPath(uri);
+            const path = try ts_lsp_server.uriToPathAlloc(path_arena.allocator(), uri);
             if (watched_config_path) |config_path| {
                 if (std.mem.eql(u8, path, config_path)) {
                     config_changed = true;
@@ -6476,7 +6478,7 @@ const ResolverRealFs = struct {
         defer gpa.free(canonical);
         // FileSystem returns an ordinary slice whose allocation has exactly
         // that length; erasing the sentinel would make callers free one byte short.
-        return gpa.dupe(u8, canonical);
+        return slash_path.normalize(try gpa.dupe(u8, canonical));
     }
 };
 
@@ -9684,7 +9686,7 @@ fn sourceMapLayout(arena: std.mem.Allocator, output: []const u8, source: []const
     const source_path = if (source_root.len != 0)
         try slash_path.relative(arena, cwd, absolute_common, absolute_source)
     else if (url_directory)
-        try std.fmt.allocPrint(arena, "file://{s}", .{absolute_source})
+        try std.fmt.allocPrint(arena, "file://{s}{s}", .{ if (absolute_source[0] == '/') "" else "/", absolute_source })
     else
         try slash_path.relative(arena, cwd, source_directory, absolute_source);
     return .{
@@ -13700,6 +13702,18 @@ test "tsc_main: project discovery uses effective allowJs" {
     try std.testing.expect(!isProjectInputExtension("src/app.js", tsconfig_mod.effectiveAllowJs(disabled)));
 }
 
+/// The compiler's name for a file in a test directory: its real path, with `/` on every host.
+fn testRealPath(directory: std.Io.Dir, io: std.Io, name: []const u8, gpa: std.mem.Allocator) ![]u8 {
+    const native = try directory.realPathFileAlloc(io, name, gpa);
+    defer gpa.free(native);
+    return slash_path.normalize(try gpa.dupe(u8, native));
+}
+
+/// The address an editor sends for `path`: `file:///D:/...` on Windows.
+fn testFileUri(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "file://{s}{s}", .{ if (path[0] == '/') "" else "/", path });
+}
+
 test "tsc_main: project configs inherit compiler options through extends" {
     // pickier/opencode shape: a child config that only extends must keep the
     // base's options (here skipLibCheck/strict) and its rebased file specs.
@@ -13719,7 +13733,7 @@ test "tsc_main: project configs inherit compiler options through extends" {
         defer file.close(io);
         try file.writeStreamingAll(io, entry[1]);
     }
-    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    const root = try testRealPath(tmp.dir, io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const config_path = try slash_path.join(std.testing.allocator, &.{ root, "tsconfig.json" });
     defer std.testing.allocator.free(config_path);
@@ -13741,7 +13755,7 @@ test "tsc_main: project configs inherit compiler options through extends" {
 test "tsc_main: resolver realpath returns an ordinary owned slice" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    const root = try testRealPath(tmp.dir, std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const fs = try ResolverRealFs.init(std.testing.allocator);
     defer fs.deinit();
@@ -13763,7 +13777,7 @@ test "tsc_main: wildcard discovery honors TypeScript extension priority" {
         var file = try tmp.dir.createFile(io, name, .{ .truncate = true });
         file.close(io);
     }
-    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    const root = try testRealPath(tmp.dir, io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
 
     var selected: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -13813,7 +13827,7 @@ test "tsc_main: wildcard discovery retains include order and each admitting orig
         var file = try tmp.dir.createFile(io, name, .{});
         file.close(io);
     }
-    const directory = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    const directory = try testRealPath(tmp.dir, io, ".", allocator);
     defer allocator.free(directory);
     for ([_][2][]const u8{ .{ "a.ts", "z.ts" }, .{ "z.ts", "a.ts" } }) |patterns| {
         var selected: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -13842,7 +13856,7 @@ test "tsc_main: wildcard discovery preserves caller inputs across allocation fai
         var file = try tmp.dir.createFile(io, name, .{});
         file.close(io);
     }
-    const directory = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    const directory = try testRealPath(tmp.dir, io, ".", allocator);
     defer allocator.free(directory);
     const Lifecycle = struct {
         fn run(gpa: std.mem.Allocator, root: []const u8) !void {
@@ -13998,7 +14012,7 @@ test "tsc_main: empty files list retains wildcard admission context" {
         var file = try tmp.dir.createFile(io, name, .{ .truncate = true });
         file.close(io);
     }
-    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    const root = try testRealPath(tmp.dir, io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -14408,15 +14422,15 @@ test "LspProject: changed checked-JS owner republishes open importer diagnostics
         defer importer.close(io);
         try importer.writeStreamingAll(io, ts_source);
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
     defer a.free(config_path);
-    const js_path = try tmp.dir.realPathFileAlloc(io, "owner.js", a);
+    const js_path = try testRealPath(tmp.dir, io, "owner.js", a);
     defer a.free(js_path);
-    const ts_path = try tmp.dir.realPathFileAlloc(io, "main.ts", a);
+    const ts_path = try testRealPath(tmp.dir, io, "main.ts", a);
     defer a.free(ts_path);
-    const js_uri = try std.fmt.allocPrint(a, "file://{s}", .{js_path});
+    const js_uri = try testFileUri(a, js_path);
     defer a.free(js_uri);
-    const ts_uri = try std.fmt.allocPrint(a, "file://{s}", .{ts_path});
+    const ts_uri = try testFileUri(a, ts_path);
     defer a.free(ts_uri);
 
     const project = try LspProject.create(a, config_path);
@@ -14497,13 +14511,13 @@ test "LspProject: edited TypeScript imports admit and retire unopened JavaScript
         defer importer.close(io);
         try importer.writeStreamingAll(io, initial_source);
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
     defer a.free(config_path);
-    const js_path = try tmp.dir.realPathFileAlloc(io, "owner.js", a);
+    const js_path = try testRealPath(tmp.dir, io, "owner.js", a);
     defer a.free(js_path);
-    const ts_path = try tmp.dir.realPathFileAlloc(io, "main.ts", a);
+    const ts_path = try testRealPath(tmp.dir, io, "main.ts", a);
     defer a.free(ts_path);
-    const ts_uri = try std.fmt.allocPrint(a, "file://{s}", .{ts_path});
+    const ts_uri = try testFileUri(a, ts_path);
     defer a.free(ts_uri);
 
     const project = try LspProject.create(a, config_path);
@@ -14562,13 +14576,13 @@ test "LspProject: explicit JavaScript config root survives importer removal" {
         defer importer.close(io);
         try importer.writeStreamingAll(io, imported_source);
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
     defer a.free(config_path);
-    const owner_path = try tmp.dir.realPathFileAlloc(io, "owner.js", a);
+    const owner_path = try testRealPath(tmp.dir, io, "owner.js", a);
     defer a.free(owner_path);
-    const main_path = try tmp.dir.realPathFileAlloc(io, "main.ts", a);
+    const main_path = try testRealPath(tmp.dir, io, "main.ts", a);
     defer a.free(main_path);
-    const main_uri = try std.fmt.allocPrint(a, "file://{s}", .{main_path});
+    const main_uri = try testFileUri(a, main_path);
     defer a.free(main_uri);
 
     const project = try LspProject.create(a, config_path);
@@ -14617,11 +14631,11 @@ test "LspProject: missing config root publishes TS6053 and clears on creation" {
         defer main_file.close(io);
         try main_file.writeStreamingAll(io, "export const value: number = 1;\n");
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
     defer a.free(config_path);
     const missing_path = try slash_path.resolve(a, &.{ std.fs.path.dirname(config_path).?, "missing.ts" });
     defer a.free(missing_path);
-    const missing_uri = try std.fmt.allocPrint(a, "file://{s}", .{missing_path});
+    const missing_uri = try testFileUri(a, missing_path);
     defer a.free(missing_uri);
 
     const project = try LspProject.create(a, config_path);
@@ -14686,11 +14700,11 @@ test "LspProject: disallowed JavaScript config root publishes TS6504" {
         defer owner.close(io);
         try owner.writeStreamingAll(io, "export const value = 1;\n");
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
     defer a.free(config_path);
-    const owner_path = try tmp.dir.realPathFileAlloc(io, "owner.js", a);
+    const owner_path = try testRealPath(tmp.dir, io, "owner.js", a);
     defer a.free(owner_path);
-    const main_path = try tmp.dir.realPathFileAlloc(io, "main.ts", a);
+    const main_path = try testRealPath(tmp.dir, io, "main.ts", a);
     defer a.free(main_path);
     const project = try LspProject.create(a, config_path);
     defer project.destroy();
@@ -14722,11 +14736,11 @@ test "LspProject: watched config changes JavaScript root admission and clears er
         defer owner_file.close(io);
         try owner_file.writeStreamingAll(io, "export const value = 1;\n");
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
     defer a.free(config_path);
-    const owner_path = try tmp.dir.realPathFileAlloc(io, "owner.js", a);
+    const owner_path = try testRealPath(tmp.dir, io, "owner.js", a);
     defer a.free(owner_path);
-    const config_uri = try std.fmt.allocPrint(a, "file://{s}", .{config_path});
+    const config_uri = try testFileUri(a, config_path);
     defer a.free(config_uri);
     const event = try std.json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .method = "workspace/didChangeWatchedFiles", .params = .{ .changes = .{.{ .uri = config_uri, .type = 2 }} } }, .{});
     defer a.free(event);
@@ -14812,15 +14826,15 @@ test "LspProject: config revisions change JavaScript package depth without losin
         defer owner.close(io);
         try owner.writeStreamingAll(io, "module.exports = 42;\n");
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
     defer a.free(config_path);
-    const ts_path = try tmp.dir.realPathFileAlloc(io, "main.ts", a);
+    const ts_path = try testRealPath(tmp.dir, io, "main.ts", a);
     defer a.free(ts_path);
-    const js_path = try tmp.dir.realPathFileAlloc(io, "node_modules/untyped-package/index.js", a);
+    const js_path = try testRealPath(tmp.dir, io, "node_modules/untyped-package/index.js", a);
     defer a.free(js_path);
-    const ts_uri = try std.fmt.allocPrint(a, "file://{s}", .{ts_path});
+    const ts_uri = try testFileUri(a, ts_path);
     defer a.free(ts_uri);
-    const config_uri = try std.fmt.allocPrint(a, "file://{s}", .{config_path});
+    const config_uri = try testFileUri(a, config_path);
     defer a.free(config_uri);
     const expect_single_code = struct {
         fn check(body: []const u8, expected: i64) !void {
@@ -14884,13 +14898,13 @@ test "LspProject: config reload preserves unsaved editor source and republishes 
         defer source_file.close(io);
         try source_file.writeStreamingAll(io, "export const saved: number = 1;\n");
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
     defer a.free(config_path);
-    const source_path = try tmp.dir.realPathFileAlloc(io, "main.ts", a);
+    const source_path = try testRealPath(tmp.dir, io, "main.ts", a);
     defer a.free(source_path);
-    const config_uri = try std.fmt.allocPrint(a, "file://{s}", .{config_path});
+    const config_uri = try testFileUri(a, config_path);
     defer a.free(config_uri);
-    const source_uri = try std.fmt.allocPrint(a, "file://{s}", .{source_path});
+    const source_uri = try testFileUri(a, source_path);
     defer a.free(source_uri);
     const unsaved_source = "export const saved: number = \"wrong\";\n";
 
@@ -14943,15 +14957,15 @@ test "LspProject: watched unopened JavaScript changes refresh open importer" {
         defer importer.close(io);
         try importer.writeStreamingAll(io, ts_source);
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
     defer a.free(config_path);
-    const js_path = try tmp.dir.realPathFileAlloc(io, "owner.js", a);
+    const js_path = try testRealPath(tmp.dir, io, "owner.js", a);
     defer a.free(js_path);
-    const ts_path = try tmp.dir.realPathFileAlloc(io, "main.ts", a);
+    const ts_path = try testRealPath(tmp.dir, io, "main.ts", a);
     defer a.free(ts_path);
-    const js_uri = try std.fmt.allocPrint(a, "file://{s}", .{js_path});
+    const js_uri = try testFileUri(a, js_path);
     defer a.free(js_uri);
-    const ts_uri = try std.fmt.allocPrint(a, "file://{s}", .{ts_path});
+    const ts_uri = try testFileUri(a, ts_path);
     defer a.free(ts_uri);
 
     const project = try LspProject.create(a, config_path);
@@ -15044,21 +15058,21 @@ test "LspProject: watched transitive JavaScript revision refreshes open importer
             defer alternate.close(io);
             try alternate.writeStreamingAll(io, "export const value = 'ready';\n");
         }
-        const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+        const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
         defer a.free(config_path);
-        const ts_path = try tmp.dir.realPathFileAlloc(io, "main.ts", a);
+        const ts_path = try testRealPath(tmp.dir, io, "main.ts", a);
         defer a.free(ts_path);
-        const bridge_path = try tmp.dir.realPathFileAlloc(io, "bridge.js", a);
+        const bridge_path = try testRealPath(tmp.dir, io, "bridge.js", a);
         defer a.free(bridge_path);
-        const leaf_path = try tmp.dir.realPathFileAlloc(io, "leaf.js", a);
+        const leaf_path = try testRealPath(tmp.dir, io, "leaf.js", a);
         defer a.free(leaf_path);
-        const alternate_path = try tmp.dir.realPathFileAlloc(io, "alternate.js", a);
+        const alternate_path = try testRealPath(tmp.dir, io, "alternate.js", a);
         defer a.free(alternate_path);
-        const ts_uri = try std.fmt.allocPrint(a, "file://{s}", .{ts_path});
+        const ts_uri = try testFileUri(a, ts_path);
         defer a.free(ts_uri);
-        const leaf_uri = try std.fmt.allocPrint(a, "file://{s}", .{leaf_path});
+        const leaf_uri = try testFileUri(a, leaf_path);
         defer a.free(leaf_uri);
-        const bridge_uri = try std.fmt.allocPrint(a, "file://{s}", .{bridge_path});
+        const bridge_uri = try testFileUri(a, bridge_path);
         defer a.free(bridge_uri);
 
         const project = try LspProject.create(a, config_path);
@@ -15147,17 +15161,17 @@ test "LspProject: watched JavaScript default expression refreshes a re-export im
             defer owner.close(io);
             try owner.writeStreamingAll(io, "export default { count: 1 };\n");
         }
-        const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+        const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
         defer a.free(config_path);
-        const ts_path = try tmp.dir.realPathFileAlloc(io, "main.ts", a);
+        const ts_path = try testRealPath(tmp.dir, io, "main.ts", a);
         defer a.free(ts_path);
-        const bridge_path = try tmp.dir.realPathFileAlloc(io, "bridge.js", a);
+        const bridge_path = try testRealPath(tmp.dir, io, "bridge.js", a);
         defer a.free(bridge_path);
-        const owner_path = try tmp.dir.realPathFileAlloc(io, "owner.js", a);
+        const owner_path = try testRealPath(tmp.dir, io, "owner.js", a);
         defer a.free(owner_path);
-        const ts_uri = try std.fmt.allocPrint(a, "file://{s}", .{ts_path});
+        const ts_uri = try testFileUri(a, ts_path);
         defer a.free(ts_uri);
-        const owner_uri = try std.fmt.allocPrint(a, "file://{s}", .{owner_path});
+        const owner_uri = try testFileUri(a, owner_path);
         defer a.free(owner_uri);
 
         const project = try LspProject.create(a, config_path);
@@ -15222,17 +15236,17 @@ test "LspProject: watched anonymous default JavaScript function refreshes re-exp
             defer owner.close(io);
             try owner.writeStreamingAll(io, number_owner);
         }
-        const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+        const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
         defer a.free(config_path);
-        const ts_path = try tmp.dir.realPathFileAlloc(io, "main.ts", a);
+        const ts_path = try testRealPath(tmp.dir, io, "main.ts", a);
         defer a.free(ts_path);
-        const bridge_path = try tmp.dir.realPathFileAlloc(io, "bridge.js", a);
+        const bridge_path = try testRealPath(tmp.dir, io, "bridge.js", a);
         defer a.free(bridge_path);
-        const owner_path = try tmp.dir.realPathFileAlloc(io, "owner.js", a);
+        const owner_path = try testRealPath(tmp.dir, io, "owner.js", a);
         defer a.free(owner_path);
-        const ts_uri = try std.fmt.allocPrint(a, "file://{s}", .{ts_path});
+        const ts_uri = try testFileUri(a, ts_path);
         defer a.free(ts_uri);
-        const owner_uri = try std.fmt.allocPrint(a, "file://{s}", .{owner_path});
+        const owner_uri = try testFileUri(a, owner_path);
         defer a.free(owner_uri);
 
         const project = try LspProject.create(a, config_path);
@@ -15296,17 +15310,17 @@ test "LspProject: package metadata revisions refresh an admitted JavaScript impo
         defer metadata.close(io);
         try metadata.writeStreamingAll(io, "{\"name\":\"pkg\",\"type\":\"module\",\"main\":\"index.js\"}");
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
     defer a.free(config_path);
-    const ts_path = try tmp.dir.realPathFileAlloc(io, "main.ts", a);
+    const ts_path = try testRealPath(tmp.dir, io, "main.ts", a);
     defer a.free(ts_path);
-    const js_path = try tmp.dir.realPathFileAlloc(io, "node_modules/pkg/index.js", a);
+    const js_path = try testRealPath(tmp.dir, io, "node_modules/pkg/index.js", a);
     defer a.free(js_path);
-    const metadata_path = try tmp.dir.realPathFileAlloc(io, "node_modules/pkg/package.json", a);
+    const metadata_path = try testRealPath(tmp.dir, io, "node_modules/pkg/package.json", a);
     defer a.free(metadata_path);
-    const ts_uri = try std.fmt.allocPrint(a, "file://{s}", .{ts_path});
+    const ts_uri = try testFileUri(a, ts_path);
     defer a.free(ts_uri);
-    const metadata_uri = try std.fmt.allocPrint(a, "file://{s}", .{metadata_path});
+    const metadata_uri = try testFileUri(a, metadata_path);
     defer a.free(metadata_uri);
 
     const project = try LspProject.create(a, config_path);
@@ -15396,23 +15410,23 @@ test "LspProject: package exports revisions replace admitted JavaScript owners" 
         defer declaration.close(io);
         try declaration.writeStreamingAll(io, "export const box: { count: string };\n");
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
     defer a.free(config_path);
-    const ts_path = try tmp.dir.realPathFileAlloc(io, "main.ts", a);
+    const ts_path = try testRealPath(tmp.dir, io, "main.ts", a);
     defer a.free(ts_path);
-    const number_path = try tmp.dir.realPathFileAlloc(io, "node_modules/pkg/number.cjs", a);
+    const number_path = try testRealPath(tmp.dir, io, "node_modules/pkg/number.cjs", a);
     defer a.free(number_path);
-    const string_path = try tmp.dir.realPathFileAlloc(io, "node_modules/pkg/string.cjs", a);
+    const string_path = try testRealPath(tmp.dir, io, "node_modules/pkg/string.cjs", a);
     defer a.free(string_path);
-    const types_path = try tmp.dir.realPathFileAlloc(io, "node_modules/pkg/types.d.ts", a);
+    const types_path = try testRealPath(tmp.dir, io, "node_modules/pkg/types.d.ts", a);
     defer a.free(types_path);
-    const metadata_path = try tmp.dir.realPathFileAlloc(io, "node_modules/pkg/package.json", a);
+    const metadata_path = try testRealPath(tmp.dir, io, "node_modules/pkg/package.json", a);
     defer a.free(metadata_path);
-    const ts_uri = try std.fmt.allocPrint(a, "file://{s}", .{ts_path});
+    const ts_uri = try testFileUri(a, ts_path);
     defer a.free(ts_uri);
-    const metadata_uri = try std.fmt.allocPrint(a, "file://{s}", .{metadata_path});
+    const metadata_uri = try testFileUri(a, metadata_path);
     defer a.free(metadata_uri);
-    const config_uri = try std.fmt.allocPrint(a, "file://{s}", .{config_path});
+    const config_uri = try testFileUri(a, config_path);
     defer a.free(config_uri);
 
     const project = try LspProject.create(a, config_path);
@@ -15521,16 +15535,16 @@ test "LspProject: watched creation admits a previously missing JavaScript import
         defer importer.close(io);
         try importer.writeStreamingAll(io, ts_source);
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", a);
     defer a.free(config_path);
-    const js_path = try tmp.dir.realPathFileAlloc(io, "owner.js", a);
+    const js_path = try testRealPath(tmp.dir, io, "owner.js", a);
     defer a.free(js_path);
-    const ts_path = try tmp.dir.realPathFileAlloc(io, "main.ts", a);
+    const ts_path = try testRealPath(tmp.dir, io, "main.ts", a);
     defer a.free(ts_path);
     try tmp.dir.deleteFile(io, "owner.js");
-    const js_uri = try std.fmt.allocPrint(a, "file://{s}", .{js_path});
+    const js_uri = try testFileUri(a, js_path);
     defer a.free(js_uri);
-    const ts_uri = try std.fmt.allocPrint(a, "file://{s}", .{ts_path});
+    const ts_uri = try testFileUri(a, ts_path);
     defer a.free(ts_uri);
 
     const project = try LspProject.create(a, config_path);
@@ -15573,7 +15587,7 @@ test "LspProject: explicit roots retain the latest host spelling" {
         defer file.close(io);
         try file.writeStreamingAll(io, fixture[1]);
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", allocator);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", allocator);
     defer allocator.free(config_path);
     const project = try LspProject.create(allocator, config_path);
     defer project.destroy();
@@ -15647,9 +15661,9 @@ fn testLspConstructionAllocations(relative: bool, with_paths: bool) !void {
         defer file.close(io);
         try file.writeStreamingAll(io, fixture[1]);
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", allocator);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", allocator);
     defer allocator.free(config_path);
-    const entry_path = try tmp.dir.realPathFileAlloc(io, "entry.ts", allocator);
+    const entry_path = try testRealPath(tmp.dir, io, "entry.ts", allocator);
     defer allocator.free(entry_path);
     const Lifecycle = struct {
         fn run(gpa: std.mem.Allocator, config: []const u8, entry: []const u8, require_paths: bool) !void {
@@ -15717,7 +15731,7 @@ test "LspProject: loads an empty tsconfig as the default config" {
         var config_file = try tmp.dir.createFile(io, "tsconfig.json", .{ .truncate = true });
         config_file.close(io);
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", std.testing.allocator);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", std.testing.allocator);
     defer std.testing.allocator.free(config_path);
 
     const project = try LspProject.create(std.testing.allocator, config_path);
@@ -15738,7 +15752,7 @@ test "LspProject: publishes Home diagnostics with HM wire codes" {
         defer config_file.close(io);
         try config_file.writeStreamingAll(io, "{ \"home\": { \"sound\": true } }");
     }
-    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", std.testing.allocator);
+    const config_path = try testRealPath(tmp.dir, io, "tsconfig.json", std.testing.allocator);
     defer std.testing.allocator.free(config_path);
 
     const project = try LspProject.create(std.testing.allocator, config_path);
@@ -15792,7 +15806,7 @@ test "tsc_main: project files keep arbitrary suffixes and directories keep their
         defer file.close(io);
         try file.writeStreamingAll(io, "{}");
     }
-    const directory = try temporary.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    const directory = try testRealPath(temporary.dir, io, ".", std.testing.allocator);
     defer std.testing.allocator.free(directory);
     for ([_][]const u8{ "Project.Case.JSON", "project.custom", "as.json" }) |name| {
         const supplied = try slash_path.join(std.testing.allocator, &.{ directory, name });
