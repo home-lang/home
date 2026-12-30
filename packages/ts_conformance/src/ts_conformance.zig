@@ -56009,14 +56009,17 @@ fn runOptInTsSuiteFamily(
 // The per-PR delta gate (§6.A.5) is the natural home for the
 // always-on version once the heap interaction is resolved.
 
-fn parentProcessId() ?std.posix.pid_t {
+/// Windows identifies processes by handle, which has no neighboring value to compare with.
+const ProcessId = if (builtin.os.tag == .windows) u32 else std.posix.pid_t;
+
+fn parentProcessId() ?ProcessId {
     if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return null;
     return std.posix.getppid();
 }
 
 /// Whether the process that launched this test binary has exited (the
 /// binary was reparented). `null` means the platform cannot tell.
-fn runnerWasLost(initial_parent: ?std.posix.pid_t) bool {
+fn runnerWasLost(initial_parent: ?ProcessId) bool {
     const initial = initial_parent orelse return false;
     return parentProcessId() != initial;
 }
