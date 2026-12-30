@@ -2346,6 +2346,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
+  // URL.canParse Node-exact ERR_MISSING_ARGS + fast path
+  if (typeof globalThis.URL === 'function') {
+    const origCanParse = typeof globalThis.URL.canParse === 'function' ? globalThis.URL.canParse.bind(globalThis.URL) : null;
+    // Fast path for unambiguous pure-ASCII http(s) domain URLs (alphanumeric labels
+    // with an ASCII-letter-leading final label so IPv4/numeric/punycode hosts still
+    // go through the full WHATWG parser, valid u16 port, safe ASCII path/query/hash).
+    const fastHttpUrlRe = /^https?:\/\/(?:[A-Za-z0-9]+\.)+[A-Za-z][A-Za-z0-9]*(?::(?:[0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:\/[A-Za-z0-9._~!$&'()*+,;=:@\/-]*)?(?:\?[A-Za-z0-9._~!$&'()*+,;=:@\/?-]*)?(?:#[A-Za-z0-9._~!$&'()*+,;=:@\/?-]*)?$/;
+    globalThis.URL.canParse = function canParse(input, base = undefined) {
+      if (arguments.length < 1) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
+      }
+      if (base === undefined && typeof input === 'string' && fastHttpUrlRe.test(input)) {
+        return true;
+      }
+      if (origCanParse && (base === undefined || (input !== undefined && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(String(base))))) {
+        return arguments.length >= 2 && base !== undefined ? origCanParse(input, base) : origCanParse(input);
+      }
+      try {
+        // eslint-disable-next-line no-new
+        if (base !== undefined) new globalThis.URL(input, base);
+        else new globalThis.URL(input);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (builtins.url && builtins.url.URL) builtins.url.URL.canParse = globalThis.URL.canParse;
+    if (builtins['node:url'] && builtins['node:url'].URL) builtins['node:url'].URL.canParse = globalThis.URL.canParse;
+  }
   // URL.createObjectURL / URL.revokeObjectURL / buffer.resolveObjectURL (lazy-loaded)
   if (typeof globalThis.URL === 'function' && builtins.crypto) {
     let objUrlInit = false;
@@ -4317,32 +4346,49 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // ---- 27. Batch 27: URLSearchParams validation, FS validation/APIs, Web performance, ReadableStream body consumers ----
 
-  // 27a. URLSearchParams Node-exact ERR_INVALID_THIS / ERR_MISSING_ARGS / Symbol coercion / Iterator brand (lazy-loaded)
+  // 27a. URLSearchParams Node-exact ERR_INVALID_THIS / ERR_MISSING_ARGS / Symbol coercion / Iterator brand (lazy prototype patch, preserves globalThis data descriptor)
   let _uspPatched = false;
-  const _origUSP = typeof globalThis.URLSearchParams === 'function' ? globalThis.URLSearchParams : null;
+  const _origUSP = typeof globalThis.URLSearchParams === "function" ? globalThis.URLSearchParams : null;
+  const _savedUspProtoMethods = {};
+  const _savedUspSizeDesc = (_origUSP && _origUSP.prototype) ? Object.getOwnPropertyDescriptor(_origUSP.prototype, "size") : null;
   function ensureUspPatched() {
     if (_uspPatched || !_origUSP) return _origUSP;
     _uspPatched = true;
-    Object.defineProperty(globalThis, 'URLSearchParams', { value: _origUSP, writable: true, enumerable: false, configurable: true });
-    if (builtins.url) Object.defineProperty(builtins.url, 'URLSearchParams', { value: _origUSP, writable: true, enumerable: true, configurable: true });
-    if (builtins['node:url']) Object.defineProperty(builtins['node:url'], 'URLSearchParams', { value: _origUSP, writable: true, enumerable: true, configurable: true });
-    ensureCompatLazy().initUrlSearchParams(_origUSP);
-    return globalThis.URLSearchParams;
-  }
-  if (_origUSP) {
-    Object.defineProperty(globalThis, 'URLSearchParams', {
-      configurable: true, enumerable: false,
-      get() { return ensureUspPatched(); },
-      set(v) { _uspPatched = true; Object.defineProperty(globalThis, 'URLSearchParams', { value: v, writable: true, enumerable: false, configurable: true }); },
-    });
-    for (const um of [builtins.url, builtins['node:url']]) {
-      if (!um) continue;
-      Object.defineProperty(um, 'URLSearchParams', {
-        configurable: true, enumerable: true,
-        get() { return ensureUspPatched(); },
-        set(v) { _uspPatched = true; Object.defineProperty(um, 'URLSearchParams', { value: v, writable: true, enumerable: true, configurable: true }); },
-      });
+    const proto = _origUSP.prototype;
+    const keys = Object.keys(_savedUspProtoMethods);
+    for (let i = 0; i < keys.length; i++) {
+      proto[keys[i]] = _savedUspProtoMethods[keys[i]];
     }
+    if (_savedUspSizeDesc) {
+      try { Object.defineProperty(proto, "size", _savedUspSizeDesc); } catch {}
+    }
+    if (proto.entries) proto[Symbol.iterator] = proto.entries;
+    ensureCompatLazy().initUrlSearchParams(_origUSP);
+    return _origUSP;
+  }
+  if (_origUSP && _origUSP.prototype) {
+    const proto = _origUSP.prototype;
+    const uspMethodNames = ["append", "delete", "get", "getAll", "has", "set", "sort", "toString", "forEach", "entries", "keys", "values"];
+    for (let i = 0; i < uspMethodNames.length; i++) {
+      const m = uspMethodNames[i];
+      if (typeof proto[m] === "function") {
+        _savedUspProtoMethods[m] = proto[m];
+        proto[m] = function() {
+          ensureUspPatched();
+          return proto[m].apply(this, arguments);
+        };
+      }
+    }
+    if (_savedUspSizeDesc && typeof _savedUspSizeDesc.get === "function") {
+      try {
+        Object.defineProperty(proto, "size", {
+          configurable: true,
+          enumerable: Boolean(_savedUspSizeDesc.enumerable),
+          get() { ensureUspPatched(); const d = Object.getOwnPropertyDescriptor(proto, "size"); return d && typeof d.get === "function" ? d.get.call(this) : undefined; },
+        });
+      } catch {}
+    }
+    if (proto.entries) proto[Symbol.iterator] = proto.entries;
   }
   if (typeof globalThis.URL === 'function') {
     const URLCtor = globalThis.URL;

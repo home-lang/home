@@ -1880,6 +1880,7 @@
   let _streamHooksFired = false;
   function ensureStreams() {
     if (!_lazyStreamsApi) {
+      const _run = () => {
       if (typeof globalThis.__home_tool_streams_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
         globalThis.__home_tool_eval_lazy('streams_base');
       }
@@ -1901,6 +1902,9 @@
       if (typeof lazyHooks !== 'undefined') lazyHooks.streamLoaded = true;
       for (let i = 0; i < _streamHooks.length; i++) _streamHooks[i](builtins);
       _streamHooks.length = 0;
+      };
+      if (typeof builtins._withSafeArrayIterator === 'function') builtins._withSafeArrayIterator(_run);
+      else _run();
     }
     return _lazyStreamsApi;
   }
@@ -1985,6 +1989,7 @@
   let _ahHooksFired = false;
   function ensureAsyncHooks() {
     if (!_lazyAsyncHooks) {
+      const _run = () => {
       if (typeof globalThis.__home_tool_async_hooks_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
         globalThis.__home_tool_eval_lazy('async_hooks_base');
       }
@@ -2000,6 +2005,9 @@
       if (typeof lazyHooks !== 'undefined') lazyHooks.asyncHooksLoaded = true;
       for (let i = 0; i < _ahHooks.length; i++) _ahHooks[i](builtins);
       _ahHooks.length = 0;
+      };
+      if (typeof builtins._withSafeArrayIterator === 'function') builtins._withSafeArrayIterator(_run);
+      else _run();
     }
     return _lazyAsyncHooks;
   }

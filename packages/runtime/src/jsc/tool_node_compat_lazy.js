@@ -8321,34 +8321,9 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
         objectURLStore.delete(String(url));
       };
     }
-    const origCanParse = typeof globalThis.URL.canParse === 'function' ? globalThis.URL.canParse.bind(globalThis.URL) : null;
-    // Fast path for unambiguous pure-ASCII http(s) domain URLs (alphanumeric labels
-    // with an ASCII-letter-leading final label so IPv4/numeric/punycode hosts still
-    // go through the full WHATWG parser, valid u16 port, safe ASCII path/query/hash).
-    const fastHttpUrlRe = /^https?:\/\/(?:[A-Za-z0-9]+\.)+[A-Za-z][A-Za-z0-9]*(?::(?:[0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:\/[A-Za-z0-9._~!$&'()*+,;=:@\/-]*)?(?:\?[A-Za-z0-9._~!$&'()*+,;=:@\/?-]*)?(?:#[A-Za-z0-9._~!$&'()*+,;=:@\/?-]*)?$/;
-    globalThis.URL.canParse = function canParse(input, base = undefined) {
-      if (arguments.length < 1) {
-        throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
-      }
-      if (base === undefined && typeof input === 'string' && fastHttpUrlRe.test(input)) {
-        return true;
-      }
-      if (origCanParse && (base === undefined || (input !== undefined && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(String(base))))) {
-        return arguments.length >= 2 && base !== undefined ? origCanParse(input, base) : origCanParse(input);
-      }
-      try {
-        // eslint-disable-next-line no-new
-        if (base !== undefined) new globalThis.URL(input, base);
-        else new globalThis.URL(input);
-        return true;
-      } catch {
-        return false;
-      }
-    };
     if (builtins.url && builtins.url.URL) {
       builtins.url.URL.createObjectURL = globalThis.URL.createObjectURL;
       builtins.url.URL.revokeObjectURL = globalThis.URL.revokeObjectURL;
-      builtins.url.URL.canParse = globalThis.URL.canParse;
     }
     if (builtins.buffer && typeof builtins.buffer.resolveObjectURL !== 'function') {
       builtins.buffer.resolveObjectURL = function resolveObjectURL(id) {
