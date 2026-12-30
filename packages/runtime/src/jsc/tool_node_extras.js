@@ -1579,39 +1579,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
   }
 
-  // ---- node:zlib constants & async callback forms ----
-  if (builtins.zlib) {
-    if (!builtins.zlib.constants) {
-      builtins.zlib.constants = Object.freeze({
-        Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4, Z_BLOCK: 5,
-        Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3, Z_MEM_ERROR: -4, Z_BUF_ERROR: -5, Z_VERSION_ERROR: -6,
-        Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1,
-        Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0,
-        Z_MIN_WINDOWBITS: 8, Z_MAX_WINDOWBITS: 15, Z_DEFAULT_WINDOWBITS: 15,
-        Z_MIN_CHUNK: 64, Z_MAX_CHUNK: Infinity, Z_DEFAULT_CHUNK: 16384,
-        Z_MIN_MEMLEVEL: 1, Z_MAX_MEMLEVEL: 9, Z_DEFAULT_MEMLEVEL: 8,
-        Z_MIN_LEVEL: -1, Z_MAX_LEVEL: 9, Z_DEFAULT_LEVEL: -1,
-      });
-    }
-    for (const [asyncName, syncName] of [
-      ['gzip', 'gzipSync'], ['gunzip', 'gunzipSync'],
-      ['deflate', 'deflateSync'], ['inflate', 'inflateSync'],
-      ['deflateRaw', 'deflateRawSync'], ['inflateRaw', 'inflateRawSync'],
-    ]) {
-      if (typeof builtins.zlib[asyncName] !== 'function' && typeof builtins.zlib[syncName] === 'function') {
-        const syncFn = builtins.zlib[syncName];
-        builtins.zlib[asyncName] = function(buf, optsOrCb, maybeCb) {
-          const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
-          const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
-          if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function');
-          queueMicrotask(() => {
-            try { cb(null, syncFn(buf, opts)); } catch (err) { cb(err); }
-          });
-        };
-      }
-    }
-  }
-
   // ---- Lazy-loaded heavy node:crypto (RSA, EC, Cipheriv, X509, KeyObject factories, SubtleCrypto, ECDH, DH) ----
   const cryptoExtHooks = [];
   let cryptoExtLoaded = false;
@@ -2520,199 +2487,33 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
   }
 
-  // ---- Web BroadcastChannel (in-process & worker-scoped) ----
-  if (typeof globalThis.BroadcastChannel !== 'function' && typeof globalThis.EventTarget === 'function') {
-    const bcRegistry = new Map();
-    const bcState = new WeakMap();
-    function getBcState(ch) {
-      const s = bcState.get(ch);
-      if (!s) {
-        const e = new TypeError('Value of "this" must be of type BroadcastChannel');
-        e.code = 'ERR_INVALID_THIS';
-        throw e;
-      }
-      return s;
-    }
-    class BroadcastChannel extends globalThis.EventTarget {
-      constructor(name) {
-        super();
-        const s = {
-          name: String(name),
-          closed: false,
-          onmessage: null,
-          onmessageerror: null,
-        };
-        bcState.set(this, s);
-        if (!bcRegistry.has(s.name)) bcRegistry.set(s.name, new Set());
-        bcRegistry.get(s.name).add(this);
-      }
-      get name() { return getBcState(this).name; }
-      get onmessage() { return getBcState(this).onmessage; }
-      set onmessage(fn) { getBcState(this).onmessage = typeof fn === 'function' ? fn : null; }
-      get onmessageerror() { return getBcState(this).onmessageerror; }
-      set onmessageerror(fn) { getBcState(this).onmessageerror = typeof fn === 'function' ? fn : null; }
-      ref() { return this; }
-      unref() { return this; }
-      postMessage(data) {
-        const s = getBcState(this);
-        if (s.closed) throw Object.assign(new Error('Channel is closed'), { name: 'InvalidStateError' });
-        const peers = bcRegistry.get(s.name);
-        if (!peers) return;
-        const snapshot = Array.from(peers);
-        const cloneOne = () => {
-          if (data && typeof data === 'object' && typeof data[Symbol.for('home.cloneBlockList')] === 'function') {
-            return data[Symbol.for('home.cloneBlockList')]();
-          }
-          return typeof globalThis.structuredClone === 'function' ? globalThis.structuredClone(data) : data;
-        };
-        for (const peer of snapshot) {
-          const ps = bcState.get(peer);
-          if (peer === this || !ps || ps.closed) continue;
-          const peerData = cloneOne();
-          queueMicrotask(() => {
-            if (ps.closed) return;
-            const ev = typeof globalThis.MessageEvent === 'function'
-              ? new globalThis.MessageEvent('message', { data: peerData, origin: '', source: null })
-              : Object.assign(new Event('message'), { data: peerData, origin: '', source: null });
-            try { Object.defineProperty(ev, 'target', { value: peer, configurable: true }); } catch {}
-            try { Object.defineProperty(ev, 'currentTarget', { value: peer, configurable: true }); } catch {}
-            if (typeof ps.onmessage === 'function') ps.onmessage(ev);
-            if (!ps.closed) peer.dispatchEvent(ev);
-          });
+  // ---- Web BroadcastChannel, MessageChannel, MessagePort (lazy-loaded) ----
+  if (typeof globalThis.EventTarget === 'function') {
+    let bcMcLoaded = false;
+    const ensureBcMc = () => {
+      if (!bcMcLoaded) {
+        bcMcLoaded = true;
+        delete globalThis.BroadcastChannel;
+        delete globalThis.MessageChannel;
+        delete globalThis.MessagePort;
+        if (typeof globalThis.__home_tool_init_bc_mc !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+          globalThis.__home_tool_eval_lazy('node_compat_lazy');
+        }
+        if (typeof globalThis.__home_tool_init_bc_mc === 'function') {
+          globalThis.__home_tool_init_bc_mc(builtins, argError);
         }
       }
-      close() {
-        const s = getBcState(this);
-        if (s.closed) return;
-        s.closed = true;
-        const peers = bcRegistry.get(s.name);
-        if (peers) {
-          peers.delete(this);
-          if (peers.size === 0) bcRegistry.delete(s.name);
-        }
-      }
-      [Symbol.for('nodejs.util.inspect.custom')](depth, opts) {
-        const s = getBcState(this);
-        if (depth < 0) return 'BroadcastChannel';
-        const nameRepr = `'${String(s.name).replace(/'/g, "\\'")}'`;
-        const activeRepr = String(!s.closed);
-        const single = `BroadcastChannel { name: ${nameRepr}, active: ${activeRepr} }`;
-        const breakLen = opts && typeof opts.breakLength === 'number' ? opts.breakLength : 80;
-        if (single.length > breakLen) {
-          if (opts && opts.compact === true) {
-            return `BroadcastChannel { name:\n   ${nameRepr},\n  active:\n   ${activeRepr} }`;
-          }
-          return `BroadcastChannel {\n  name: ${nameRepr},\n  active: ${activeRepr}\n}`;
-        }
-        return single;
-      }
-    }
-    globalThis.BroadcastChannel = BroadcastChannel;
-  }
-
-  // ---- Web MessageChannel / MessagePort ----
-  if (typeof globalThis.MessageChannel !== 'function' && typeof globalThis.EventTarget === 'function') {
-    const mpState = new WeakMap();
-    const mcState = new WeakMap();
-    function getMpState(port) {
-      const s = mpState.get(port);
-      if (!s) throw new TypeError('Invalid MessagePort receiver');
-      return s;
-    }
-    function deliverMessage(port, s, data, ports) {
-      if (s.closed) return;
-      const portList = Array.isArray(ports) ? ports : [];
-      queueMicrotask(() => {
-        if (s.closed) return;
-        const ev = typeof globalThis.MessageEvent === 'function'
-          ? new globalThis.MessageEvent('message', { data, ports: portList })
-          : Object.assign(new Event('message'), { data, ports: Object.freeze(portList.slice()) });
-        port.dispatchEvent(ev);
-        if (typeof s.onmessage === 'function') s.onmessage(ev);
-      });
-    }
-    class MessagePort extends globalThis.EventTarget {
-      constructor() {
-        super();
-        mpState.set(this, {
-          peer: null,
-          closed: false,
-          started: false,
-          queue: [],
-          onmessage: null,
-          onmessageerror: null,
+    };
+    for (const gName of ['BroadcastChannel', 'MessageChannel', 'MessagePort']) {
+      if (typeof globalThis[gName] !== 'function') {
+        Object.defineProperty(globalThis, gName, {
+          configurable: true, enumerable: false,
+          get() { ensureBcMc(); return globalThis[gName]; },
+          set(v) { Object.defineProperty(globalThis, gName, { value: v, writable: true, enumerable: false, configurable: true }); },
         });
       }
-      get onmessage() { return getMpState(this).onmessage; }
-      set onmessage(fn) {
-        const s = getMpState(this);
-        s.onmessage = typeof fn === 'function' ? fn : null;
-        if (s.onmessage) this.start();
-      }
-      get onmessageerror() { return getMpState(this).onmessageerror; }
-      set onmessageerror(fn) { getMpState(this).onmessageerror = typeof fn === 'function' ? fn : null; }
-      start() {
-        const s = getMpState(this);
-        if (s.started) return;
-        s.started = true;
-        const pending = s.queue.splice(0);
-        for (const item of pending) deliverMessage(this, s, item.data, item.ports);
-      }
-      postMessage(data, transfer) {
-        const s = getMpState(this);
-        if (s.closed || !s.peer) return;
-        const peerState = mpState.get(s.peer);
-        if (!peerState || peerState.closed) return;
-        const transferList = Array.isArray(transfer)
-          ? transfer
-          : (transfer && typeof transfer === 'object' && Array.isArray(transfer.transfer) ? transfer.transfer : null);
-        const transferredPorts = [];
-        const nonPortTransfers = [];
-        if (transferList) {
-          for (let i = 0; i < transferList.length; i++) {
-            const item = transferList[i];
-            if (item instanceof MessagePort) transferredPorts.push(item);
-            else nonPortTransfers.push(item);
-          }
-        }
-        let cloned;
-        if (typeof globalThis.structuredClone === 'function') {
-          try {
-            cloned = nonPortTransfers.length > 0
-              ? globalThis.structuredClone(data, { transfer: nonPortTransfers })
-              : globalThis.structuredClone(data);
-          } catch {
-            cloned = data;
-          }
-        } else {
-          cloned = data;
-        }
-        if (peerState.started) deliverMessage(s.peer, peerState, cloned, transferredPorts);
-        else peerState.queue.push({ data: cloned, ports: transferredPorts });
-      }
-      close() {
-        const s = getMpState(this);
-        s.closed = true;
-        s.queue.length = 0;
-      }
-      ref() {}
-      unref() {}
     }
-    class MessageChannel {
-      constructor() {
-        const port1 = new MessagePort();
-        const port2 = new MessagePort();
-        mpState.get(port1).peer = port2;
-        mpState.get(port2).peer = port1;
-        mcState.set(this, { port1, port2 });
-      }
-      get port1() { return mcState.get(this).port1; }
-      get port2() { return mcState.get(this).port2; }
-    }
-    globalThis.MessagePort = MessagePort;
-    globalThis.MessageChannel = MessageChannel;
   }
-
   // ---- node:child_process (lazy-loaded on first invocation) ----
   if (childProcess) {
     const EventEmitterBase = (eventsApi && eventsApi.EventEmitter) || class {};
@@ -3417,35 +3218,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (eventsMod.EventEmitter && eventsMod.EventEmitter !== eventsMod) {
         eventsMod.EventEmitter.kMaxEventTargetListeners = symMax;
         eventsMod.EventEmitter.kMaxEventTargetListenersWarned = symWarned;
-      }
-    }
-  }
-
-  // ---- zlib legacy top-level constants (#1154 Wave 4) ----
-  const zlibMod = builtins.zlib || builtins['node:zlib'];
-  if (zlibMod) {
-    const ZLIB_TOP_CONSTANTS = {
-      DEFLATE: 1, INFLATE: 2, GZIP: 3, GUNZIP: 4, DEFLATERAW: 5, INFLATERAW: 6, UNZIP: 7,
-      Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4, Z_BLOCK: 5,
-      Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3,
-      Z_MEM_ERROR: -4, Z_BUF_ERROR: -5, Z_VERSION_ERROR: -6,
-      Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1,
-      Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0,
-      ZLIB_VERNUM: 4880,
-      Z_MIN_WINDOWBITS: 8, Z_MAX_WINDOWBITS: 15, Z_DEFAULT_WINDOWBITS: 15,
-      Z_MIN_CHUNK: 64, Z_MAX_CHUNK: Infinity, Z_DEFAULT_CHUNK: 16384,
-      Z_MIN_LEVEL: -1, Z_MAX_LEVEL: 9, Z_DEFAULT_LEVEL: -1,
-      Z_MIN_MEMLEVEL: 1, Z_MAX_MEMLEVEL: 9, Z_DEFAULT_MEMLEVEL: 8,
-    };
-    const csrc = zlibMod.constants || {};
-    for (const [k, fallback] of Object.entries(ZLIB_TOP_CONSTANTS)) {
-      if (!(k in zlibMod)) {
-        zlibMod[k] = (k in csrc) ? csrc[k] : fallback;
-      }
-    }
-    if (builtins['node:zlib'] && builtins['node:zlib'] !== zlibMod) {
-      for (const k of Object.keys(ZLIB_TOP_CONSTANTS)) {
-        if (!(k in builtins['node:zlib'])) builtins['node:zlib'][k] = zlibMod[k];
       }
     }
   }

@@ -7815,5 +7815,961 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
 
   };
 
+
+  let _byobLoaded = false;
+  out.initByobReadableStream = function initByobReadableStream() {
+    if (_byobLoaded) return;
+    _byobLoaded = true;
+      if (typeof globalThis.ReadableStream === 'function' && !globalThis.ReadableStream.__home_byte_stream_wrapped) {
+    const NativeRS = globalThis.ReadableStream;
+    const kIsByteStream = Symbol('kIsByteStream');
+    const kByobStateSym = Symbol('kByobStateSym');
+    const kByobInner = Symbol('kByobInner');
+    const kByobLeftover = Symbol('kByobLeftover');
+    const kByobReleased = Symbol('kByobReleased');
+
+    class ReadableStreamBYOBRequest {
+      constructor(view, respondFn, respondWithNewViewFn) {
+        this._view = view;
+        this._respond = respondFn;
+        this._respondWithNewView = respondWithNewViewFn;
+      }
+      get view() {
+        if (!(this instanceof ReadableStreamBYOBRequest)) {
+          throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type ReadableStreamBYOBRequest', TypeError);
+        }
+        return this._view;
+      }
+      respond(bytesWritten) {
+        if (!(this instanceof ReadableStreamBYOBRequest)) {
+          throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type ReadableStreamBYOBRequest', TypeError);
+        }
+        if (this._view === null) {
+          throw nodeErr('ERR_INVALID_STATE', 'Invalid state: BYOB request has already been responded to', TypeError);
+        }
+        if (typeof bytesWritten !== 'number' || !Number.isInteger(bytesWritten) || bytesWritten < 0) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', 'bytesWritten must be a non-negative integer', RangeError);
+        }
+        const v = this._view;
+        this._view = null;
+        this._respond(bytesWritten, v);
+      }
+      respondWithNewView(view) {
+        if (!(this instanceof ReadableStreamBYOBRequest)) {
+          throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type ReadableStreamBYOBRequest', TypeError);
+        }
+        if (this._view === null) {
+          throw nodeErr('ERR_INVALID_STATE', 'Invalid state: BYOB request has already been responded to', TypeError);
+        }
+        if (!ArrayBuffer.isView(view)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "view" argument must be an instance of ArrayBufferView.', TypeError);
+        }
+        this._view = null;
+        this._respondWithNewView(view);
+      }
+    }
+
+    class ReadableByteStreamController {
+      constructor(innerCtrl, byobState) {
+        this._inner = innerCtrl;
+        this._byobState = byobState;
+      }
+      get byobRequest() { return this._byobState.currentRequest; }
+      get desiredSize() { return this._inner.desiredSize; }
+      enqueue(chunk) {
+        if (this._byobState.closed) {
+          throw nodeErr('ERR_INVALID_STATE', 'Invalid state: Controller is already closed', TypeError);
+        }
+        if (!ArrayBuffer.isView(chunk)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be an instance of ArrayBufferView.', TypeError);
+        }
+        const copy = new Uint8Array(chunk.byteLength);
+        copy.set(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+        this._inner.enqueue(copy);
+      }
+      close() {
+        if (this._byobState.closed) {
+          throw nodeErr('ERR_INVALID_STATE', 'Invalid state: Controller is already closed', TypeError);
+        }
+        this._byobState.closed = true;
+        this._inner.close();
+      }
+      error(e) {
+        this._byobState.closed = true;
+        this._inner.error(e);
+      }
+    }
+
+    class ReadableStreamBYOBReader {
+      constructor(stream) {
+        if (!stream || typeof stream.getReader !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'ReadableStreamBYOBReader requires a ReadableStream', TypeError);
+        }
+        if (!stream[kIsByteStream]) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'Cannot create a BYOB reader for a non-byte ReadableStream', TypeError);
+        }
+        this[kByobInner] = NativeRS.prototype.getReader.call(stream);
+        this[kByobLeftover] = null;
+        this[kByobReleased] = false;
+        this._readChain = Promise.resolve();
+        this._stream = stream;
+      }
+      get closed() { return this[kByobInner].closed; }
+      read(view) {
+        if (this[kByobReleased]) {
+          return Promise.reject(nodeErr('ERR_INVALID_STATE', 'Invalid state: Reader is released', TypeError));
+        }
+        if (!ArrayBuffer.isView(view)) {
+          return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "view" argument must be an instance of ArrayBufferView.', TypeError));
+        }
+        if (view.byteLength === 0) {
+          return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "view" argument must have a non-zero byteLength.', TypeError));
+        }
+        const doRead = async () => {
+          if (this[kByobReleased]) {
+            throw nodeErr('ERR_INVALID_STATE', 'Invalid state: Reader is released', TypeError);
+          }
+          const ViewCtor = view.constructor;
+          const dst = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+          let chunk = this[kByobLeftover];
+          this[kByobLeftover] = null;
+          if (!chunk || chunk.byteLength === 0) {
+            const st = this._stream && this._stream[kByobStateSym];
+            if (st) st.pendingReadView = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+            let r;
+            try {
+              if (st && typeof st.deferredPull === 'function') {
+                const runDeferred = st.deferredPull;
+                st.deferredPull = null;
+                await runDeferred();
+              }
+              r = await this[kByobInner].read();
+            } finally {
+              if (st) st.pendingReadView = null;
+            }
+            if (r.done) {
+              return {
+                done: true,
+                value: ViewCtor === DataView
+                  ? new DataView(view.buffer, view.byteOffset, 0)
+                  : new ViewCtor(view.buffer, view.byteOffset, 0),
+              };
+            }
+            const raw = r.value;
+            chunk = raw instanceof Uint8Array
+              ? raw
+              : (ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : new Uint8Array(raw));
+          }
+          const elemSize = ViewCtor.BYTES_PER_ELEMENT || 1;
+          const avail = Math.min(dst.byteLength, chunk.byteLength);
+          const toCopy = avail - (avail % elemSize);
+          if (toCopy > 0) {
+            dst.set(chunk.subarray(0, toCopy), 0);
+          }
+          if (toCopy < chunk.byteLength) {
+            this[kByobLeftover] = chunk.subarray(toCopy);
+          }
+          const outView = ViewCtor === DataView
+            ? new DataView(view.buffer, view.byteOffset, toCopy)
+            : new ViewCtor(view.buffer, view.byteOffset, toCopy / elemSize);
+          return { done: false, value: outView };
+        };
+        const p = this._readChain.then(doRead, doRead);
+        this._readChain = p.catch(() => {});
+        return p;
+      }
+      cancel(reason) {
+        if (this[kByobReleased]) {
+          return Promise.reject(nodeErr('ERR_INVALID_STATE', 'Invalid state: Reader is released', TypeError));
+        }
+        this[kByobLeftover] = null;
+        return this[kByobInner].cancel(reason);
+      }
+      releaseLock() {
+        if (this[kByobReleased]) return;
+        this[kByobReleased] = true;
+        this[kByobLeftover] = null;
+        try { this[kByobInner].releaseLock(); } catch {}
+      }
+    }
+
+    function WrappedReadableStream(underlyingSource, strategy) {
+      if (!(this instanceof WrappedReadableStream)) {
+        throw new TypeError("Class constructor ReadableStream cannot be invoked without 'new'");
+      }
+      const ALS = builtins.async_hooks && builtins.async_hooks.AsyncLocalStorage;
+      const bindAls = (fn, selfObj) => {
+        if (typeof fn !== 'function') return fn;
+        if (ALS && typeof ALS.bind === 'function') {
+          const bound = ALS.bind(fn);
+          return function(...a) { return bound.apply(selfObj, a); };
+        }
+        return fn.bind(selfObj);
+      };
+      if (underlyingSource && typeof underlyingSource === 'object' && underlyingSource.type === 'direct') {
+        const directStart = bindAls(underlyingSource.start, underlyingSource);
+        const directPull = bindAls(underlyingSource.pull, underlyingSource);
+        const directCancel = bindAls(underlyingSource.cancel, underlyingSource);
+        let directCtrl = null;
+        let closed = false;
+        const makeDirectCtrl = (c) => ({
+          write(chunk) {
+            if (closed) return 0;
+            const u8 = typeof chunk === 'string'
+              ? Buffer.from(chunk, 'utf8')
+              : (ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(String(chunk), 'utf8'));
+            c.enqueue(u8);
+            return u8.byteLength;
+          },
+          flush() { return 0; },
+          end(chunk) {
+            if (chunk !== undefined) this.write(chunk);
+            if (!closed) { closed = true; try { c.close(); } catch {} }
+            return 0;
+          },
+          close() {
+            if (!closed) { closed = true; try { c.close(); } catch {} }
+          },
+          error(err) {
+            closed = true;
+            try { c.error(err); } catch {}
+          },
+        });
+        const directSource = {
+          start(c) {
+            directCtrl = makeDirectCtrl(c);
+            if (typeof directStart === 'function') return directStart(directCtrl);
+          },
+          pull(c) {
+            if (!directCtrl) directCtrl = makeDirectCtrl(c);
+            if (typeof directPull === 'function') return directPull(directCtrl);
+          },
+          cancel(reason) {
+            closed = true;
+            if (typeof directCancel === 'function') return directCancel(reason);
+          },
+        };
+        return arguments.length <= 1 ? new NativeRS(directSource) : new NativeRS(directSource, strategy);
+      }
+      if (underlyingSource && typeof underlyingSource === 'object' && underlyingSource.type === 'bytes') {
+        if (strategy && typeof strategy === 'object' && strategy.size !== undefined) {
+          throw new RangeError('A byte stream queuing strategy cannot have a size() function');
+        }
+        const byteStart = bindAls(underlyingSource.start, underlyingSource);
+        const bytePull = bindAls(underlyingSource.pull, underlyingSource);
+        const byteCancel = bindAls(underlyingSource.cancel, underlyingSource);
+        const byobState = {
+          currentRequest: null,
+          closed: false,
+          pendingReadView: null,
+          startPromise: null,
+          pullChain: Promise.resolve(),
+        };
+        let byteCtrl = null;
+        const autoSize = underlyingSource.autoAllocateChunkSize;
+        if (autoSize !== undefined && (!Number.isInteger(autoSize) || autoSize <= 0)) {
+          throw new RangeError('autoAllocateChunkSize must be a positive integer');
+        }
+        const innerStrategy = strategy && typeof strategy === 'object' && strategy.highWaterMark !== undefined
+          ? { highWaterMark: Number(strategy.highWaterMark) }
+          : { highWaterMark: 0 };
+        const rs = new NativeRS({
+          start(c) {
+            byteCtrl = new ReadableByteStreamController(c, byobState);
+            if (typeof byteStart === 'function') {
+              const res = byteStart(byteCtrl);
+              byobState.startPromise = Promise.resolve(res);
+              return res;
+            }
+          },
+          pull(c) {
+            if (!byteCtrl) byteCtrl = new ReadableByteStreamController(c, byobState);
+            const runPull = () => {
+              const reqView = byobState.pendingReadView || (autoSize ? new Uint8Array(autoSize) : null);
+              byobState.pendingReadView = null;
+              const exec = async () => {
+                if (byobState.startPromise) {
+                  await byobState.startPromise;
+                  byobState.startPromise = null;
+                }
+                if (byobState.closed) return;
+                if (reqView) {
+                  byobState.currentRequest = new ReadableStreamBYOBRequest(
+                    reqView,
+                    (bytesWritten, v) => {
+                      byobState.currentRequest = null;
+                      if (bytesWritten > 0) c.enqueue(v.slice(0, bytesWritten));
+                    },
+                    (newView) => {
+                      byobState.currentRequest = null;
+                      const b = new Uint8Array(newView.buffer, newView.byteOffset, newView.byteLength);
+                      if (b.byteLength > 0) c.enqueue(b.slice());
+                    },
+                  );
+                }
+                if (typeof bytePull === 'function') {
+                  await bytePull(byteCtrl);
+                }
+              };
+              const next = byobState.pullChain.then(exec, exec);
+              byobState.pullChain = next.catch(() => {});
+              return next;
+            };
+            if (!byobState.pendingReadView && !autoSize) {
+              byobState.deferredPull = runPull;
+              return;
+            }
+            return runPull();
+          },
+          cancel(reason) {
+            byobState.closed = true;
+            if (typeof byteCancel === 'function') return byteCancel(reason);
+          },
+        }, innerStrategy);
+        rs[kIsByteStream] = true;
+        rs[kByobStateSym] = byobState;
+        return rs;
+      }
+      if (underlyingSource && typeof underlyingSource === 'object' && ALS && typeof ALS.bind === 'function' &&
+          (typeof underlyingSource.start === 'function' || typeof underlyingSource.pull === 'function' || typeof underlyingSource.cancel === 'function')) {
+        const wrappedSource = Object.assign({}, underlyingSource);
+        if (typeof underlyingSource.start === 'function') wrappedSource.start = bindAls(underlyingSource.start, underlyingSource);
+        if (typeof underlyingSource.pull === 'function') wrappedSource.pull = bindAls(underlyingSource.pull, underlyingSource);
+        if (typeof underlyingSource.cancel === 'function') wrappedSource.cancel = bindAls(underlyingSource.cancel, underlyingSource);
+        return arguments.length === 1 ? new NativeRS(wrappedSource) : new NativeRS(wrappedSource, strategy);
+      }
+      return arguments.length === 0 ? new NativeRS() : (arguments.length === 1 ? new NativeRS(underlyingSource) : new NativeRS(underlyingSource, strategy));
+    }
+    WrappedReadableStream.prototype = NativeRS.prototype;
+    Object.setPrototypeOf(WrappedReadableStream, NativeRS);
+    const origGetReader = NativeRS.prototype.getReader;
+    NativeRS.prototype.getReader = function getReader(options) {
+      if (options !== undefined) {
+        if (options === null || typeof options !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        if (options.mode !== undefined) {
+          if (options.mode === 'byob') {
+            return new ReadableStreamBYOBReader(this);
+          }
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.mode' is invalid. Received '${options.mode}'`, TypeError);
+        }
+      }
+      const reader = origGetReader.apply(this, arguments);
+      if (reader && reader.closed && typeof reader.closed.catch === 'function') {
+        reader.closed.catch(() => {});
+      }
+      return reader;
+    };
+    Object.defineProperty(WrappedReadableStream, '__home_byte_stream_wrapped', { value: true });
+
+    let DefaultReaderCtor = globalThis.ReadableStreamDefaultReader;
+    if (typeof DefaultReaderCtor !== 'function') {
+      try {
+        const tmpR = new NativeRS().getReader();
+        if (tmpR && tmpR.constructor && tmpR.constructor !== Object) {
+          DefaultReaderCtor = tmpR.constructor;
+          globalThis.ReadableStreamDefaultReader = DefaultReaderCtor;
+        }
+        tmpR.releaseLock();
+      } catch {}
+    }
+
+    globalThis.ReadableStream = WrappedReadableStream;
+    globalThis.ReadableStreamBYOBReader = ReadableStreamBYOBReader;
+    globalThis.ReadableStreamBYOBRequest = ReadableStreamBYOBRequest;
+    globalThis.ReadableByteStreamController = ReadableByteStreamController;
+    const webExtras = {
+      ReadableStream: WrappedReadableStream,
+      ReadableStreamBYOBReader,
+      ReadableStreamBYOBRequest,
+      ReadableByteStreamController,
+    };
+    if (typeof DefaultReaderCtor === 'function') webExtras.ReadableStreamDefaultReader = DefaultReaderCtor;
+    if (builtins['stream/web']) Object.assign(builtins['stream/web'], webExtras);
+    if (builtins['node:stream/web'] && builtins['node:stream/web'] !== builtins['stream/web']) {
+      Object.assign(builtins['node:stream/web'], webExtras);
+    }
+    for (const bName of ['ReadableStreamBYOBReader', 'ReadableStreamBYOBRequest', 'ReadableByteStreamController']) {
+      const cls = globalThis[bName];
+      if (cls && cls.prototype) {
+        try {
+          Object.defineProperty(cls.prototype, Symbol.toStringTag, {
+            configurable: true, enumerable: false, value: bName, writable: false,
+          });
+        } catch {}
+      }
+    }
+    if (ReadableStreamBYOBReader.prototype && typeof ReadableStreamBYOBReader.prototype.releaseLock === 'function' && !ReadableStreamBYOBReader.prototype.releaseLock.__home_closed_handled) {
+      const origRl = ReadableStreamBYOBReader.prototype.releaseLock;
+      const wrappedRl = function releaseLock() {
+        const res = origRl.apply(this, arguments);
+        try { const c = this && this.closed; if (c && typeof c.catch === 'function') c.catch(() => {}); } catch {}
+        return res;
+      };
+      try { Object.defineProperty(wrappedRl, '__home_closed_handled', { value: true }); } catch {}
+      Object.defineProperty(ReadableStreamBYOBReader.prototype, 'releaseLock', { value: wrappedRl, writable: true, enumerable: true, configurable: true });
+    }
+  }
+
+  };
+
   return out;
+};
+
+globalThis.__home_tool_make_redis_client = function(BufferCtor, builtins) {
+    // RESP2/RESP3 TCP/TLS RedisClient implementation for Bun.RedisClient and `bun` module.
+    const makeRedisClientClass = () => {
+      const RESP_ERR_TAG = Symbol('home.redisRespError');
+      const encodeArg = (arg) => {
+        if (BufferCtor && BufferCtor.isBuffer(arg)) return arg;
+        if (ArrayBuffer.isView(arg)) return BufferCtor.from(arg.buffer, arg.byteOffset, arg.byteLength);
+        if (arg instanceof ArrayBuffer) return BufferCtor.from(arg);
+        return BufferCtor.from(String(arg), 'utf8');
+      };
+      const encodeCommand = (parts) => {
+        const chunks = [BufferCtor.from(`*${parts.length}\r\n`, 'utf8')];
+        for (let i = 0; i < parts.length; i++) {
+          const b = encodeArg(parts[i]);
+          chunks.push(BufferCtor.from(`$${b.length}\r\n`, 'utf8'), b, BufferCtor.from('\r\n', 'utf8'));
+        }
+        return BufferCtor.concat(chunks);
+      };
+      const findCrlf = (buf, start) => {
+        for (let i = start; i + 1 < buf.length; i++) {
+          if (buf[i] === 13 && buf[i + 1] === 10) return i;
+        }
+        return -1;
+      };
+      const makeRespError = (msg) => {
+        const err = new Error(msg);
+        err.name = 'RedisError';
+        err.code = 'ERR_REDIS_ERROR';
+        return { [RESP_ERR_TAG]: err };
+      };
+      const parseRespFrame = (buf, offset) => {
+        if (offset >= buf.length) return null;
+        const prefix = buf[offset];
+        const lineEnd = findCrlf(buf, offset + 1);
+        if (lineEnd === -1) return null;
+        const line = buf.subarray(offset + 1, lineEnd).toString('utf8');
+        const next = lineEnd + 2;
+        if (prefix === 43) return { value: line, nextOffset: next }; // '+'
+        if (prefix === 45) return { value: makeRespError(line), nextOffset: next }; // '-'
+        if (prefix === 58) { // ':'
+          const n = Number(line);
+          return { value: Number.isSafeInteger(n) ? n : BigInt(line), nextOffset: next };
+        }
+        if (prefix === 95) return { value: null, nextOffset: next }; // '_'
+        if (prefix === 35) return { value: line === 't', nextOffset: next }; // '#'
+        if (prefix === 44) { // ','
+          const v = line === 'inf' ? Infinity : (line === '-inf' ? -Infinity : (line === 'nan' ? NaN : Number(line)));
+          return { value: v, nextOffset: next };
+        }
+        if (prefix === 40) return { value: BigInt(line), nextOffset: next }; // '('
+        if (prefix === 36 || prefix === 33 || prefix === 61) { // '$', '!', '='
+          const len = parseInt(line, 10);
+          if (len < 0) return { value: null, nextOffset: next };
+          if (next + len + 2 > buf.length) return null;
+          const body = buf.subarray(next, next + len).toString('utf8');
+          const after = next + len + 2;
+          if (prefix === 33) return { value: makeRespError(body), nextOffset: after };
+          if (prefix === 61) return { value: body.length >= 4 && body[3] === ':' ? body.slice(4) : body, nextOffset: after };
+          return { value: body, nextOffset: after };
+        }
+        if (prefix === 42 || prefix === 126 || prefix === 62) { // '*', '~', '>'
+          const count = parseInt(line, 10);
+          if (count < 0) return { value: null, nextOffset: next };
+          const arr = new Array(count);
+          let cur = next;
+          for (let i = 0; i < count; i++) {
+            const elem = parseRespFrame(buf, cur);
+            if (!elem) return null;
+            arr[i] = elem.value && typeof elem.value === 'object' && elem.value[RESP_ERR_TAG]
+              ? elem.value[RESP_ERR_TAG]
+              : elem.value;
+            cur = elem.nextOffset;
+          }
+          return { value: arr, nextOffset: cur, isPush: prefix === 62 };
+        }
+        if (prefix === 37) { // '%'
+          const count = parseInt(line, 10);
+          if (count < 0) return { value: null, nextOffset: next };
+          const mapObj = {};
+          let cur = next;
+          for (let i = 0; i < count; i++) {
+            const kFrame = parseRespFrame(buf, cur);
+            if (!kFrame) return null;
+            const vFrame = parseRespFrame(buf, kFrame.nextOffset);
+            if (!vFrame) return null;
+            const k = kFrame.value === null ? 'null' : String(kFrame.value);
+            mapObj[k] = vFrame.value && typeof vFrame.value === 'object' && vFrame.value[RESP_ERR_TAG]
+              ? vFrame.value[RESP_ERR_TAG]
+              : vFrame.value;
+            cur = vFrame.nextOffset;
+          }
+          return { value: mapObj, nextOffset: cur };
+        }
+        return { value: makeRespError(`Invalid RESP prefix byte: ${prefix}`), nextOffset: next };
+      };
+      const parseRedisUrl = (rawUrl, options) => {
+        const opts = options && typeof options === 'object' ? options : {};
+        const fallback = (globalThis.process && globalThis.process.env && (globalThis.process.env.VALKEY_URL || globalThis.process.env.REDIS_URL)) || 'redis://localhost:6379';
+        const urlStr = rawUrl === undefined || rawUrl === null || rawUrl === '' ? fallback : String(rawUrl);
+        let parsed;
+        try { parsed = new globalThis.URL(urlStr); } catch {
+          throw new TypeError(`Invalid Redis URL: ${urlStr}`);
+        }
+        const proto = parsed.protocol.toLowerCase();
+        const isUnix = proto === 'redis+unix:' || proto === 'valkey+unix:';
+        const useTls = proto === 'rediss:' || proto === 'valkeys:' || proto === 'redis+tls:' || proto === 'valkey+tls:' || Boolean(opts.tls);
+        const host = parsed.hostname || '127.0.0.1';
+        const port = parsed.port ? Number(parsed.port) : 6379;
+        const username = parsed.username ? decodeURIComponent(parsed.username) : '';
+        const password = parsed.password ? decodeURIComponent(parsed.password) : '';
+        const dbMatch = !isUnix && parsed.pathname ? /^\/(\d+)$/.exec(parsed.pathname) : null;
+        const db = dbMatch ? parseInt(dbMatch[1], 10) : 0;
+        const socketPath = isUnix ? decodeURIComponent(parsed.pathname) : null;
+        return { host, port, username, password, db, useTls, socketPath, opts };
+      };
+      return class RedisClient {
+        constructor(url, options) {
+          this._cfg = parseRedisUrl(url, options);
+          this._socket = null;
+          this._connected = false;
+          this._closed = false;
+          this._connectPromise = null;
+          this._recvBuf = BufferCtor.alloc(0);
+          this._inFlight = [];
+          this._offlineQueue = [];
+          this.onconnect = null;
+          this.onclose = null;
+        }
+        get connected() { return this._connected; }
+        get bufferedAmount() { return this._socket && typeof this._socket.writableLength === 'number' ? this._socket.writableLength : 0; }
+        connect() {
+          if (this._connected && this._socket && !this._socket.destroyed) return Promise.resolve();
+          if (this._connectPromise) return this._connectPromise;
+          this._closed = false;
+          this._connectPromise = new Promise((resolve, reject) => {
+            const netMod = builtins.net || builtins['node:net'];
+            const tlsMod = builtins.tls || builtins['node:tls'];
+            const cfg = this._cfg;
+            let sock;
+            const onConn = () => {
+              this._connected = true;
+              const helloArgs = ['HELLO', '3'];
+              if (cfg.password) {
+                helloArgs.push('AUTH', cfg.username || 'default', cfg.password);
+              }
+              const handshake = this._sendRaw(helloArgs, true).catch(() => {
+                if (cfg.password) {
+                  const authArgs = cfg.username ? ['AUTH', cfg.username, cfg.password] : ['AUTH', cfg.password];
+                  return this._sendRaw(authArgs, true);
+                }
+                return null;
+              }).then(() => {
+                if (cfg.db > 0) return this._sendRaw(['SELECT', String(cfg.db)], true);
+                return null;
+              });
+              handshake.then(() => {
+                this._connectPromise = null;
+                this._flushOfflineQueue();
+                if (typeof this.onconnect === 'function') {
+                  try { this.onconnect(); } catch {}
+                }
+                resolve();
+              }, (err) => {
+                this._connectPromise = null;
+                this._failAll(err);
+                reject(err);
+              });
+            };
+            try {
+              if (cfg.useTls && tlsMod && typeof tlsMod.connect === 'function') {
+                const tlsOpts = typeof cfg.opts.tls === 'object' && cfg.opts.tls !== null ? Object.assign({}, cfg.opts.tls) : {};
+                tlsOpts.host = cfg.host;
+                tlsOpts.port = cfg.port;
+                sock = tlsMod.connect(tlsOpts, onConn);
+              } else if (cfg.socketPath) {
+                sock = netMod.createConnection({ path: cfg.socketPath }, onConn);
+              } else {
+                sock = netMod.createConnection({ host: cfg.host, port: cfg.port }, onConn);
+              }
+            } catch (err) {
+              this._connectPromise = null;
+              reject(err);
+              return;
+            }
+            this._socket = sock;
+            sock.on('data', (chunk) => this._onData(chunk));
+            sock.on('error', (err) => {
+              if (this._connectPromise) {
+                this._connectPromise = null;
+                reject(err);
+              }
+              this._failAll(err);
+            });
+            sock.on('close', () => {
+              const wasConnected = this._connected;
+              this._connected = false;
+              this._socket = null;
+              const closeErr = new Error('Connection closed');
+              closeErr.code = 'ERR_REDIS_CONNECTION_CLOSED';
+              if (this._connectPromise) {
+                this._connectPromise = null;
+                reject(closeErr);
+              }
+              this._failAll(closeErr);
+              if (wasConnected && typeof this.onclose === 'function') {
+                try { this.onclose(closeErr); } catch {}
+              }
+            });
+          });
+          return this._connectPromise;
+        }
+        _onData(chunk) {
+          const buf = BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk);
+          this._recvBuf = this._recvBuf.length > 0 ? BufferCtor.concat([this._recvBuf, buf]) : buf;
+          let offset = 0;
+          while (offset < this._recvBuf.length) {
+            const parsed = parseRespFrame(this._recvBuf, offset);
+            if (!parsed) break;
+            offset = parsed.nextOffset;
+            if (parsed.isPush) continue;
+            const pending = this._inFlight.shift();
+            if (!pending) continue;
+            if (parsed.value && typeof parsed.value === 'object' && parsed.value[RESP_ERR_TAG]) {
+              pending.reject(parsed.value[RESP_ERR_TAG]);
+            } else {
+              pending.resolve(parsed.value);
+            }
+          }
+          if (offset > 0) {
+            this._recvBuf = offset < this._recvBuf.length ? this._recvBuf.subarray(offset) : BufferCtor.alloc(0);
+          }
+        }
+        _failAll(err) {
+          while (this._inFlight.length > 0) {
+            this._inFlight.shift().reject(err);
+          }
+          while (this._offlineQueue.length > 0) {
+            this._offlineQueue.shift().reject(err);
+          }
+        }
+        _flushOfflineQueue() {
+          while (this._offlineQueue.length > 0 && this._socket && !this._socket.destroyed) {
+            const item = this._offlineQueue.shift();
+            this._inFlight.push({ resolve: item.resolve, reject: item.reject });
+            this._socket.write(item.payload);
+          }
+        }
+        _sendRaw(parts, immediate) {
+          const payload = encodeCommand(parts);
+          return new Promise((resolve, reject) => {
+            if (immediate && this._socket && !this._socket.destroyed) {
+              this._inFlight.push({ resolve, reject });
+              this._socket.write(payload);
+              return;
+            }
+            if (this._connected && !this._connectPromise && this._socket && !this._socket.destroyed) {
+              this._inFlight.push({ resolve, reject });
+              this._socket.write(payload);
+              return;
+            }
+            this._offlineQueue.push({ payload, resolve, reject });
+            this.connect().catch(() => {});
+          });
+        }
+        send(command, args) {
+          if (this._closed) {
+            const err = new Error('Connection closed');
+            err.code = 'ERR_REDIS_CONNECTION_CLOSED';
+            return Promise.reject(err);
+          }
+          const parts = [String(command)];
+          if (Array.isArray(args)) {
+            for (let i = 0; i < args.length; i++) parts.push(args[i]);
+          }
+          return this._sendRaw(parts, false);
+        }
+        ping(msg) { return this.send('PING', msg !== undefined ? [msg] : []); }
+        get(key) { return this.send('GET', [key]); }
+        set(key, value, ...rest) { return this.send('SET', [key, value, ...rest]); }
+        del(...keys) { return this.send('DEL', keys); }
+        exists(key) { return this.send('EXISTS', [key]).then((n) => Boolean(n)); }
+        incr(key) { return this.send('INCR', [key]); }
+        decr(key) { return this.send('DECR', [key]); }
+        expire(key, seconds) { return this.send('EXPIRE', [key, seconds]); }
+        ttl(key) { return this.send('TTL', [key]); }
+        hget(key, field) { return this.send('HGET', [key, field]); }
+        hset(key, ...pairs) { return this.send('HSET', [key, ...pairs]); }
+        hmget(key, fields) { return this.send('HMGET', [key, ...(Array.isArray(fields) ? fields : [fields])]); }
+        hmset(key, fields) { return this.send('HMSET', [key, ...(Array.isArray(fields) ? fields : [fields])]); }
+        hdel(key, ...fields) { return this.send('HDEL', [key, ...fields]); }
+        hgetall(key) { return this.send('HGETALL', [key]); }
+        sadd(key, ...members) { return this.send('SADD', [key, ...members]); }
+        srem(key, ...members) { return this.send('SREM', [key, ...members]); }
+        smembers(key) { return this.send('SMEMBERS', [key]); }
+        sismember(key, member) { return this.send('SISMEMBER', [key, member]).then((n) => Boolean(n)); }
+        lpush(key, ...values) { return this.send('LPUSH', [key, ...values]); }
+        rpush(key, ...values) { return this.send('RPUSH', [key, ...values]); }
+        lpop(key) { return this.send('LPOP', [key]); }
+        rpop(key) { return this.send('RPOP', [key]); }
+        lrange(key, start, stop) { return this.send('LRANGE', [key, start, stop]); }
+        publish(channel, message) { return this.send('PUBLISH', [channel, message]); }
+        close() {
+          this._closed = true;
+          this._connected = false;
+          const sock = this._socket;
+          this._socket = null;
+          const err = new Error('Connection closed');
+          err.code = 'ERR_REDIS_CONNECTION_CLOSED';
+          this._failAll(err);
+          if (sock) {
+            try { sock.destroy(); } catch {}
+          }
+        }
+      };
+    };
+
+  return makeRedisClientClass();
+};
+
+globalThis.__home_tool_init_bc_mc = function(builtins, argError) {
+  const nodeErr = (code, msg, Ctor = Error) => {
+    const e = new Ctor(msg);
+    e.code = code;
+    return e;
+  };
+  // ---- Web BroadcastChannel (in-process & worker-scoped) ----
+  if (typeof globalThis.BroadcastChannel !== 'function' && typeof globalThis.EventTarget === 'function') {
+    const bcRegistry = new Map();
+    const bcState = new WeakMap();
+    function getBcState(ch) {
+      const s = bcState.get(ch);
+      if (!s) {
+        const e = new TypeError('Value of "this" must be of type BroadcastChannel');
+        e.code = 'ERR_INVALID_THIS';
+        throw e;
+      }
+      return s;
+    }
+    class BroadcastChannel extends globalThis.EventTarget {
+      constructor(name) {
+        super();
+        const s = {
+          name: String(name),
+          closed: false,
+          onmessage: null,
+          onmessageerror: null,
+        };
+        bcState.set(this, s);
+        if (!bcRegistry.has(s.name)) bcRegistry.set(s.name, new Set());
+        bcRegistry.get(s.name).add(this);
+      }
+      get name() { return getBcState(this).name; }
+      get onmessage() { return getBcState(this).onmessage; }
+      set onmessage(fn) { getBcState(this).onmessage = typeof fn === 'function' ? fn : null; }
+      get onmessageerror() { return getBcState(this).onmessageerror; }
+      set onmessageerror(fn) { getBcState(this).onmessageerror = typeof fn === 'function' ? fn : null; }
+      ref() { return this; }
+      unref() { return this; }
+      postMessage(data) {
+        const s = getBcState(this);
+        if (s.closed) throw Object.assign(new Error('Channel is closed'), { name: 'InvalidStateError' });
+        const peers = bcRegistry.get(s.name);
+        if (!peers) return;
+        const snapshot = Array.from(peers);
+        const cloneOne = () => {
+          if (data && typeof data === 'object' && typeof data[Symbol.for('home.cloneBlockList')] === 'function') {
+            return data[Symbol.for('home.cloneBlockList')]();
+          }
+          return typeof globalThis.structuredClone === 'function' ? globalThis.structuredClone(data) : data;
+        };
+        for (const peer of snapshot) {
+          const ps = bcState.get(peer);
+          if (peer === this || !ps || ps.closed) continue;
+          const peerData = cloneOne();
+          queueMicrotask(() => {
+            if (ps.closed) return;
+            const ev = typeof globalThis.MessageEvent === 'function'
+              ? new globalThis.MessageEvent('message', { data: peerData, origin: '', source: null })
+              : Object.assign(new Event('message'), { data: peerData, origin: '', source: null });
+            try { Object.defineProperty(ev, 'target', { value: peer, configurable: true }); } catch {}
+            try { Object.defineProperty(ev, 'currentTarget', { value: peer, configurable: true }); } catch {}
+            if (typeof ps.onmessage === 'function') ps.onmessage(ev);
+            if (!ps.closed) peer.dispatchEvent(ev);
+          });
+        }
+      }
+      close() {
+        const s = getBcState(this);
+        if (s.closed) return;
+        s.closed = true;
+        const peers = bcRegistry.get(s.name);
+        if (peers) {
+          peers.delete(this);
+          if (peers.size === 0) bcRegistry.delete(s.name);
+        }
+      }
+      [Symbol.for('nodejs.util.inspect.custom')](depth, opts) {
+        const s = getBcState(this);
+        if (depth < 0) return 'BroadcastChannel';
+        const nameRepr = `'${String(s.name).replace(/'/g, "\\'")}'`;
+        const activeRepr = String(!s.closed);
+        const single = `BroadcastChannel { name: ${nameRepr}, active: ${activeRepr} }`;
+        const breakLen = opts && typeof opts.breakLength === 'number' ? opts.breakLength : 80;
+        if (single.length > breakLen) {
+          if (opts && opts.compact === true) {
+            return `BroadcastChannel { name:\n   ${nameRepr},\n  active:\n   ${activeRepr} }`;
+          }
+          return `BroadcastChannel {\n  name: ${nameRepr},\n  active: ${activeRepr}\n}`;
+        }
+        return single;
+      }
+    }
+    globalThis.BroadcastChannel = BroadcastChannel;
+  }
+
+  // ---- Web MessageChannel / MessagePort ----
+  if (typeof globalThis.MessageChannel !== 'function' && typeof globalThis.EventTarget === 'function') {
+    const mpState = new WeakMap();
+    const mcState = new WeakMap();
+    function getMpState(port) {
+      const s = mpState.get(port);
+      if (!s) throw new TypeError('Invalid MessagePort receiver');
+      return s;
+    }
+    function deliverMessage(port, s, data, ports) {
+      if (s.closed) return;
+      const portList = Array.isArray(ports) ? ports : [];
+      queueMicrotask(() => {
+        if (s.closed) return;
+        const ev = typeof globalThis.MessageEvent === 'function'
+          ? new globalThis.MessageEvent('message', { data, ports: portList })
+          : Object.assign(new Event('message'), { data, ports: Object.freeze(portList.slice()) });
+        port.dispatchEvent(ev);
+        if (typeof s.onmessage === 'function') s.onmessage(ev);
+      });
+    }
+    class MessagePort extends globalThis.EventTarget {
+      constructor() {
+        super();
+        mpState.set(this, {
+          peer: null,
+          closed: false,
+          started: false,
+          queue: [],
+          onmessage: null,
+          onmessageerror: null,
+        });
+      }
+      get onmessage() { return getMpState(this).onmessage; }
+      set onmessage(fn) {
+        const s = getMpState(this);
+        s.onmessage = typeof fn === 'function' ? fn : null;
+        if (s.onmessage) this.start();
+      }
+      get onmessageerror() { return getMpState(this).onmessageerror; }
+      set onmessageerror(fn) { getMpState(this).onmessageerror = typeof fn === 'function' ? fn : null; }
+      start() {
+        const s = getMpState(this);
+        if (s.started) return;
+        s.started = true;
+        const pending = s.queue.splice(0);
+        for (const item of pending) deliverMessage(this, s, item.data, item.ports);
+      }
+      postMessage(data, transfer) {
+        const s = getMpState(this);
+        if (s.closed || !s.peer) return;
+        const peerState = mpState.get(s.peer);
+        if (!peerState || peerState.closed) return;
+        const transferList = Array.isArray(transfer)
+          ? transfer
+          : (transfer && typeof transfer === 'object' && Array.isArray(transfer.transfer) ? transfer.transfer : null);
+        const transferredPorts = [];
+        const nonPortTransfers = [];
+        if (transferList) {
+          for (let i = 0; i < transferList.length; i++) {
+            const item = transferList[i];
+            if (item instanceof MessagePort) transferredPorts.push(item);
+            else nonPortTransfers.push(item);
+          }
+        }
+        let cloned;
+        if (typeof globalThis.structuredClone === 'function') {
+          try {
+            cloned = nonPortTransfers.length > 0
+              ? globalThis.structuredClone(data, { transfer: nonPortTransfers })
+              : globalThis.structuredClone(data);
+          } catch {
+            cloned = data;
+          }
+        } else {
+          cloned = data;
+        }
+        if (peerState.started) deliverMessage(s.peer, peerState, cloned, transferredPorts);
+        else peerState.queue.push({ data: cloned, ports: transferredPorts });
+      }
+      close() {
+        const s = getMpState(this);
+        s.closed = true;
+        s.queue.length = 0;
+      }
+      ref() {}
+      unref() {}
+    }
+    class MessageChannel {
+      constructor() {
+        const port1 = new MessagePort();
+        const port2 = new MessagePort();
+        mpState.get(port1).peer = port2;
+        mpState.get(port2).peer = port1;
+        mcState.set(this, { port1, port2 });
+      }
+      get port1() { return mcState.get(this).port1; }
+      get port2() { return mcState.get(this).port2; }
+    }
+    globalThis.MessagePort = MessagePort;
+    globalThis.MessageChannel = MessageChannel;
+  }
+
+    // 26b. MessagePort.prototype.postMessage transferList ArrayBuffer detachment
+    if (typeof globalThis.MessagePort === 'function' && typeof globalThis.MessagePort.prototype.postMessage === 'function') {
+      const origPostMessage = globalThis.MessagePort.prototype.postMessage;
+      globalThis.MessagePort.prototype.postMessage = function postMessage(message, transfer) {
+        const res = origPostMessage.apply(this, arguments);
+        const list = Array.isArray(transfer) ? transfer : (transfer && Array.isArray(transfer.transfer) ? transfer.transfer : null);
+        if (list) {
+          for (const item of list) {
+            if (item instanceof ArrayBuffer) {
+              try { Object.defineProperty(item, '_homeDetached', { value: true, configurable: true }); } catch {}
+              if (typeof item.transfer === 'function') {
+                try { item.transfer(); } catch {}
+              }
+            }
+          }
+        }
+        return res;
+      };
+    }
+
+  if (typeof globalThis.BroadcastChannel === 'function' && globalThis.BroadcastChannel.prototype) {
+    const BCProto = globalThis.BroadcastChannel.prototype;
+    const origBcInspect = BCProto[Symbol.for('nodejs.util.inspect.custom')];
+    BCProto[Symbol.for('nodejs.util.inspect.custom')] = function bcCustomInspect(depth, opts) {
+      if (!(this instanceof globalThis.BroadcastChannel)) {
+        throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type BroadcastChannel', TypeError);
+      }
+      if (depth < 0) return 'BroadcastChannel';
+      if (typeof origBcInspect === 'function') {
+        try { return origBcInspect.call(this, depth, opts); } catch {}
+      }
+      const nameRepr = `'${String(this.name).replace(/'/g, "\\'")}'`;
+      const activeRepr = String(this._closed !== true);
+      return `BroadcastChannel { name: ${nameRepr}, active: ${activeRepr} }`;
+    };
+  }
+
 };
