@@ -2235,13 +2235,13 @@ fn callClosure2I64Naked() callconv(.naked) void {
     } else if (builtin.cpu.arch == .x86_64) {
         if (builtin.os.tag == .windows) {
             asm volatile (
-                \\mov %r8, %r11
-                \\jmp *%r9
+                \\mov %%r8, %%r11
+                \\jmp *%%r9
             );
         } else {
             asm volatile (
-                \\mov %rdx, %r11
-                \\jmp *%rcx
+                \\mov %%rdx, %%r11
+                \\jmp *%%rcx
             );
         }
     } else {
@@ -2260,13 +2260,13 @@ fn callClosure2F64Naked() callconv(.naked) void {
     } else if (builtin.cpu.arch == .x86_64) {
         if (builtin.os.tag == .windows) {
             asm volatile (
-                \\mov %r8, %r11
-                \\jmp *%r9
+                \\mov %%r8, %%r11
+                \\jmp *%%r9
             );
         } else {
             asm volatile (
-                \\mov %rdi, %r11
-                \\jmp *%rsi
+                \\mov %%rdi, %%r11
+                \\jmp *%%rsi
             );
         }
     } else {
@@ -6046,13 +6046,13 @@ fn callClosure0Naked() callconv(.naked) void {
     } else if (builtin.cpu.arch == .x86_64) {
         if (builtin.os.tag == .windows) {
             asm volatile (
-                \\mov %rcx, %r11
-                \\jmp *%rdx
+                \\mov %%rcx, %%r11
+                \\jmp *%%rdx
             );
         } else {
             asm volatile (
-                \\mov %rdi, %r11
-                \\jmp *%rsi
+                \\mov %%rdi, %%r11
+                \\jmp *%%rsi
             );
         }
     } else {
