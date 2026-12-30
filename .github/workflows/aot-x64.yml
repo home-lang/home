@@ -1,0 +1,65 @@
+name: Compiled TypeScript programs on x64
+
+# native.yml only cross-compiles for x64 Macs. This runs what the TypeScript AOT
+# compiler generates for x64, under Rosetta. The paths are the packages that decide
+# what a compiled program does.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/ts_aot/**'
+      - 'packages/runtime/src/aot_rt/**'
+      - 'packages/codegen/**'
+      - 'packages/hir/**'
+      - 'packages/string_interner/**'
+      - 'packages/ts_lexer/**'
+      - 'packages/ts_parser/**'
+      - 'packages/ts_diagnostics/**'
+      - 'build.zig'
+      - '.github/workflows/aot-x64.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'packages/ts_aot/**'
+      - 'packages/runtime/src/aot_rt/**'
+      - 'packages/codegen/**'
+      - 'packages/hir/**'
+      - 'packages/string_interner/**'
+      - 'packages/ts_lexer/**'
+      - 'packages/ts_parser/**'
+      - 'packages/ts_diagnostics/**'
+      - 'build.zig'
+      - '.github/workflows/aot-x64.yml'
+  workflow_dispatch:
+
+# Pushes to main come faster than a macOS runner, so a run there is left to finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  aot-x64:
+    name: Compile and run (Rosetta)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.0-dev.2163+89ff10d56'
+
+      - name: Install Rosetta
+        run: arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
+
+      # The end-to-end tests skip themselves without this archive.
+      - name: Build the runtime library of compiled programs
+        run: zig build home-aot-rt -Dtarget=x86_64-macos
+
+      - name: Compile and run the end-to-end programs
+        run: zig build test -Dtarget=x86_64-macos -frosetta -Dfilter=ts_aot --summary all

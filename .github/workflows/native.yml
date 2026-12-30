@@ -193,31 +193,6 @@ jobs:
           path: zig-out/bin/home.exe
           retention-days: 7
 
-  # The matrix only cross-compiles for x64 Macs. This runs what the TypeScript
-  # AOT compiler generates for x64, under Rosetta. It is a job of its own so it
-  # can finish before the next push to main cancels the run.
-  aot-x64:
-    name: Compiled TypeScript programs on x64 (Rosetta)
-    runs-on: macos-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: '0.17.0-dev.2163+89ff10d56'
-
-      - name: Install Rosetta
-        run: arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
-
-      # The end-to-end tests skip themselves without this archive.
-      - name: Build the runtime library of compiled programs
-        run: zig build home-aot-rt -Dtarget=x86_64-macos
-
-      - name: Compile and run the end-to-end programs
-        run: zig build test -Dtarget=x86_64-macos -frosetta -Dfilter=ts_aot --summary all
-
   # =========================================================================
   # Test Pass-Count Gate
   # =========================================================================
