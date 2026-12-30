@@ -131,7 +131,12 @@
     const fn = rawEvaluate ? rawEvaluate(wrapped, `${fileURL(fname)}?home-compile`) : (0, eval)(wrapped);
     return fn.call(this.exports, this.exports, localRequire, this, fname, dirname);
   };
-  Object.assign(Module, moduleApi);
+  if (moduleApi && (typeof moduleApi === 'object' || typeof moduleApi === 'function')) {
+    for (const k of Object.keys(moduleApi)) {
+      const desc = Object.getOwnPropertyDescriptor(moduleApi, k);
+      if (desc) Object.defineProperty(Module, k, desc);
+    }
+  }
   // Inventory the namespaces this host actually owns, rather than advertising
   // Node's unavailable modules. Prefer bare aliases; retain prefix-only names.
   // https://nodejs.org/api/module.html#modulebuiltinmodules
@@ -1957,8 +1962,13 @@
   };
   Home.runModule = function(specifier) {
     const modApi = builtins.module || builtins['node:module'];
-    if (modApi && typeof modApi.runMain === 'function' && modApi.runMain !== modApi._defaultRunMain) {
-      return modApi.runMain(specifier);
+    if (modApi) {
+      const rmDesc = Object.getOwnPropertyDescriptor(modApi, 'runMain');
+      if (rmDesc && typeof rmDesc.value === 'function') {
+        const defDesc = Object.getOwnPropertyDescriptor(modApi, '_defaultRunMain');
+        const isDefault = defDesc && !defDesc.get && rmDesc.value === defDesc.value;
+        if (!isDefault) return rmDesc.value.call(modApi, specifier);
+      }
     }
     return load(specifier, null, true);
   };

@@ -1657,12 +1657,29 @@
       return null;
     },
   };
-  const execFactory = globalThis.__home_tool_exec_factory;
-  delete globalThis.__home_tool_exec_factory;
-  const execApi = execFactory(globalThis.__home_tool_child, bufferApi.Buffer, childProcess.execFileSync);
-  childProcess.execFileSync = execApi.execFileSync;
-  childProcess.execSync = execApi.execSync;
-  childProcess.spawnSync = execApi.spawnSync;
+  const nativeChildForExec = globalThis.__home_tool_child;
+  const origCpExecFileSync = childProcess.execFileSync;
+  let _lazyExecApi = null;
+  function ensureExecBase() {
+    if (!_lazyExecApi) {
+      if (typeof globalThis.__home_tool_exec_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('exec_base');
+      }
+      const f = globalThis.__home_tool_exec_factory;
+      delete globalThis.__home_tool_exec_factory;
+      _lazyExecApi = typeof f === 'function' ? f(nativeChildForExec, bufferApi.Buffer, origCpExecFileSync) : {};
+      if (_lazyExecApi.execFileSync && childProcess.execFileSync === lazyExecFileSync) childProcess.execFileSync = _lazyExecApi.execFileSync;
+      if (_lazyExecApi.execSync && childProcess.execSync === lazyExecSync) childProcess.execSync = _lazyExecApi.execSync;
+      if (_lazyExecApi.spawnSync && childProcess.spawnSync === lazySpawnSync) childProcess.spawnSync = _lazyExecApi.spawnSync;
+    }
+    return _lazyExecApi;
+  }
+  const lazyExecFileSync = function execFileSync() { return ensureExecBase().execFileSync.apply(this, arguments); };
+  const lazyExecSync = function execSync() { return ensureExecBase().execSync.apply(this, arguments); };
+  const lazySpawnSync = function spawnSync() { return ensureExecBase().spawnSync.apply(this, arguments); };
+  childProcess.execFileSync = lazyExecFileSync;
+  childProcess.execSync = lazyExecSync;
+  childProcess.spawnSync = lazySpawnSync;
   const accountHomedir = globalThis.__home_tool_account_homedir;
   delete globalThis.__home_tool_account_homedir;
   const nativeParallelism = globalThis.__home_tool_available_parallelism;
@@ -1845,8 +1862,7 @@
   const streamsFactory = globalThis.__home_tool_streams_factory;
   delete globalThis.__home_tool_streams_factory;
   const streamsApi = streamsFactory(eventsApi, bufferApi.Buffer);
-  const zlibFactory = globalThis.__home_tool_zlib_factory;
-  delete globalThis.__home_tool_zlib_factory;
+
   const nativeGzip = globalThis.__home_tool_gzip;
   delete globalThis.__home_tool_gzip;
   const nativeBrotliApi = {
@@ -1929,7 +1945,20 @@
   delete globalThis.__home_tool_get_async_context;
   delete globalThis.__home_tool_swap_async_context;
   const timers = timerFactory(timerSchedule, timerControl, immediateSchedule, getAsyncContext, swapAsyncContext);
-  const zlibApi = zlibFactory(nativeGzip, bufferApi.Buffer, streamsApi.Transform, timers.setImmediate);
+  let _lazyZlibApi = null;
+  function ensureZlibBase() {
+    if (!_lazyZlibApi) {
+      if (typeof globalThis.__home_tool_zlib_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('zlib_base');
+      }
+      const f = globalThis.__home_tool_zlib_factory;
+      delete globalThis.__home_tool_zlib_factory;
+      _lazyZlibApi = typeof f === 'function' ? f(nativeGzip, bufferApi.Buffer, streamsApi.Transform, timers.setImmediate) : {};
+      Object.defineProperty(builtins, 'zlib', { value: _lazyZlibApi, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(builtins, 'node:zlib', { value: _lazyZlibApi, writable: true, enumerable: true, configurable: true });
+    }
+    return _lazyZlibApi;
+  }
   const scheduleFilesystemTask = timers.setTimeout;
   globalThis.setTimeout = timers.setTimeout;
   globalThis.clearTimeout = timers.clearTimeout;
@@ -2002,25 +2031,59 @@
       configurable: true,
     });
   }
-  const vmFactory = globalThis.__home_tool_vm_factory;
   const nativeScript = globalThis.__home_tool_run_script;
-  delete globalThis.__home_tool_vm_factory;
   delete globalThis.__home_tool_run_script;
-  const vmApi = vmFactory(nativeScript);
-  builtins.vm = vmApi;
-  builtins['node:vm'] = vmApi;
+  let _lazyVmBase = null;
+  function ensureVmBase() {
+    if (!_lazyVmBase) {
+      if (typeof globalThis.__home_tool_vm_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('vm_base');
+      }
+      const f = globalThis.__home_tool_vm_factory;
+      delete globalThis.__home_tool_vm_factory;
+      _lazyVmBase = typeof f === 'function' ? f(nativeScript) : {};
+      Object.defineProperty(builtins, 'vm', { value: _lazyVmBase, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(builtins, 'node:vm', { value: _lazyVmBase, writable: true, enumerable: true, configurable: true });
+    }
+    return _lazyVmBase;
+  }
+  for (const vn of ['vm', 'node:vm']) {
+    Object.defineProperty(builtins, vn, {
+      get: ensureVmBase,
+      set(v) { _lazyVmBase = v; Object.defineProperty(builtins, vn, { value: v, writable: true, enumerable: true, configurable: true }); },
+      enumerable: true,
+      configurable: true,
+    });
+  }
   const netFactory = globalThis.__home_tool_net_factory;
   delete globalThis.__home_tool_net_factory;
   const netApi = netFactory();
   builtins.net = netApi;
   builtins['node:net'] = netApi;
-  const dnsFactory = globalThis.__home_tool_dns_factory;
   const nativeDnsLookup = globalThis.__home_tool_dns_lookup;
-  delete globalThis.__home_tool_dns_factory;
   delete globalThis.__home_tool_dns_lookup;
-  const dnsPromises = dnsFactory(nativeDnsLookup, timers.setTimeout, netApi.isIP);
-  builtins['dns/promises'] = dnsPromises;
-  builtins['node:dns/promises'] = dnsPromises;
+  let _lazyDnsPromises = null;
+  function ensureDnsBase() {
+    if (!_lazyDnsPromises) {
+      if (typeof globalThis.__home_tool_dns_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('dns_base');
+      }
+      const f = globalThis.__home_tool_dns_factory;
+      delete globalThis.__home_tool_dns_factory;
+      _lazyDnsPromises = typeof f === 'function' ? f(nativeDnsLookup, timers.setTimeout, netApi.isIP) : {};
+      Object.defineProperty(builtins, 'dns/promises', { value: _lazyDnsPromises, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(builtins, 'node:dns/promises', { value: _lazyDnsPromises, writable: true, enumerable: true, configurable: true });
+    }
+    return _lazyDnsPromises;
+  }
+  for (const dn of ['dns/promises', 'node:dns/promises']) {
+    Object.defineProperty(builtins, dn, {
+      get: ensureDnsBase,
+      set(v) { _lazyDnsPromises = v; Object.defineProperty(builtins, dn, { value: v, writable: true, enumerable: true, configurable: true }); },
+      enumerable: true,
+      configurable: true,
+    });
+  }
   const utilPromise = Promise;
   const utilApply = Reflect.apply;
   const utilPush = Array.prototype.push;
@@ -2255,8 +2318,14 @@
   builtins.constants = legacyConstants;
   builtins['node:constants'] = legacyConstants;
   builtins.util = utilApi;
-  builtins.zlib = zlibApi;
-  builtins['node:zlib'] = zlibApi;
+  for (const zn of ['zlib', 'node:zlib']) {
+    Object.defineProperty(builtins, zn, {
+      get: ensureZlibBase,
+      set(v) { _lazyZlibApi = v; Object.defineProperty(builtins, zn, { value: v, writable: true, enumerable: true, configurable: true }); },
+      enumerable: true,
+      configurable: true,
+    });
+  }
   builtins['node:util'] = utilApi;
   builtins['util/types'] = utilTypes;
   builtins['node:util/types'] = utilTypes;
@@ -2264,11 +2333,28 @@
   builtins['node:readline'] = readlineApi;
   builtins.buffer = bufferApi;
   builtins['node:buffer'] = bufferApi;
-  const stringDecoderFactory = globalThis.__home_tool_string_decoder_factory;
-  delete globalThis.__home_tool_string_decoder_factory;
-  const stringDecoderApi = stringDecoderFactory(bufferApi.Buffer);
-  builtins.string_decoder = stringDecoderApi;
-  builtins['node:string_decoder'] = stringDecoderApi;
+  let _lazyStringDecoder = null;
+  function ensureStringDecoderBase() {
+    if (!_lazyStringDecoder) {
+      if (typeof globalThis.__home_tool_string_decoder_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('string_decoder_base');
+      }
+      const f = globalThis.__home_tool_string_decoder_factory;
+      delete globalThis.__home_tool_string_decoder_factory;
+      _lazyStringDecoder = typeof f === 'function' ? f(bufferApi.Buffer, assertCompatMode) : {};
+      Object.defineProperty(builtins, 'string_decoder', { value: _lazyStringDecoder, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(builtins, 'node:string_decoder', { value: _lazyStringDecoder, writable: true, enumerable: true, configurable: true });
+    }
+    return _lazyStringDecoder;
+  }
+  for (const sn of ['string_decoder', 'node:string_decoder']) {
+    Object.defineProperty(builtins, sn, {
+      get: ensureStringDecoderBase,
+      set(v) { _lazyStringDecoder = v; Object.defineProperty(builtins, sn, { value: v, writable: true, enumerable: true, configurable: true }); },
+      enumerable: true,
+      configurable: true,
+    });
+  }
   builtins.crypto = cryptoApi;
   builtins['node:crypto'] = cryptoApi;
   const ttyFactory = globalThis.__home_tool_tty_factory;
@@ -2966,7 +3052,7 @@
         Buffer: bufferApi.Buffer,
         inspectMod,
         cryptoApi,
-        zlibApi,
+        zlibApi: ensureZlibBase(),
         urlApi,
         posixPath,
         childProcess,

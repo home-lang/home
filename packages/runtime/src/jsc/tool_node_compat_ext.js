@@ -680,11 +680,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // ---- 4. Lazy-loaded node:zlib streaming classes, unzip, crc32, Brotli & Zstd ----
   {
-    const baseZlib = builtins.zlib;
+    const hasZlib = Object.prototype.hasOwnProperty.call(builtins, 'zlib');
+    const origZlibDesc = hasZlib ? Object.getOwnPropertyDescriptor(builtins, 'zlib') : null;
+    let baseZlib = null;
     let zlibExtLoaded = false;
     const ensureZlibExt = () => {
       if (!zlibExtLoaded) {
         zlibExtLoaded = true;
+        baseZlib = origZlibDesc ? (typeof origZlibDesc.get === 'function' ? origZlibDesc.get() : origZlibDesc.value) : {};
         Object.defineProperty(builtins, 'zlib', { value: baseZlib, writable: true, enumerable: true, configurable: true });
         Object.defineProperty(builtins, 'node:zlib', { value: baseZlib, writable: true, enumerable: true, configurable: true });
         if (typeof globalThis.__home_tool_eval_lazy === 'function') globalThis.__home_tool_eval_lazy('node_zlib_ext');
@@ -696,7 +699,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return baseZlib;
     };
-    if (baseZlib) {
+    if (hasZlib) {
       const zNames = ['zlib', 'node:zlib'];
       for (let i = 0; i < zNames.length; i++) {
         const zn = zNames[i];
@@ -1823,262 +1826,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
 
-  // Always install native FileHandle structured-clone transfer codec on globalThis.structuredClone
-  // and on the active worker_threads.MessagePort (whether created by tool_node_extras or above) (#895).
+  // Lazy-loaded FileHandle structured-clone transfer codec (#895)
   {
-    const makeDataCloneErr = (msg) => {
-      const err = new Error(msg);
-      err.name = 'DataCloneError';
-      err.code = 25;
-      return err;
-    };
-    const isBrandedFh = (v) => Boolean(v && typeof v === 'object' && v[kFileHandleBrand] === true);
-    const makeReceiverFh = (fd, filePath) => {
-      const fs = builtins.fs;
-      const h = new EventEmitter();
-      h[kFileHandleBrand] = true;
-      h._nativeFd = fd;
-      h.fd = fd;
-      h._path = filePath;
-      h._closed = fd < 0;
-      h._activeOps = 0;
-      const checkOpen = (sc) => {
-        if (h._closed || h._nativeFd < 0) {
-          const e = new Error(`EBADF: bad file descriptor, ${sc}`);
-          e.code = 'EBADF'; e.syscall = sc; e.errno = -9;
-          throw e;
-        }
-      };
-      h._detachForTransfer = () => {
-        const curFd = h._nativeFd;
-        const p = h._path;
-        h._closed = true;
-        h._nativeFd = -1;
-        h.fd = -1;
-        return { fd: curFd, path: p };
-      };
-      h.stat = async (opts) => { checkOpen('fstat'); return fs.fstatSync ? fs.fstatSync(h._nativeFd, opts) : fs.statSync(h._path, opts); };
-      h.read = async (buffer, offset, length, position) => {
-        checkOpen('read');
-        if (buffer && typeof buffer === 'object' && !(buffer instanceof Uint8Array) && !ArrayBuffer.isView(buffer)) {
-          const o = buffer;
-          buffer = o.buffer !== undefined ? o.buffer : Buffer.alloc(16384);
-          if (!ArrayBuffer.isView(buffer)) {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
-          }
-          offset = o.offset ?? 0;
-          length = o.length ?? (buffer.byteLength - offset);
-          position = o.position ?? null;
-        } else if (offset === null || (typeof offset === 'object' && offset !== null)) {
-          const o = offset || {};
-          offset = o.offset ?? 0;
-          length = o.length ?? (buffer ? buffer.byteLength - offset : 0);
-          position = o.position ?? null;
-        } else {
-          offset = offset ?? 0;
-          position = position ?? null;
-        }
-        if (!buffer) buffer = Buffer.alloc(16384);
-        if (length === undefined || length === null) length = buffer.byteLength - offset;
-        const bytesRead = fs.readSync(h._nativeFd, buffer, offset, length, position);
-        return { bytesRead, buffer };
-      };
-      h.write = async (buffer, offset, length, position) => {
-        checkOpen('write');
-        if (typeof buffer !== 'string' && !ArrayBuffer.isView(buffer)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
-        }
-        if (typeof buffer === 'string') {
-          const posArg = (typeof offset === 'number' && offset !== -1) ? offset : null;
-          const buf = Buffer.from(buffer, typeof length === 'string' ? length : 'utf8');
-          const bytesWritten = fs.writeSync(h._nativeFd, buf, 0, buf.byteLength, posArg);
-          return { bytesWritten, buffer };
-        }
-        const norm = normalizeFsWriteBufferArgs(buffer, offset, length, position);
-        const bytesWritten = fs.writeSync(h._nativeFd, buffer, norm.offset, norm.length, norm.position);
-        return { bytesWritten, buffer };
-      };
-      h.readFile = async (opts) => {
-        checkOpen('read');
-        const chunks = [];
-        let pos = 0;
-        const buf = Buffer.alloc(16384);
-        while (true) {
-          const n = fs.readSync(h._nativeFd, buf, 0, buf.length, pos);
-          if (n <= 0) break;
-          chunks.push(Buffer.from(buf.subarray(0, n)));
-          pos += n;
-        }
-        const all = Buffer.concat(chunks);
-        const enc = typeof opts === 'string' ? opts : (opts && opts.encoding);
-        return enc ? all.toString(enc) : all;
-      };
-      h.close = async () => {
-        if (h._closed) return;
-        const curFd = h._nativeFd;
-        h._closed = true;
-        h._nativeFd = -1;
-        h.fd = -1;
-        if (curFd >= 0) fs.closeSync(curFd);
-        h.emit('close');
-      };
-      h[Symbol.asyncDispose] = async () => { await h.close(); };
-      return h;
-    };
-    const transferClone = (value, transferList) => {
-      const seenTransfer = new Set();
-      const fhSet = new Set();
-      const abSet = new Set();
-      if (transferList !== undefined && transferList !== null) {
-        if (typeof transferList === 'object' && typeof transferList[Symbol.iterator] !== 'function' && Object.prototype.hasOwnProperty.call(transferList, 'transfer')) {
-          transferList = transferList.transfer;
-        }
-      }
-      if (transferList !== undefined && transferList !== null) {
-        if (typeof transferList[Symbol.iterator] !== 'function') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "transferList" argument must be an iterable.', TypeError);
-        }
-        for (const item of transferList) {
-          if (seenTransfer.has(item)) {
-            if (item instanceof ArrayBuffer) throw makeDataCloneErr('Transfer list contains duplicate ArrayBuffer');
-            if (item && typeof item === 'object' && typeof item.postMessage === 'function') throw makeDataCloneErr('Transfer list contains duplicate MessagePort');
-            throw makeDataCloneErr('Duplicate entry in transfer list');
-          }
-          seenTransfer.add(item);
-          if (isBrandedFh(item)) {
-            if (item._closed || item._nativeFd < 0) throw makeDataCloneErr('Cannot transfer a closed FileHandle');
-            if (item._activeOps > 0) throw makeDataCloneErr('Cannot transfer a FileHandle with pending I/O');
-            fhSet.add(item);
-          } else if (item instanceof ArrayBuffer) {
-            abSet.add(item);
-          } else if (item && typeof item === 'object' && typeof item.postMessage === 'function') {
-            // MessagePort transfer accepted
-          } else {
-            throw makeDataCloneErr('Transfer list item is not transferable');
-          }
-        }
-      }
-      const visited = new Map();
-      const refFhs = new Map();
-      const cloneVal = (v) => {
-        if (v === null || typeof v !== 'object') {
-          if (typeof v === 'function' || typeof v === 'symbol') {
-            throw makeDataCloneErr(`Value of type ${typeof v} could not be cloned`);
-          }
-          return v;
-        }
-        if (visited.has(v)) return visited.get(v);
-        if (isBrandedFh(v)) {
-          if (!fhSet.has(v)) throw makeDataCloneErr('FileHandle must be listed in transferList to be cloned');
-          let ph = refFhs.get(v);
-          if (!ph) { ph = makeReceiverFh(-1, v._path); refFhs.set(v, ph); }
-          visited.set(v, ph);
-          return ph;
-        }
-        if (v instanceof Date) return new Date(v.getTime());
-        if (v instanceof RegExp) return new RegExp(v.source, v.flags);
-        if (v instanceof ArrayBuffer) { const c = v.slice(0); visited.set(v, c); return c; }
-        if (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer) { visited.set(v, v); return v; }
-        if (ArrayBuffer.isView(v)) {
-          const bc = cloneVal(v.buffer);
-          const vw = v instanceof Buffer ? Buffer.from(bc, v.byteOffset, v.byteLength) : new v.constructor(bc, v.byteOffset, v.byteLength / (v.BYTES_PER_ELEMENT || 1));
-          visited.set(v, vw);
-          return vw;
-        }
-        if (Array.isArray(v)) { const o = new Array(v.length); visited.set(v, o); for (let i = 0; i < v.length; i++) o[i] = cloneVal(v[i]); return o; }
-        if (v instanceof Map) { const o = new Map(); visited.set(v, o); for (const [mk, mv] of v.entries()) o.set(cloneVal(mk), cloneVal(mv)); return o; }
-        if (v instanceof Set) { const o = new Set(); visited.set(v, o); for (const sv of v.values()) o.add(cloneVal(sv)); return o; }
-        if (v instanceof Error) { const o = new v.constructor(v.message); if (v.code !== undefined) o.code = v.code; visited.set(v, o); return o; }
-        const o = {};
-        visited.set(v, o);
-        for (const k of Object.keys(v)) o[k] = cloneVal(v[k]);
-        return o;
-      };
-      const cloned = cloneVal(value);
-      const owned = [];
-      for (const fh of fhSet) {
-        const { fd, path } = fh._detachForTransfer();
-        const recv = refFhs.get(fh);
-        if (recv) {
-          recv._nativeFd = fd;
-          recv.fd = fd;
-          recv._path = path;
-          recv._closed = false;
-          owned.push(recv);
-        } else if (fd >= 0 && builtins.fs && typeof builtins.fs.closeSync === 'function') {
-          try { builtins.fs.closeSync(fd); } catch {}
-        }
-      }
-      for (const ab of abSet) {
-        try { Object.defineProperty(ab, '_homeDetached', { value: true, configurable: true }); } catch {}
-        if (typeof ab.transfer === 'function') { try { ab.transfer(); } catch {} }
-      }
-      return { cloned, owned };
-    };
-
+    const ensureFhTransfer = () => ensureCompatLazy().initFileHandleTransfer(kFileHandleBrand, normalizeFsWriteBufferArgs, lazyHooks, EventEmitter);
     if (typeof globalThis.structuredClone === 'function') {
-      const origSC = globalThis.structuredClone;
+      const origSc = globalThis.structuredClone;
       globalThis.structuredClone = function structuredClone(value, options) {
-        if (value && typeof value === 'object' && typeof value.__homeFilePath === 'string' && globalThis.Bun && typeof globalThis.Bun.file === 'function') {
-          return globalThis.Bun.file(value.__homeFilePath);
+        if (options && typeof options === 'object' && Array.isArray(options.transfer) && options.transfer.length > 0) {
+          globalThis.structuredClone = origSc;
+          ensureFhTransfer();
+          return globalThis.structuredClone.call(this, value, options);
         }
-        // The environment turns what is assigned to it into text, so it is a proxy.
-        if (value !== undefined && value === globalThis.process?.env) value = { ...value };
-        const transfer = options && typeof options === 'object' ? options.transfer : undefined;
-        if (transfer !== undefined || isBrandedFh(value)) {
-          return transferClone(value, transfer).cloned;
-        }
-        return origSC(value, options);
+        return origSc.call(this, value, options);
       };
     }
-
-    lazyHooks.onWorkerThreads((wt) => {
-      if (wt && wt.MessagePort && wt.MessagePort.prototype && !wt.MessagePort.prototype.__home_fh_transfer_wrapped) {
-        wt.MessagePort.prototype.__home_fh_transfer_wrapped = true;
-        const origPost = wt.MessagePort.prototype.postMessage;
-        const origClose = wt.MessagePort.prototype.close;
-        wt.MessagePort.prototype.postMessage = function postMessage(value, transferList) {
-          if (transferList !== undefined && transferList !== null) {
-            const { cloned, owned } = transferClone(value, transferList);
-            if (this._onSend) {
-              if (!this._closed) this._onSend(cloned);
-              return;
-            }
-            if (this._closed || !this._peer || this._peer._closed) {
-              for (const fh of owned) { try { fh.close(); } catch {} }
-              return;
-            }
-            const peer = this._peer;
-            if (!Array.isArray(peer._queue)) peer._queue = [];
-            peer._queue.push(cloned);
-            if (owned.length > 0) {
-              if (!Array.isArray(peer._homeOwnedFhs)) peer._homeOwnedFhs = [];
-              peer._homeOwnedFhs.push({ msg: cloned, owned });
-            }
-            if (peer._started || (typeof peer.listenerCount === 'function' && peer.listenerCount('message') > 0) || typeof peer.onmessage === 'function') {
-              if (typeof peer._drain === 'function') queueMicrotask(() => peer._drain());
-              else if (typeof peer._deliver === 'function') queueMicrotask(() => peer._deliver());
-            }
-            return;
-          }
-          return origPost.call(this, value, transferList);
-        };
-        if (typeof origClose === 'function') {
-          wt.MessagePort.prototype.close = function close() {
-            if (Array.isArray(this._homeOwnedFhs)) {
-              const remaining = new Set(Array.isArray(this._queue) ? this._queue : []);
-              for (const entry of this._homeOwnedFhs) {
-                if (remaining.has(entry.msg)) {
-                  for (const fh of entry.owned) { try { fh.close(); } catch {} }
-                }
-              }
-              this._homeOwnedFhs.length = 0;
-            }
-            return origClose.call(this);
-          };
-        }
-      }
-    });
+    if (lazyHooks && typeof lazyHooks.onWorkerThreads === 'function') {
+      lazyHooks.onWorkerThreads(() => { ensureFhTransfer(); });
+    }
   }
 
   // ---- 16. Stream.prototype.pipe, Readable operators, url.Url/domainToASCII, process/vm/assert helpers ----
@@ -3089,88 +2853,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // Web Platform Globals (ErrorEvent, CloseEvent, CustomEvent, ProgressEvent, Performance*, Math.sumPrecise, global EventTarget)
   if (typeof globalThis.Event === 'function') {
-    const messageEventState = new WeakMap();
-    if (typeof globalThis.MessageEvent !== 'function') {
-      const isValidMessagePort = (v) => {
-        if (!v || typeof v !== 'object') return false;
-        if (typeof globalThis.MessagePort === 'function' && v instanceof globalThis.MessagePort) return true;
-        if (builtins.worker_threads && typeof builtins.worker_threads.MessagePort === 'function' && v instanceof builtins.worker_threads.MessagePort) return true;
-        return false;
-      };
-      const requireMeState = (self) => {
-        const st = (self && typeof self === 'object') ? messageEventState.get(self) : null;
-        if (!st) throw new TypeError('Illegal invocation');
-        return st;
-      };
-      globalThis.MessageEvent = class MessageEvent extends globalThis.Event {
-        constructor(type, init = {}) {
-          super(type, init);
-          Object.setPrototypeOf(this, new.target.prototype);
-          let src = null;
-          if (init && init.source !== undefined && init.source !== null) {
-            if (!isValidMessagePort(init.source)) {
-              const recv = typeof init.source === 'object' ? (init.source.constructor && init.source.constructor.name ? `an instance of ${init.source.constructor.name}` : '{}') : String(init.source);
-              throw new TypeError(`MessageEvent constructor: Expected eventInitDict.source to be an instance of MessagePort. Received ${recv}`);
-            }
-            src = init.source;
-          }
-          let ports = [];
-          if (init && init.ports !== undefined) {
-            if (init.ports === null || typeof init.ports[Symbol.iterator] !== 'function') {
-              throw new TypeError(`MessageEvent constructor: eventInitDict.ports (${init.ports}) is not iterable.`);
-            }
-            ports = Array.from(init.ports);
-            for (let i = 0; i < ports.length; i++) {
-              if (!isValidMessagePort(ports[i])) {
-                throw new TypeError(`MessageEvent constructor: Expected every item of eventInitDict.ports[${i}] to be an instance of MessagePort.`);
-              }
-            }
-          }
-          messageEventState.set(this, {
-            data: init && init.data !== undefined ? init.data : null,
-            origin: init && init.origin !== undefined ? String(init.origin) : '',
-            lastEventId: init && init.lastEventId !== undefined ? String(init.lastEventId) : '',
-            source: src,
-            ports: Object.freeze(ports),
-          });
-        }
-        get data() { return requireMeState(this).data; }
-        get origin() { return requireMeState(this).origin; }
-        get lastEventId() { return requireMeState(this).lastEventId; }
-        get source() { return requireMeState(this).source; }
-        get ports() { return requireMeState(this).ports; }
-      };
-      Object.defineProperty(globalThis.MessageEvent.prototype, Symbol.toStringTag, { value: 'MessageEvent', configurable: true });
-    }
-    if (typeof globalThis.MessageEvent.prototype.initMessageEvent !== 'function') {
-      globalThis.MessageEvent.prototype.initMessageEvent = function initMessageEvent(
-        type,
-        bubbles = false,
-        cancelable = false,
-        data = null,
-        origin = '',
-        lastEventId = '',
-        source = null,
-        ports = [],
-      ) {
-        try { Object.defineProperty(this, 'type', { value: String(type), configurable: true, writable: true }); } catch {}
-        try { Object.defineProperty(this, 'bubbles', { value: Boolean(bubbles), configurable: true, writable: true }); } catch {}
-        try { Object.defineProperty(this, 'cancelable', { value: Boolean(cancelable), configurable: true, writable: true }); } catch {}
-        const st = messageEventState.get(this);
-        if (st) {
-          st.data = data;
-          st.origin = origin !== undefined ? String(origin) : '';
-          st.lastEventId = lastEventId !== undefined ? String(lastEventId) : '';
-          st.source = source ?? null;
-          st.ports = Object.freeze(Array.isArray(ports) ? ports.slice() : []);
-        } else {
-          try { Object.defineProperty(this, 'data', { value: data, configurable: true, writable: true }); } catch { this.data = data; }
-          try { Object.defineProperty(this, 'origin', { value: origin !== undefined ? String(origin) : '', configurable: true, writable: true }); } catch {}
-          try { Object.defineProperty(this, 'lastEventId', { value: lastEventId !== undefined ? String(lastEventId) : '', configurable: true, writable: true }); } catch {}
-          try { Object.defineProperty(this, 'source', { value: source ?? null, configurable: true, writable: true }); } catch {}
-          try { Object.defineProperty(this, 'ports', { value: Array.isArray(ports) ? ports : [], configurable: true, writable: true }); } catch {}
-        }
-      };
+    for (const ek of ['MessageEvent', 'ErrorEvent', 'CloseEvent', 'ProgressEvent']) {
+      if (typeof globalThis[ek] !== 'function') {
+        Object.defineProperty(globalThis, ek, {
+          configurable: true,
+          enumerable: false,
+          get() { ensureCompatLazy().initWebEvents(); return globalThis[ek]; },
+          set(v) { Object.defineProperty(globalThis, ek, { value: v, writable: true, enumerable: false, configurable: true }); },
+        });
+      }
     }
     if (typeof globalThis.Worker !== 'function' && typeof globalThis.EventTarget === 'function') {
       Object.defineProperty(globalThis, 'Worker', {
@@ -3185,57 +2876,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           Object.defineProperty(globalThis, 'Worker', { value: v, writable: true, configurable: true, enumerable: false });
         },
       });
-    }
-    if (typeof globalThis.ErrorEvent !== 'function') {
-      globalThis.ErrorEvent = class ErrorEvent extends globalThis.Event {
-        constructor(type, init = {}) {
-          super(type, init);
-          Object.setPrototypeOf(this, new.target.prototype);
-          this.message = init && init.message !== undefined ? String(init.message) : '';
-          this.filename = init && init.filename !== undefined ? String(init.filename) : '';
-          this.lineno = init && init.lineno !== undefined ? Number(init.lineno) : 0;
-          this.colno = init && init.colno !== undefined ? Number(init.colno) : 0;
-          this.error = init && 'error' in init ? init.error : null;
-        }
-      };
-    }
-    if (typeof globalThis.CloseEvent !== 'function') {
-      globalThis.CloseEvent = class CloseEvent extends globalThis.Event {
-        constructor(type, init = {}) {
-          super(type, init);
-          Object.setPrototypeOf(this, new.target.prototype);
-          this.wasClean = Boolean(init && init.wasClean);
-          this.code = init && init.code !== undefined ? Number(init.code) : 0;
-          this.reason = init && init.reason !== undefined ? String(init.reason) : '';
-        }
-      };
-    }
-    if (typeof globalThis.CustomEvent !== 'function') {
-      globalThis.CustomEvent = class CustomEvent extends globalThis.Event {
-        constructor(type, init = {}) {
-          if (arguments.length < 1) throw new TypeError('The "type" argument is required.');
-          if (typeof type === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
-          super(String(type), init);
-          const detailVal = init && typeof init === 'object' && 'detail' in init ? init.detail : null;
-          Object.defineProperty(this, 'detail', {
-            value: detailVal,
-            writable: false,
-            enumerable: true,
-            configurable: true,
-          });
-        }
-        get [Symbol.toStringTag]() { return 'CustomEvent'; }
-      };
-    }
-    if (typeof globalThis.ProgressEvent !== 'function') {
-      globalThis.ProgressEvent = class ProgressEvent extends globalThis.Event {
-        constructor(type, init = {}) {
-          super(type, init);
-          this.lengthComputable = Boolean(init && init.lengthComputable);
-          this.loaded = init && init.loaded !== undefined ? Number(init.loaded) : 0;
-          this.total = init && init.total !== undefined ? Number(init.total) : 0;
-        }
-      };
     }
   }
   if (typeof globalThis.ReadableStream === 'function' && !globalThis.ReadableStream.__home_byte_stream_wrapped) {
@@ -3609,73 +3249,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       Object.assign(builtins['node:stream/web'], webExtras);
     }
   }
-  if (typeof globalThis.PerformanceEntry !== 'function') {
-    globalThis.PerformanceEntry = class PerformanceEntry {
-      constructor(name = '', entryType = '', startTime = 0, duration = 0) {
-        this.name = name; this.entryType = entryType; this.startTime = startTime; this.duration = duration;
-      }
-      toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration }; }
-    };
+  for (const pk of ['PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'PerformanceObserverEntryList', 'PerformanceObserver', 'PerformanceResourceTiming', 'PerformanceServerTiming', 'PerformanceTiming', 'Performance']) {
+    if (typeof globalThis[pk] !== 'function') {
+      Object.defineProperty(globalThis, pk, {
+        configurable: true,
+        enumerable: false,
+        get() { ensureCompatLazy().initPerfMathGlobals(); return globalThis[pk]; },
+        set(v) { Object.defineProperty(globalThis, pk, { value: v, writable: true, enumerable: false, configurable: true }); },
+      });
+    }
   }
-  if (typeof globalThis.PerformanceMark !== 'function') {
-    globalThis.PerformanceMark = class PerformanceMark extends globalThis.PerformanceEntry {
-      constructor(name, opts = {}) {
-        super(String(name), 'mark', opts && opts.startTime !== undefined ? Number(opts.startTime) : (globalThis.performance ? globalThis.performance.now() : 0), 0);
-        this.detail = opts && 'detail' in opts ? opts.detail : null;
-      }
-    };
-  }
-  if (typeof globalThis.PerformanceMeasure !== 'function') {
-    globalThis.PerformanceMeasure = class PerformanceMeasure extends globalThis.PerformanceEntry {
-      constructor(name, startTime = 0, duration = 0, detail = null) {
-        super(String(name), 'measure', startTime, duration);
-        this.detail = detail;
-      }
-    };
-  }
-  if (typeof globalThis.PerformanceObserverEntryList !== 'function') {
-    globalThis.PerformanceObserverEntryList = class PerformanceObserverEntryList {
-      constructor(entries = []) { this._entries = entries; }
-      getEntries() { return this._entries.slice(); }
-      getEntriesByType(t) { return this._entries.filter(e => e.entryType === t); }
-      getEntriesByName(n, t) { return this._entries.filter(e => e.name === n && (!t || e.entryType === t)); }
-    };
-  }
-  if (typeof globalThis.PerformanceObserver !== 'function') {
-    globalThis.PerformanceObserver = class PerformanceObserver {
-      constructor(cb) { if (typeof cb !== 'function') throw new TypeError('callback must be a function'); this._cb = cb; }
-      observe() {}
-      disconnect() {}
-      takeRecords() { return []; }
-    };
-    globalThis.PerformanceObserver.supportedEntryTypes = ['mark', 'measure', 'resource'];
-  }
-  if (typeof globalThis.PerformanceResourceTiming !== 'function') globalThis.PerformanceResourceTiming = class PerformanceResourceTiming extends globalThis.PerformanceEntry {};
-  if (typeof globalThis.PerformanceServerTiming !== 'function') globalThis.PerformanceServerTiming = class PerformanceServerTiming { constructor(name = '', duration = 0, description = '') { this.name = name; this.duration = duration; this.description = description; } };
-  if (typeof globalThis.PerformanceTiming !== 'function') globalThis.PerformanceTiming = class PerformanceTiming {};
-  if (typeof globalThis.Performance !== 'function') globalThis.Performance = class Performance {};
   if (typeof Math.sumPrecise !== 'function') {
-    Math.sumPrecise = function sumPrecise(items) {
-      if (items === null || items === undefined || typeof items[Symbol.iterator] !== 'function') {
-        throw new TypeError('Math.sumPrecise requires an iterable');
-      }
-      let sum = 0;
-      let c = 0;
-      let hasNegZero = true;
-      let count = 0;
-      for (const x of items) {
-        if (typeof x !== 'number') throw new TypeError('Math.sumPrecise elements must be numbers');
-        count++;
-        if (!Object.is(x, -0)) hasNegZero = false;
-        if (Number.isNaN(x)) return NaN;
-        const t = sum + x;
-        if (Math.abs(sum) >= Math.abs(x)) c += (sum - t) + x;
-        else c += (x - t) + sum;
-        sum = t;
-      }
-      if (count === 0 || hasNegZero) return -0;
-      return sum + c;
+    const fn = function sumPrecise(items) {
+      ensureCompatLazy().initPerfMathGlobals();
+      return Math.sumPrecise.call(this, items);
     };
+    fn.__home_lazy = true;
+    Math.sumPrecise = fn;
   }
   if (typeof globalThis.EventTarget === 'function' && typeof globalThis.dispatchEvent !== 'function') {
     const globalTarget = new globalThis.EventTarget();
@@ -4227,8 +3817,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // ---- 21. Batch 21: StringDecoder hook, fs.ReadStream/WriteStream, fs.Dir/opendir, fs.statfs, url.format validation ----
-  if (builtins.string_decoder && typeof builtins.string_decoder.StringDecoder === 'function') {
-    globalThis.__home_string_decoder = builtins.string_decoder.StringDecoder;
+  if (Object.prototype.hasOwnProperty.call(builtins, 'string_decoder')) {
+    Object.defineProperty(globalThis, '__home_string_decoder', {
+      configurable: true,
+      enumerable: false,
+      get() {
+        const sd = builtins.string_decoder && builtins.string_decoder.StringDecoder;
+        Object.defineProperty(globalThis, '__home_string_decoder', { value: sd, writable: true, enumerable: false, configurable: true });
+        return sd;
+      },
+      set(v) {
+        Object.defineProperty(globalThis, '__home_string_decoder', { value: v, writable: true, enumerable: false, configurable: true });
+      },
+    });
   }
 
   if (builtins.url && typeof builtins.url.format === 'function') {
@@ -4898,69 +4499,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // bun:internal-for-testing helpers (escapeRegExp, escapeRegExpForPackageNameMatching)
+  // bun:internal-for-testing helpers (lazy-loaded)
   {
     const target = builtins['bun:internal-for-testing'] || (builtins['bun:internal-for-testing'] = {});
-    if (typeof target.escapeRegExp !== 'function') {
-      target.escapeRegExp = function escapeRegExp(str) {
-        return String(str).replace(/[\\^$*+?.()|[\]{}]/g, '\\$&').replace(/-/g, '\\x2d');
-      };
-    }
-    if (typeof target.escapeRegExpForPackageNameMatching !== 'function') {
-      target.escapeRegExpForPackageNameMatching = function escapeRegExpForPackageNameMatching(str) {
-        return String(str).replace(/[\\^$+?.()|[\]{}]/g, '\\$&').replace(/\*/g, '.*').replace(/-/g, '\\x2d');
-      };
-    }
-    if (typeof target.canonicalizeIP !== 'function') {
-      target.canonicalizeIP = function canonicalizeIP(ip) {
-        if (typeof ip !== 'string') return ip;
-        const s = ip.trim();
-        if (/^\d+\.\d+\.\d+\.\d+$/.test(s)) return s;
-        if (!s.includes(':')) return s;
-        let work = s.toLowerCase();
-        // Handle embedded IPv4 suffix
-        const v4Match = work.match(/^(.*:)(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-        if (v4Match) {
-          const b1 = Number(v4Match[2]), b2 = Number(v4Match[3]), b3 = Number(v4Match[4]), b4 = Number(v4Match[5]);
-          if (b1 <= 255 && b2 <= 255 && b3 <= 255 && b4 <= 255) {
-            work = `${v4Match[1]}${((b1 << 8) | b2).toString(16)}:${((b3 << 8) | b4).toString(16)}`;
-          }
-        }
-        const halves = work.split('::');
-        if (halves.length > 2) return s;
-        const left = halves[0] ? halves[0].split(':') : [];
-        const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
-        const missing = 8 - (left.length + right.length);
-        if (missing < 0 || (halves.length === 1 && missing !== 0)) return s;
-        const groups = [];
-        for (let i = 0; i < left.length; i++) groups.push(parseInt(left[i], 16) & 0xffff);
-        for (let i = 0; i < missing; i++) groups.push(0);
-        for (let i = 0; i < right.length; i++) groups.push(parseInt(right[i], 16) & 0xffff);
-        if (groups.length !== 8 || groups.some((g) => Number.isNaN(g))) return s;
-        // IPv4-mapped IPv6 ::ffff:a.b.c.d
-        if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
-          return `::ffff:${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
-        }
-        // RFC 5952 longest run of >= 2 zero groups (first wins ties)
-        let bestStart = -1, bestLen = 1;
-        let curStart = -1, curLen = 0;
-        for (let i = 0; i < 8; i++) {
-          if (groups[i] === 0) {
-            if (curStart === -1) curStart = i;
-            curLen++;
-            if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
-          } else {
-            curStart = -1;
-            curLen = 0;
-          }
-        }
-        if (bestStart !== -1) {
-          const pre = groups.slice(0, bestStart).map((g) => g.toString(16)).join(':');
-          const post = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(':');
-          return `${pre}::${post}`;
-        }
-        return groups.map((g) => g.toString(16)).join(':');
-      };
+    let biftDone = false;
+    const loadBift = () => {
+      if (!biftDone) {
+        biftDone = true;
+        delete target.escapeRegExp;
+        delete target.escapeRegExpForPackageNameMatching;
+        delete target.canonicalizeIP;
+        ensureCompatLazy().initBunInternalForTesting();
+      }
+    };
+    for (const fnName of ['escapeRegExp', 'escapeRegExpForPackageNameMatching', 'canonicalizeIP']) {
+      if (typeof target[fnName] !== 'function') {
+        target[fnName] = function() { loadBift(); return target[fnName].apply(this, arguments); };
+      }
     }
   }
 
@@ -5154,106 +4709,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // 23c. node:os constants.priority + getPriority / setPriority
+  // 23c. node:os constants.priority + getPriority / setPriority (lazy-loaded)
   if (builtins.os) {
     const osMod = builtins.os;
-    const priorityConsts = Object.freeze({
-      PRIORITY_LOW: 19,
-      PRIORITY_BELOW_NORMAL: 10,
-      PRIORITY_NORMAL: 0,
-      PRIORITY_ABOVE_NORMAL: -7,
-      PRIORITY_HIGH: -14,
-      PRIORITY_HIGHEST: -20,
-    });
-    if (!osMod.constants) osMod.constants = {};
-    if (!osMod.constants.priority) {
+    if (osMod.constants && !Object.prototype.hasOwnProperty.call(osMod.constants, 'priority')) {
       try {
-        osMod.constants.priority = priorityConsts;
-      } catch {
-        osMod.constants = Object.assign({}, osMod.constants, { priority: priorityConsts });
-      }
+        Object.defineProperty(osMod.constants, 'priority', {
+          configurable: true, enumerable: true,
+          get() { ensureCompatLazy().initOsPriority(); return osMod.constants.priority; },
+          set(v) { Object.defineProperty(osMod.constants, 'priority', { value: v, writable: true, enumerable: true, configurable: true }); },
+        });
+      } catch {}
     }
-    if (!osMod.constants.signals) {
-      const plat = typeof osMod.platform === 'function'
-        ? osMod.platform()
-        : (globalThis.process ? globalThis.process.platform : 'linux');
-      const signalConsts = Object.freeze(
-        plat === 'win32'
-          ? {
-              SIGHUP: 1, SIGINT: 2, SIGILL: 4, SIGABRT: 22, SIGFPE: 8,
-              SIGKILL: 9, SIGSEGV: 11, SIGTERM: 15, SIGBREAK: 21, SIGWINCH: 28,
-            }
-          : plat === 'darwin'
-            ? {
-                SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5,
-                SIGABRT: 6, SIGIOT: 6, SIGBUS: 10, SIGFPE: 8, SIGKILL: 9,
-                SIGUSR1: 30, SIGSEGV: 11, SIGUSR2: 31, SIGPIPE: 13, SIGALRM: 14,
-                SIGTERM: 15, SIGCHLD: 20, SIGCONT: 19, SIGSTOP: 17, SIGTSTP: 18,
-                SIGTTIN: 21, SIGTTOU: 22, SIGURG: 16, SIGXCPU: 24, SIGXFSZ: 25,
-                SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 23, SIGINFO: 29,
-                SIGSYS: 12,
-              }
-            : {
-                SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5,
-                SIGABRT: 6, SIGIOT: 6, SIGBUS: 7, SIGFPE: 8, SIGKILL: 9,
-                SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14,
-                SIGTERM: 15, SIGSTKFLT: 16, SIGCHLD: 17, SIGCONT: 18, SIGSTOP: 19,
-                SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22, SIGURG: 23, SIGXCPU: 24,
-                SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 29,
-                SIGPOLL: 29, SIGPWR: 30, SIGSYS: 31, SIGUNUSED: 31,
-              }
-      );
-      try {
-        osMod.constants.signals = signalConsts;
-      } catch {
-        osMod.constants = Object.assign({}, osMod.constants, { signals: signalConsts });
-      }
-    }
-    const processPriorities = new Map();
-    const makeOsSystemError = (syscall, code, msg, errno) => {
-      const e = new Error(`A system error occurred: ${syscall} returned ${code} (${msg})`);
-      e.name = 'SystemError';
-      e.code = 'ERR_SYSTEM_ERROR';
-      e.errno = errno;
-      e.syscall = syscall;
-      e.info = { errno, code, message: msg, syscall };
-      return e;
-    };
     if (typeof osMod.getPriority !== 'function') {
-      osMod.getPriority = function getPriority(pid = 0) {
-        if (typeof pid !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pid" argument must be of type number.', TypeError);
-        if (!Number.isInteger(pid) || pid < -2147483648 || pid > 2147483647) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "pid" is out of range.', RangeError);
-        const curPid = globalThis.process ? globalThis.process.pid : 0;
-        if (pid < 0) {
-          throw makeOsSystemError('uv_os_getpriority', 'ESRCH', 'no such process', -3);
-        }
-        const key = pid === 0 ? curPid : pid;
-        if (pid !== 0 && pid !== curPid && !processPriorities.has(key)) {
-          throw makeOsSystemError('uv_os_getpriority', 'ESRCH', 'no such process', -3);
-        }
-        return processPriorities.get(key) || 0;
-      };
+      osMod.getPriority = function getPriority(pid) { ensureCompatLazy().initOsPriority(); return osMod.getPriority.apply(this, arguments); };
     }
     if (typeof osMod.setPriority !== 'function') {
-      osMod.setPriority = function setPriority(pid, priority) {
-        if (arguments.length === 1 || (priority === undefined && pid !== undefined)) {
-          priority = pid;
-          pid = 0;
-        }
-        if (pid === undefined) pid = 0;
-        if (typeof pid !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pid" argument must be of type number.', TypeError);
-        if (!Number.isInteger(pid) || pid < -2147483648 || pid > 2147483647) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "pid" is out of range.', RangeError);
-        if (typeof priority !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "priority" argument must be of type number.', TypeError);
-        if (!Number.isInteger(priority) || priority < -20 || priority > 19) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "priority" is out of range. It must be >= -20 and <= 19.', RangeError);
-        const curPid = globalThis.process ? globalThis.process.pid : 0;
-        const key = pid === 0 ? curPid : pid;
-        if (pid < 0 || (pid !== 0 && pid !== curPid)) {
-          throw makeOsSystemError('uv_os_setpriority', 'ESRCH', 'no such process', -3);
-        }
-        processPriorities.set(key, priority);
-      };
+      osMod.setPriority = function setPriority(pid, priority) { ensureCompatLazy().initOsPriority(); return osMod.setPriority.apply(this, arguments); };
     }
-    // Node.js defines [Symbol.toPrimitive] on os getter functions (`${os.hostname}`, `+os.totalmem`, etc.)
     for (const fnName of [
       'hostname', 'homedir', 'release', 'type', 'endianness', 'tmpdir',
       'arch', 'platform', 'version', 'machine',
@@ -5273,9 +4746,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // 23d. Lazy-loaded native zig-js node:vm
-  if (builtins.vm) {
-    const baseVm = builtins.vm;
+  if (Object.prototype.hasOwnProperty.call(builtins, 'vm')) {
+    const origVmDesc = Object.getOwnPropertyDescriptor(builtins, 'vm');
     defineLazyBuiltin(['vm', 'node:vm'], () => {
+      const baseVm = origVmDesc && origVmDesc.get ? origVmDesc.get() : (origVmDesc ? origVmDesc.value : {});
       Object.defineProperty(builtins, 'vm', { value: baseVm, writable: true, enumerable: true, configurable: true });
       Object.defineProperty(builtins, 'node:vm', { value: baseVm, writable: true, enumerable: true, configurable: true });
       if (typeof globalThis.__home_tool_eval_lazy === 'function') globalThis.__home_tool_eval_lazy('node_vm');
@@ -5621,23 +5095,44 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     // Lazy-loaded module helpers (SourceMap, findPackageJSON, stripTypeScriptTypes, registerHooks, register)
     {
+      const lazyModKeys = ['findPackageJSON', 'SourceMap', 'findSourceMap', 'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes', 'registerHooks', '_registeredHooks', 'runMain', '_defaultRunMain', '_debug', '_findPath', '_load', '_preloadModules', 'register'];
+      const lazyGetters = Object.create(null);
       let modExtLoaded = false;
       const ensureModExt = () => {
+        const curMod = builtins.module || modMod;
         if (!modExtLoaded) {
           modExtLoaded = true;
-          for (const k of ['findPackageJSON', 'SourceMap', 'findSourceMap', 'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes', 'registerHooks', '_registeredHooks', 'runMain', '_defaultRunMain', '_debug', '_findPath', '_load', '_preloadModules', 'register']) {
-            delete modMod[k];
+          const preserved = Object.create(null);
+          for (const k of lazyModKeys) {
+            const curDesc = curMod ? Object.getOwnPropertyDescriptor(curMod, k) : null;
+            if (curDesc && curDesc.get !== lazyGetters[k]) {
+              preserved[k] = curDesc;
+            } else if (curMod) {
+              delete curMod[k];
+            }
+            if (modMod !== curMod) delete modMod[k];
           }
-          ensureCompatLazy().initModuleExt(modMod);
+          ensureCompatLazy().initModuleExt(curMod);
+          for (const k of Object.keys(preserved)) {
+            Object.defineProperty(curMod, k, preserved[k]);
+          }
+          if (modMod !== curMod) {
+            for (const k of lazyModKeys) {
+              const desc = Object.getOwnPropertyDescriptor(curMod, k);
+              if (desc) Object.defineProperty(modMod, k, desc);
+            }
+          }
         }
-        return modMod;
+        return curMod;
       };
-      for (const k of ['findPackageJSON', 'SourceMap', 'findSourceMap', 'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes', 'registerHooks', '_registeredHooks', 'runMain', '_defaultRunMain', '_debug', '_findPath', '_load', '_preloadModules', 'register']) {
+      for (const k of lazyModKeys) {
         if (!Object.prototype.hasOwnProperty.call(modMod, k)) {
+          const getter = function() { return ensureModExt()[k]; };
+          lazyGetters[k] = getter;
           Object.defineProperty(modMod, k, {
-            get() { return ensureModExt()[k]; },
+            get: getter,
             set(v) {
-              Object.defineProperty(modMod, k, { value: v, writable: true, enumerable: true, configurable: true });
+              Object.defineProperty(this, k, { value: v, writable: true, enumerable: true, configurable: true });
             },
             enumerable: true,
             configurable: true,
@@ -5757,8 +5252,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // 25d. Timers [Symbol.dispose] is already installed in section 1 (preserve single wrapper identity)
 
-  // 25e. PerformanceObserver on globalThis and perf_hooks
-  if (typeof globalThis.PerformanceObserver !== 'function') {
+  // 25e. PerformanceObserver fallback (only when globalThis.performance is absent; 27c handles normal lazy wiring)
+  if (!globalThis.performance && typeof globalThis.PerformanceObserver !== 'function') {
     class PerformanceObserver {
       constructor(callback) {
         if (typeof callback !== 'function') {
@@ -5779,7 +5274,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     globalThis.PerformanceObserver = PerformanceObserver;
     if (builtins.perf_hooks) builtins.perf_hooks.PerformanceObserver = PerformanceObserver;
-  } else if (builtins.perf_hooks && typeof builtins.perf_hooks.PerformanceObserver !== 'function') {
+  } else if (!globalThis.performance && builtins.perf_hooks && typeof builtins.perf_hooks.PerformanceObserver !== 'function') {
     builtins.perf_hooks.PerformanceObserver = globalThis.PerformanceObserver;
   }
 
@@ -7461,115 +6956,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   if (builtins.domain) {
-    const domainMod = builtins.domain;
-    const domainStack = [];
-    const syncActive = () => {
-      const top = domainStack.length > 0 ? domainStack[domainStack.length - 1] : null;
-      domainMod.active = top;
-      if (builtins['node:domain']) builtins['node:domain'].active = top;
-      if (typeof process !== 'undefined' && process) process.domain = top;
-    };
-    class CompatDomain extends EventEmitter {
-      constructor() {
-        super();
-        this.members = [];
-        this._disposed = false;
-      }
-      enter() {
-        if (this._disposed) return;
-        domainStack.push(this);
-        syncActive();
-      }
-      exit() {
-        const idx = domainStack.lastIndexOf(this);
-        if (idx !== -1) domainStack.length = idx;
-        syncActive();
-      }
-      add(emitter) {
-        if (!emitter || (typeof emitter !== 'object' && typeof emitter !== 'function')) return;
-        if (emitter.domain === this) return;
-        if (emitter.domain) emitter.domain.remove(emitter);
-        emitter.domain = this;
-        this.members.push(emitter);
-      }
-      remove(emitter) {
-        if (emitter && emitter.domain === this) emitter.domain = null;
-        const idx = this.members.indexOf(emitter);
-        if (idx !== -1) this.members.splice(idx, 1);
-      }
-      run(fn, ...args) {
-        this.enter();
-        try {
-          return fn.apply(this, args);
-        } catch (err) {
-          this.exit();
-          if (this.listenerCount('error') > 0) {
-            this.emit('error', err);
-          } else {
-            throw err;
-          }
-        } finally {
-          if (domainStack[domainStack.length - 1] === this) this.exit();
-        }
-      }
-      bind(cb) {
-        const self = this;
-        return function(...args) {
-          return self.run(cb, ...args);
-        };
-      }
-      intercept(cb) {
-        const self = this;
-        return function(err, ...args) {
-          if (err) {
-            if (self.listenerCount('error') > 0) { self.emit('error', err); return; }
-            throw err;
-          }
-          return self.run(cb, ...args);
-        };
-      }
-      dispose() {
-        if (this._disposed) return;
-        this._disposed = true;
-        this.emit('dispose');
-        for (const m of this.members.slice()) this.remove(m);
-        this.members.length = 0;
-        this.exit();
-      }
-    }
-    const createDomainFn = () => new CompatDomain();
-    domainMod.Domain = CompatDomain;
-    domainMod.create = createDomainFn;
-    domainMod.createDomain = createDomainFn;
-    domainMod._stack = domainStack;
-    domainMod.active = null;
-    if (builtins['node:domain']) {
-      builtins['node:domain'].Domain = CompatDomain;
-      builtins['node:domain'].create = createDomainFn;
-      builtins['node:domain'].createDomain = createDomainFn;
-      builtins['node:domain']._stack = domainStack;
-      builtins['node:domain'].active = null;
-    }
+    const baseDomain = builtins.domain;
+    defineLazyBuiltin(['domain', 'node:domain'], () => ensureCompatLazy().initDomain(baseDomain, EventEmitter));
   }
-
   if (builtins.async_hooks && !builtins.async_hooks.asyncWrapProviders) {
-    const asyncWrapProviders = Object.freeze(Object.assign(Object.create(null), {
-      NONE: 0, DIRHANDLE: 1, DNSCHANNEL: 2, ELDHISTOGRAM: 3, FILEHANDLE: 4, FILEHANDLECLOSEREQ: 5,
-      BLOBREADER: 6, FSEVENTWRAP: 7, FSREQCALLBACK: 8, FSREQPROMISE: 9, GETADDRINFOREQWRAP: 10,
-      GETNAMEINFOREQWRAP: 11, HEAPSNAPSHOT: 12, HTTP2SESSION: 13, HTTP2STREAM: 14, HTTP2PING: 15,
-      HTTP2SETTINGS: 16, HTTPINCOMINGMESSAGE: 17, HTTPCLIENTREQUEST: 18, JSSTREAM: 19, JSUDPWRAP: 20,
-      MESSAGEPORT: 21, PIPECONNECTWRAP: 22, PIPESERVERWRAP: 23, PIPEWRAP: 24, PROCESSWRAP: 25,
-      PROMISE: 26, QUERYWRAP: 27, QUIC_ENDPOINT: 28, QUIC_LOGSTREAM: 29, QUIC_PACKET: 30,
-      QUIC_SESSION: 31, QUIC_STREAM: 32, SHUTDOWNWRAP: 33, SIGNALWRAP: 34, STATWATCHER: 35,
-      STREAMPIPE: 36, TCPCONNECTWRAP: 37, TCPSERVERWRAP: 38, TCPWRAP: 39, TTYWRAP: 40,
-      UDPSENDWRAP: 41, UDPWRAP: 42, SIGINTWATCHDOG: 43, WORKER: 44, WORKERHEAPSNAPSHOT: 45,
-      WRITEWRAP: 46, ZLIB: 47, CHECKPRIMEREQUEST: 48, PBKDF2REQUEST: 49, KEYPAIRGENREQUEST: 50,
-      KEYGENREQUEST: 51, KEYEXPORTREQUEST: 52, CIPHERREQUEST: 53, DERIVEBITSREQUEST: 54,
-      HASHREQUEST: 55, RANDOMBYTESREQUEST: 56, RANDOMPRIMEREQUEST: 57, SCRYPTREQUEST: 58,
-      SIGNREQUEST: 59, TLSWRAP: 60, VERIFYREQUEST: 61,
-    }));
-    builtins.async_hooks.asyncWrapProviders = asyncWrapProviders;
-    if (builtins['node:async_hooks']) builtins['node:async_hooks'].asyncWrapProviders = asyncWrapProviders;
+    const getAwp = () => {
+      const v = ensureCompatLazy().getAsyncWrapProviders();
+      Object.defineProperty(builtins.async_hooks, 'asyncWrapProviders', { value: v, writable: true, enumerable: true, configurable: true });
+      if (builtins['node:async_hooks'] && builtins['node:async_hooks'] !== builtins.async_hooks) {
+        Object.defineProperty(builtins['node:async_hooks'], 'asyncWrapProviders', { value: v, writable: true, enumerable: true, configurable: true });
+      }
+      return v;
+    };
+    for (const ah of [builtins.async_hooks, builtins['node:async_hooks']]) {
+      if (!ah) continue;
+      Object.defineProperty(ah, 'asyncWrapProviders', {
+        get: getAwp,
+        set(v) { Object.defineProperty(ah, 'asyncWrapProviders', { value: v, writable: true, enumerable: true, configurable: true }); },
+        enumerable: true, configurable: true,
+      });
+    }
   }
 
 
@@ -7824,159 +7230,38 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       defineLazyBuiltin(['zlib/iter', 'node:zlib/iter'], () => ensureStreamIterMods().zlibIterMod);
     }
   }
-  // ---- Wave F91: node:crypto (generateKeyPair promisify.custom, hash, randomBytes/generatePrime range msg) & node:dgram lookup ----
+  // ---- Wave F91: node:crypto & node:dgram lookup (lazy-loaded) ----
   if (builtins.crypto) {
     const cr = builtins.crypto;
-    const promisifyCustom = (builtins.util && builtins.util.promisify && builtins.util.promisify.custom) || Symbol.for('nodejs.util.promisify.custom');
-    if (typeof cr.hash === 'function') {
-      const origHash = cr.hash.bind(cr);
-      const validHashEncs = new Set(['buffer', 'hex', 'base64', 'base64url', 'latin1', 'binary']);
-      cr.hash = function hash(algorithm, data, outputEncoding) {
-        if (typeof algorithm !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "algorithm" argument must be of type string.', TypeError);
-        }
-        if (typeof data !== 'string' && !ArrayBuffer.isView(data)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
-        }
-        if (outputEncoding !== undefined && typeof outputEncoding !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "outputEncoding" argument must be of type string.', TypeError);
-        }
-        if (typeof outputEncoding === 'string' && !validHashEncs.has(outputEncoding)) {
-          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'outputEncoding' is invalid. Received '${outputEncoding}'`, TypeError);
-        }
-        return origHash(algorithm, data, outputEncoding);
-      };
-    }
-    const normRangeAnd = (fn) => function(...args) {
-      try {
-        return fn.apply(this, args);
-      } catch (err) {
-        if (err && err.code === 'ERR_OUT_OF_RANGE' && typeof err.message === 'string') {
-          if (err.message.includes(' && <= ')) {
-            err.message = err.message.replace(' && <= ', ' and <= ');
-          }
-          if (/Received [+-]?\d+_\d+/.test(err.message)) {
-            err.message = err.message.replace(/Received ([+-]?\d+(?:_\d+)+)/, (_, n) => `Received ${n.replace(/_/g, '')}`);
-          }
-        }
-        throw err;
+    let f91CryptoBaseDone = false;
+    const ensureF91CryptoBase = () => {
+      if (!f91CryptoBaseDone) {
+        f91CryptoBaseDone = true;
+        ensureCompatLazy().initWaveF91CryptoBase();
       }
     };
-    if (typeof cr.randomBytes === 'function') cr.randomBytes = normRangeAnd(cr.randomBytes.bind(cr));
-    if (typeof cr.randomInt === 'function') cr.randomInt = normRangeAnd(cr.randomInt.bind(cr));
+    const origF91 = Object.create(null);
+    for (const fnName of ['hash', 'randomBytes', 'randomInt', 'randomFillSync']) {
+      if (typeof cr[fnName] === 'function') {
+        origF91[fnName] = cr[fnName];
+        cr[fnName] = function(...args) { ensureF91CryptoBase(); return cr[fnName].apply(this, args); };
+      }
+    }
+    cr.__home_f91_orig = origF91;
     for (const aliasName of ['pseudoRandomBytes', 'prng', 'rng']) {
-      const fn = typeof cr[aliasName] === 'function'
-        ? normRangeAnd(cr[aliasName].bind(cr))
-        : (typeof cr.randomBytes === 'function' ? cr.randomBytes : null);
-      if (fn) {
-        try {
-          Object.defineProperty(cr, aliasName, {
-            value: fn,
-            configurable: true,
-            enumerable: false,
-            writable: true,
-          });
-        } catch {}
-      }
+      try {
+        Object.defineProperty(cr, aliasName, {
+          configurable: true, enumerable: false,
+          get() { ensureF91CryptoBase(); return cr[aliasName]; },
+          set(v) { Object.defineProperty(cr, aliasName, { value: v, writable: true, enumerable: false, configurable: true }); },
+        });
+      } catch {}
     }
-    if (typeof cr.randomFillSync === 'function') cr.randomFillSync = normRangeAnd(cr.randomFillSync.bind(cr));
-    const applyCryptoExtF91 = (cApi) => {
-      if (typeof cApi.generateKeyPair === 'function' && !cApi.generateKeyPair[promisifyCustom]) {
-        const origGenKeyPair = cApi.generateKeyPair;
-        const customAsync = function generateKeyPairAsync(type, options) {
-          return new Promise((resolve, reject) => {
-            origGenKeyPair(type, options, (err, publicKey, privateKey) => {
-              if (err) reject(err);
-              else resolve({ publicKey, privateKey });
-            });
-          });
-        };
-        try {
-          Object.defineProperty(cApi.generateKeyPair, promisifyCustom, {
-            value: customAsync,
-            configurable: true,
-            enumerable: false,
-            writable: true,
-          });
-        } catch {}
-      }
-      if (typeof cApi.randomFill === 'function') cApi.randomFill = normRangeAnd(cApi.randomFill.bind(cApi));
-      if (typeof cApi.generatePrimeSync === 'function') cApi.generatePrimeSync = normRangeAnd(cApi.generatePrimeSync.bind(cApi));
-      if (typeof cApi.generatePrime === 'function') cApi.generatePrime = normRangeAnd(cApi.generatePrime.bind(cApi));
-      for (const fnName of ['createCipheriv', 'createDecipheriv']) {
-        if (typeof cApi[fnName] === 'function') {
-          const origFn = cApi[fnName].bind(cApi);
-          const wrappedCipherFactory = function(...args) {
-            const inst = origFn(...args);
-            if (inst && typeof inst.update === 'function') {
-              const origUpdate = inst.update.bind(inst);
-              inst.update = function update(...uArgs) {
-                try {
-                  return origUpdate(...uArgs);
-                } catch (err) {
-                  if (err && typeof err.message === 'string' && /The argument 'outputEncoding' cannot be changed/.test(err.message)) {
-                    err.message = 'Cannot change encoding';
-                  }
-                  throw err;
-                }
-              };
-            }
-            if (inst && typeof inst.final === 'function') {
-              const origFinal = inst.final.bind(inst);
-              inst.final = function final(...fArgs) {
-                try {
-                  return origFinal(...fArgs);
-                } catch (err) {
-                  if (err && typeof err.message === 'string' && /The argument 'outputEncoding' cannot be changed/.test(err.message)) {
-                    err.message = 'Cannot change encoding';
-                  }
-                  throw err;
-                }
-              };
-            }
-            return inst;
-          };
-          try { Object.defineProperty(wrappedCipherFactory, 'name', { value: fnName, configurable: true }); } catch {}
-          cApi[fnName] = wrappedCipherFactory;
-        }
-      }
-    };
-    if (typeof cr._onCryptoExtLoaded === 'function') cr._onCryptoExtLoaded(applyCryptoExtF91);
-    else applyCryptoExtF91(cr);
+    const hookF91 = (cApi) => { ensureCompatLazy().applyWaveF91CryptoExt(cApi); };
+    if (typeof cr._onCryptoExtLoaded === 'function') cr._onCryptoExtLoaded(hookF91);
+    else hookF91(cr);
   }
-
-  lazyHooks.onNetDgram((b) => {
-    if (b.dgram && typeof b.dgram.createSocket === 'function') {
-      const dg = b.dgram;
-      const origCreateSocket = dg.createSocket.bind(dg);
-      const fmtDgRecv = (val) => {
-        if (val === null) return ' Received null';
-        if (val === undefined) return ' Received undefined';
-        if (typeof val === 'string') return ` Received type string ('${val}')`;
-        if (typeof val === 'number') return ` Received type number (${val})`;
-        if (typeof val === 'boolean') return ` Received type boolean (${val})`;
-        if (typeof val === 'symbol') return ` Received type symbol (${String(val)})`;
-        if (typeof val === 'function') return ` Received function ${val.name}`;
-        return ` Received an instance of ${(val && val.constructor && val.constructor.name) || 'Object'}`;
-      };
-      dg.createSocket = function createSocket(typeOrOpts, listener) {
-        if (typeOrOpts && typeof typeOrOpts === 'object') {
-          if (typeOrOpts.lookup !== undefined && typeof typeOrOpts.lookup !== 'function') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "lookup" argument must be of type function.${fmtDgRecv(typeOrOpts.lookup)}`, TypeError);
-          }
-          if (typeOrOpts.lookup === undefined && b.dns && typeof b.dns.lookup === 'function') {
-            const patched = Object.assign({}, typeOrOpts, {
-              lookup(host, opts, cb) {
-                return b.dns.lookup(host, opts, cb);
-              },
-            });
-            return origCreateSocket(patched, listener);
-          }
-        }
-        return origCreateSocket(typeOrOpts, listener);
-      };
-    }
-  });
+  lazyHooks.onNetDgram((b) => { ensureCompatLazy().applyWaveF91Dgram(b); });
 
   // ---- Wave F101: WHATWG URL.parse(input, base) ----
   if (typeof globalThis.URL === 'function' && typeof globalThis.URL.parse !== 'function') {

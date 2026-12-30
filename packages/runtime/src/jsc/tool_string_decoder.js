@@ -1,6 +1,6 @@
 // Incremental byte-to-string decoding for the repository-tool host. Buffer's
 // real UTF-8/base64 codecs do the conversion; only incomplete suffixes are held.
-globalThis.__home_tool_string_decoder_factory = function(Buffer) {
+globalThis.__home_tool_string_decoder_factory = function(Buffer, isTestModeArg) {
   'use strict';
   const states = new WeakMap();
   const isView = ArrayBuffer.isView;
@@ -16,7 +16,7 @@ globalThis.__home_tool_string_decoder_factory = function(Buffer) {
     error.code = code;
     throw error;
   }
-  const isTestMode = globalThis.__home_tool_test_mode === true;
+  const isTestMode = isTestModeArg !== undefined ? Boolean(isTestModeArg) : (globalThis.__home_tool_test_mode === true);
   function formatReceived(v) {
     if (v === null) return 'null';
     if (v === undefined) return 'undefined';
