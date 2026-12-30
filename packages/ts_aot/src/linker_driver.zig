@@ -829,6 +829,9 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
         \\  gMap instanceof Map ? 1 : 0,
         \\  uniqSet instanceof Set ? 1 : 0,
         \\  emailRx instanceof RegExp ? 1 : 0);
+        \\class Untyped { v; constructor(v) { this.v = v; } }
+        \\const u1 = new Untyped(7);
+        \\console.log("w6_untyped", u1.v, u1.v + 1);
         \\
         \\function sumRest(base: number, ...nums: number[]): number {
         \\  let total = base;

@@ -5911,12 +5911,13 @@ const FnBuilder = struct {
                                                                 .shape_id = ssid,
                                                                 .slot_index = sf.slot_index,
                                                             });
+                                                            const store_v = try self.coerceToFieldKind(fv, dshape.findFieldKind(sf.name) orelse .i64_val);
                                                             _ = try self.f.emit(self.cur_block, .{
                                                                 .id = 0,
                                                                 .op = .store_field,
                                                                 .ty = .void_t,
                                                                 .a = dst,
-                                                                .b = fv,
+                                                                .b = store_v,
                                                                 .shape_id = dsid,
                                                                 .slot_index = dslot,
                                                             });
@@ -8640,6 +8641,28 @@ const FnBuilder = struct {
         };
     }
 
+    /// Convert `val` to the representation a class or object field of `kind` is loaded back with.
+    fn coerceToFieldKind(self: *FnBuilder, val: ir.ValueId, kind: aot_rt.compiled_shape.FieldKind) !ir.ValueId {
+        const have = self.f.insts.items[val].ty;
+        return switch (kind) {
+            .f64_val => switch (have) {
+                .i64_t, .i32_t, .bool_t, .nanbox_t => try self.toF64(val),
+                else => val,
+            },
+            .i64_val, .i32_val => switch (have) {
+                .f64_t => try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = val }),
+                .nanbox_t => try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_i64, .ty = .i64_t, .a = val }),
+                else => val,
+            },
+            .bool_val => if (have == .nanbox_t)
+                try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_bool, .ty = .bool_t, .a = val })
+            else
+                val,
+            .nanbox => try self.boxToNanbox(val),
+            .js_string, .js_array, .aot_obj => val,
+        };
+    }
+
     fn evalInlineCallback(
         self: *FnBuilder,
         cb_node: NodeId,
@@ -9062,12 +9085,13 @@ const FnBuilder = struct {
                     }
                     if (self.ctx.getShape(sid)) |shape| {
                         if (shape.findFieldSlot(mb.fname)) |slot| {
+                            const store_v = try self.coerceToFieldKind(rhs, shape.findFieldKind(mb.fname) orelse .i64_val);
                             _ = try self.f.emit(self.cur_block, .{
                                 .id = 0,
                                 .op = .store_field,
                                 .ty = .void_t,
                                 .a = mb.obj,
-                                .b = rhs,
+                                .b = store_v,
                                 .shape_id = sid,
                                 .slot_index = slot,
                             });
@@ -9165,12 +9189,13 @@ const FnBuilder = struct {
                 }
                 if (self.ctx.getShape(sid)) |shape| {
                     if (shape.findFieldSlot(fname)) |slot| {
+                        const store_v = try self.coerceToFieldKind(rhs, shape.findFieldKind(fname) orelse .i64_val);
                         _ = try self.f.emit(self.cur_block, .{
                             .id = 0,
                             .op = .store_field,
                             .ty = .void_t,
                             .a = obj,
-                            .b = rhs,
+                            .b = store_v,
                             .shape_id = sid,
                             .slot_index = slot,
                         });
@@ -10253,11 +10278,7 @@ const FnBuilder = struct {
                 else
                     try self.lowerCrossModConst(&cref.mod.hir, &cref.mod.sint, op.value);
                 if (init_v) |iv| {
-                    var store_v = iv;
-                    const fkind = shape.findFieldKind(fname) orelse .i64_val;
-                    if (fkind == .f64_val and self.f.insts.items[store_v].ty == .i64_t) {
-                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = store_v });
-                    }
+                    const store_v = try self.coerceToFieldKind(iv, shape.findFieldKind(fname) orelse .i64_val);
                     _ = try self.f.emit(self.cur_block, .{
                         .id = 0,
                         .op = .store_field,
