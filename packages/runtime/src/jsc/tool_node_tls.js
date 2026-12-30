@@ -456,10 +456,12 @@ globalThis.__home_tool_init_tls = function(deps) {
     };
     return { der, key: native.certificateKey(der), said, subject: names(said.subject, true), issuer: names(said.issuer, true), infoAccess: names(said.infoAccess, false) };
   }
-  const copyBytes = bytes => Object.setPrototypeOf(bytes.slice(), Buffer.prototype);
+  const setProto = Object.setPrototypeOf;
+  const bufProto = Buffer.prototype;
+  const copyBytes = bytes => setProto(bytes.slice(), bufProto);
   function copyNames(names) {
     if (names === undefined) return undefined;
-    const copy = Object.assign(Object.create(null), names.all);
+    const copy = { __proto__: null, ...names.all };
     if (names.hasLists) {
       const lists = names.lists;
       for (let i = 0; i < lists.length; i++) {
@@ -473,29 +475,73 @@ globalThis.__home_tool_init_tls = function(deps) {
   /** A certificate that was read, as getPeerCertificate() gives it: new each time, for whoever asks may change it. */
   function legacyCertificate(read) {
     if (read === undefined) return undefined;
-    const { said } = read;
-    const out = { subject: copyNames(read.subject), issuer: copyNames(read.issuer), subjectaltname: said.subjectaltname ?? undefined, infoAccess: copyNames(read.infoAccess) };
+    const said = read.said;
+    const rSub = read.subject;
+    const subject = rSub !== undefined ? (rSub.hasLists ? copyNames(rSub) : { __proto__: null, ...rSub.all }) : undefined;
+    const rIss = read.issuer;
+    const issuer = rIss !== undefined ? (rIss.hasLists ? copyNames(rIss) : { __proto__: null, ...rIss.all }) : undefined;
+    const subjectaltname = said.subjectaltname ?? undefined;
+    const rIa = read.infoAccess;
+    const infoAccess = rIa !== undefined ? (rIa.hasLists ? copyNames(rIa) : { __proto__: null, ...rIa.all }) : undefined;
+    const ext_key_usage = said.ext_key_usage != null ? said.ext_key_usage.slice() : undefined;
+    const raw = copyBytes(read.der);
     if (said.modulus !== null) {
-      out.modulus = said.modulus;
-      out.exponent = said.exponent;
-      out.bits = said.bits;
-      out.pubkey = copyBytes(read.key);
-    } else if (said.asn1Curve !== null) {
-      out.bits = said.bits;
-      out.pubkey = copyBytes(read.key);
-      out.asn1Curve = said.asn1Curve;
-      out.nistCurve = said.nistCurve;
+      return {
+        subject,
+        issuer,
+        subjectaltname,
+        infoAccess,
+        modulus: said.modulus,
+        exponent: said.exponent,
+        bits: said.bits,
+        pubkey: copyBytes(read.key),
+        valid_from: said.valid_from,
+        valid_to: said.valid_to,
+        fingerprint: said.fingerprint,
+        fingerprint256: said.fingerprint256,
+        fingerprint512: said.fingerprint512,
+        ext_key_usage,
+        serialNumber: said.serialNumber,
+        raw,
+        ca: said.ca,
+      };
     }
-    out.valid_from = said.valid_from;
-    out.valid_to = said.valid_to;
-    out.fingerprint = said.fingerprint;
-    out.fingerprint256 = said.fingerprint256;
-    out.fingerprint512 = said.fingerprint512;
-    out.ext_key_usage = said.ext_key_usage?.slice();
-    out.serialNumber = said.serialNumber;
-    out.raw = copyBytes(read.der);
-    out.ca = said.ca;
-    return out;
+    if (said.asn1Curve !== null) {
+      return {
+        subject,
+        issuer,
+        subjectaltname,
+        infoAccess,
+        bits: said.bits,
+        pubkey: copyBytes(read.key),
+        asn1Curve: said.asn1Curve,
+        nistCurve: said.nistCurve,
+        valid_from: said.valid_from,
+        valid_to: said.valid_to,
+        fingerprint: said.fingerprint,
+        fingerprint256: said.fingerprint256,
+        fingerprint512: said.fingerprint512,
+        ext_key_usage,
+        serialNumber: said.serialNumber,
+        raw,
+        ca: said.ca,
+      };
+    }
+    return {
+      subject,
+      issuer,
+      subjectaltname,
+      infoAccess,
+      valid_from: said.valid_from,
+      valid_to: said.valid_to,
+      fingerprint: said.fingerprint,
+      fingerprint256: said.fingerprint256,
+      fingerprint512: said.fingerprint512,
+      ext_key_usage,
+      serialNumber: said.serialNumber,
+      raw,
+      ca: said.ca,
+    };
   }
 
   const unfqdn = name => name.replace(/[.]$/, '');
@@ -1265,16 +1311,25 @@ globalThis.__home_tool_init_tls = function(deps) {
       }
       this.closed = true;
       this.early = null;
+      this.certificates = undefined;
       if (carrier) {
         if (carrier._tlsConn === this) carrier._tlsConn = null;
         if (carrier._tlsSocket === this.socket) carrier._tlsSocket = null;
+        carrier.removeListener('data', onCarrierData);
+        carrier.removeListener('drain', onCarrierDrain);
+        carrier.removeListener('end', onCarrierEnd);
+        carrier.removeListener('error', onCarrierError);
+        carrier.removeListener('close', onCarrierClose);
       }
-      if (carrier.destroyed) return;
+      this.socket = null;
+      this.carrier = null;
+      if (!carrier || carrier.destroyed) return;
       if (this.reset && typeof carrier.resetAndDestroy === 'function') carrier.resetAndDestroy();
       else if (this.parting && !carrier.writableFinished) {
-        carrier.once('finish', () => carrier.destroy());
+        const destroyCarrier = () => carrier.destroy();
+        carrier.once('finish', destroyCarrier);
         // From a peer that does not listen.
-        const patience = setTimeout(() => carrier.destroy(), 2000);
+        const patience = setTimeout(destroyCarrier, 2000);
         patience.unref?.();
         carrier.once('close', () => clearTimeout(patience));
         if (!carrier.writableEnded) carrier.end();
@@ -1510,7 +1565,7 @@ globalThis.__home_tool_init_tls = function(deps) {
     pause() {
       super.pause();
       const connection = this[kConnection];
-      if (connection?.established) connection.carrier.pause?.();
+      if (connection?.established) connection.carrier?.pause?.();
       return this;
     }
     resume() {
@@ -1632,15 +1687,15 @@ globalThis.__home_tool_init_tls = function(deps) {
       if (this._destroyed || !this[kConnection] || (this._readableEnded && this._writableEnded)) return 'closed';
       return this._readableEnded ? 'writeOnly' : this._writableEnded ? 'readOnly' : 'open';
     }
-    address() { return this[kConnection]?.carrier.address?.() ?? {}; }
+    address() { return this[kConnection]?.carrier?.address?.() ?? {}; }
     ref() {
       super.ref();
-      this[kConnection]?.carrier.ref?.();
+      this[kConnection]?.carrier?.ref?.();
       return this;
     }
     unref() {
       super.unref();
-      this[kConnection]?.carrier.unref?.();
+      this[kConnection]?.carrier?.unref?.();
       return this;
     }
 
@@ -1686,9 +1741,13 @@ globalThis.__home_tool_init_tls = function(deps) {
     getPeerCertificate(detailed) {
       const connection = this[kConnection];
       if (!connection || connection.closed) return null;
-      const chain = connection.peerCertificates(Boolean(detailed));
+      if (!detailed) {
+        const certs = connection.certificates;
+        const chain = (certs !== undefined && certs.first !== undefined) ? certs.first : connection.peerCertificates(false);
+        return chain.length === 0 ? {} : legacyCertificate(chain[0]);
+      }
+      const chain = connection.peerCertificates(true);
       if (chain.length === 0) return {};
-      if (!detailed) return legacyCertificate(chain[0]);
       const certificates = chain.map(legacyCertificate);
       certificates.forEach((certificate, i) => {
         const issuer = certificates[i + 1] ?? (JSON.stringify(certificate.issuer) === JSON.stringify(certificate.subject) ? certificate : undefined);
@@ -1776,7 +1835,7 @@ globalThis.__home_tool_init_tls = function(deps) {
       this.#socket = socket;
       this.#connection = connection;
     }
-    get fd() { return this.#connection.carrier._handle?.fd ?? -1; }
+    get fd() { return this.#connection.carrier?._handle?.fd ?? -1; }
     get writeQueueSize() { return this.#socket._writeQueueBytes; }
     get bytesRead() { return this.#socket.bytesRead; }
     get bytesWritten() { return this.#socket.bytesWritten; }
@@ -1791,11 +1850,11 @@ globalThis.__home_tool_init_tls = function(deps) {
       if (typeof callback === 'function') queueMicrotask(callback);
     }
     setNoDelay(on) {
-      this.#connection.carrier.setNoDelay?.(on);
+      this.#connection.carrier?.setNoDelay?.(on);
       return 0;
     }
     setKeepAlive(on, seconds) {
-      this.#connection.carrier.setKeepAlive?.(on, seconds * 1000);
+      this.#connection.carrier?.setKeepAlive?.(on, seconds * 1000);
       return 0;
     }
   }
