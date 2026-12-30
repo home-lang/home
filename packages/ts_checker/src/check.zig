@@ -136823,6 +136823,7 @@ pub const Checker = struct {
                             try self.normalizeCallInferenceSubstitutions(effective_callee_t, &call_subs);
                             try self.applyInferredConditionalConstraintsFromCallArgs(param_ts, arg_types.items, &call_subs);
                             try self.applyInferredConditionalConstraintsToSubs(effective_callee_t, &call_subs);
+                            try self.replaceInferencesOutsideConstraints(effective_callee_t, param_ts, &call_subs);
                             if (try self.reportInferredGenericRestConstraintMismatch(
                                 node,
                                 args,
@@ -155343,6 +155344,37 @@ pub const Checker = struct {
         arg_types: []const TypeId,
     ) CheckError!bool {
         return try self.genericConstraintArgumentErrorEntry(args, arg_types, sig) == null;
+    }
+
+    /// An inference its constraint rejects falls back to the constraint, so the
+    /// arguments are then checked against `Set<{ id: number }>` instead of
+    /// passing as whatever they are. A parameter typed as the bare type
+    /// parameter reports its own argument.
+    fn replaceInferencesOutsideConstraints(
+        self: *Checker,
+        sig: TypeId,
+        param_ts: []const TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!void {
+        const declared_params = self.generic_signature_params.get(sig) orelse return;
+        for (declared_params) |type_param| {
+            if (std.mem.indexOfScalar(TypeId, param_ts, type_param) != null) continue;
+            const candidate = subs.get(type_param) orelse continue;
+            if (self.typeIsAnyLike(candidate) or candidate == types.Primitive.unknown or
+                candidate == types.Primitive.never or self.containsFreeTypeParameter(candidate)) continue;
+            const raw_constraint = self.typeParameterConstraint(type_param) orelse continue;
+            if (self.typeIsAnyLike(raw_constraint) or raw_constraint == types.Primitive.unknown) continue;
+            const constraint = self.substituteType(raw_constraint, subs) catch continue;
+            if (self.containsFreeTypeParameter(constraint)) continue;
+            // The elements of `[...T]` are gathered into `T` later.
+            if (self.interner.objectNumberIndex(constraint) != types.Primitive.none) continue;
+            if (try self.genericConstraintAssignable(candidate, constraint)) continue;
+            if (try self.literalSatisfiesRecursiveTemplatePathConstraint(raw_constraint, candidate, subs)) continue;
+            if (try self.literalFitsTemplateConstraint(candidate, constraint)) continue;
+            if (self.functionObjectTargetAcceptsArgument(candidate, constraint, 0)) continue;
+            if ((try self.constructSignatureArgumentAssignableToParam(candidate, constraint)) orelse false) continue;
+            try subs.put(self.gpa, type_param, constraint);
+        }
     }
 
     fn genericConstraintArgumentErrorEntry(
@@ -222514,6 +222546,11 @@ pub const Checker = struct {
             break :blk (try self.missingPropertyTypeNameAt(refined_source, diag_node)) orelse
                 (try self.missingPropertyTypeNameAt(source, diag_node)) orelse "{}";
         } else (try self.missingPropertyTypeNameAt(source, diag_node)) orelse "{}";
+        // `Set<string>` and `Set<number>` differ in what they hold.
+        if (std.mem.indexOfScalar(u8, source_name, '<')) |open| {
+            if (target_name.len > open and isSimpleTypeAliasName(source_name[0..open]) and
+                std.mem.eql(u8, source_name[0 .. open + 1], target_name[0 .. open + 1])) return false;
+        }
         // Tuple types render their numeric element index as `'2'`
         // (no inner quotes) ÃÂ¢ÃÂÃÂ see `arityAndOrderCompatibility01.ts`.
         // For other object types the missing string-named property is
@@ -336063,5 +336100,18 @@ test "checker: a returned call whose result does not fit is reported" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an argument its type parameter constraint rejects is reported" {
+    const b = try newBoundSetup(
+        \\type S = { id: number }; type Box<T> = { v: T }; declare function f<T extends S>(x: T[] | Box<T>): T; declare const ok: { id: number; n: string }[]; f(ok).n.length; declare const b: Box<S>; f(b).id.toFixed(); declare function g<K extends string, V>(m: { k: K; v: V }): V; g({ k: "a", v: 1 }).toFixed();
+        \\declare const names: string[]; f(names);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
