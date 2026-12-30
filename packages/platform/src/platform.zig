@@ -3,6 +3,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+pub const sys_caps = @import("sys_caps.zig");
+pub const CapState = sys_caps.CapState;
+pub const CapSnapshot = sys_caps.CapSnapshot;
 
 // ============================================================================
 // Platform Detection

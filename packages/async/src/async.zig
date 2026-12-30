@@ -11,6 +11,9 @@ pub const CachePadded = cancellation.CachePadded;
 pub const WaitFlag = cancellation.WaitFlag;
 pub const CancelSource = cancellation.CancelSource;
 pub const CancelToken = cancellation.CancelToken;
+pub const clotmon = @import("clotmon.zig");
+pub const timer_heap = @import("timer_heap.zig");
+pub const TimerHeap = timer_heap.TimerHeap;
 
 pub const Context = future.Context;
 pub const Future = future.Future;
