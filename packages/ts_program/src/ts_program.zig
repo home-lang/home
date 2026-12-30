@@ -34001,3 +34001,32 @@ test "Program: instanceof narrows to the global type a constructor names" {
         },
     );
 }
+
+test "Program: a global type's default argument resolves an alias over a merged interface" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\declare const known: View<Buf>;
+            \\const plain: View = known;
+            \\const made: View = new View(known.buffer);
+            \\const back: BufLike = plain.buffer;
+            \\const wrong: number = plain.buffer;
+            \\export {};
+            },
+            .{ .path = "/proj/lib.d.ts", .source =
+            \\interface Buf { readonly byteLength: number; slice(): Buf; }
+            \\interface Bufs { Buf: Buf; }
+            \\type BufLike = Bufs[keyof Bufs];
+            \\interface View<T extends BufLike = BufLike> { readonly buffer: T; read(at: number): number; }
+            \\interface ViewConstructor { new <T extends BufLike>(buffer: T): View<T>; readonly prototype: View<BufLike>; }
+            \\declare var View: ViewConstructor;
+            },
+            .{ .path = "/proj/lib.shared.d.ts", .source =
+            \\interface Shared { readonly byteLength: number; readonly shared: true; }
+            \\interface Bufs { Shared: Shared; }
+            \\interface View<T extends BufLike> { readonly tag: string; }
+            },
+        },
+        &.{"a.ts(5,7): TS2322"},
+    );
+}

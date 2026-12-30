@@ -91932,6 +91932,18 @@ pub const Checker = struct {
         return false;
     }
 
+    fn resolveImportedDefault(self: *Checker, default_t: TypeId) CheckError!TypeId {
+        const resolved = try self.resolveGenericType(default_t);
+        if (resolved >= self.interner.pool.typeCount()) return default_t;
+        const flags = self.interner.pool.flagsOf(resolved);
+        if (!flags.is_indexed_access or flags.is_union or flags.is_intersection) return resolved;
+        const access = self.indexedAccessPayloadOrNull(resolved) orelse return resolved;
+        const object_t = try self.resolveGenericType(access.object);
+        const index_t = try self.resolveGenericType(access.index);
+        if (self.containsFreeTypeParameter(object_t) or self.containsFreeTypeParameter(index_t)) return resolved;
+        return (try self.resolveObjectIndexedAccessType(object_t, index_t)) orelse resolved;
+    }
+
     fn importedGlobalNamespaceType(self: *Checker, anchor: NodeId, path: []const hir_mod.StringId, name: hir_mod.StringId) CheckError!?TypeId {
         const nodes = if (self.hir.kindOf(anchor) == .type_ref) hir_mod.typeRefArgs(self.hir, anchor) else &.{};
         const exported = (try self.importedGlobalNamespaceTypeAtPath(path, name)) orelse {
@@ -91988,7 +92000,12 @@ pub const Checker = struct {
         try self.putDependentGenericDefaults(parameters, nodes.len, &substitutions);
         const arguments = try self.gpa.alloc(TypeId, parameters.len);
         defer self.gpa.free(arguments);
-        for (parameters, arguments) |parameter, *argument| argument.* = substitutions.get(parameter) orelse parameter;
+        for (parameters, arguments, 0..) |parameter, *argument, index| {
+            argument.* = substitutions.get(parameter) orelse parameter;
+            // `DataView` alone is `DataView<ArrayBufferLike>`, and that alias
+            // is as unresolved as the declaring file left it.
+            if (index >= nodes.len) argument.* = try self.resolveImportedDefault(argument.*);
+        }
         return try self.resolveGenericType(try self.interner.internInstantiation(exported, arguments));
     }
 
