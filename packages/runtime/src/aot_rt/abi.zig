@@ -197,7 +197,7 @@ pub export fn __home_rt_get_prop_ic(
     if (v.tag() == .string) {
         const key = key_ptr[0..key_len];
         if (std.mem.eql(u8, key, "length")) {
-            return Value.fromI64(v.asPtr(StrCell).len).bits();
+            return Value.fromI64(@intCast(v.strSlice().len)).bits();
         }
         return Value.undefinedVal().bits();
     }
@@ -430,11 +430,11 @@ pub export fn __home_rt_str_concat(rt: *AotRuntime, a_bits: u64, b_bits: u64) ca
     const bv = Value.fromBits(b_bits);
     // Fast path: both operands are already strings -> single allocation, zero formatValueAlloc.
     if (av.tag() == .string and bv.tag() == .string) {
-        const sa = av.asPtr(StrCell);
-        const sb = bv.asPtr(StrCell);
+        const sa = av.strSlice();
+        const sb = bv.strSlice();
         if (sa.len == 0) return b_bits;
         if (sb.len == 0) return a_bits;
-        const s = rt.heap.allocStringConcat(sa.ptr[0..sa.len], sb.ptr[0..sb.len]) catch return Value.undefinedVal().bits();
+        const s = rt.heap.allocStringConcat(sa, sb) catch return Value.undefinedVal().bits();
         return Value.fromStringPtr(s).bits();
     }
     const a_txt = formatValueAlloc(rt.allocator, av) catch return Value.undefinedVal().bits();
@@ -491,8 +491,8 @@ pub export fn __home_rt_lt(a_bits: u64, b_bits: u64) callconv(.c) u64 {
     const va = Value.fromBits(a_bits);
     const vb = Value.fromBits(b_bits);
     if (va.tag() == .string and vb.tag() == .string) {
-        const sa = va.asPtr(StrCell).slice();
-        const sb = vb.asPtr(StrCell).slice();
+        const sa = va.strSlice();
+        const sb = vb.strSlice();
         return Value.fromBool(std.mem.order(u8, sa, sb) == .lt).bits();
     }
     return Value.fromBool(va.toNumber() < vb.toNumber()).bits();
@@ -674,6 +674,90 @@ fn resolveAotObjectPtr(obj_bits: u64) ?*AotObjectHeader {
     return null;
 }
 
+/// Names, slots and representations of the fields of a compiled object, by the shape id in its
+/// header. The program fills this in before anything else runs, when it reads properties by name.
+const ShapeField = struct { name: []const u8, slot: u16, kind: cs.FieldKind };
+var g_shape_fields: std.ArrayListUnmanaged(std.ArrayListUnmanaged(ShapeField)) = .empty;
+
+pub export fn __home_rt_shape_field(shape_id: u64, slot: u64, kind: u64, name: ?*const SimpleStr) callconv(.c) void {
+    const key = std.heap.c_allocator.dupe(u8, (name orelse return).slice()) catch return;
+    const id = std.math.cast(usize, shape_id) orelse return;
+    while (g_shape_fields.items.len <= id) g_shape_fields.append(std.heap.c_allocator, .empty) catch return;
+    g_shape_fields.items[id].append(std.heap.c_allocator, .{
+        .name = key,
+        .slot = @intCast(slot),
+        .kind = @enumFromInt(@as(u8, @intCast(kind))),
+    }) catch return;
+}
+
+fn findShapeField(obj: *const AotObjectHeader, key: []const u8) ?ShapeField {
+    const id: usize = @intCast(obj.gc.word >> 32);
+    if (id >= g_shape_fields.items.len) return null;
+    for (g_shape_fields.items[id].items) |f| {
+        if (std.mem.eql(u8, f.name, key)) return f;
+    }
+    return null;
+}
+
+fn readShapeField(obj: *const AotObjectHeader, f: ShapeField) Value {
+    const raw = obj.readRawSlot(f.slot);
+    const ptr: ?*anyopaque = if (raw >> 48 == 0) @ptrFromInt(raw) else null;
+    return switch (f.kind) {
+        .nanbox => Value.fromBits(raw),
+        .i32_val => Value.fromI32(@bitCast(@as(u32, @truncate(raw)))),
+        .i64_val => Value.fromI64(@bitCast(raw)),
+        .f64_val => Value.fromNumber(@bitCast(raw)),
+        .bool_val => Value.fromBool(raw != 0),
+        .aot_obj => if (ptr) |p| Value.fromObjectPtr(p) else Value.undefinedVal(),
+        .js_string => if (ptr) |p| Value.fromStringPtr(p) else Value.undefinedVal(),
+        .js_array => if (ptr) |p| Value.fromArrayPtr(p) else Value.undefinedVal(),
+    };
+}
+
+fn writeShapeField(obj: *AotObjectHeader, f: ShapeField, val: Value) void {
+    const raw: u64 = switch (f.kind) {
+        .nanbox => val.bits(),
+        .i32_val => @as(u32, @bitCast(@as(i32, @truncate(__home_rt_unbox_i64(val.bits()))))),
+        .i64_val => @bitCast(__home_rt_unbox_i64(val.bits())),
+        .f64_val => @bitCast(__home_rt_unbox_f64(val.bits())),
+        .bool_val => @intFromBool(val.toBoolean()),
+        .aot_obj, .js_string, .js_array => __home_rt_unbox_ptr(val.bits()),
+    };
+    obj.writeRawSlot(f.slot, raw);
+}
+
+/// A `.string` value as the string type of compiled code.
+fn compiledStr(v: Value) ?*const SimpleStr {
+    if (v.payload() == 0) return __home_rt_str_from_lit("", 0);
+    const cell = v.strCell() orelse return v.asPtr(SimpleStr);
+    return __home_rt_str_from_lit(cell.ptr, cell.len);
+}
+
+/// The pointer in a NaN-boxed string, object, array or closure; 0 for any other value.
+/// Compiled code also keeps pointers unboxed, and those pass through.
+pub export fn __home_rt_unbox_ptr(bits: u64) callconv(.c) u64 {
+    const v = Value.fromBits(bits);
+    if (v.tag()) |t| {
+        return switch (t) {
+            .string => @intFromPtr(compiledStr(v)),
+            .object, .closure, .array => v.payload(),
+            else => 0,
+        };
+    }
+    return if (bits >> 48 == 0) bits else 0;
+}
+
+/// Box a pointer to a cell of the type `tag` says; a null pointer is `undefined`.
+pub export fn __home_rt_box_ptr(ptr: ?*anyopaque, tag: u64) callconv(.c) u64 {
+    const p = ptr orelse return Value.undefinedVal().bits();
+    return switch (@as(nb.Tag, @enumFromInt(@as(u3, @intCast(tag))))) {
+        .string => Value.fromStringPtr(p),
+        .array => Value.fromArrayPtr(p),
+        .closure => Value.fromClosurePtr(p),
+        else => Value.fromObjectPtr(p),
+    }.bits();
+}
+
 /// Standalone dynamic property read for `get_prop_ic` (handles both shaped and unshaped AOT objects).
 pub export fn __home_rt_get_prop_dyn(obj_bits: u64, key_ptr: [*]const u8, key_len: u64) callconv(.c) u64 {
     const obj = resolveAotObjectPtr(obj_bits) orelse return Value.undefinedVal().bits();
@@ -684,6 +768,7 @@ pub export fn __home_rt_get_prop_dyn(obj_bits: u64, key_ptr: [*]const u8, key_le
     if (obj.overflow) |ov| {
         if (ov.get(key)) |val| return val.bits();
     }
+    if (findShapeField(obj, key)) |f| return readShapeField(obj, f).bits();
     return Value.undefinedVal().bits();
 }
 
@@ -697,6 +782,7 @@ pub export fn __home_rt_set_prop_dyn(obj_bits: u64, key_ptr: [*]const u8, key_le
         _ = obj.setProperty(std.heap.c_allocator, key, val) catch false;
         return;
     }
+    if (findShapeField(obj, key)) |f| return writeShapeField(obj, f, val);
     if ((obj.flags & cs.ObjectFlags.sealed) != 0) {
         if (obj.overflow) |ov| {
             if (ov.get(key) != null) ov.put(key, val) catch {};
@@ -741,7 +827,7 @@ pub export fn __home_rt_has_prop_dyn(obj_bits: u64, key_ptr: [*]const u8, key_le
     if (obj.overflow) |ov| {
         if (ov.get(key) != null) return 1;
     }
-    return 0;
+    return if (findShapeField(obj, key) != null) 1 else 0;
 }
 
 /// Standalone dynamic property delete taking a `SimpleStr` key (for `delete obj.prop` / `delete obj[k]`).
@@ -1065,8 +1151,8 @@ pub export fn __home_rt_console_write_val(val_bits: u64) callconv(.c) void {
             return;
         },
         .string => {
-            const sc = v.asPtr(StrCell);
-            if (sc.len > 0) writeAllFd(1, sc.ptr[0..sc.len]);
+            const s = v.strSlice();
+            if (s.len > 0) writeAllFd(1, s);
             return;
         },
         else => {},
@@ -1186,8 +1272,8 @@ pub export fn __home_rt_console_log_val(val_bits: u64) callconv(.c) void {
             return;
         },
         .string => {
-            const sc = v.asPtr(StrCell);
-            const ss = SimpleStr{ .ptr = sc.ptr, .len = sc.len };
+            const s = v.strSlice();
+            const ss = SimpleStr{ .ptr = s.ptr, .len = s.len };
             __home_rt_console_log_str(&ss);
             return;
         },
@@ -1875,7 +1961,7 @@ pub export fn __home_rt_nanbox_to_str(val_bits: u64) callconv(.c) ?*const Simple
         .boolean => __home_rt_bool_to_str(if (v.asBool()) 1 else 0),
         .undefined => __home_rt_str_from_lit("undefined", 9),
         .null => __home_rt_str_from_lit("null", 4),
-        .string => if (v.payload() != 0) @ptrFromInt(v.payload()) else __home_rt_str_from_lit("", 0),
+        .string => compiledStr(v),
         .closure => __home_rt_str_from_lit("[Function]", 10),
         .object, .array => __home_rt_str_from_lit("[object Object]", 15),
     };
@@ -5467,7 +5553,7 @@ fn formatValueAllocDepth(allocator: std.mem.Allocator, v: Value, ancestors: *std
         .undefined => allocator.dupe(u8, "undefined"),
         .null => allocator.dupe(u8, "null"),
         .boolean => allocator.dupe(u8, if (v.asBool()) "true" else "false"),
-        .string => allocator.dupe(u8, v.asPtr(StrCell).slice()),
+        .string => allocator.dupe(u8, v.strSlice()),
         .object => v.asPtr(AotObjectHeader).stringifyJson(allocator) catch |err| switch (err) {
             error.CircularReference => allocator.dupe(u8, "[Circular]"),
             else => return err,
@@ -5981,7 +6067,7 @@ pub export fn __home_rt_report_unhandled_exception(exc_bits: u64) callconv(.c) v
     writeAllFd(2, "Uncaught ");
     const v = Value.fromBits(exc_bits);
     if (v.tag() == .string) {
-        writeAllFd(2, v.asPtr(StrCell).slice());
+        writeAllFd(2, v.strSlice());
         writeAllFd(2, "\n");
         return;
     }

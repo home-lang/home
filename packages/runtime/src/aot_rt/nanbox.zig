@@ -115,6 +115,23 @@ pub const Value = enum(u64) {
         return @ptrFromInt(@as(usize, @intCast(self.payload())));
     }
 
+    /// The cell of a `.string` value, or null when it is a string of compiled code, which starts
+    /// with a pointer and a length instead of a GC header.
+    pub fn strCell(self: Value) ?*const StrCell {
+        const word = self.asPtr(GcHeader).word;
+        // Apart from the flag bits, the header of a string cell is one constant. It is far too
+        // small to be a pointer.
+        const flags: u64 = 0xF0;
+        return if (word & ~flags == GcHeader.init(.string, @sizeOf(StrCell), false).word) self.asPtr(StrCell) else null;
+    }
+
+    /// The bytes of a `.string` value of either layout.
+    pub fn strSlice(self: Value) []const u8 {
+        if (self.strCell()) |cell| return cell.slice();
+        const raw = self.asPtr(extern struct { ptr: [*]const u8, len: u64 });
+        return raw.ptr[0..@intCast(raw.len)];
+    }
+
     pub inline fn asNumber(self: Value) f64 {
         std.debug.assert(self.isNumber());
         return @bitCast(self.bits());
@@ -134,8 +151,7 @@ pub const Value = enum(u64) {
             .boolean => self.asBool(),
             .object, .closure, .array => true,
             .string => blk: {
-                const s: *const StrCell = self.asPtr(StrCell);
-                break :blk s.len > 0;
+                break :blk self.strSlice().len > 0;
             },
         };
     }
@@ -147,8 +163,7 @@ pub const Value = enum(u64) {
             .null => 0.0,
             .boolean => if (self.asBool()) 1.0 else 0.0,
             .string => blk: {
-                const s: *const StrCell = self.asPtr(StrCell);
-                const trimmed = std.mem.trim(u8, s.slice(), " \t\r\n");
+                const trimmed = std.mem.trim(u8, self.strSlice(), " \t\r\n");
                 if (trimmed.len == 0) break :blk 0.0;
                 break :blk std.fmt.parseFloat(f64, trimmed) catch std.math.nan(f64);
             },
@@ -162,11 +177,12 @@ pub const Value = enum(u64) {
         }
         if (a.bits() == b.bits()) return true;
         if (a.tag() == .string and b.tag() == .string) {
-            const sa: *const StrCell = a.asPtr(StrCell);
-            const sb: *const StrCell = b.asPtr(StrCell);
-            if (sa.len != sb.len) return false;
-            if (sa.hash != 0 and sb.hash != 0 and sa.hash != sb.hash) return false;
-            return std.mem.eql(u8, sa.slice(), sb.slice());
+            if (a.strCell()) |sa| {
+                if (b.strCell()) |sb| {
+                    if (sa.hash != 0 and sb.hash != 0 and sa.hash != sb.hash) return false;
+                }
+            }
+            return std.mem.eql(u8, a.strSlice(), b.strSlice());
         }
         return false;
     }
@@ -304,6 +320,13 @@ test "nanbox encodes numbers, booleans, null, undefined, and pointers accurately
     try testing.expect(Value.looseEquals(Value.nullVal(), Value.undefinedVal()));
     try testing.expect(!Value.strictEquals(Value.nullVal(), Value.undefinedVal()));
 
+    const compiled: extern struct { ptr: [*]const u8, len: u64 } = .{ .ptr = "hello", .len = 5 };
+    const cv = Value.fromStringPtr(@constCast(&compiled));
+    var s0 = StrCell.initStatic("hello");
+    try testing.expect(cv.strCell() == null);
+    try testing.expectEqualStrings("hello", cv.strSlice());
+    try testing.expect(cv.toBoolean());
+    try testing.expect(Value.strictEquals(cv, Value.fromStringPtr(&s0)));
     var s1 = StrCell.initStatic("hello");
     var s2 = StrCell.initStatic("hello");
     const v1 = Value.fromStringPtr(&s1);

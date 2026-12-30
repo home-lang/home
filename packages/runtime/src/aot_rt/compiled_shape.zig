@@ -727,7 +727,7 @@ fn appendJsonValue(
     switch (v.tag() orelse .null) {
         .null, .undefined => try out.appendSlice(allocator, "null"),
         .boolean => try out.appendSlice(allocator, if (v.asBool()) "true" else "false"),
-        .string => try appendJsonString(allocator, out, v.asPtr(StrCell).slice()),
+        .string => try appendJsonString(allocator, out, v.strSlice()),
         .object => try v.asPtr(AotObjectHeader).stringifyJsonRec(allocator, out, space, depth, ancestors),
         .array => {
             const arr = v.asPtr(JsonArrayCell);
