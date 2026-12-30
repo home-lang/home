@@ -18,9 +18,14 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Error = Allocator.Error;
 
-pub fn isSep(c: u8) bool {
-    return c == '/' or c == '\\';
-}
+const path_parts = @import("path_parts.zig");
+const parts_of = path_parts.Parts(.win32);
+const isSep = parts_of.isSep;
+const normalizeParts = parts_of.normalize;
+const lastPart = parts_of.last;
+
+pub const Parsed = path_parts.Parsed;
+pub const format = parts_of.format;
 
 /// Whether `path` starts with a drive such as `C:`.
 fn hasDrive(path: []const u8) bool {
@@ -84,23 +89,6 @@ fn isReservedBeforeColon(path: []const u8) bool {
     // Half of a surrogate pair stays behind.
     if (path[end] >= 0xF0) return false;
     return isReserved(path[0..end]);
-}
-
-/// Drops `.` and empty parts and takes back a part for each `..`.
-fn normalizeParts(a: Allocator, path: []const u8, allow_above_root: bool) Error![]const u8 {
-    var parts: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.splitAny(u8, path, "/\\");
-    while (it.next()) |part| {
-        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
-        if (!std.mem.eql(u8, part, "..")) {
-            try parts.append(a, part);
-        } else if (parts.items.len > 0 and !std.mem.eql(u8, parts.items[parts.items.len - 1], "..")) {
-            _ = parts.pop();
-        } else if (allow_above_root) {
-            try parts.append(a, "..");
-        }
-    }
-    return std.mem.join(a, "\\", parts.items);
 }
 
 pub fn normalize(a: Allocator, path: []const u8) Error![]const u8 {
@@ -391,60 +379,13 @@ pub fn dirname(path: []const u8) []const u8 {
 }
 
 pub fn basename(path: []const u8, suffix: []const u8) []const u8 {
-    const start: usize = if (hasDrive(path)) 2 else 0;
-    const last = lastPart(path, start);
-    if (suffix.len == 0 or utf16Len(suffix) > utf16Len(path)) return path[last.start..last.end];
-    if (std.mem.eql(u8, suffix, path)) return "";
-    const part = path[last.start..last.end];
-    if (part.len > suffix.len and std.mem.endsWith(u8, part, suffix)) return part[0 .. part.len - suffix.len];
-    // Node gives up on a part that is shorter than the suffix and ends it, and
-    // takes the rest of the path as it is.
-    if (part.len < suffix.len and std.mem.endsWith(u8, suffix, part)) return path[last.start..];
-    return part;
-}
-
-fn utf16Len(text: []const u8) usize {
-    var len: usize = 0;
-    for (text) |c| {
-        if (c & 0xC0 != 0x80) len += if (c >= 0xF0) 2 else 1;
-    }
-    return len;
-}
-
-const LastPart = struct {
-    start: usize,
-    end: usize,
-    /// Where the extension starts, which is `end` when there is none.
-    dot: usize,
-};
-
-/// The last part of `path` after `offset`, without separators that end it.
-fn lastPart(path: []const u8, offset: usize) LastPart {
-    var end = path.len;
-    while (end > offset and isSep(path[end - 1])) end -= 1;
-    // No part at all.
-    if (end == offset) return .{ .start = offset, .end = offset, .dot = offset };
-    var start = end;
-    while (start > offset and !isSep(path[start - 1])) start -= 1;
-    const part = path[start..end];
-    const dot = std.mem.lastIndexOfScalar(u8, part, '.') orelse part.len;
-    // Neither `.name` nor `..` has an extension.
-    if (dot == 0 or std.mem.eql(u8, part, "..")) return .{ .start = start, .end = end, .dot = end };
-    return .{ .start = start, .end = end, .dot = start + dot };
+    return parts_of.basename(path, if (hasDrive(path)) 2 else 0, suffix);
 }
 
 pub fn extname(path: []const u8) []const u8 {
     const last = lastPart(path, if (hasDrive(path)) 2 else 0);
     return path[last.dot..last.end];
 }
-
-pub const Parsed = struct {
-    root: []const u8 = "",
-    dir: []const u8 = "",
-    base: []const u8 = "",
-    ext: []const u8 = "",
-    name: []const u8 = "",
-};
 
 pub fn parse(path: []const u8) Parsed {
     if (path.len == 0) return .{};
@@ -466,19 +407,11 @@ pub fn parse(path: []const u8) Parsed {
     };
 }
 
-pub fn format(a: Allocator, parts: Parsed) Error![]const u8 {
-    const dot = if (parts.ext.len > 0 and parts.ext[0] != '.') "." else "";
-    const base = if (parts.base.len > 0) parts.base else try std.mem.concat(a, u8, &.{ parts.name, dot, parts.ext });
-    const dir = if (parts.dir.len > 0) parts.dir else parts.root;
-    if (dir.len == 0) return base;
-    return std.mem.concat(a, u8, &.{ dir, if (std.mem.eql(u8, dir, parts.root)) "" else "\\", base });
-}
-
 // ---- Tests ----
 
 const testing = std.testing;
 
-/// The machine `scripts/gen-path-win32-cases.mjs` describes to Node.
+/// The machine `scripts/gen-path-cases.mjs` describes to Node.
 const TestHost = struct {
     fn cwd(_: TestHost, _: Allocator) ?[]const u8 {
         return "C:\\work\\dir";
@@ -495,46 +428,8 @@ const TestHost = struct {
     }
 };
 
-/// Runs one call on the arguments Node got.
-fn callForTest(a: Allocator, name: []const u8, args: []const []const u8) ![]const u8 {
-    const Fn = enum { normalize, join, resolve, relative, isAbsolute, dirname, basename, extname, root, dir, base, ext, name, format };
-    return switch (std.meta.stringToEnum(Fn, name) orelse return error.UnknownCase) {
-        .normalize => normalize(a, args[0]),
-        .join => join(a, args),
-        .resolve => resolve(a, TestHost{}, args),
-        .relative => relative(a, TestHost{}, args[0], args[1]),
-        .isAbsolute => if (isAbsolute(args[0])) "true" else "false",
-        .dirname => dirname(args[0]),
-        .basename => basename(args[0], if (args.len > 1) args[1] else ""),
-        .extname => extname(args[0]),
-        .root => parse(args[0]).root,
-        .dir => parse(args[0]).dir,
-        .base => parse(args[0]).base,
-        .ext => parse(args[0]).ext,
-        .name => parse(args[0]).name,
-        .format => format(a, .{ .dir = args[0], .root = args[1], .base = args[2], .name = args[3], .ext = args[4] }),
-    };
-}
-
 test "path.win32 gives what Node gives" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    // Each case is the function, its arguments and the result.
-    const cases = try std.json.parseFromSliceLeaky([]const []const []const u8, a, @embedFile("path_win32_cases.json"), .{});
-    try testing.expect(cases.len > 500);
-    var wrong: usize = 0;
-    for (cases) |case| {
-        const expected = case[case.len - 1];
-        const args = case[1 .. case.len - 1];
-        const actual = try callForTest(a, case[0], args);
-        if (std.mem.eql(u8, expected, actual)) continue;
-        wrong += 1;
-        std.debug.print("path.win32.{s}", .{case[0]});
-        for (args) |arg| std.debug.print(" [{s}]", .{arg});
-        std.debug.print(": Node gives [{s}], not [{s}]\n", .{ expected, actual });
-    }
-    try testing.expectEqual(@as(usize, 0), wrong);
+    try path_parts.expectCases(@This(), TestHost{}, @embedFile("path_win32_cases.json"));
 }
 
 test "path.win32 works below a current directory on a server" {
