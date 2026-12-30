@@ -12740,6 +12740,7 @@ pub const Checker = struct {
                         try self.report(node, TsCodes.type_not_assignable, "Type is not assignable to function return type.");
                     }
                 } else if (self.current_function_return_t) |declared| {
+                    const before_return_check = self.diagnostics.items.len;
                     const contextual_function_return_assignable = r.value != hir_mod.none_node_id and
                         self.isContextualFunctionExpressionLike(r.value) and
                         try self.functionExpressionAssignableToSignatureTarget(r.value, ret_t, declared);
@@ -13099,6 +13100,11 @@ pub const Checker = struct {
                         if (self.current_function_return_sig) |sig| {
                             try self.attachExpectedTypeFromSignatureReturnRelated(sig);
                         }
+                    }
+                    if (!emitted_nullish_return_mismatch and r.value != hir_mod.none_node_id and
+                        self.diagnostics.items.len == before_return_check)
+                    {
+                        _ = try self.reportReturnedValueMismatch(node, r.value, ret_t, declared);
                     }
                 }
             },
@@ -24867,7 +24873,9 @@ pub const Checker = struct {
                         self.functionReturnMismatchAlreadyReported(f.body)) and
                     !(try self.checkerAssignableTo(body_expr_t, declared)))
                 {
-                    if (!try self.tryReportArrayLiteralTupleReturnElementMismatch(f.body, declared) and
+                    if (!(self.hir.kindOf(f.body) == .conditional and
+                        try self.reportReturnedValueMismatch(f.body, f.body, body_expr_t, declared)) and
+                        !try self.tryReportArrayLiteralTupleReturnElementMismatch(f.body, declared) and
                         !(self.hir.kindOf(f.body) == .array_literal and
                             (try self.tryReportArrayLiteralArrayElementMismatch(f.body, declared) or
                                 try self.tryReportArrayLiteralTupleAssignmentMismatch(f.body, f.body, declared, "Type is not assignable to function return type."))) and
@@ -211316,6 +211324,89 @@ pub const Checker = struct {
         expression_source: bool,
     };
 
+    /// The expected type of `x ?? wrap("a")` or `await wrap("a")` reaches its
+    /// operands, whose own types may be wider.
+    fn operandTakesExpectedType(self: *Checker, value: NodeId) bool {
+        var node = value;
+        while (node != hir_mod.none_node_id) {
+            switch (self.hir.kindOf(node)) {
+                .await_expr => node = hir_mod.awaitExprOf(self.hir, node).expr,
+                .non_null_expr, .satisfies_expr => node = hir_mod.asExpressionOf(self.hir, node).expr,
+                .logical_op => {
+                    const logical = hir_mod.logicalOf(self.hir, node);
+                    return !self.expressionKeepsItsType(logical.lhs) or !self.expressionKeepsItsType(logical.rhs);
+                },
+                .binary_op => {
+                    const binary = hir_mod.binopOf(self.hir, node);
+                    return binary.op == .comma and !self.expressionKeepsItsType(binary.rhs);
+                },
+                else => return node != value and !self.expressionKeepsItsType(node),
+            }
+        }
+        return false;
+    }
+
+    fn expressionKeepsItsType(self: *Checker, node: NodeId) bool {
+        if (node == hir_mod.none_node_id) return false;
+        return switch (self.hir.kindOf(node)) {
+            .identifier, .member_access, .element_access, .as_expr, .type_assertion => true,
+            else => false,
+        };
+    }
+
+    /// Reports a returned value its declared return type rejects. Each branch
+    /// of `return ok ? { ... } : { ... }` is returned on its own.
+    fn reportReturnedValueMismatch(self: *Checker, anchor: NodeId, value: NodeId, value_t: TypeId, declared: TypeId) CheckError!bool {
+        if (self.hir.kindOf(value) == .conditional) {
+            const conditional = hir_mod.conditionalOf(self.hir, value);
+            var reported = false;
+            for ([_]NodeId{ conditional.then_branch, conditional.else_branch }, [_]bool{ true, false }) |branch, when_true| {
+                try self.pushNarrowScope();
+                defer self.popNarrowScope();
+                try self.applyTypeGuard(conditional.cond, when_true);
+                var branch_t = self.hir.typeOf(branch);
+                if (branch_t == types.Primitive.none) branch_t = try self.checkExpression(branch);
+                if (self.current_async_function_return_check) branch_t = self.evalAwaited(branch_t);
+                if (try self.contextualArgumentsResult(branch, branch_t, declared)) |contextual_t| {
+                    branch_t = contextual_t;
+                } else if (try self.contextualGenericCallResult(branch, branch_t, declared)) |contextual_t| {
+                    branch_t = contextual_t;
+                }
+                if (try self.reportReturnedValueMismatch(branch, branch, branch_t, declared)) reported = true;
+            }
+            return reported;
+        }
+        if (self.operandTakesExpectedType(value)) return false;
+        // An async function's `return load("a")` infers from the awaited type.
+        if (self.hir.kindOf(value) == .call_expr and self.hir.typeOf(value) != value_t) {
+            const callee_t = self.hir.typeOf(hir_mod.callOf(self.hir, value).callee);
+            const callee_sig = self.firstSignatureType(callee_t) orelse return false;
+            if (self.generic_signature_params.get(callee_sig) != null) return false;
+        }
+        if (value_t == types.Primitive.none or value_t == types.Primitive.unknown or value_t == types.Primitive.never or
+            self.typeIsAnyLike(value_t) or self.typeIsAnyLike(declared) or
+            declared == types.Primitive.unknown or declared == types.Primitive.void_t) return false;
+        if (self.containsFreeTypeParameter(declared) or self.containsFreeTypeParameter(value_t)) return false;
+        if (self.isContextualFunctionExpressionLike(value)) return false;
+        const before = self.diagnostics.items.len;
+        if (self.hir.kindOf(value) == .object_literal) {
+            if (try self.expressionNodeAssignableToTarget(value, value_t, declared)) {
+                self.diagnostics.shrinkRetainingCapacity(before);
+                try self.checkExcessProperties(value, declared);
+                return self.diagnostics.items.len != before;
+            }
+            self.diagnostics.shrinkRetainingCapacity(before);
+            if (try self.tryReportSinglePropertyMissing(anchor, value, value_t, declared)) return true;
+            if (try self.tryReportObjectLiteralPropertyMismatch(value, declared)) return true;
+        }
+        if (try self.checkerAssignableTo(value_t, declared)) return false;
+        if (try self.expressionNodeAssignableToTarget(value, value_t, declared)) return false;
+        if (self.diagnostics.items.len != before) return true;
+        try self.reportTypeNotAssignable(anchor, value_t, declared, "Type is not assignable to function return type.");
+        if (self.current_function_return_sig) |sig| try self.attachExpectedTypeFromSignatureReturnRelated(sig);
+        return true;
+    }
+
     fn tryReportObjectLiteralReturnMismatch(self: *Checker, node: NodeId, source: TypeId, target: TypeId, context: ReturnDiagnosticContext) CheckError!bool {
         if (self.hir.kindOf(node) != .object_literal or target >= self.interner.pool.typeCount()) return false;
         if (!self.interner.pool.flagsOf(target).is_object_type) return false;
@@ -335946,4 +336037,31 @@ test "checker: conditional branches and array elements take the expected type" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: each branch of a returned conditional is checked on its own" {
+    const b = try newBoundSetup(
+        \\type R<T, E> = { ok: true; value: T } | { ok: false; error: E }; declare function err<E>(e: E): R<never, E>; declare function ok<T>(v: T): R<T, never>; declare const c: boolean; type Tag = "a" | "b"; function a(): R<number, "nan"> { return c ? err("nan") : ok(1); } function b(): R<number, "nan"> { return err("nan"); } const d = (): R<number, string> => c ? ok(1) : err("x");
+        \\function e(): { t: Tag; n?: number } { return c ? { t: "a" } : { t: "b", n: 1 }; } function f(): Tag { return c ? "a" : c ? "b" : "a"; } function g(x: string | number): number { return typeof x === "string" ? x.length : x; } function h<T>(x: T | null, d: T): T { return x === null ? d : x; } function i(): Tag[] { return c ? ["a"] : []; } function j(): [Tag, number] { return c ? ["a", 1] : ["b", 2]; }
+        \\function bad(): { t: Tag; n?: number } { return c ? { t: "a" } : { t: "b", n: "" }; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a returned call whose result does not fit is reported" {
+    const b = try newBoundSetup(
+        \\type R<T, E> = { ok: true; value: T } | { ok: false; error: E }; declare function err<E>(e: E): R<never, E>; declare function ok<T>(v: T): R<T, never>; function a(n: number): R<number, string> { if (n) return err("neg"); return ok(n); } function b(): R<number, 1 | 2> { return err(1); } function c(x: any): R<number, string> { return x; }
+        \\function bad(): R<number, number> { return err("neg"); }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
