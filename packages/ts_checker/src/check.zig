@@ -50605,6 +50605,11 @@ pub const Checker = struct {
                                 try self.signature_this_params.put(self.gpa, method_t, this_t);
                             }
                             try self.copySignatureParameterMetadata(method_t, sig);
+                            if (method_t != sig) {
+                                if (self.generic_signature_params.get(sig)) |own_type_params| {
+                                    try self.recordGenericSignatureParams(method_t, own_type_params);
+                                }
+                            }
                         }
                     }
                     const method_member: types.ObjectMember = .{
@@ -200222,7 +200227,8 @@ pub const Checker = struct {
                 arg_t = try self.iterableElementType(arg_t);
             }
             if (self.conditionalConstraintChecksNullish(constraint) and self.typeIncludesNull(arg_t)) continue;
-            if (!self.unconstrainedTypeParameter(arg_t)) continue;
+            // `has<K extends E>(k: K)` takes the class's own `E`.
+            if (!self.unconstrainedTypeParameter(arg_t) or arg_t == constraint) continue;
             const msg = (try self.formatUnconstrainedGenericArgument(arg_t, constraint)) orelse
                 try self.formatArgumentNotAssignable(arg_t, constraint, i);
             try self.diagnostics.append(self.gpa, .{
@@ -335786,6 +335792,20 @@ test "checker: a generic interface merges into the generic class of its name" {
         \\class A<T> { on(v: T): T { return v; } self(): A<T> { return this; } more() { return this.extra; } } interface A<T> { extra?: T; twice(v: T): void } declare const a: A<string>; a.on("a").length; a.twice("a"); a.self().twice("a"); const x: string | undefined = a.more();
         \\interface D<T> { v: T } class D<T> { get() { return this.v; } me(): D<T> { return this; } } declare const d: D<number>; d.v.toFixed(); d.get().toFixed(); d.me().v.toFixed();
         \\a.twice(1);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a generic method calls another generic method of its class" {
+    const b = try newBoundSetup(
+        \\class A<E> { on<K extends keyof E>(k: K, f: (e: E[K]) => void) { } a<J extends keyof E>(k: J, f: (e: E[J]) => void) { this.on(k, f); this.on(k, () => {}); this.on(k, e => { const x: E[J] = e; }); } b(k: keyof E) { this.has(k); } has<K extends keyof E>(k: K) { return 1; } c<J extends keyof E>(k: J, o: A<E>) { o.has(k); } i<T>(x: T) { return x; } d<U>(x: U) { this.i(x); } }
+        \\class D<E> { g<K extends E>(k: K) { } a<J extends E>(k: J) { this.g(k); } b(k: E) { this.g(k); } } class S { g<K extends string>(k: K) { } a<J extends "a" | "b">(k: J) { this.g(k); } }
+        \\class B { g<K extends string>(k: K) { } a<J extends number>(k: J) { this.g(k); } }
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
