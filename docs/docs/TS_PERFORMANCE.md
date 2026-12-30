@@ -38,7 +38,7 @@ All numbers below are reproducible medians measured on an **Apple M3 Pro (macOS 
 | 256 type-predicate families | 34.8 ms | **34.3 ms** | **1.01× faster** |
 | Deep conditional & mapped types | 19.5 ms | **19.3 ms** | **1.01× faster** |
 
-- Across all 20 workloads, Home is faster than native `tsc` 7.1.1-rc on **20 / 20** (up to **2.19× faster**), up from 16 / 20 previously (`class_hierarchy`, `interface_composition`, `checkjs_jsdoc`, and `commonjs_graph` all flipped to wins).
+- Across all 20 workloads, Home is faster than native `tsc` 7.1.1-rc on **20 / 20** (up to **2.19× faster**), up from 16 / 20 previously (`class_hierarchy`, `interface_composition`, `checkjs_jsdoc`, and `commonjs_graph` all flipped to wins). The 21st corpus workload (`async_await`) also wins at **16.8 ms** vs 17.7 ms (**1.06× faster**, 30-run interleaved median after 3 warmups, 100% admission + negative-control parity).
 - Earlier 5-compiler snapshots (including legacy JS `tsc` 6.0.3, `tsgo` 7.0.2, Rust `tsc-rs`, and Bun canary) remain archived in [Landed declaration-identity matrix](#landed-declaration-identity-matrix-resumed) below.
 
 ### 2. JS/TS ahead-of-time compilation (`home compile --aot --trim`)
@@ -79,23 +79,38 @@ Ongoing coverage and optimization work is tracked in
 
 ## Current snapshot
 
-### Function-local flow scaling (2026-11-17)
+### Function-local flow scaling (2026-12-30)
 
-The [#1046](https://github.com/home-lang/home/issues/1046) source fix in
-[`675c23f18`](https://github.com/home-lang/home/commit/675c23f18) caches the
-stable flow before each statement. Checker visits can arrive in reverse source
-order; a forward-only cursor previously replayed earlier statements on each
-visit. This is a focused scaling check, separate from the five-compiler matrix
-below.
+With demand-driven standard library checking and `ImplicitRootMask` in
+`packages/ts_program/src/ts_program.zig` (on top of the `#1046` stable flow
+cache in [`675c23f18`](https://github.com/home-lang/home/commit/675c23f18)),
+`home-tsc` binds all bundled ES2022 library declarations for global-name
+presence (`--listFiles` and TS2318 parity) while only type-checking the
+library files actually referenced, augmented, or implicitly needed by project
+code.
 
 [`ts-checker-local-lookup.py`](../../scripts/benchmarks/ts-checker-local-lookup.py)
 generates the same strict TypeScript file for both compilers: one function with
 1,000 or 2,000 assignments and reads of a local, either initialized to `0` or
 left uninitialized. Both run with `--strict --target es2022 --noEmit --pretty
 false`. Exact stdout, stderr and exit status must agree before timing and on
-every run. Each case has one warmup/control run, then five measured runs with
-alternating compiler order; the table gives process wall-time medians. Lower is
-better.
+every run. Measured on Apple M3 Pro (macOS arm64), ReleaseFast stripped
+`home-tsc` vs native TypeScript `7.1.1-rc` (`--repetitions 5`, alternating
+order, medians). Lower is better.
+
+| Local | Statements | `home-tsc` wall | `tsc` 7.1.1-rc wall | `home-tsc` user CPU | `tsc` 7.1.1-rc user CPU | Speedup (wall / CPU) |
+|---|---:|---:|---:|---:|---:|---:|
+| Initialized | 1,000 | **62 ms** | 76 ms | **57 ms** | 134 ms | **1.23× / 2.35× faster** |
+| Initialized | 2,000 | **66 ms** | 76 ms | **62 ms** | 137 ms | **1.15× / 2.21× faster** |
+| Uninitialized | 1,000 | **63 ms** | 77 ms | **59 ms** | 138 ms | **1.22× / 2.34× faster** |
+| Uninitialized | 2,000 | **65 ms** | 75 ms | **60 ms** | 138 ms | **1.15× / 2.30× faster** |
+
+Before demand-driven standard library checking, the same `home-tsc` ReleaseFast
+build measured 621–670 ms wall (592–637 ms user CPU) due to eagerly checking all
+ES2022 library files (~10× slower). Reproduce with
+`python3 scripts/benchmarks/ts-checker-local-lookup.py --home zig-out/bin/home-tsc --tsc <path-to-tsc-7.1.1-rc> --repetitions 5`.
+
+#### Historical snapshot (2026-11-17, ReleaseSmall vs `tsc` 5.7.3)
 
 | Local | Statements | Home ReleaseSmall | TypeScript 5.7.3 `tsc` |
 |---|---:|---:|---:|
