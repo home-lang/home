@@ -112037,7 +112037,8 @@ pub const Checker = struct {
         try self.pushNarrowScope();
         try self.applyTypeGuard(c.cond, true);
         const then_ok = if (target_sig != null and self.isContextualFunctionExpressionLike(c.then_branch))
-            try self.contextualFunctionSignatureAssignable(then_t, target_sig.?)
+            try self.contextualFunctionSignatureAssignable(then_t, target_sig.?) or
+                try self.functionExpressionAssignableToSignatureTarget(c.then_branch, then_t, target_sig.?)
         else
             try self.expressionNodeAssignableToTarget(c.then_branch, then_t, target_t);
         self.popNarrowScope();
@@ -112046,7 +112047,8 @@ pub const Checker = struct {
         try self.applyTypeGuard(c.cond, false);
         defer self.popNarrowScope();
         const else_ok = if (target_sig != null and self.isContextualFunctionExpressionLike(c.else_branch))
-            try self.contextualFunctionSignatureAssignable(else_t, target_sig.?)
+            try self.contextualFunctionSignatureAssignable(else_t, target_sig.?) or
+                try self.functionExpressionAssignableToSignatureTarget(c.else_branch, else_t, target_sig.?)
         else
             try self.expressionNodeAssignableToTarget(c.else_branch, else_t, target_t);
         return then_ok and else_ok;
@@ -210142,6 +210144,17 @@ pub const Checker = struct {
         return elem_t == types.Primitive.any or elem_t == types.Primitive.unknown;
     }
 
+    /// `{ parse: x => "a" }` for `{ parse(x: number): "a" | "b" }`: the
+    /// function's result keeps the literals its target asks for.
+    fn contextualFunctionFitsTarget(self: *Checker, node: NodeId, source_t: TypeId, target_t: TypeId) CheckError!bool {
+        if (!self.isContextualFunctionExpressionLike(node)) return false;
+        if (try self.functionExpressionAssignableToSignatureTarget(node, source_t, target_t)) return true;
+        const target_sig = self.firstSignatureType(target_t) orelse return false;
+        if (self.containsFreeTypeParameter(target_sig)) return false;
+        const contextual_t = try self.contextualFunctionSignatureWithInferredReturn(node, target_sig);
+        return self.contextualFunctionSignatureAssignable(contextual_t, target_sig);
+    }
+
     fn functionExpressionAssignableToSignatureTarget(self: *Checker, arg_node: NodeId, arg_t: TypeId, target_t: TypeId) CheckError!bool {
         if (!self.isContextualFunctionExpressionLike(arg_node)) return false;
         if (target_t == types.Primitive.any or target_t == types.Primitive.unknown) return true;
@@ -210151,6 +210164,7 @@ pub const Checker = struct {
         else
             self.hir.typeOf(arg_node);
         if (source_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(source_t).is_signature) return false;
+        if (self.functionObjectTargetAcceptsArgument(source_t, target_t, 0)) return true;
         const target_flags = self.interner.pool.flagsOf(target_t);
         if (target_flags.is_union) {
             for (self.interner.unionMembers(target_t)) |member| {
@@ -216405,6 +216419,7 @@ pub const Checker = struct {
             if (try self.contextualGeneratorFunctionAssignableToParam(op.value, value_t, tm.type)) continue;
             const relation_target_t = contextual_target_t;
             if (try self.checkerAssignableExpressionTo(op.value, value_t, relation_target_t)) continue;
+            if (try self.contextualFunctionFitsTarget(op.value, value_t, relation_target_t)) continue;
             // Optional undefined gets an enclosing exact-optional diagnostic.
             // A different invalid member owns property-level elaboration.
             if (self.strict_flags.exact_optional_property_types and tm.is_optional and
@@ -216605,6 +216620,7 @@ pub const Checker = struct {
                     false,
                 )) continue;
             if (try self.checkerAssignableTo(source_return_t, return_t)) continue;
+            if (try self.contextualFunctionFitsTarget(property.value, contextual_source_t, target_sig)) continue;
 
             const anchor = if (property.key != hir_mod.none_node_id) property.key else property.value;
             try self.reportTypeNotAssignable(
@@ -335834,4 +335850,17 @@ test "checker: type parameters keep the literal of an as const argument" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a returned function fits Function and literal results" {
+    const b = try newBoundSetup(
+        \\type Tag = "a" | "b"; type P = { f(x: number): Tag; g?: (n: number) => Tag }; function a(): Function { return () => 1; } function b(): P { return { f: x => "a" }; } function d(): P { return { f(x) { return "b"; }, g: n => n > 1 ? "a" : "b" }; } const e = (): P => ({ f: x => "a" });
+        \\function bad(): P { return { f: x => x }; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
