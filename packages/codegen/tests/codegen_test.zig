@@ -682,7 +682,8 @@ test "atomics #807: x64 disassembly encodings across every memory ordering" {
         try fa8.atomicFetchAdd(.rcx, .rax, .w8, .relaxed);
         const b8 = try fa8.getCode();
         defer allocator.free(b8);
-        try testing.expectEqualSlices(u8, &.{ 0xF0, 0x0F, 0xC0, 0x01 }, b8);
+        // movzx rax, al clears the bytes that an 8-bit xadd leaves alone.
+        try testing.expectEqualSlices(u8, &.{ 0xF0, 0x0F, 0xC0, 0x01, 0x48, 0x0F, 0xB6, 0xC0 }, b8);
     }
 
     // fetch_sub: neg rax (48 F7 D8) + lock xadd [rcx], rax (F0 48 0F C1 01)
