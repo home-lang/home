@@ -1,0 +1,35 @@
+name: Buddy app
+on:
+  push:
+    branches: [try/buddy-app]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [bun, home]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HOME_RUN: "52632228576"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - run: |
+          curl -fsSLO https://github.com/stacksjs/harness/releases/download/v0.1.1/Buddy-0.1.1.dmg
+          hdiutil attach -nobrowse -readonly -mountpoint "$PWD/mnt" Buddy-0.1.1.dmg >/dev/null
+          cp -R mnt/Buddy.app . && hdiutil detach mnt >/dev/null
+          printf '#!/bin/sh\nexec sleep 900\n' > Buddy.app/Contents/MacOS/craft-runtime
+      - if: matrix.side == 'home'
+        run: |
+          gh run download $HOME_RUN -n home-macos-latest-ReleaseFast -D homebin
+          cp homebin/home Buddy.app/Contents/MacOS/Buddy; chmod 755 Buddy.app/Contents/MacOS/Buddy
+          cp app/launcher.bundle.js Buddy.app/Contents/Resources/launcher.bundle.js
+          printf '#!/bin/sh\nHOME_BE_TOOL=1 exec "$(dirname "$0")/../MacOS/Buddy" "$@"\n' > Buddy.app/Contents/Resources/bun
+      - run: ./app/drive.sh ${{ matrix.side }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "pages-${{ matrix.side }}", path: "out-*" }
