@@ -6,6 +6,11 @@ pub const runtime = @import("runtime.zig");
 pub const concurrent_queue = @import("concurrent_queue.zig");
 pub const work_stealing_deque = @import("work_stealing_deque.zig");
 pub const parker = @import("parker.zig");
+pub const cancellation = @import("cancellation.zig");
+pub const CachePadded = cancellation.CachePadded;
+pub const WaitFlag = cancellation.WaitFlag;
+pub const CancelSource = cancellation.CancelSource;
+pub const CancelToken = cancellation.CancelToken;
 
 pub const Context = future.Context;
 pub const Future = future.Future;
