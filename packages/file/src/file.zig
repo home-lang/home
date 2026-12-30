@@ -153,8 +153,7 @@ pub const File = struct {
 
     /// Get file size in bytes
     pub fn size(self: *File) !u64 {
-        const stat = try self.handle.stat(self.io);
-        return stat.size;
+        return try self.handle.length(self.io);
     }
 
     /// Seek to position from start
