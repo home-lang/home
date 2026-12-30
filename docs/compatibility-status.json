@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-30 10:25 UTC",
-  "git_sha": "7f567ccde",
+  "generated_at": "2026-12-30 13:02 UTC",
+  "git_sha": "892511daf",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 54,
       "pass_rate_pct": 78.31,
       "coverage_pct": 73.58,
-      "elapsed_sec": 149.4,
+      "elapsed_sec": 154.5,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1337,12 +1337,12 @@
           "coverage_pct": 100.0
         },
         "dns": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 3,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 66.7
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "events": {
           "passed": 1,
@@ -1489,12 +1489,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 16,
+          "passed": 15,
           "skipped": 3,
-          "failed": 3,
+          "failed": 4,
           "total": 22,
-          "pass_rate_pct": 84.2,
-          "coverage_pct": 72.7
+          "pass_rate_pct": 78.9,
+          "coverage_pct": 68.2
         },
         "url": {
           "passed": 9,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 14
+          "count": 15
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -1579,10 +1579,6 @@
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c17::64', family: 6 } to equal { address: '2a00:<line>:c17::8b', family: 6 }",
-          "count": 1
-        },
-        {
           "error": "Error: Expected \"Error: ENOENT: no such file or directory, open '/nonexistent-path/does-not-exist.txt'\\n\" +",
           "count": 1
         },
@@ -1599,11 +1595,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
+          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
         },
         {
-          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
+          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
           "count": 1
         },
         {
@@ -1627,11 +1623,15 @@
           "count": 1
         },
         {
+          "error": "Error: Expected [ '/root/.node_modules', '/root/.node_libraries' ] to equal []",
+          "count": 1
+        },
+        {
           "error": "SyntaxError: JSON Parse error: Unexpected EOF",
           "count": 1
         },
         {
-          "error": "Error: Expected 25.21484375 < 25",
+          "error": "Error: Expected 'Uncaught uncaughtException: Error: boom\\n' +",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2690,
+      "passed": 2691,
       "skipped": 98,
-      "failed": 30,
-      "pass_rate_pct": 98.9,
-      "coverage_pct": 95.46,
-      "elapsed_sec": 553.2,
+      "failed": 29,
+      "pass_rate_pct": 98.93,
+      "coverage_pct": 95.49,
+      "elapsed_sec": 583.6,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 100.0
         },
         "child_process": {
-          "passed": 85,
+          "passed": 86,
           "skipped": 3,
-          "failed": 1,
+          "failed": 0,
           "total": 89,
-          "pass_rate_pct": 98.8,
-          "coverage_pct": 95.5
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 96.6
         },
         "cli": {
           "passed": 2,
@@ -2041,12 +2041,12 @@
           "coverage_pct": 98.9
         },
         "http2": {
-          "passed": 267,
+          "passed": 268,
           "skipped": 2,
-          "failed": 3,
+          "failed": 2,
           "total": 272,
-          "pass_rate_pct": 98.9,
-          "coverage_pct": 98.2
+          "pass_rate_pct": 99.3,
+          "coverage_pct": 98.5
         },
         "https": {
           "passed": 59,
@@ -2545,12 +2545,12 @@
           "coverage_pct": 100.0
         },
         "vm": {
-          "passed": 94,
+          "passed": 93,
           "skipped": 0,
-          "failed": 3,
+          "failed": 4,
           "total": 97,
-          "pass_rate_pct": 96.9,
-          "coverage_pct": 96.9
+          "pass_rate_pct": 95.9,
+          "coverage_pct": 95.9
         },
         "warn": {
           "passed": 1,
@@ -2619,11 +2619,11 @@
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (6.0s)",
-          "count": 10
+          "error": "at NodeAssertionError (<anonymous>:<line>)",
+          "count": 9
         },
         {
-          "error": "at NodeAssertionError (<anonymous>:<line>)",
+          "error": "TIMEOUT (6.0s)",
           "count": 9
         },
         {
@@ -2678,7 +2678,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 34.5,
+      "elapsed_sec": 36.2,
       "categories": {
         "buffer": {
           "passed": 0,
