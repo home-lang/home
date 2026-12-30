@@ -179,6 +179,17 @@ jobs:
             if otool -L "$BIN" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then exit 1; fi
           fi
 
+      # Packaged apps load a different profile than the commands above, and only
+      # from an app layout, so the shipped binary is tested in one.
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.native && runner.os != 'Windows'
+
+      - name: Verify Release Binary as a Packaged App
+        if: matrix.native && runner.os != 'Windows'
+        env:
+          HOME_BIN: ${{ github.workspace }}/release/${{ matrix.binary-name }}
+        run: bun test ./tests/runtime/packaged-app.test.mjs
+
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:

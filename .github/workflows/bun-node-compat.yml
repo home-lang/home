@@ -117,3 +117,9 @@ jobs:
         env:
           HOME_RUN_MAX_MB: '3840'
         run: perl scripts/run-bounded.pl 600 python3 scripts/run-bun-node-compat.py --home zig-out/bin/home
+
+      # Packaged apps load a different profile than `home run`, and only from an app layout.
+      - name: Run packaged app tests
+        env:
+          HOME_RUN_MAX_MB: '3840'
+        run: perl scripts/run-bounded.pl 300 bun test ./tests/runtime/packaged-app.test.mjs
