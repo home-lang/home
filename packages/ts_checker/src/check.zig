@@ -192563,6 +192563,7 @@ pub const Checker = struct {
                 return self.inferFromArgument(object_t, arg_t, arg_node, subs);
             }
         }
+        if (try self.inferFromExtractFilter(param_t, arg_t, arg_node, subs)) return;
         const nested_array_inference_fixed = try self.seedRecursiveArrayInferenceFromNestedElements(param_t, arg_node, subs);
         _ = try self.inferFromArgumentToTrailingMappedVariadic(param_t, arg_t, arg_node, subs);
         if (param_t >= types.Primitive.first_dynamic and
@@ -193906,6 +193907,52 @@ pub const Checker = struct {
             );
         }
         return false;
+    }
+
+    /// `Extract<A, { type: K }>` over a known `A` reads `K` from the value's
+    /// own `type`: the true branch is `A` narrowed by the filter.
+    fn inferFromExtractFilter(
+        self: *Checker,
+        param_t: TypeId,
+        arg_t: TypeId,
+        arg_node: NodeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        if (param_t >= self.interner.pool.typeCount() or arg_t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(param_t);
+        if (!flags.is_conditional and !flags.is_union) return false;
+        const arg_flags = self.interner.pool.flagsOf(arg_t);
+        if (!arg_flags.is_object_type or arg_flags.is_union) return false;
+        var single = [_]TypeId{param_t};
+        const members: []const TypeId = if (self.interner.pool.flagsOf(param_t).is_union)
+            self.interner.unionMembers(param_t)
+        else
+            &single;
+        var filter: TypeId = types.Primitive.none;
+        for (members) |member| {
+            const c = self.interner.conditionalPayloadOrNull(member) orelse return false;
+            if (c.true_branch != c.check_type or c.false_branch != types.Primitive.never) return false;
+            if (filter != types.Primitive.none and filter != c.extends_type) return false;
+            filter = c.extends_type;
+            if (self.containsFreeTypeParameter(c.check_type)) return false;
+        }
+        if (filter == types.Primitive.none or filter >= self.interner.pool.typeCount() or
+            !self.interner.pool.flagsOf(filter).is_object_type or !self.containsFreeTypeParameter(filter)) return false;
+        const source_t = if (self.hir.kindOf(arg_node) == .object_literal) try self.literalizeForAsConst(arg_node, arg_t) else arg_t;
+        var found: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer found.deinit(self.gpa);
+        try self.inferFromPair(filter, source_t, &found);
+        var it = found.iterator();
+        while (it.next()) |entry| {
+            const slot = try subs.getOrPut(self.gpa, entry.key_ptr.*);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = entry.value_ptr.*;
+            } else if (slot.value_ptr.* != entry.value_ptr.* and self.isLiteralType(slot.value_ptr.*) and self.isLiteralType(entry.value_ptr.*)) {
+                // `run("ok", { type: "start" })` reads both literals.
+                slot.value_ptr.* = self.interner.internUnion(&.{ slot.value_ptr.*, entry.value_ptr.* }) catch return error.OutOfMemory;
+            }
+        }
+        return true;
     }
 
     fn inferFromConditionalTarget(
@@ -337086,6 +337133,19 @@ test "checker: a rest of any gives a wrapper its element at each position" {
     const b = try newBoundSetup(
         \\interface P<T> { then<R>(f: (v: T) => R): P<R>; } declare const p: P<number>; const tap = <T>(f: (x: T) => void) => (x: T): T => { f(x); return x; }; declare const log: { (...data: any[]): void }; p.then(tap(log)).then(n => n.toFixed());
         \\const w: number = p.then(tap(log));
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a key is inferred through an Extract filter" {
+    const b = try newBoundSetup(
+        \\type Ex<T, U> = T extends U ? T : never; type A = { type: "start"; id: number } | { type: "ok"; data: string[] }; declare function run<K extends A["type"]>(k: K, a: Ex<A, { type: K }>): K; declare function only<K extends A["type"]>(a: Ex<A, { type: K }>): K; run("ok", { type: "start", id: 1 }); const o1: "ok" = only({ type: "ok", data: [] }); declare const st: { type: "start"; id: number }; const o2: "start" = only(st);
+        \\const o3: "start" = only({ type: "ok", data: [] });
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
