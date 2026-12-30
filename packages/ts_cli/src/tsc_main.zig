@@ -311,6 +311,8 @@ const RealFs = struct {
     }
 
     fn readWithIo(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+        // Build info records the bundled libraries like any other input.
+        if (bundled_libraries.source(path)) |text| return gpa.dupe(u8, text);
         const cwd = std.Io.Dir.cwd();
         var file = try cwd.openFile(io, path, .{});
         defer file.close(io);
@@ -6435,7 +6437,6 @@ const ResolverRealFs = struct {
     }
 
     fn readFile(ptr: *anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8 {
-        if (bundled_libraries.source(path)) |text| return gpa.dupe(u8, text);
         const self: *ResolverRealFs = @ptrCast(@alignCast(ptr));
         const bytes = try RealFs.readWithIo(gpa, self.threaded.io(), path);
         return @constCast(bytes);
@@ -8255,8 +8256,10 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
         const check_start_ns = monotonicNowNanos();
         if (!opts.watch) {
             var check_opts = compile_opts;
-            // Declaration files and the `--diagnostics` counts read types later.
+            // Declaration files, the `--diagnostics` counts and the type list of
+            // `--generateTrace` read types later.
             check_opts.release_checked_types = !show_diagnostics and !show_extended_diagnostics and
+                resolveOrdinaryTraceDir(cfg_arena.allocator(), opts, loaded_cfg) == null and
                 !compile_opts.declaration_emit and opts.declaration != true and
                 (if (loaded_cfg) |c| c.compiler_options.declaration != true and c.compiler_options.composite != true else true);
             program.compileAllParallel(check_opts, null) catch |err| {
@@ -15617,6 +15620,8 @@ test "tsc_main: the bundled libraries serve a project without TypeScript" {
     const path = bundled_libraries.directory ++ "/lib.es2015.iterable.d.ts";
     try std.testing.expect(program.lookupPath(path) != null);
     try std.testing.expect(fileMtimeNanos(path) != null);
+    // `--build` compares every file its build info names.
+    try std.testing.expectEqualStrings(bundled_libraries.source(path).?, try RealFs.read(arena.allocator(), path));
     try std.testing.expect(!fs.fs().fileExists(bundled_libraries.directory ++ "/lib.missing.d.ts"));
 }
 

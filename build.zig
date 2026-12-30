@@ -3984,6 +3984,9 @@ pub fn build(b: *std.Build) void {
     // cleared so an inherited FORCE_COLOR / NO_COLOR can't change the default.
     const tsc_streams_step = b.step("test-tsc-streams", "Check compiler diagnostic and stdout/stderr contracts");
     const bundled_libraries = b.addRunArtifact(home_tsc_exe);
+    const bundled_build = b.addRunArtifact(home_tsc_exe);
+    const bundled_rebuild = b.addRunArtifact(home_tsc_exe);
+    const bundled_trace = b.addRunArtifact(home_tsc_exe);
     {
         // Diagnostics with skipped output use native TypeScript status 1.
         const streams_dir = b.path("packages/ts_cli/testdata/streams");
@@ -4103,6 +4106,33 @@ pub fn build(b: *std.Build) void {
         bundled_libraries.expectStdErrEqual("");
         bundled_libraries.expectExitCode(0);
         tsc_streams_step.dependOn(&bundled_libraries.step);
+
+        // The bundled files exist only in the executable. A finished project
+        // that used them is up to date, and tracing can still list its types.
+        const bundled_build_project = b.addWriteFiles();
+        _ = bundled_build_project.add("node_modules/typescript/package.json", "{}");
+        _ = bundled_build_project.add("value.ts", "export const value: number = 1;\n");
+        _ = bundled_build_project.add("main.ts", "import { value } from './value';\nexport const sum: number = value + 1;\n");
+        _ = bundled_build_project.add("tsconfig.json",
+            \\{"compilerOptions":{"composite":true,"outDir":"out","lib":["es5"],"types":[]},"files":["main.ts","value.ts"]}
+        );
+        _ = bundled_build_project.add("trace.json",
+            \\{"compilerOptions":{"noEmit":true,"lib":["es5"],"types":[]},"files":["main.ts","value.ts"]}
+        );
+        for ([_]*std.Build.Step.Run{ bundled_build, bundled_rebuild, bundled_trace }) |run| {
+            run.setCwd(bundled_build_project.getDirectory());
+            run.clearEnvironment();
+            run.expectStdErrEqual("");
+            run.expectExitCode(0);
+            tsc_streams_step.dependOn(&run.step);
+        }
+        bundled_build.addArgs(&.{"--build"});
+        bundled_build.expectStdOutEqual("");
+        bundled_rebuild.addArgs(&.{ "--build", "--verbose" });
+        bundled_rebuild.expectStdOutMatch("Project 'tsconfig.json' is up to date");
+        bundled_rebuild.step.dependOn(&bundled_build.step);
+        bundled_trace.addArgs(&.{ "-p", "trace.json", "--pretty", "false", "--generateTrace", "trace" });
+        bundled_trace.expectStdOutEqual("");
 
         // #957: checked and unchecked JavaScript collection exports must
         // retain their generic arguments through both module systems.
@@ -5427,7 +5457,8 @@ pub fn build(b: *std.Build) void {
         run.has_side_effects = true;
         // Loading the libraries takes a debug compiler many seconds. Optimized
         // builds run every check with them.
-        if (optimize == opt_debug and run != bundled_libraries) run.setEnvironmentVariable("HOME_TSC_TEST_NO_DEFAULT_LIBRARIES", "1");
+        const needs_libraries = run == bundled_libraries or run == bundled_build or run == bundled_rebuild or run == bundled_trace;
+        if (optimize == opt_debug and !needs_libraries) run.setEnvironmentVariable("HOME_TSC_TEST_NO_DEFAULT_LIBRARIES", "1");
     }
     dependOnTest(test_step, tsc_streams_step, test_filter, "tsc_streams");
 
