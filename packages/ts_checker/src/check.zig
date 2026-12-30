@@ -5477,6 +5477,11 @@ pub const Checker = struct {
     generic_interface_refresh_cache: std.StringHashMapUnmanaged(TypeId) = .empty,
     /// Exact body and mapper identities; refreshed/merged bodies get new keys.
     interface_instantiation_memo: std.StringHashMapUnmanaged(TypeId) = .empty,
+    /// Open instances of top-level program global generic interfaces (e.g.
+    /// `Promise<T>`, `PromiseLike<T>`) mapped back to their origin body and
+    /// arguments so call-site substitution reuses `interface_instantiation_memo`
+    /// instead of re-walking and re-allocating method graphs.
+    program_generic_inst_origins: std.AutoHashMapUnmanaged(TypeId, ProgramGenericInstOrigin) = .empty,
     /// Exact refreshes currently walking their inherited interfaces. A
     /// recursive inheritance path cannot contribute new index information
     /// by re-entering the same substituted body, so defer that edge.
@@ -8062,6 +8067,7 @@ pub const Checker = struct {
         self.generic_interface_refresh_cache.deinit(self.gpa);
         self.clearInterfaceInstantiationMemo();
         self.interface_instantiation_memo.deinit(self.gpa);
+        self.program_generic_inst_origins.deinit(self.gpa);
         self.generic_interface_refresh_active.deinit(self.gpa);
         self.active_generic_aliases.deinit(self.gpa);
         self.checker_assignable_in_progress.deinit(self.gpa);
@@ -35150,13 +35156,67 @@ pub const Checker = struct {
             return self.promiseLikeUnionResult(t, depth);
         }
         if (self.interner.pool.flagsOf(t).is_instantiation) {
+            // Fast path: when an unexpanded generic interface body already has
+            // a single non-this-bound `then` whose fulfillment callback takes
+            // type parameter `k` directly, return `args[k]` without expanding
+            // the entire interface body.
+            const flags_t = self.interner.pool.flagsOf(t);
+            if (!flags_t.is_union and !flags_t.is_intersection) {
+                const inst_idx = self.interner.pool.payloadOf(t);
+                if (inst_idx < self.interner.pool.instantiation_payloads.items.len) {
+                    const inst = self.interner.pool.instantiation_payloads.items[inst_idx];
+                    if (self.interner.genericDefinition(inst.origin)) |def| {
+                        if (def.body != types.Primitive.none and def.body < self.interner.pool.typeCount() and
+                            def.parameters_len == inst.args_len)
+                        {
+                            const bf = self.interner.pool.flagsOf(def.body);
+                            if (bf.is_object_type and !bf.is_union and !bf.is_intersection and !bf.is_instantiation) {
+                                const cached_then_id = self.perf_caches.promise_then_id orelse blk_tid: {
+                                    const id = self.string_interner.intern("then") catch break :blk_tid null;
+                                    self.perf_caches.promise_then_id = id;
+                                    break :blk_tid id;
+                                };
+                                if (cached_then_id) |tid| {
+                                    if (self.interner.objectMember(def.body, tid)) |then_t| {
+                                        if (!self.interner.pool.flagsOf(then_t).is_intersection) {
+                                            if (self.callableSignatureType(then_t)) |then_sig| {
+                                                if (self.signatureThisParam(then_sig) == null) {
+                                                    const then_params = self.interner.signatureParams(then_sig);
+                                                    if (then_params.len > 0) {
+                                                        if (self.callableSignatureType(then_params[0])) |cb_sig| {
+                                                            const cb_params = self.interner.signatureParams(cb_sig);
+                                                            if (cb_params.len > 0) {
+                                                                const def_params = self.interner.pool.type_arg_pool.items[def.parameters_start..][0..def.parameters_len];
+                                                                for (def_params, 0..) |p, pi| {
+                                                                    if (cb_params[0] == p) {
+                                                                        return .{ .promised = self.interner.pool.type_arg_pool.items[inst.args_start + pi] };
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // `Promise<string>` a library method returns, not expanded yet.
             const expanded = self.resolveGenericType(t) catch return .none;
             if (expanded == t or depth >= 8) return .none;
             return self.promiseLikeResultDepth(expanded, depth + 1);
         }
         if (!self.interner.pool.flagsOf(t).is_object_type) return .none;
-        const then_id = self.string_interner.intern("then") catch return .none;
+        if (self.promisePayloadType(t)) |payload| return .{ .promised = payload };
+        const then_id = self.perf_caches.promise_then_id orelse blk_t: {
+            const id = self.string_interner.intern("then") catch return .none;
+            self.perf_caches.promise_then_id = id;
+            break :blk_t id;
+        };
         const then_t = self.interner.objectMember(t, then_id) orelse return .none;
         const then_sig = self.callableSignatureType(then_t) orelse return .none;
         if (self.signatureThisParam(then_sig)) |this_t| {
@@ -35404,6 +35464,7 @@ pub const Checker = struct {
             self.perf_caches.promise_finally_id = self.string_interner.intern("finally") catch return error.OutOfMemory;
             self.perf_caches.promise_value_id = self.string_interner.intern("__home_promise_value") catch return error.OutOfMemory;
             self.perf_caches.promise_name_id = self.string_interner.intern("Promise") catch return error.OutOfMemory;
+            self.perf_caches.promise_to_string_tag_id = self.string_interner.intern("Symbol.toStringTag") catch return error.OutOfMemory;
         }
         const then_params = [_]TypeId{ cb_sig, self.perf_caches.promise_optional_reject_cb };
         const then_sig = self.interner.internSignature(&then_params, types.Primitive.any, false) catch return error.OutOfMemory;
@@ -35438,7 +35499,7 @@ pub const Checker = struct {
                 .is_method = false,
             },
             .{
-                .name = self.string_interner.intern("Symbol.toStringTag") catch return error.OutOfMemory,
+                .name = self.perf_caches.promise_to_string_tag_id.?,
                 .type = types.Primitive.string_t,
                 .is_optional = false,
                 .is_readonly = true,
@@ -35447,12 +35508,19 @@ pub const Checker = struct {
         };
         // The library's own `Promise` has a `Symbol.toStringTag`, so an
         // inferred promise needs one to be assignable to it.
-        const has_tag = for (self.program_global_type_names) |declared| {
-            if (std.mem.eql(u8, declared, "Promise")) break true;
-        } else false;
+        const has_tag = self.perf_caches.promise_has_tag orelse blk_ht: {
+            const found = for (self.program_global_type_names) |declared| {
+                if (std.mem.eql(u8, declared, "Promise")) break true;
+            } else false;
+            self.perf_caches.promise_has_tag = found;
+            break :blk_ht found;
+        };
         const promise_t = self.interner.internObjectType(members[0 .. members.len - @intFromBool(!has_tag)]) catch return error.OutOfMemory;
         try self.registerResolvedGenericDisplayName(promise_t, self.perf_caches.promise_name_id.?, &[_]TypeId{value_t});
         try self.perf_caches.structural_promise_cache.put(self.gpa, value_t, promise_t);
+        if (self.containsFreeTypeParameter(value_t)) {
+            try self.perf_caches.structural_promise_origin.put(self.gpa, promise_t, .{ .value_t = value_t, .is_like = false });
+        }
         return promise_t;
     }
 
@@ -35478,6 +35546,9 @@ pub const Checker = struct {
         const promise_like_t = self.interner.internObjectType(&members) catch return error.OutOfMemory;
         try self.registerResolvedGenericDisplayName(promise_like_t, self.perf_caches.promise_like_name_id.?, &[_]TypeId{value_t});
         try self.perf_caches.structural_promise_like_cache.put(self.gpa, value_t, promise_like_t);
+        if (self.containsFreeTypeParameter(value_t)) {
+            try self.perf_caches.structural_promise_origin.put(self.gpa, promise_like_t, .{ .value_t = value_t, .is_like = true });
+        }
         return promise_like_t;
     }
 
@@ -49321,6 +49392,7 @@ pub const Checker = struct {
         type_ann_error_any_cache: std.AutoHashMapUnmanaged(NodeId, bool) = .empty,
         structural_promise_cache: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
         structural_promise_like_cache: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
+        structural_promise_origin: std.AutoHashMapUnmanaged(TypeId, struct { value_t: TypeId, is_like: bool }) = .empty,
         interface_instantiation_memo_1: std.AutoHashMapUnmanaged(u64, TypeId) = .empty,
         interface_instantiation_memo_2: std.AutoHashMapUnmanaged(u128, TypeId) = .empty,
         interface_instantiation_memo_3: std.AutoHashMapUnmanaged(InterfaceMemo3Key, TypeId) = .empty,
@@ -49355,6 +49427,8 @@ pub const Checker = struct {
         promise_value_id: ?hir_mod.StringId = null,
         promise_name_id: ?hir_mod.StringId = null,
         promise_like_name_id: ?hir_mod.StringId = null,
+        promise_to_string_tag_id: ?hir_mod.StringId = null,
+        promise_has_tag: ?bool = null,
         promise_optional_reject_cb: TypeId = types.Primitive.none,
         promise_finally_sig: TypeId = types.Primitive.none,
         promise_catch_sig: TypeId = types.Primitive.none,
@@ -49397,6 +49471,7 @@ pub const Checker = struct {
             self.type_ann_error_any_cache.deinit(gpa);
             self.structural_promise_cache.deinit(gpa);
             self.structural_promise_like_cache.deinit(gpa);
+            self.structural_promise_origin.deinit(gpa);
             self.interface_instantiation_memo_1.deinit(gpa);
             self.interface_instantiation_memo_2.deinit(gpa);
             self.interface_instantiation_memo_3.deinit(gpa);
@@ -77039,10 +77114,56 @@ pub const Checker = struct {
         self.generic_instances.clearRetainingCapacity();
     }
 
+    const ProgramGenericInstOrigin = struct {
+        body: TypeId,
+        display_name: hir_mod.StringId,
+        params: []const TypeId,
+        args: []const TypeId,
+    };
+
     fn clearInterfaceInstantiationMemo(self: *Checker) void {
         var keys = self.interface_instantiation_memo.keyIterator();
         while (keys.next()) |key| self.gpa.free(key.*);
         self.interface_instantiation_memo.clearRetainingCapacity();
+        var origins = self.program_generic_inst_origins.valueIterator();
+        while (origins.next()) |origin| {
+            self.gpa.free(origin.params);
+            self.gpa.free(origin.args);
+        }
+        self.program_generic_inst_origins.clearRetainingCapacity();
+    }
+
+    fn recordProgramGenericInstOrigin(
+        self: *Checker,
+        instance: TypeId,
+        body: TypeId,
+        display_name: hir_mod.StringId,
+        params: []const TypeId,
+        args: []const TypeId,
+    ) CheckError!void {
+        if (instance == body or params.len == 0 or params.len != args.len or params.len > 8) return;
+        if (self.subst_active.contains(body) or self.program_generic_inst_origins.contains(instance)) return;
+        if (body >= self.interner.pool.typeCount()) return;
+        const bf = self.interner.pool.flagsOf(body);
+        if (!bf.is_object_type or bf.is_union or bf.is_intersection or bf.is_mapped or bf.is_conditional) return;
+        var has_free = false;
+        for (args) |arg| {
+            if (self.containsFreeTypeParameter(arg)) {
+                has_free = true;
+                break;
+            }
+        }
+        if (!has_free) return;
+        const owned_params = try self.gpa.dupe(TypeId, params);
+        errdefer self.gpa.free(owned_params);
+        const owned_args = try self.gpa.dupe(TypeId, args);
+        errdefer self.gpa.free(owned_args);
+        try self.program_generic_inst_origins.put(self.gpa, instance, .{
+            .body = body,
+            .display_name = display_name,
+            .params = owned_params,
+            .args = owned_args,
+        });
     }
 
     /// Substituting a completed interface surface is deterministic for an
@@ -133510,6 +133631,7 @@ pub const Checker = struct {
         const instance = try self.instantiateInterfaceBody(merged.body, &subs);
         try self.copyMemberPredicatesFromReceiver(instance, merged.body);
         try self.registerResolvedGenericDisplayName(instance, name, values);
+        try self.recordProgramGenericInstOrigin(instance, merged.body, name, merged.params, values);
         return instance;
     }
 
@@ -191391,6 +191513,17 @@ pub const Checker = struct {
             self.inference_depth -= 1;
         };
         if (try self.inferFromSameGenericInstantiation(param_t, arg_t, subs)) return;
+        if (self.perf_caches.structural_promise_origin.get(param_t)) |sp| {
+            if (sp.is_like or self.promisePayloadType(arg_t) != null) {
+                switch (self.promiseLikeResult(arg_t)) {
+                    .promised => |payload| {
+                        try self.inferFromPair(sp.value_t, payload, subs);
+                        return;
+                    },
+                    else => {},
+                }
+            }
+        }
         // Program declaration edges retain their generic identity instead of
         // eagerly flattening nested fields. Inference must inspect the
         // instantiated body when it cannot match the same origin directly.
@@ -198140,6 +198273,78 @@ pub const Checker = struct {
         // recursive graph. Prove independence with an identity walk that also
         // includes hidden predicate, binder and contextual metadata.
         const initial_flags = self.interner.pool.flagsOf(t);
+        if (self.perf_caches.structural_promise_origin.get(t)) |sp| {
+            if (!self.subst_active.contains(t)) {
+                const new_val = try self.substituteType(sp.value_t, subs);
+                if (new_val == sp.value_t) return t;
+                return if (sp.is_like)
+                    try self.buildStructuralPromiseLike(new_val)
+                else
+                    try self.buildStructuralPromise(new_val);
+            }
+        }
+        if (self.program_generic_inst_origins.get(t)) |origin| {
+            if (!self.subst_active.contains(t) and !self.subst_active.contains(origin.body) and
+                origin.params.len <= 8 and origin.params.len == origin.args.len)
+            {
+                var safe = !subs.contains(origin.body);
+                if (safe) {
+                    if (self.declaration_this_types.get(origin.body)) |rb| {
+                        if (subs.contains(rb)) safe = false;
+                    }
+                }
+                if (safe) {
+                    for (origin.params) |op| {
+                        if (subs.contains(op)) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                }
+                if (safe) {
+                    for (self.interner.objectMembers(origin.body)) |om| {
+                        if (self.generic_signature_params.get(om.type)) |gtps| {
+                            for (gtps) |gtp| {
+                                if (subs.contains(gtp)) {
+                                    safe = false;
+                                    break;
+                                }
+                            }
+                            if (!safe) break;
+                        }
+                    }
+                }
+                if (safe) {
+                    const n = origin.params.len;
+                    const body = origin.body;
+                    const display_name = origin.display_name;
+                    var params_buf: [8]TypeId = undefined;
+                    var args_buf: [8]TypeId = undefined;
+                    @memcpy(params_buf[0..n], origin.params);
+                    @memcpy(args_buf[0..n], origin.args);
+                    var new_args_buf: [8]TypeId = undefined;
+                    var changed = false;
+                    for (0..n) |i| {
+                        new_args_buf[i] = try self.substituteType(args_buf[i], subs);
+                        if (new_args_buf[i] != args_buf[i]) changed = true;
+                    }
+                    if (!changed) return t;
+                    var reinst_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+                    defer reinst_subs.deinit(self.gpa);
+                    try reinst_subs.ensureTotalCapacity(self.gpa, @intCast(n));
+                    for (0..n) |i| reinst_subs.putAssumeCapacity(params_buf[i], new_args_buf[i]);
+                    const inst = try self.instantiateInterfaceBody(body, &reinst_subs);
+                    if (inst != body) {
+                        if (!self.substituted_interface_display_names.contains(inst)) {
+                            try self.copyMemberPredicatesFromReceiver(inst, body);
+                            try self.registerResolvedGenericDisplayName(inst, display_name, new_args_buf[0..n]);
+                        }
+                        try self.recordProgramGenericInstOrigin(inst, body, display_name, params_buf[0..n], new_args_buf[0..n]);
+                    }
+                    return inst;
+                }
+            }
+        }
         if (initial_flags.is_object_type or initial_flags.is_signature) {
             var direct_hit = false;
             if (initial_flags.is_signature) {
