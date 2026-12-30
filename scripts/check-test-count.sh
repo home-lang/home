@@ -26,10 +26,14 @@ baseline_file="${repo_root}/docs/docs/test-baseline.txt"
 log_file="${repo_root}/test-summary.log"
 count_file="${repo_root}/test-count.txt"
 expected_zig_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dependencies"]["ziglang.org"])' "${repo_root}/pantry.json")"
-zig_bin="${repo_root}/pantry/.bin/zig"
+# CI installs the same version with setup-zig, which only puts it on PATH.
+zig_bin="${ZIG_BIN:-${repo_root}/pantry/.bin/zig}"
+if [[ -z "${ZIG_BIN:-}" && ! -x "${zig_bin}" ]]; then
+  zig_bin="$(command -v zig || true)"
+fi
 
 if [[ ! -x "${zig_bin}" ]]; then
-  echo "error: Pantry Zig not found at ${zig_bin}; run 'pantry install' first" >&2
+  echo "error: Zig ${expected_zig_version} not found; run 'pantry install' or set ZIG_BIN" >&2
   exit 2
 fi
 
