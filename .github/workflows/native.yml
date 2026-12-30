@@ -91,6 +91,12 @@ jobs:
       - name: Verify Zig Installation
         run: zig version
 
+      # First, because it takes a minute: the file system and `os` calls of
+      # compiled programs have their own code on Windows.
+      - name: Test the runtime library of compiled programs (Windows)
+        if: matrix.platform == 'windows'
+        run: zig test -lc packages/runtime/src/aot_rt/aot_rt.zig
+
       - name: Build Home Compiler (Native)
         if: matrix.native
         run: zig build

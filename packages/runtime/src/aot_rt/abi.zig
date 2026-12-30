@@ -9586,3 +9586,141 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     try testing.expectEqualStrings("null", __home_rt_nanbox_to_str(Value.nullVal().bits()).?.slice());
     try testing.expectEqualStrings("undefined", __home_rt_nanbox_to_str(Value.undefinedVal().bits()).?.slice());
 }
+
+test "AOT runtime file system: files, directories, links, times, and recursive removal" {
+    const testing = std.testing;
+    const S = struct {
+        fn str(text: []const u8) *SimpleStr {
+            return strCopyNursery(text).?;
+        }
+
+        fn join(dir: []const u8, name: []const u8) *SimpleStr {
+            var buf: [4096]u8 = undefined;
+            return str(std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch unreachable);
+        }
+
+        fn has(arr: *const PackedArray, name: []const u8) bool {
+            for (arr.data.?[0..@intCast(arr.len)]) |bits| {
+                if (std.mem.eql(u8, @as(*const SimpleStr, @ptrFromInt(bits)).slice(), name)) return true;
+            }
+            return false;
+        }
+    };
+
+    const root_str = __home_rt_fs_mkdtemp(S.join(__home_rt_os_tmpdir().?.slice(), "home-aot-rt-")).?;
+    const root = try testing.allocator.dupe(u8, root_str.slice());
+    defer testing.allocator.free(root);
+    try testing.expect(std.mem.indexOf(u8, root, "home-aot-rt-") != null);
+    defer __home_rt_fs_rm_recursive(S.str(root));
+    try testing.expectEqual(@as(i64, 1), __home_rt_fs_stat_obj(S.str(root), 0).?.is_dir);
+
+    // Text goes in and out unchanged, `\n` included, and names are not ASCII only.
+    const file = S.join(root, "gr\u{00fc}\u{00df}e \u{20ac} \u{1F600}.txt");
+    try testing.expectEqual(@as(i64, 0), __home_rt_fs_exists(file));
+    __home_rt_fs_write_str(file, S.str("one\n"), 0);
+    __home_rt_fs_write_str(file, S.str("two\n"), 1);
+    try testing.expectEqualStrings("one\ntwo\n", __home_rt_fs_read_str(file).?.slice());
+    __home_rt_fs_write_str(file, S.str("three"), 0);
+    try testing.expectEqualStrings("three", __home_rt_fs_read_str(file).?.slice());
+    try testing.expectEqual(@as(i64, 1), __home_rt_fs_exists(file));
+
+    __home_rt_fs_truncate(file, 2);
+    __home_rt_fs_utimes(file, 1_000_000_000.0, 1_234_567_890.5);
+    const st = __home_rt_fs_stat_obj(file, 0).?;
+    try testing.expectEqual(@as(i64, 2), st.size);
+    try testing.expectEqual(@as(i64, 1), st.is_file);
+    try testing.expectEqual(@as(f64, 1_234_567_890_500.0), st.mtime_ms);
+
+    // Read only: node's `W_OK` is 2, and `R_OK` 4.
+    __home_rt_fs_chmod(file, 0o444);
+    try testing.expectEqual(@as(i64, 0), __home_rt_fs_access(file, 4));
+    if (is_windows or std.c.getuid() != 0) try testing.expectEqual(@as(i64, -1), __home_rt_fs_access(file, 2));
+    __home_rt_fs_chmod(file, 0o644);
+    try testing.expectEqual(@as(i64, 0), __home_rt_fs_access(file, 2));
+
+    // Directories, listed without `.` and `..`.
+    const deep = S.join(root, "a/b/c");
+    __home_rt_fs_mkdir(deep, 1);
+    try testing.expectEqual(@as(i64, 1), __home_rt_fs_stat_obj(deep, 0).?.is_dir);
+    __home_rt_fs_copy_file(file, S.join(root, "a/copy.txt"));
+    __home_rt_fs_rename(S.join(root, "a/copy.txt"), S.join(root, "a/moved.txt"));
+    try testing.expectEqualStrings("th", __home_rt_fs_read_str(S.join(root, "a/moved.txt")).?.slice());
+    const names = __home_rt_fs_readdir(S.join(root, "a")).?;
+    try testing.expectEqual(@as(u64, 2), names.len);
+    try testing.expect(S.has(names, "b") and S.has(names, "moved.txt"));
+    try testing.expect(S.has(__home_rt_fs_readdir(S.str(root)).?, "gr\u{00fc}\u{00df}e \u{20ac} \u{1F600}.txt"));
+
+    // `rmdir` leaves a directory with entries alone, and `unlink` any directory.
+    __home_rt_fs_rmdir(S.join(root, "a"));
+    __home_rt_fs_unlink(deep);
+    try testing.expectEqual(@as(i64, 1), __home_rt_fs_exists(deep));
+    __home_rt_fs_rmdir(deep);
+    try testing.expectEqual(@as(i64, 0), __home_rt_fs_exists(deep));
+
+    // Links. Without the right to create them, Windows leaves nothing behind.
+    const link = S.join(root, "a/b/link");
+    __home_rt_fs_symlink(S.str("../../kept"), link);
+    try testing.expectEqual(@as(i64, 0), __home_rt_fs_exists(link)); // dangling
+    __home_rt_fs_unlink(link);
+    __home_rt_fs_mkdir(S.join(root, "kept"), 0);
+    __home_rt_fs_write_str(S.join(root, "kept/file"), S.str("x"), 0);
+    __home_rt_fs_symlink(S.str("../../kept"), link);
+    if (__home_rt_fs_stat_obj(link, 1).?.is_symlink == 1) {
+        const target = __home_rt_fs_readlink(link).?.slice();
+        try testing.expectEqualStrings(if (is_windows) "..\\..\\kept" else "../../kept", target);
+        try testing.expectEqual(@as(i64, @intCast(target.len)), __home_rt_fs_stat_obj(link, 1).?.size);
+        try testing.expectEqual(@as(i64, 1), __home_rt_fs_stat_obj(link, 0).?.is_dir);
+        try testing.expectEqualStrings(__home_rt_fs_realpath(S.join(root, "kept")).?.slice(), __home_rt_fs_realpath(link).?.slice());
+        try testing.expect(S.has(__home_rt_fs_readdir(link).?, "file"));
+    } else try testing.expect(is_windows);
+
+    // A read-only file goes too, and what a link points to stays.
+    __home_rt_fs_write_str(S.join(root, "a/b/locked"), S.str("x"), 0);
+    __home_rt_fs_chmod(S.join(root, "a/b/locked"), 0o444);
+    __home_rt_fs_rm_recursive(S.join(root, "a"));
+    try testing.expectEqual(@as(i64, 0), __home_rt_fs_exists(S.join(root, "a")));
+    try testing.expectEqual(@as(i64, 1), __home_rt_fs_exists(S.join(root, "kept/file")));
+
+    // Longer than the 260 characters Windows takes without its `\\?\` form.
+    var long: [300]u8 = @splat('d');
+    long[99] = '/';
+    long[199] = '/';
+    __home_rt_fs_mkdir(S.join(root, &long), 1);
+    const long_file = S.str(S.join(S.join(root, &long).slice(), "file").slice());
+    __home_rt_fs_write_str(long_file, S.str("far"), 0);
+    try testing.expectEqualStrings("far", __home_rt_fs_read_str(long_file).?.slice());
+    __home_rt_fs_rm_recursive(S.str(root));
+    try testing.expectEqual(@as(i64, 0), __home_rt_fs_exists(S.str(root)));
+}
+
+test "AOT runtime os: every value the system reports" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(i64, 1), __home_rt_fs_stat_obj(__home_rt_os_homedir(), 0).?.is_dir);
+    try testing.expectEqual(@as(i64, 1), __home_rt_fs_stat_obj(__home_rt_os_tmpdir(), 0).?.is_dir);
+    try testing.expectEqual(@as(i64, 1), __home_rt_fs_stat_obj(__home_rt_process_cwd(), 0).?.is_dir);
+    try testing.expect(__home_rt_os_hostname().?.len > 0);
+    try testing.expect(__home_rt_os_parallelism() > 0);
+    try testing.expect(__home_rt_os_totalmem() > __home_rt_os_freemem());
+    try testing.expect(__home_rt_os_freemem() > 0);
+    try testing.expect(__home_rt_os_uptime() > 0);
+    try testing.expect(__home_rt_process_pid() > 0);
+    try testing.expect(__home_rt_process_ppid() > 0);
+    try testing.expect(__home_rt_process_ppid() != __home_rt_process_pid());
+    try testing.expect(__home_rt_process_env_get(strCopyNursery("PATH")).?.len > 0);
+    try testing.expectEqual(@as(?*SimpleStr, null), __home_rt_process_env_get(strCopyNursery("HOME_AOT_RT_NOT_SET")));
+
+    const release = __home_rt_os_release().?.slice();
+    try testing.expect(std.mem.count(u8, release, ".") >= 2);
+    const machine = __home_rt_os_machine().?.slice();
+    const version = __home_rt_os_version().?.slice();
+    const load = __home_rt_os_loadavg().?;
+    try testing.expectEqual(@as(u64, 3), load.len);
+    if (is_windows) {
+        try testing.expect(std.mem.startsWith(u8, release, "10.0."));
+        try testing.expect(std.mem.eql(u8, machine, "x86_64") or std.mem.eql(u8, machine, "arm64"));
+        try testing.expect(std.mem.startsWith(u8, version, "Windows "));
+        for (load.data.?[0..3]) |bits| try testing.expectEqual(@as(f64, 0.0), @as(f64, @bitCast(bits)));
+    } else {
+        try testing.expect(machine.len > 0 and version.len > 0);
+    }
+}
