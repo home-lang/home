@@ -222935,10 +222935,12 @@ pub const Checker = struct {
             break :blk (try self.missingPropertyTypeNameAt(refined_source, diag_node)) orelse
                 (try self.missingPropertyTypeNameAt(source, diag_node)) orelse "{}";
         } else (try self.missingPropertyTypeNameAt(source, diag_node)) orelse "{}";
-        // `Set<string>` and `Set<number>` differ in what they hold.
+        // `Set<string>` and `Set<number>` have the same properties and differ
+        // in what they hold. Instances of an alias can have different ones.
         if (std.mem.indexOfScalar(u8, source_name, '<')) |open| {
             if (target_name.len > open and isSimpleTypeAliasName(source_name[0..open]) and
-                std.mem.eql(u8, source_name[0 .. open + 1], target_name[0 .. open + 1])) return false;
+                std.mem.eql(u8, source_name[0 .. open + 1], target_name[0 .. open + 1]) and
+                !self.genericNameIsTypeAlias(source_name[0..open], diag_node)) return false;
         }
         // Tuple types render their numeric element index as `'2'`
         // (no inner quotes) ÃÂ¢ÃÂÃÂ see `arityAndOrderCompatibility01.ts`.
@@ -226542,6 +226544,17 @@ pub const Checker = struct {
             if (self.relationalTypeHasObjectLike(member)) saw_object_like = true;
         }
         return saw_object_like and try self.unionContainsComparableMember(annotated_t, display_t);
+    }
+
+    fn genericNameIsTypeAlias(self: *Checker, name: []const u8, anchor: NodeId) bool {
+        if (self.string_interner.lookup(name)) |id| {
+            if (self.typeAliasDeclForNameAt(id, anchor) != null) return true;
+            if (self.generic_aliases.get(id)) |info| return info.is_type_alias;
+        }
+        for ([_][]const u8{ "Record", "Pick", "Omit", "Partial", "Required", "Readonly" }) |utility| {
+            if (std.mem.eql(u8, name, utility)) return true;
+        }
+        return false;
     }
 
     /// True when `name` is a bare type-alias reference (identifier or
@@ -336878,4 +336891,17 @@ test "checker: a rejected object names the discriminant it was written with" {
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
     try T.expectEqualStrings("Argument of type '{ type: \"add\"; }' is not assignable to parameter of type 'Action'.", b.base.checker.diagnostics.items[0].message);
+}
+
+test "checker: an alias whose instances have different properties names the missing one" {
+    const b = try newBoundSetup(
+        \\type C<T> = T extends string ? { s: string; n: number } : { s: string }; declare let c1: C<string>; declare let c2: C<number>; c2 = c1; type N<K extends string> = { [P in K]: P }; declare let n1: N<"p">; declare let n2: N<"q">;
+        \\n1 = n2;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_missing_required, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
