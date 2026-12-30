@@ -1,35 +1,47 @@
 name: Buddy app
+# Scratch branch: build Home with unreleased engine changes and open Buddy on it. Never merged.
 on:
   push:
     branches: [try/buddy-app]
 permissions:
   contents: read
-  actions: read
 jobs:
-  app:
-    strategy:
-      fail-fast: false
-      matrix:
-        side: [bun, home]
+  build:
     runs-on: macos-latest
-    timeout-minutes: 20
-    env:
-      GH_TOKEN: ${{ github.token }}
-      HOME_RUN: "52632228576"
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@v6
+        with: { ref: 312700656c79f7300d2458e2a220eb4d8202c882 }
+      - uses: actions/checkout@v6
+        with: { repository: zig-utils/zig-js, ref: 53fe5f046eb0b2d39d985857dee23e8e39cf2b14, path: deps/zig-js }
+      - uses: actions/checkout@v6
+        with: { repository: zig-utils/zig-tls, ref: v0.2.0, path: pantry/zig-tls }
+      - uses: oven-sh/setup-bun@v2
+      - uses: mlugg/setup-zig@v2
+        with: { version: '0.18.0-dev.146+35accc06e' }
+      - run: cd deps/zig-js && zig build home-tool-bootstrap -Dtarget=aarch64-macos.13.0 -Doptimize=ReleaseFast -Dslim=true -Dintl=true -Dtemporal=true -Dlegacy-encodings=true
+      - uses: mlugg/setup-zig@v2
+        with: { version: '0.17.0-dev.2163+89ff10d56' }
+      - run: zig build home -Dtarget=aarch64-macos.13.0 -Doptimize=ReleaseFast -Denable_jsc=false -Dtool-js-engine=zig-js -Dzig-js-root=deps/zig-js --search-prefix "$(xcrun --show-sdk-path)/usr" && ls -la zig-out/bin
+      - uses: actions/upload-artifact@v4
+        with: { name: home-macos, path: zig-out/bin/home, retention-days: 7 }
+  app:
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with: { name: home-macos, path: homebin }
       - run: |
           curl -fsSLO https://github.com/stacksjs/harness/releases/download/v0.1.1/Buddy-0.1.1.dmg
           hdiutil attach -nobrowse -readonly -mountpoint "$PWD/mnt" Buddy-0.1.1.dmg >/dev/null
           cp -R mnt/Buddy.app . && hdiutil detach mnt >/dev/null
           printf '#!/bin/sh\nexec sleep 900\n' > Buddy.app/Contents/MacOS/craft-runtime
-      - if: matrix.side == 'home'
-        run: |
-          gh run download $HOME_RUN -n home-macos-latest-ReleaseFast -D homebin
           cp homebin/home Buddy.app/Contents/MacOS/Buddy; chmod 755 Buddy.app/Contents/MacOS/Buddy
           cp app/launcher.bundle.js Buddy.app/Contents/Resources/launcher.bundle.js
           printf '#!/bin/sh\nHOME_BE_TOOL=1 exec "$(dirname "$0")/../MacOS/Buddy" "$@"\n' > Buddy.app/Contents/Resources/bun
-      - run: ./app/drive.sh ${{ matrix.side }}
+      - run: ./app/drive.sh home
       - if: always()
         uses: actions/upload-artifact@v4
-        with: { name: "pages-${{ matrix.side }}", path: "out-*" }
+        with: { name: pages-home, path: "out-*" }
