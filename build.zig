@@ -1149,6 +1149,14 @@ pub fn build(b: *std.Build) void {
         const home_runtime_smoke_step = b.step("home-runtime-smoke", "Run Home's unified JS/TS runtime smoke test suite");
         home_runtime_smoke_step.dependOn(&run_warning_tests.step);
         home_runtime_smoke_step.dependOn(&run_home_app_compat_smoke.step);
+        const launch_site_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("packages/runtime/src/jsc/tool_launch_site.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        home_runtime_smoke_step.dependOn(&b.addRunArtifact(launch_site_tests).step);
         const source_nul = b.step("home-tool-source-nul", "Verify length-preserving source strings at the public C host boundary");
         const source_nul_tests = b.addTest(.{
             .root_module = b.createModule(.{

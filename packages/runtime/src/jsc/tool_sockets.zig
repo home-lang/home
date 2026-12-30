@@ -1,7 +1,7 @@
 //! Native non-blocking POSIX TCP, IPC (Unix domain), and UDP sockets for
-//! `home-tool` test/compatibility mode (`node:net`, `node:dgram`, `Bun.listen`,
-//! `Bun.connect`). Installed ONLY when `test_mode == true` so `home-tool run`
-//! profile contracts remain untouched.
+//! `node:net`, `node:dgram`, `Bun.listen` and `Bun.connect`. Installed for
+//! `home run`, `home eval`, `home test` and packaged apps, but not for
+//! `home run-profile`, whose profile contracts stay untouched.
 const std = @import("std");
 const builtin = @import("builtin");
 const api = @import("extern_fns.zig");

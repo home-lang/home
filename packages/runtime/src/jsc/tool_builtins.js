@@ -3969,6 +3969,25 @@
         builtins._http_outgoing = builtins['node:_http_outgoing'] = { OutgoingMessage: ServerResponse, validateHeaderName: httpMod.validateHeaderName, validateHeaderValue: httpMod.validateHeaderValue };
         builtins._http_server = builtins['node:_http_server'] = { Server: HttpServer, ServerResponse, STATUS_CODES };
       }
+      // The app host leaves a port probe in Bun.listen that never accepts a
+      // connection, so packaged apps need these as much as `home run` does.
+      if (typeof globalThis.__home_tool_eval_lazy === 'function' && globalThis.__home_tool_sockets) {
+        const origAppListen = bunApi.listen;
+        const origAppConnect = bunApi.connect;
+        const origAppUdp = bunApi.udpSocket;
+        bunApi.listen = function bunListenLazy() {
+          ensureNetDgramShared();
+          return (bunApi.listen !== bunListenLazy ? bunApi.listen : origAppListen).apply(this, arguments);
+        };
+        bunApi.connect = function bunConnectLazy() {
+          ensureNetDgramShared();
+          return (bunApi.connect !== bunConnectLazy ? bunApi.connect : origAppConnect).apply(this, arguments);
+        };
+        bunApi.udpSocket = function bunUdpSocketLazy() {
+          ensureNetDgramShared();
+          return (bunApi.udpSocket !== bunUdpSocketLazy ? bunApi.udpSocket : origAppUdp).apply(this, arguments);
+        };
+      }
       if (useLazyCompat) {
         // Validate --max-http-header-size in execArgv eagerly (matches Node startup exit code 9).
         const ea = globalThis.process && Array.isArray(globalThis.process.execArgv) ? globalThis.process.execArgv : null;
@@ -3992,23 +4011,6 @@
             }
           }
         }
-        const ensureNetDgram = ensureNetDgramShared;
-        const origAppListen = bunApi.listen;
-        const origAppConnect = bunApi.connect;
-        const origAppUdp = bunApi.udpSocket;
-        bunApi.listen = function bunListenLazy() {
-          ensureNetDgram();
-          return (bunApi.listen !== bunListenLazy ? bunApi.listen : origAppListen).apply(this, arguments);
-        };
-        bunApi.connect = function bunConnectLazy() {
-          ensureNetDgram();
-          return (bunApi.connect !== bunConnectLazy ? bunApi.connect : origAppConnect).apply(this, arguments);
-        };
-        bunApi.udpSocket = function bunUdpSocketLazy() {
-          ensureNetDgram();
-          return (bunApi.udpSocket !== bunUdpSocketLazy ? bunApi.udpSocket : origAppUdp).apply(this, arguments);
-        };
-
         const httpNames = [
           'http', 'node:http',
           '_http_agent', 'node:_http_agent',
@@ -4021,7 +4023,7 @@
         const ensureHttpWire = () => {
           if (!lazyHooks.httpWireLoaded) {
             lazyHooks.httpWireLoaded = true;
-            ensureNetDgram();
+            ensureNetDgramShared();
             for (let i = 0; i < httpNames.length; i++) delete builtins[httpNames[i]];
             globalThis.__home_tool_eval_lazy('http_wire');
             if (typeof globalThis.__home_tool_install_http_wire === 'function') {
@@ -4048,7 +4050,7 @@
         if (typeof globalThis.__home_tool_install_net_dgram === 'function') {
           const installNetDgram = globalThis.__home_tool_install_net_dgram;
           delete globalThis.__home_tool_install_net_dgram;
-          installNetDgram(builtins);
+          installNetDgram(builtins, isAppMode);
         }
         if (typeof globalThis.__home_tool_install_http_wire === 'function') {
           const installHttpWire = globalThis.__home_tool_install_http_wire;
@@ -4163,6 +4165,11 @@
           delete baseNetApiShared[prop];
         }
       }
+      // The socket layer registers node:cluster only where there is none yet.
+      for (const name of isAppMode ? ['cluster', 'node:cluster'] : []) {
+        const lazyCluster = Object.getOwnPropertyDescriptor(builtins, name);
+        if (lazyCluster && lazyCluster.get) delete builtins[name];
+      }
       Object.defineProperty(builtins, 'net', { value: baseNetApiShared, writable: true, enumerable: true, configurable: true });
       Object.defineProperty(builtins, 'node:net', { value: baseNetApiShared, writable: true, enumerable: true, configurable: true });
       Object.defineProperty(builtins, 'dgram', { value: baseDgramApiShared, writable: true, enumerable: true, configurable: true });
@@ -4173,7 +4180,7 @@
       if (typeof globalThis.__home_tool_install_net_dgram === 'function') {
         const installNetDgram = globalThis.__home_tool_install_net_dgram;
         delete globalThis.__home_tool_install_net_dgram;
-        installNetDgram(builtins);
+        installNetDgram(builtins, isAppMode);
       }
       for (let i = 0; i < lazyHooks.netDgram.length; i++) {
         lazyHooks.netDgram[i](builtins);
@@ -4203,6 +4210,8 @@
       });
     }
     const dgramNamesPre = ['dgram', 'node:dgram'];
+    // The compat layer brings its own node:cluster; apps get the one of the socket layer.
+    if (isAppMode) dgramNamesPre.push('cluster', 'node:cluster');
     for (let i = 0; i < dgramNamesPre.length; i++) {
       const dn = dgramNamesPre[i];
       Object.defineProperty(builtins, dn, {
@@ -4216,7 +4225,7 @@
     const installNetDgram = globalThis.__home_tool_install_net_dgram;
     delete globalThis.__home_tool_install_net_dgram;
     if (globalThis.__home_tool_sockets) {
-      installNetDgram(builtins);
+      installNetDgram(builtins, isAppMode);
     }
   }
   if (typeof globalThis.__home_addDisposable !== 'function') {

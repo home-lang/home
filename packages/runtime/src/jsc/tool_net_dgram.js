@@ -1,8 +1,8 @@
 // Native POSIX socket layer for `node:net`, `node:dgram`, `Bun.listen`,
-// `Bun.connect`, and `Bun.udpSocket` in `home-tool` test/compatibility mode.
-// Activated strictly when `globalThis.__home_tool_test_mode === true` and
-// `globalThis.__home_tool_sockets` is installed.
-globalThis.__home_tool_install_net_dgram = function(builtins) {
+// `Bun.connect`, and `Bun.udpSocket` in `home run`, `home eval`, `home test`
+// and packaged apps. Active only when `globalThis.__home_tool_sockets` is
+// installed, so `home run-profile` stays untouched.
+globalThis.__home_tool_install_net_dgram = function(builtins, isAppMode) {
   'use strict';
   const native = globalThis.__home_tool_sockets;
   if (!native) return;
@@ -377,6 +377,17 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     const a = _getAls();
     return (a && typeof a._hasActiveContext === 'function' && a._hasActiveContext()) ? a.bind(fn) : fn;
   }
+  // Node hands a socket's options (host, port, signal, ...) to its stream too.
+  // The stream of a packaged app refuses names it does not know.
+  const APP_STREAM_OPTIONS = ['allowHalfOpen', 'highWaterMark', 'readableHighWaterMark', 'writableHighWaterMark'];
+  function streamOptions(opts) {
+    if (!isAppMode) return opts.signal !== undefined ? Object.assign({}, opts, { signal: undefined }) : opts;
+    const known = {};
+    for (const key of APP_STREAM_OPTIONS)
+      if (opts[key] !== undefined) known[key] = opts[key];
+    return known;
+  }
+
   class NetSocket extends Duplex {
     constructor(options) {
       const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
@@ -393,8 +404,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           throw makeNodeError('ERR_OUT_OF_RANGE', `The value of "options.fd" is out of range. Received ${opts.fd}`, RangeError);
         }
       }
-      const superOpts = opts.signal !== undefined ? Object.assign({}, opts, { signal: undefined }) : opts;
-      super(superOpts);
+      super(streamOptions(opts));
       this._fd = -1;
       this._handle = (opts && opts.handle) || null;
       this._refd = true;

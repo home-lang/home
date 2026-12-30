@@ -5,6 +5,7 @@ const build_options = @import("build_options");
 const _tool_runtime_mod = @import("tool_runtime");
 const tool_runtime = if (@hasDecl(_tool_runtime_mod, "tool_runtime")) _tool_runtime_mod.tool_runtime else _tool_runtime_mod;
 const tool_dotenv = @import("tool_dotenv.zig");
+const launch_site = @import("tool_launch_site.zig");
 const tool_scripts = @import("tool_scripts.zig");
 
 const RunCheckCliOverrides = struct {
@@ -72,19 +73,61 @@ fn decompressGzipBundle(allocator: std.mem.Allocator, compressed: []const u8) ![
     };
 }
 
+/// Directories, relative to the executable, that may hold the app script.
+/// A macOS `.app` uses `Contents/Resources`; the flat `resources` folder is
+/// the Windows and Linux layout, and macOS accepts it for unpackaged builds.
+const sidecar_dirs: []const []const u8 = if (@import("builtin").os.tag == .macos)
+    &.{ "../Resources", "resources" }
+else
+    &.{"resources"};
+
+fn resolveBesideExe(allocator: std.mem.Allocator, exe_path: []const u8, relative: []const u8) !?[]u8 {
+    const exe_dir = std.fs.path.dirname(exe_path) orelse return null;
+    return try std.fs.path.resolve(allocator, &.{ exe_dir, relative });
+}
+
 /// Packaged apps keep the signed executable unmodified (strict codesign,
 /// notarization and Authenticode all depend on it) and carry the app script
-/// next to it: `../Resources/launcher.bundle.js.zst` in a macOS `.app`,
-/// `resources/launcher.bundle.js.zst` on Windows and Linux (or raw `.js`).
+/// next to it: `launcher.bundle.js.zst` (or raw `.js`) in one of `sidecar_dirs`.
 fn tryLoadSidecarBundle(allocator: std.mem.Allocator, exe_path: []const u8) !?[]u8 {
-    const exe_dir = std.fs.path.dirname(exe_path) orelse return null;
-    const resources: []const []const u8 = if (@import("builtin").os.tag == .macos) &.{ "..", "Resources" } else &.{"resources"};
-    const resource_dir = blk: {
-        const relative = try std.fs.path.join(allocator, resources);
-        defer allocator.free(relative);
-        break :blk try std.fs.path.resolve(allocator, &.{ exe_dir, relative });
-    };
-    defer allocator.free(resource_dir);
+    for (sidecar_dirs) |relative| {
+        const resource_dir = try resolveBesideExe(allocator, exe_path, relative) orelse return null;
+        defer allocator.free(resource_dir);
+        if (try tryLoadBundleFrom(allocator, resource_dir)) |source| return source;
+    }
+    return null;
+}
+
+fn exitIfAppBundleIsMissing(allocator: std.mem.Allocator, init: std.process.Init, exe_path: []const u8) !void {
+    var arg_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
+    defer arg_it.deinit();
+    const invoked_as = arg_it.next() orelse exe_path;
+
+    const flat_dir = try resolveBesideExe(allocator, exe_path, "resources") orelse return;
+    defer allocator.free(flat_dir);
+    const has_flat_resources = if (std.Io.Dir.openDirAbsolute(g_io, flat_dir, .{})) |dir| blk: {
+        dir.close(g_io);
+        break :blk true;
+    } else |_| false;
+
+    if (!launch_site.isAppMissingItsBundle(.{
+        .exe_path = exe_path,
+        .invoked_as = invoked_as,
+        .has_args = arg_it.next() != null,
+        .has_flat_resources = has_flat_resources,
+    })) return;
+
+    std.debug.print("error: {s} has no app bundle to run. Looked for:\n", .{std.fs.path.basename(exe_path)});
+    for (sidecar_dirs) |relative| {
+        const dir = try resolveBesideExe(allocator, exe_path, relative) orelse continue;
+        defer allocator.free(dir);
+        std.debug.print("  {s}{c}launcher.bundle.js(.zst)\n", .{ dir, std.fs.path.sep });
+    }
+    std.debug.print("  a script embedded in the executable\nTo use this file as the `home` command, set HOME_BE_TOOL=1.\n", .{});
+    std.process.exit(1);
+}
+
+fn tryLoadBundleFrom(allocator: std.mem.Allocator, resource_dir: []const u8) !?[]u8 {
     const zst_path = try std.fs.path.join(allocator, &.{ resource_dir, "launcher.bundle.js.zst" });
     defer allocator.free(zst_path);
     if (std.Io.Dir.openFileAbsolute(g_io, zst_path, .{})) |sidecar| {
@@ -177,6 +220,7 @@ fn executeStandaloneJs(
     exe_path: []const u8,
     js_source: []const u8,
     wrap_top_level_await: bool,
+    profile: RunProfile,
 ) !bool {
     // Wrap top-level await when requested (HOMESTA1), matching standalone module semantics.
     var wrapped_source: ?[]u8 = null;
@@ -201,7 +245,7 @@ fn executeStandaloneJs(
     try argv.append(allocator, "home:standalone");
     while (arg_it.next()) |a| try argv.append(allocator, a);
 
-    const code = try runSourceImpl(allocator, exec_source, "home:standalone", argv.items, false, false, &.{}, true, true);
+    const code = try runSourceImpl(allocator, exec_source, "home:standalone", argv.items, false, false, &.{}, profile);
     if (code != 0) std.process.exit(code);
     return true;
 }
@@ -218,10 +262,20 @@ pub fn tryRunEmbeddedStandalone(
     const exe_len = std.process.executablePath(g_io, &exe_buf) catch return false;
     const exe_path = exe_buf[0..exe_len];
 
+    if (try tryRunBundledScript(allocator, init, exe_path)) return true;
+    try exitIfAppBundleIsMissing(allocator, init, exe_path);
+    return false;
+}
+
+fn tryRunBundledScript(
+    allocator: std.mem.Allocator,
+    init: std.process.Init,
+    exe_path: []const u8,
+) !bool {
     // 1. Packaged app script beside the executable
     if (try tryLoadSidecarBundle(allocator, exe_path)) |sidecar_js| {
         defer allocator.free(sidecar_js);
-        return try executeStandaloneJs(allocator, init, exe_path, sidecar_js, false);
+        return try executeStandaloneJs(allocator, init, exe_path, sidecar_js, false, .packaged_app);
     }
 
     var file = std.Io.Dir.openFileAbsolute(g_io, exe_path, .{}) catch return false;
@@ -232,7 +286,7 @@ pub fn tryRunEmbeddedStandalone(
     // 2. 20-byte `HOMEAPP3` (zstd) / `HOMEAPP2` (gzip) / `HOMEAPP1` (raw) trailer
     if (try tryLoadHomeAppTrailer(allocator, &file, file_len)) |homeapp_js| {
         defer allocator.free(homeapp_js);
-        return try executeStandaloneJs(allocator, init, exe_path, homeapp_js, false);
+        return try executeStandaloneJs(allocator, init, exe_path, homeapp_js, false, .packaged_app);
     }
 
     // 3. 24-byte `HOMESTA1` trailer (`home build --compile`)
@@ -245,7 +299,10 @@ pub fn tryRunEmbeddedStandalone(
 
     const payload_len: u64 = std.mem.readInt(u64, trailer[0..8], .little);
     const flags: u64 = std.mem.readInt(u64, trailer[8..16], .little);
-    if (payload_len == 0 or payload_len + STANDALONE_TRAILER_SIZE > file_len) return false;
+    if (payload_len == 0 or payload_len > file_len - STANDALONE_TRAILER_SIZE) {
+        std.debug.print("home-standalone: invalid HOMESTA1 payload length\n", .{});
+        std.process.exit(1);
+    }
 
     const payload = try allocator.alloc(u8, @intCast(payload_len));
     defer allocator.free(payload);
@@ -291,7 +348,7 @@ pub fn tryRunEmbeddedStandalone(
         break :blk owned_emitted.?;
     };
 
-    return try executeStandaloneJs(allocator, init, exe_path, js_source, true);
+    return try executeStandaloneJs(allocator, init, exe_path, js_source, true, .standalone);
 }
 
 fn isHostCompileTargetSupported(target_str: []const u8) bool {
@@ -842,8 +899,25 @@ fn runSource(
     conditions: []const []const u8,
     test_mode: bool,
 ) !u8 {
-    return runSourceImpl(allocator, source, source_url, argv, print_result, module_completion, conditions, test_mode, false);
+    return runSourceImpl(allocator, source, source_url, argv, print_result, module_completion, conditions, if (test_mode) .command else .reduced);
 }
+
+/// Which host APIs and which engine a script gets.
+const RunProfile = enum {
+    /// `home run-profile`: only the repository tool's pinned builtins.
+    reduced,
+    /// `home run`, `home eval`, `home test`: everything.
+    command,
+    /// `home build --compile` output: everything except the compat layer.
+    standalone,
+    /// A packaged app: as `standalone`, but bytecode only, since JIT pages need
+    /// an entitlement that sandboxed and hardened apps do not have.
+    packaged_app,
+
+    fn isApp(self: RunProfile) bool {
+        return self == .standalone or self == .packaged_app;
+    }
+};
 
 const ToolZigString = extern struct {
     ptr: [*]const u8,
@@ -906,11 +980,12 @@ fn runSourceImpl(
     print_result: bool,
     module_completion: bool,
     conditions: []const []const u8,
-    test_mode: bool,
-    is_app: bool,
+    profile: RunProfile,
 ) !u8 {
+    const is_app = profile.isApp();
     if (comptime is_windows) return runSourceWindows(allocator, source, source_url, argv, print_result, module_completion, conditions, is_app);
-    var engine = try tool_runtime.Engine.initGarbageCollected(allocator, true);
+    // A packaged app may be sandboxed or hardened, where JIT pages need an entitlement it lacks.
+    var engine = try tool_runtime.Engine.initGarbageCollected(allocator, profile != .packaged_app);
     defer engine.deinit();
 
     const ctx = engine.currentContext();
@@ -959,10 +1034,10 @@ fn runSourceImpl(
     defer tool_runtime.tls.deinit();
     databases.install(global);
     tool_runtime.util_types.install(ctx, global);
-    const enable_app_host = test_mode or is_app;
-    const include_compat = test_mode and !is_app;
+    const enable_app_host = profile != .reduced;
+    const include_compat = profile == .command;
+    if (enable_app_host) tool_runtime.sockets.install(ctx, global);
     if (include_compat) {
-        tool_runtime.sockets.install(ctx, global);
         tool_runtime.tls.install(ctx, global);
         if (g_exec_argv.len > 0) {
             const ea_json = try std.json.Stringify.valueAlloc(allocator, g_exec_argv, .{});
@@ -1505,7 +1580,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             defer allocator.free(path_json);
             const driver = try std.fmt.allocPrint(allocator, "Home.evalModule({s}, {s});\n", .{ src_json, path_json });
             defer allocator.free(driver);
-            const code = try runSource(allocator, driver, "home:tool-eval", eval_argv.items, false, true, conditions.items, !is_explicit_eval);
+            const code = try runSource(allocator, driver, "home:tool-eval", eval_argv.items, false, true, conditions.items, true);
             if (code != 0) std.process.exit(code);
             return;
         }
@@ -1532,8 +1607,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             wrapped_eval = try std.fmt.allocPrint(allocator, "{s}{s}", .{ eval_prelude, emitted });
             break :blk wrapped_eval.?;
         } else emitted;
-        // Direct `-e`/`-p` invocations come from Node/Bun test child spawns; keep `home-tool eval` strictly profile-pure.
-        const code = try runSource(allocator, eval_source, "home:tool-eval", eval_argv.items, should_print, false, conditions.items, !is_explicit_eval);
+        const code = try runSource(allocator, eval_source, "home:tool-eval", eval_argv.items, should_print, false, conditions.items, true);
         if (code != 0) std.process.exit(code);
         return;
     }
