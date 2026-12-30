@@ -5,9 +5,9 @@ description: Live Node.js compatibility pass rates across the official Node.js t
 
 # Node.js Compatibility
 
-_Automatically updated on 2026-12-30 05:46 UTC against commit `5c1bea487` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
+_Automatically updated on 2026-12-30 08:24 UTC against commit `25cbc8334` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
 
-> **Overall Node.js Test Parity:** **97.0%** runnable pass rate (2,918 / 3,007 runnable tests) · **93.1%** overall 100%-denominator progress (2,918 / 3,133 total, 126 skipped) `█████████░`
+> **Overall Node.js Test Parity:** **97.1%** runnable pass rate (2,919 / 3,007 runnable tests) · **93.2%** overall 100%-denominator progress (2,919 / 3,133 total, 126 skipped) `█████████░`
 >
 > **Core API Export Surface (v22.18.0):** **100.0%** (1,213 / 1,213 core exports across 53 `node:*` modules) `██████████`
 
@@ -17,7 +17,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 
 | Suite | Source | Passed | Skipped | Failed | Total | Runnable Pass % | Overall Progress |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,690 | 98 | 30 | 2,818 | **98.9%** | `██████████` **95.5%** |
+| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,691 | 98 | 29 | 2,818 | **98.9%** | `██████████` **95.5%** |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 36 | 12 | 2 | 50 | **94.7%** | `███████░░░` **72.0%** |
 | **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 192 | 16 | 57 | 265 | **77.1%** | `███████░░░` **72.5%** |
 
@@ -55,10 +55,10 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:readline` | 🟢 High | **100.0%** (8/8) | 19 / 0 / 19 | 6 / 7 | **96.2%** | `██████████` | Interactive TTY editing, history, readline/promises |
 | `node:repl` | 🟢 High | **100.0%** (6/6) | 5 / 0 / 5 | — | **100.0%** | `██████████` | Interactive REPL server, custom eval & autocomplete |
 | `node:sqlite` | 🟢 High | **100.0%** (4/4) | — | — | — | — | Native SQLite3 live via bun:sqlite (32/32 smoke checks); node:sqlite DatabaseSync alias planned |
-| `node:stream` | 🟢 High | **100.0%** (20/20) | 258 / 0 / 260 | 2 / 2 | **99.2%** | `██████████` | Full Readable/Writable/Duplex/Transform backpressure, pipeline & web interop |
-| `node:stream/consumers` | 🟢 High | **100.0%** (5/5) | 258 / 0 / 260 | 2 / 2 | **99.2%** | `██████████` | Streaming backpressure & abort handling (shares `stream` suite) |
-| `node:stream/promises` | 🟢 High | **100.0%** (2/2) | 258 / 0 / 260 | 2 / 2 | **99.2%** | `██████████` | Async pipeline() and finished() with AbortSignal (shares `stream` suite) |
-| `node:stream/web` | 🟢 High | **100.0%** (17/17) | 258 / 0 / 260 | 2 / 2 | **99.2%** | `██████████` | Full WHATWG ByteLength/CountQueuingStrategy, BYOB readers, pipeThrough (shares `stream` suite) |
+| `node:stream` | 🟢 High | **100.0%** (20/20) | 259 / 0 / 260 | 2 / 2 | **99.6%** | `██████████` | Full Readable/Writable/Duplex/Transform backpressure, pipeline & web interop |
+| `node:stream/consumers` | 🟢 High | **100.0%** (5/5) | 259 / 0 / 260 | 2 / 2 | **99.6%** | `██████████` | Streaming backpressure & abort handling (shares `stream` suite) |
+| `node:stream/promises` | 🟢 High | **100.0%** (2/2) | 259 / 0 / 260 | 2 / 2 | **99.6%** | `██████████` | Async pipeline() and finished() with AbortSignal (shares `stream` suite) |
+| `node:stream/web` | 🟢 High | **100.0%** (17/17) | 259 / 0 / 260 | 2 / 2 | **99.6%** | `██████████` | Full WHATWG ByteLength/CountQueuingStrategy, BYOB readers, pipeThrough (shares `stream` suite) |
 | `node:string_decoder` | 🟡 Partial | **100.0%** (1/1) | 3 / 0 / 3 | 0 / 1 | **75.0%** | `████████░░` | All multi-byte UTF-8/UTF-16/base64 chunk boundary edge cases |
 | `node:test` | 🟡 Partial | — | 7 / 0 / 7 | 0 / 1 | **87.5%** | `█████████░` | Subtests, reporters, coverage, concurrency, mock timers |
 | `node:timers` | 🟢 High | **100.0%** (10/10) | 54 / 2 / 56 | 1 / 1 | **100.0%** | `██████████` | Full ref/unref/refresh/hasRef handle semantics |
@@ -79,7 +79,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | Count | Top Error |
 |---:|---|
 | 9 | `at NodeAssertionError (<anonymous>:<line>)` |
-| 9 | `TIMEOUT (6.0s)` |
+| 8 | `TIMEOUT (6.0s)` |
 | 2 | `AssertionError: Expected values to be strictly deep-equal:` |
 | 1 | `'RangeError: Invalid string length'` |
 | 1 | `Uncaught uncaughtException: Error: FIPS mode not supported` |
