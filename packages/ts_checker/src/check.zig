@@ -36871,6 +36871,27 @@ pub const Checker = struct {
         return if (declared_t == types.Primitive.none) null else declared_t;
     }
 
+    /// Each overload of `use([match(y => y > 0)])` checks its own arguments.
+    fn expressionIsOverloadedCallArgument(self: *Checker, node: NodeId) CheckError!bool {
+        var parent = self.hir.parentOf(node);
+        while (parent != hir_mod.none_node_id) : (parent = self.hir.parentOf(parent)) {
+            switch (self.hir.kindOf(parent)) {
+                .conditional, .array_literal, .object_property, .object_literal => {},
+                .call_expr, .new_expr => {
+                    const callee = hir_mod.callOf(self.hir, parent).callee;
+                    var signatures: std.ArrayListUnmanaged(TypeId) = .empty;
+                    defer signatures.deinit(self.gpa);
+                    const callee_t = self.hir.typeOf(callee);
+                    if (callee_t == types.Primitive.none) return true;
+                    try self.collectCallSignatures(callee_t, &signatures);
+                    return signatures.items.len != 1;
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
     fn contextualTargetTypeForExpression(self: *Checker, expr_node: NodeId) CheckError!?TypeId {
         const parent = self.hir.parentOf(expr_node);
         if (parent == hir_mod.none_node_id) return null;
@@ -36897,6 +36918,29 @@ pub const Checker = struct {
                 const b = hir_mod.binopOf(self.hir, parent);
                 if (b.op != .comma or b.rhs != expr_node) return null;
                 return try self.contextualTargetTypeForExpression(parent);
+            },
+            .conditional => {
+                // Either branch of `ok ? a : b` is what the whole expression gives.
+                if (hir_mod.conditionalOf(self.hir, parent).cond == expr_node) return null;
+                return try self.contextualTargetTypeForExpression(parent);
+            },
+            .array_literal => {
+                if (try self.expressionIsOverloadedCallArgument(parent)) return null;
+                const array_t = (try self.contextualTargetTypeForExpression(parent)) orelse return null;
+                if (array_t == types.Primitive.none or array_t >= self.interner.pool.typeCount() or
+                    self.typeIsAnyLike(array_t) or self.containsFreeTypeParameter(array_t)) return null;
+                const list_t = try self.nonNullishAccessType(array_t);
+                for (hir_mod.arrayLiteralElements(self.hir, parent), 0..) |element, index| {
+                    if (element == hir_mod.none_node_id) continue;
+                    if (self.hir.kindOf(element) == .spread) break;
+                    if (element != expr_node) continue;
+                    var buffer: [24]u8 = undefined;
+                    const text = std.fmt.bufPrint(&buffer, "{d}", .{index}) catch return null;
+                    const name = self.string_interner.intern(text) catch return error.OutOfMemory;
+                    if (try self.contextualObjectLiteralMemberTarget(list_t, name)) |member_t| return member_t;
+                }
+                const element_t = try self.contextualArrayElementType(list_t);
+                return if (element_t == types.Primitive.none) null else element_t;
             },
             .return_stmt => {
                 const ret = hir_mod.returnOf(self.hir, parent);
@@ -154910,7 +154954,7 @@ pub const Checker = struct {
         const kind = self.hir.kindOf(call_node);
         if (kind != .call_expr and kind != .new_expr) return;
         const declared_params = self.generic_signature_params.get(sig) orelse return;
-        const return_t = self.interner.signatureReturn(sig) orelse return;
+        var return_t = self.interner.signatureReturn(sig) orelse return;
         const parent = self.hir.parentOf(call_node);
         if (parent == hir_mod.none_node_id) return;
         switch (self.hir.kindOf(parent)) {
@@ -154925,8 +154969,18 @@ pub const Checker = struct {
         defer self.inferring_from_expected_type = false;
         const params = try self.gpa.dupe(TypeId, declared_params);
         defer self.gpa.free(params);
-        const context_t = self.enclosingReturnTargetType(call_node) orelse
-            (try self.contextualTargetTypeForExpression(call_node)) orelse return;
+        const returned_t = self.enclosingReturnTargetType(call_node);
+        var context_t = returned_t orelse (try self.contextualTargetTypeForExpression(call_node)) orelse return;
+        // `return err("nan")` in an async function gives what the promise holds.
+        // `return load("a")` compares what both promises hold.
+        const payload_t = self.promisePayloadType(return_t);
+        if (returned_t != null) {
+            const function = self.enclosingFunctionLike(call_node) orelse return;
+            if (hir_mod.fnDeclOf(self.hir, function).flags.is_async) {
+                context_t = self.evalAwaited(context_t);
+                return_t = payload_t orelse return_t;
+            }
+        }
         if (context_t == types.Primitive.none or context_t == types.Primitive.unknown or context_t == types.Primitive.void_t or
             self.typeIsAnyLike(context_t) or self.containsFreeTypeParameter(context_t)) return;
         const target_t = try self.nonNullishAccessType(context_t);
@@ -154949,8 +155003,13 @@ pub const Checker = struct {
             const inferred = subs.get(param) orelse continue;
             const candidate = candidates.get(param) orelse continue;
             if (candidate == types.Primitive.none or candidate == inferred or candidate == param or self.typeIsAnyLike(candidate)) continue;
-            // Only a narrower type is a literal the arguments may have had.
-            if (!try self.checkerAssignableTo(candidate, inferred)) continue;
+            // Only a narrower type is a literal the arguments may have had,
+            // but an object written in place may leave out what is optional.
+            if (!try self.checkerAssignableTo(candidate, inferred)) {
+                for (args) |arg| {
+                    if (arg != hir_mod.none_node_id and self.hir.kindOf(arg) == .object_literal) break;
+                } else continue;
+            }
             if (self.typeParameterConstraint(param)) |constraint| {
                 const effective = self.substituteType(constraint, &trial) catch constraint;
                 if (effective != types.Primitive.none and !self.typeIsAnyLike(effective) and
@@ -154962,7 +155021,11 @@ pub const Checker = struct {
         }
         if (!changed) return;
         const trial_sig = self.substituteType(sig, &trial) catch return;
-        const trial_return = self.interner.signatureReturn(trial_sig) orelse return;
+        const trial_signature_return = self.interner.signatureReturn(trial_sig) orelse return;
+        const trial_return = if (payload_t != null and return_t == payload_t.?)
+            self.promisePayloadType(trial_signature_return) orelse trial_signature_return
+        else
+            trial_signature_return;
         if (!try self.checkerAssignableTo(trial_return, target_t)) return;
         if (!try self.signatureAccepts(call_node, trial_sig, args, arg_types)) return;
         for (params) |param| {
@@ -179213,7 +179276,13 @@ pub const Checker = struct {
     /// enclosing function lacks a declared return type, or the
     /// declared return type fails to lower.
     fn enclosingReturnTargetType(self: *Checker, node: NodeId) ?TypeId {
-        const parent = self.hir.parentOf(node);
+        var returned = node;
+        var parent = self.hir.parentOf(node);
+        while (parent != hir_mod.none_node_id and self.hir.kindOf(parent) == .conditional) {
+            if (hir_mod.conditionalOf(self.hir, parent).cond == returned) return null;
+            returned = parent;
+            parent = self.hir.parentOf(parent);
+        }
         if (parent == hir_mod.none_node_id) return null;
         if (self.hir.kindOf(parent) != .return_stmt) return null;
         var cur = self.hir.parentOf(parent);
@@ -335863,4 +335932,18 @@ test "checker: a returned function fits Function and literal results" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: conditional branches and array elements take the expected type" {
+    const b = try newBoundSetup(
+        \\type Tag = "a" | "b"; declare function wrap<T>(x: T): { v: T }; declare function id<T>(x: T): T; declare const c: boolean; const a: { v: Tag }[] = [wrap("a")]; const b: { v: Tag }[] = c ? [wrap("a")] : []; const d: Tag = c ? id("a") : id("b"); const e: { x: { v: Tag } } = { x: c ? wrap("a") : wrap("b") }; declare function take(x: { v: Tag }, f?: (n: number) => Tag): void; take(c ? wrap("a") : wrap("b"));
+        \\const f: { f(x: number): Tag }[] = [{ f: x => "a" }]; const g: (x: number) => Tag = c ? x => "a" : () => "b"; function h(): { v: Tag }[] { return [wrap("a"), wrap("b")]; } const i: [{ v: Tag }, { v: 1 | 2 }] = [wrap("a"), wrap(1)];
+        \\const bad: { v: Tag }[] = [wrap("q")];
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
