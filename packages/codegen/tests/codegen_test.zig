@@ -1248,9 +1248,6 @@ test "allocator #797: NativeAllocator size-class slab throughput vs mmap-per-obj
     defer alloc.deinit();
 
     const iters: usize = 10_000_000;
-    var t0: std.c.timespec = undefined;
-    var t1: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t0);
     var sum: u64 = 0;
     var i: usize = 0;
     while (i < iters) : (i += 1) {
@@ -1259,7 +1256,6 @@ test "allocator #797: NativeAllocator size-class slab throughput vs mmap-per-obj
         sum +%= p[0];
         alloc.free(p);
     }
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t1);
     try testing.expect(sum > 0);
     try testing.expectEqual(codegen.native_allocator.SLAB_SIZE, alloc.slab_bytes_mapped);
 }

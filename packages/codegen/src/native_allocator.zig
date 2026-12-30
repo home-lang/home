@@ -383,9 +383,7 @@ test "native_allocator #797: 10M alloc/drop loop stays within a single 64 KiB sl
 
     // Benchmark 10,000,000 small-object alloc + drop iterations.
     const iterations: usize = 10_000_000;
-    var t0: std.c.timespec = undefined;
-    var t1: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t0);
+    const slab_start = std.Io.Clock.awake.now(testing.io).nanoseconds;
     var checksum: u64 = 0;
     var i: usize = 0;
     while (i < iterations) : (i += 1) {
@@ -394,7 +392,7 @@ test "native_allocator #797: 10M alloc/drop loop stays within a single 64 KiB sl
         checksum +%= p[0];
         alloc.free(p);
     }
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t1);
+    const slab_end = std.Io.Clock.awake.now(testing.io).nanoseconds;
     try testing.expect(checksum > 0);
     // All 10M sequential small allocations must reuse a SINGLE 64 KiB slab!
     try testing.expectEqual(SLAB_SIZE, alloc.slab_bytes_mapped);
@@ -403,9 +401,7 @@ test "native_allocator #797: 10M alloc/drop loop stays within a single 64 KiB sl
 
     // Compare against raw mmap+munmap baseline (10,000 iterations extrapolated to 10M).
     const mmap_iters: usize = 10_000;
-    var m0: std.c.timespec = undefined;
-    var m1: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &m0);
+    const mmap_start = std.Io.Clock.awake.now(testing.io).nanoseconds;
     var j: usize = 0;
     while (j < mmap_iters) : (j += 1) {
         const page = PageSyscall.mapPages(std.heap.page_size_min) orelse return error.OutOfMemory;
@@ -413,10 +409,10 @@ test "native_allocator #797: 10M alloc/drop loop stays within a single 64 KiB sl
         checksum +%= page[0];
         PageSyscall.unmapPages(page, std.heap.page_size_min);
     }
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &m1);
+    const mmap_end = std.Io.Clock.awake.now(testing.io).nanoseconds;
 
-    const slab_ns = @max(@as(i128, 1), (@as(i128, t1.sec) - @as(i128, t0.sec)) * 1_000_000_000 + (@as(i128, t1.nsec) - @as(i128, t0.nsec)));
-    const mmap_ns = @max(@as(i128, 1), (@as(i128, m1.sec) - @as(i128, m0.sec)) * 1_000_000_000 + (@as(i128, m1.nsec) - @as(i128, m0.nsec)));
+    const slab_ns = @max(@as(i128, 1), slab_end - slab_start);
+    const mmap_ns = @max(@as(i128, 1), mmap_end - mmap_start);
     const slab_ns_per_op = @as(f64, @floatFromInt(slab_ns)) / @as(f64, @floatFromInt(iterations));
     const mmap_ns_per_op = @as(f64, @floatFromInt(mmap_ns)) / @as(f64, @floatFromInt(mmap_iters));
     const speedup = mmap_ns_per_op / slab_ns_per_op;
