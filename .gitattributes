@@ -1,2 +1,4 @@
+# Tests compare source text and embedded fixtures byte for byte, on Windows too.
+* text=auto eol=lf
 packages/runtime/src/codegen/bake.*.js -whitespace
 packages/ts_checker/src/libraries/** -text -whitespace linguist-vendored
