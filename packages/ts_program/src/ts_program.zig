@@ -849,12 +849,52 @@ const BoundGlobal = struct {
 /// Complete reference-presence facts for one retained HIR pass. Nothing is
 /// stored on File: a new pass (including a source replacement) rebuilds them.
 /// If allocation fails, every query uses the original complete scanner.
+const ImplicitRootMask = packed struct(u16) {
+    array: bool = false,
+    boxed_core: bool = false,
+    regexp: bool = false,
+    bigint: bool = false,
+    template_tag: bool = false,
+    import_meta: bool = false,
+    promise: bool = false,
+    iterator: bool = false,
+    disposable: bool = false,
+    jsx: bool = false,
+    decorator: bool = false,
+    _pad: u5 = 0,
+
+    fn all() ImplicitRootMask {
+        return .{
+            .array = true,
+            .boxed_core = true,
+            .regexp = true,
+            .bigint = true,
+            .template_tag = true,
+            .import_meta = true,
+            .promise = true,
+            .iterator = true,
+            .disposable = true,
+            .jsx = true,
+            .decorator = true,
+        };
+    }
+
+    fn any(self: ImplicitRootMask) bool {
+        return @as(u16, @bitCast(self)) != 0;
+    }
+
+    fn intersects(self: ImplicitRootMask, other: ImplicitRootMask) bool {
+        return (@as(u16, @bitCast(self)) & @as(u16, @bitCast(other))) != 0;
+    }
+};
+
 const GlobalReferenceNames = struct {
     const value_mask: u3 = 0b001;
     const type_mask: u3 = 0b010;
     const namespace_mask: u3 = 0b100;
 
     names: std.AutoHashMapUnmanaged(hir_mod_ns.StringId, u3) = .empty,
+    implicit_roots: ImplicitRootMask = .{},
     complete: bool = false,
 
     fn init(gpa: std.mem.Allocator, file: *const File) GlobalReferenceNames {
@@ -863,6 +903,10 @@ const GlobalReferenceNames = struct {
 
     fn deinit(self: *GlobalReferenceNames, gpa: std.mem.Allocator) void {
         self.names.deinit(gpa);
+    }
+
+    fn implicitRoots(self: *const GlobalReferenceNames) ImplicitRootMask {
+        return if (self.complete) self.implicit_roots else ImplicitRootMask.all();
     }
 
     fn add(self: *GlobalReferenceNames, gpa: std.mem.Allocator, name: hir_mod_ns.StringId, mask: u3) !void {
@@ -874,8 +918,13 @@ const GlobalReferenceNames = struct {
     fn collect(gpa: std.mem.Allocator, file: *const File) std.mem.Allocator.Error!GlobalReferenceNames {
         var result: GlobalReferenceNames = .{};
         errdefer result.deinit(gpa);
+        if (file.is_tsx) {
+            result.implicit_roots.jsx = true;
+            result.implicit_roots.boxed_core = true;
+        }
         if (file.compilation) |compilation| {
             const hir = &compilation.hir;
+            const is_decl = file.is_declaration;
             var node: hir_mod_ns.NodeId = 1;
             while (node < hir.nodeCount()) : (node += 1) {
                 switch (hir.kindOf(node)) {
@@ -883,6 +932,9 @@ const GlobalReferenceNames = struct {
                         const name = hir_mod_ns.identifierOf(hir, node).name;
                         const mask = if (namesOneGlobal(compilation, node, name)) value_mask else value_mask | namespace_mask;
                         try result.add(gpa, name, mask);
+                        if (!is_decl and std.mem.eql(u8, compilation.interner.get(name), "arguments")) {
+                            result.implicit_roots.boxed_core = true;
+                        }
                     },
                     .type_ref => {
                         try result.add(gpa, hir_mod_ns.typeRefOf(hir, node).name, type_mask | namespace_mask);
@@ -893,12 +945,130 @@ const GlobalReferenceNames = struct {
                         }
                     },
                     .member_access => {
+                        if (!is_decl) {
+                            result.implicit_roots.boxed_core = true;
+                            result.implicit_roots.array = true;
+                            result.implicit_roots.regexp = true;
+                            result.implicit_roots.bigint = true;
+                        }
                         const member = hir_mod_ns.memberOf(hir, node);
                         if (hir.kindOf(member.object) != .identifier) continue;
                         const object_name = hir_mod_ns.identifierOf(hir, member.object).name;
                         if (std.mem.eql(u8, compilation.interner.get(object_name), "globalThis")) {
                             try result.add(gpa, member.name, value_mask | namespace_mask);
                         }
+                    },
+                    .element_access => if (!is_decl) {
+                        result.implicit_roots.boxed_core = true;
+                        result.implicit_roots.array = true;
+                        result.implicit_roots.regexp = true;
+                        result.implicit_roots.bigint = true;
+                    },
+                    .array_type, .tuple_type, .rest_type => {
+                        result.implicit_roots.array = true;
+                    },
+                    .parameter => if (hir_mod_ns.parameterOf(hir, node).flags.is_rest) {
+                        result.implicit_roots.array = true;
+                    },
+                    .keyof_type, .indexed_access_type, .conditional_type, .mapped_type, .intersection_type => {
+                        result.implicit_roots.boxed_core = true;
+                    },
+                    .decorator => {
+                        result.implicit_roots.decorator = true;
+                        if (!is_decl) result.implicit_roots.boxed_core = true;
+                    },
+                    .array_literal => if (!is_decl) {
+                        result.implicit_roots.array = true;
+                    },
+                    .spread, .array_pattern, .rest_pattern => if (!is_decl) {
+                        result.implicit_roots.array = true;
+                        result.implicit_roots.iterator = true;
+                    },
+                    .object_literal,
+                    .object_pattern,
+                    .object_type,
+                    .type_literal,
+                    .class_decl,
+                    .class_expr,
+                    .new_expr,
+                    .for_in_stmt,
+                    .as_expr,
+                    .satisfies_expr,
+                    .type_assertion,
+                    .this_expr,
+                    .super_expr,
+                    .throw_stmt,
+                    .try_stmt,
+                    => if (!is_decl) {
+                        result.implicit_roots.boxed_core = true;
+                    },
+                    .binary_op => if (!is_decl) {
+                        const op = hir_mod_ns.binopOf(hir, node).op;
+                        if (op == .instanceof or op == .in) result.implicit_roots.boxed_core = true;
+                    },
+                    .literal_regex => if (!is_decl) {
+                        result.implicit_roots.regexp = true;
+                        result.implicit_roots.boxed_core = true;
+                    },
+                    .literal_bigint => if (!is_decl) {
+                        result.implicit_roots.bigint = true;
+                        result.implicit_roots.boxed_core = true;
+                    },
+                    .template_literal => if (!is_decl) {
+                        result.implicit_roots.template_tag = true;
+                        result.implicit_roots.array = true;
+                        result.implicit_roots.boxed_core = true;
+                    },
+                    .import_meta => if (!is_decl) {
+                        result.implicit_roots.import_meta = true;
+                        result.implicit_roots.boxed_core = true;
+                    },
+                    .import_call => if (!is_decl) {
+                        result.implicit_roots.promise = true;
+                    },
+                    .await_expr => if (!is_decl) {
+                        result.implicit_roots.promise = true;
+                        result.implicit_roots.boxed_core = true;
+                    },
+                    .yield_expr => if (!is_decl) {
+                        result.implicit_roots.iterator = true;
+                        result.implicit_roots.boxed_core = true;
+                    },
+                    .for_of_stmt => if (!is_decl) {
+                        result.implicit_roots.iterator = true;
+                        result.implicit_roots.array = true;
+                        result.implicit_roots.boxed_core = true;
+                        if (hir_mod_ns.forInOf(hir, node).is_await) result.implicit_roots.promise = true;
+                    },
+                    .fn_decl, .fn_expr, .arrow_fn => if (!is_decl) {
+                        const flags = hir_mod_ns.fnDeclOf(hir, node).flags;
+                        if (flags.is_async) {
+                            result.implicit_roots.promise = true;
+                            result.implicit_roots.boxed_core = true;
+                        }
+                        if (flags.is_generator) {
+                            result.implicit_roots.iterator = true;
+                            result.implicit_roots.boxed_core = true;
+                        }
+                    },
+                    .var_decl, .let_decl, .const_decl => if (!is_decl) {
+                        const decl = hir_mod_ns.varDeclOf(hir, node);
+                        if (decl.is_using or decl.is_await_using) {
+                            result.implicit_roots.disposable = true;
+                            result.implicit_roots.boxed_core = true;
+                        }
+                        if (decl.is_await_using) result.implicit_roots.promise = true;
+                    },
+                    .jsx_element,
+                    .jsx_self_closing,
+                    .jsx_fragment,
+                    .jsx_attribute,
+                    .jsx_spread_attribute,
+                    .jsx_expression,
+                    .jsx_text,
+                    => if (!is_decl) {
+                        result.implicit_roots.jsx = true;
+                        result.implicit_roots.boxed_core = true;
                     },
                     else => {},
                 }
@@ -945,7 +1115,7 @@ pub const BoundGlobals = struct {
     contributor_files: std.AutoHashMapUnmanaged(*const File, void) = .empty,
     contributor_keys: std.AutoHashMapUnmanaged(*const File, std.ArrayListUnmanaged(Key)) = .empty,
     declared_type_dep_keys: std.ArrayListUnmanaged(Key) = .empty,
-    implicit_root_keys: std.AutoHashMapUnmanaged(Key, void) = .empty,
+    implicit_root_keys: std.AutoHashMapUnmanaged(Key, ImplicitRootMask) = .empty,
 
     fn deinit(self: *BoundGlobals, gpa: std.mem.Allocator) void {
         for (self.entries.values()) |*owners| owners.deinit(gpa);
@@ -1861,22 +2031,52 @@ pub const Program = struct {
         }
     }
 
-    fn isImplicitRootGlobalName(name: []const u8) bool {
-        if (name.len == 0 or !std.ascii.isUpper(name[0])) return false;
+    fn implicitRootGlobalMask(name: []const u8) ImplicitRootMask {
+        if (name.len == 0 or !std.ascii.isUpper(name[0])) return .{};
+        if (std.mem.eql(u8, name, "Array") or std.mem.eql(u8, name, "ReadonlyArray")) {
+            return .{ .array = true };
+        }
         for ([_][]const u8{
-            "Array",                        "ReadonlyArray",               "Object",                      "Function",                   "CallableFunction",              "NewableFunction",
-            "String",                       "Number",                      "Boolean",                     "RegExp",                     "IArguments",                    "Symbol",
-            "BigInt",                       "TemplateStringsArray",        "ImportMeta",                  "Promise",                    "PromiseLike",                   "Awaited",
-            "Iterator",                     "IteratorResult",              "Iterable",                    "IterableIterator",           "IteratorObject",                "BuiltinIteratorReturn",
-            "AsyncIterator",                "AsyncIterable",               "AsyncIterableIterator",       "AsyncIteratorObject",        "Generator",                     "AsyncGenerator",
-            "Disposable",                   "AsyncDisposable",             "DisposableStack",             "AsyncDisposableStack",       "JSX",                           "React",
-            "DecoratorMetadata",            "DecoratorMetadataObject",     "TypedPropertyDescriptor",     "PropertyDescriptor",         "ClassDecoratorContext",         "ClassMemberDecoratorContext",
-            "ClassMethodDecoratorContext",  "ClassGetterDecoratorContext", "ClassSetterDecoratorContext", "ClassFieldDecoratorContext", "ClassAccessorDecoratorContext", "ClassAccessorDecoratorTarget",
+            "Object", "Function", "CallableFunction", "NewableFunction",
+            "String", "Number",   "Boolean",          "Symbol",
+            "IArguments",
+        }) |root| {
+            if (std.mem.eql(u8, name, root)) return .{ .boxed_core = true };
+        }
+        if (std.mem.eql(u8, name, "RegExp")) return .{ .regexp = true };
+        if (std.mem.eql(u8, name, "BigInt")) return .{ .bigint = true };
+        if (std.mem.eql(u8, name, "TemplateStringsArray")) return .{ .template_tag = true };
+        if (std.mem.eql(u8, name, "ImportMeta")) return .{ .import_meta = true };
+        if (std.mem.eql(u8, name, "Promise") or
+            std.mem.eql(u8, name, "PromiseLike") or
+            std.mem.eql(u8, name, "Awaited"))
+        {
+            return .{ .promise = true };
+        }
+        for ([_][]const u8{
+            "Iterator",       "IteratorResult",        "Iterable",              "IterableIterator",
+            "IteratorObject", "BuiltinIteratorReturn", "AsyncIterator",         "AsyncIterable",
+            "AsyncIterableIterator", "AsyncIteratorObject", "Generator",        "AsyncGenerator",
+        }) |root| {
+            if (std.mem.eql(u8, name, root)) return .{ .iterator = true };
+        }
+        for ([_][]const u8{
+            "Disposable", "AsyncDisposable", "DisposableStack", "AsyncDisposableStack",
+        }) |root| {
+            if (std.mem.eql(u8, name, root)) return .{ .disposable = true };
+        }
+        if (std.mem.eql(u8, name, "JSX") or std.mem.eql(u8, name, "React")) {
+            return .{ .jsx = true };
+        }
+        for ([_][]const u8{
+            "DecoratorMetadata",            "DecoratorMetadataObject",     "TypedPropertyDescriptor",      "PropertyDescriptor",
+            "ClassDecoratorContext",        "ClassMemberDecoratorContext", "ClassMethodDecoratorContext",  "ClassGetterDecoratorContext",
+            "ClassSetterDecoratorContext",  "ClassFieldDecoratorContext",  "ClassAccessorDecoratorContext", "ClassAccessorDecoratorTarget",
             "ClassAccessorDecoratorResult",
         }) |root| {
-            if (std.mem.eql(u8, name, root)) return true;
+            if (std.mem.eql(u8, name, root)) return .{ .decorator = true };
         }
-        return false;
+        return .{};
     }
 
     fn collectBoundGlobals(self: *const Program) ProgramError!BoundGlobals {
@@ -1906,8 +2106,9 @@ pub const Program = struct {
                     const entry = try index.entries.getOrPut(self.gpa, key);
                     if (!entry.found_existing) {
                         entry.value_ptr.* = .empty;
-                        if (isImplicitRootGlobalName(c.interner.get(symbol.name))) {
-                            try index.implicit_root_keys.put(self.gpa, key, {});
+                        const root_mask = implicitRootGlobalMask(c.interner.get(symbol.name));
+                        if (root_mask.any()) {
+                            try index.implicit_root_keys.put(self.gpa, key, root_mask);
                         }
                     }
                     const owner: BoundGlobal = .{ .file = f, .symbol = symbol };
@@ -2028,6 +2229,15 @@ pub const Program = struct {
         return references.*.?.contains(file, key);
     }
 
+    fn fileImplicitRootsInPass(
+        gpa: std.mem.Allocator,
+        file: *const File,
+        references: *?GlobalReferenceNames,
+    ) ImplicitRootMask {
+        if (references.* == null) references.* = GlobalReferenceNames.init(gpa, file);
+        return references.*.?.implicitRoots();
+    }
+
     /// Namespace fragments share members, but their root name alone does not
     /// identify which owner must be checked first. Retain the bound lexical
     /// path when following a reference to a member declared by another file.
@@ -2105,6 +2315,7 @@ pub const Program = struct {
         globals: *const BoundGlobals,
         states: []u2,
         order: *std.ArrayListUnmanaged(usize),
+        needed: ?[]const bool,
     ) ProgramError!void {
         if (globals.entries.count() == 0) return;
         const compilation = file.compilation orelse return;
@@ -2147,7 +2358,7 @@ pub const Program = struct {
                         if (candidate.kind != .namespace or !candidate.types.contains(reference.name)) continue;
                         const provider_root = globalNamespaceScopeRoot(provider, candidate) orelse continue;
                         if (!namespaceScopePathsMatch(compilation, scope, root, provider, candidate, provider_root)) continue;
-                        try self.appendGlobalProviderOrder(owner.file.id, globals, states, order);
+                        try self.appendGlobalProviderOrder(owner.file.id, globals, states, order, needed);
                         break;
                     }
                 }
@@ -2161,7 +2372,9 @@ pub const Program = struct {
         globals: *const BoundGlobals,
         states: []u2,
         order: *std.ArrayListUnmanaged(usize),
+        needed: ?[]const bool,
     ) ProgramError!void {
+        if (needed) |mask| if (!mask[file_index]) return;
         if (states[file_index] == 2) return;
         if (states[file_index] == 1) return;
         states[file_index] = 1;
@@ -2171,7 +2384,7 @@ pub const Program = struct {
         // Their declaration dependencies must have checked owners first.
         for (file.imports.items) |dependency| {
             if (self.fileById(dependency).redirect_target != null) continue;
-            try self.appendGlobalProviderOrder(dependency, globals, states, order);
+            try self.appendGlobalProviderOrder(dependency, globals, states, order, needed);
         }
         // Standard libraries also depend on admitted triple-slash lib edges.
         // Those dependencies are not written imports or admission-order facts.
@@ -2179,9 +2392,9 @@ pub const Program = struct {
             if (edge.kind != .lib_reference) continue;
             const dependency = self.fileById(edge.target);
             if (!dependency.present or dependency.redirect_target != null) continue;
-            try self.appendGlobalProviderOrder(edge.target, globals, states, order);
+            try self.appendGlobalProviderOrder(edge.target, globals, states, order, needed);
         }
-        try self.appendNamespaceTypeProviderOrder(file, globals, states, order);
+        try self.appendNamespaceTypeProviderOrder(file, globals, states, order, needed);
         var references: ?GlobalReferenceNames = null;
         defer if (references) |*facts| facts.deinit(self.gpa);
         for (globals.entries.keys(), globals.entries.values()) |key, owners| {
@@ -2204,11 +2417,11 @@ pub const Program = struct {
             if (!needs_foreign_merge and !fileReferencesGlobalNameInPass(self.gpa, file, key, &references)) continue;
             for (owners.items) |owner| {
                 if (owner.file == file or owner.file.redirect_target != null) continue;
-                try self.appendGlobalProviderOrder(owner.file.id, globals, states, order);
+                try self.appendGlobalProviderOrder(owner.file.id, globals, states, order, needed);
                 if (boundGlobalDeclaredTypeName(owner)) |type_name| {
                     for (globals.lookup(type_name, .type)) |dependency| {
                         if (dependency.file == file or dependency.file.redirect_target != null) continue;
-                        try self.appendGlobalProviderOrder(dependency.file.id, globals, states, order);
+                        try self.appendGlobalProviderOrder(dependency.file.id, globals, states, order, needed);
                     }
                 }
             }
@@ -2231,10 +2444,180 @@ pub const Program = struct {
         return false;
     }
 
+    /// Released standard library files have diagnostics suppressed and only
+    /// need type-checking when a non-library file (or another needed library
+    /// file) references, augments, or implicitly relies on one of their
+    /// globals. All library files remain bound so global-name presence and
+    /// `--listFiles` stay identical.
+    fn fileIsReleasedStandardLibrary(self: *const Program, file: *const File) bool {
+        if (!file.is_declaration or file.root_input) return false;
+        const host_libraries = self.resolver.fs.library_directory;
+        if (host_libraries.len != 0 and pathIsInsideDirectory(file.path, host_libraries)) return true;
+        if (self.installed_library_path) |installed| {
+            if (installed.len != 0 and pathIsInsideDirectory(file.path, installed)) return true;
+        }
+        return false;
+    }
+
+    fn computeNeededFiles(
+        self: *Program,
+        globals: *const BoundGlobals,
+    ) ProgramError!?[]bool {
+        var has_released_stdlib = false;
+        for (self.files.items) |file| {
+            if (file.present and file.redirect_target == null and self.fileIsReleasedStandardLibrary(file)) {
+                has_released_stdlib = true;
+                break;
+            }
+        }
+        if (!has_released_stdlib) return null;
+
+        const needed = try self.gpa.alloc(bool, self.files.items.len);
+        errdefer self.gpa.free(needed);
+        @memset(needed, false);
+
+        var queue: std.ArrayListUnmanaged(usize) = .empty;
+        defer queue.deinit(self.gpa);
+
+        for (self.files.items, 0..) |file, idx| {
+            if (!file.present or file.redirect_target != null) continue;
+            if (!self.fileIsReleasedStandardLibrary(file)) {
+                needed[idx] = true;
+                try queue.append(self.gpa, idx);
+            }
+        }
+
+        const MarkCtx = struct {
+            prog: *Program,
+            needed_slice: []bool,
+            q: *std.ArrayListUnmanaged(usize),
+            globals: *const BoundGlobals,
+
+            fn markFile(ctx: *@This(), idx: usize) ProgramError!void {
+                if (idx >= ctx.needed_slice.len or ctx.needed_slice[idx]) return;
+                const target = ctx.prog.files.items[idx];
+                if (!target.present or target.redirect_target != null) return;
+                ctx.needed_slice[idx] = true;
+                try ctx.q.append(ctx.prog.gpa, idx);
+            }
+
+            fn markOwnersOfKey(ctx: *@This(), key: BoundGlobals.Key, declarations_only: bool) ProgramError!void {
+                const owners = ctx.globals.entries.get(key) orelse return;
+                for (owners.items) |owner| {
+                    if (declarations_only and !owner.file.is_declaration) continue;
+                    try ctx.markFile(owner.file.id);
+                    if (boundGlobalDeclaredTypeName(owner)) |dep_name| {
+                        const dep_key: BoundGlobals.Key = .{ .name = dep_name, .space = .type };
+                        if (ctx.globals.entries.get(dep_key)) |dep_owners| {
+                            for (dep_owners.items) |dep_owner| {
+                                try ctx.markFile(dep_owner.file.id);
+                            }
+                        }
+                    }
+                }
+                if (key.space == .value) {
+                    const inst_key: BoundGlobals.Key = .{ .name = key.name, .space = .type };
+                    if (ctx.globals.entries.get(inst_key)) |inst_owners| {
+                        for (inst_owners.items) |inst_owner| {
+                            if (declarations_only and !inst_owner.file.is_declaration) continue;
+                            try ctx.markFile(inst_owner.file.id);
+                        }
+                    }
+                }
+            }
+        };
+
+        var ctx: MarkCtx = .{
+            .prog = self,
+            .needed_slice = needed,
+            .q = &queue,
+            .globals = globals,
+        };
+
+        var cursor: usize = 0;
+        while (cursor < queue.items.len) : (cursor += 1) {
+            const idx = queue.items[cursor];
+            const file = self.files.items[idx];
+            const compilation = file.compilation orelse continue;
+
+            for (file.imports.items) |dep| try ctx.markFile(dep);
+
+            var refs = GlobalReferenceNames.init(self.gpa, file);
+            defer refs.deinit(self.gpa);
+            if (!refs.complete) {
+                @memset(needed, true);
+                return needed;
+            }
+
+            if (compilation.interner.lookup("globalThis")) |gt_id| {
+                if (refs.contains(file, .{ .name = gt_id, .space = .namespace })) {
+                    var fit = globals.contributor_files.keyIterator();
+                    while (fit.next()) |owner_ptr| try ctx.markFile(owner_ptr.*.id);
+                }
+            }
+
+            var ref_it = refs.names.iterator();
+            while (ref_it.next()) |entry| {
+                const name = entry.key_ptr.*;
+                const mask = entry.value_ptr.*;
+                if ((mask & GlobalReferenceNames.value_mask) != 0)
+                    try ctx.markOwnersOfKey(.{ .name = name, .space = .value }, false);
+                if ((mask & GlobalReferenceNames.type_mask) != 0)
+                    try ctx.markOwnersOfKey(.{ .name = name, .space = .type }, false);
+                if ((mask & GlobalReferenceNames.namespace_mask) != 0)
+                    try ctx.markOwnersOfKey(.{ .name = name, .space = .namespace }, false);
+            }
+
+            if (globals.contributor_keys.get(file)) |keys| {
+                for (keys.items) |key| try ctx.markOwnersOfKey(key, false);
+            }
+            if (!self.fileIsReleasedStandardLibrary(file)) {
+                var vit = compilation.module.root.values.keyIterator();
+                while (vit.next()) |name_ptr| try ctx.markOwnersOfKey(.{ .name = name_ptr.*, .space = .value }, false);
+                var tit = compilation.module.root.types.keyIterator();
+                while (tit.next()) |name_ptr| try ctx.markOwnersOfKey(.{ .name = name_ptr.*, .space = .type }, false);
+                var nit = compilation.module.root.namespaces.keyIterator();
+                while (nit.next()) |name_ptr| try ctx.markOwnersOfKey(.{ .name = name_ptr.*, .space = .namespace }, false);
+            }
+
+            const implicit = refs.implicitRoots();
+            if (implicit.any()) {
+                var iit = globals.implicit_root_keys.iterator();
+                while (iit.next()) |entry| {
+                    if (implicit.intersects(entry.value_ptr.*)) {
+                        try ctx.markOwnersOfKey(entry.key_ptr.*, true);
+                    }
+                }
+            }
+
+            if (file.imports.items.len != 0) {
+                if (self.global_interface_uses) |uses| {
+                    var visited: std.AutoHashMapUnmanaged(*const ts_driver.ProgramClassSchema.Declaration, void) = .empty;
+                    defer visited.deinit(self.gpa);
+                    var names: GlobalInterfaceUses.Names = .empty;
+                    defer names.deinit(self.gpa);
+                    var values: GlobalInterfaceUses.Names = .empty;
+                    defer values.deinit(self.gpa);
+                    for (file.imports.items) |dep| try uses.collect(self.files.items[dep].path, &visited, &names, &values);
+                    for (names.keys()) |name| {
+                        if (compilation.interner.lookup(name)) |id|
+                            try ctx.markOwnersOfKey(.{ .name = id, .space = .type }, false);
+                    }
+                    for (values.keys()) |name| {
+                        if (compilation.interner.lookup(name)) |id|
+                            try ctx.markOwnersOfKey(.{ .name = id, .space = .value }, false);
+                    }
+                }
+            }
+        }
+        return needed;
+    }
+
     fn globalProviderOrder(
         self: *Program,
         globals: *const BoundGlobals,
         commonjs_exports: []const ts_driver.ProgramCommonJsExport,
+        needed: ?[]const bool,
     ) ProgramError![]const usize {
         const states = try self.gpa.alloc(u2, self.files.items.len);
         defer self.gpa.free(states);
@@ -2244,15 +2627,17 @@ pub const Program = struct {
         // Compiler-selected library roots establish their declared dependency
         // closure before an authored global user can select a partial owner.
         for (self.files.items, 0..) |file, index| {
+            if (needed) |mask| if (!mask[index]) continue;
             if (file.present and file.redirect_target == null and file.compiler_library_root and
                 !fileIsCommonJsExportProvider(file, commonjs_exports))
-                try self.appendGlobalProviderOrder(index, globals, states, &order);
+                try self.appendGlobalProviderOrder(index, globals, states, &order, needed);
         }
         for (self.files.items, 0..) |file, index| {
+            if (needed) |mask| if (!mask[index]) continue;
             if (file.present and file.redirect_target == null and
                 !fileIsCommonJsExportProvider(file, commonjs_exports) and
                 fileContributesGlobals(globals, file))
-                try self.appendGlobalProviderOrder(index, globals, states, &order);
+                try self.appendGlobalProviderOrder(index, globals, states, &order, needed);
         }
         return order.toOwnedSlice(self.gpa);
     }
@@ -2974,9 +3359,11 @@ pub const Program = struct {
         // promise/iterator interfaces, and resource management uses disposables.
         // Preserve every augmentation owner of those roots, while ordinary
         // declaration globals follow the same reference filter as script globals.
-        if (globals.implicit_root_keys.contains(key)) {
-            for (owners) |owner| {
-                if (owner.file != file and owner.file.owner != .none and owner.file.is_declaration) return true;
+        if (globals.implicit_root_keys.get(key)) |root_mask| {
+            if (fileImplicitRootsInPass(gpa, file, references).intersects(root_mask)) {
+                for (owners) |owner| {
+                    if (owner.file != file and owner.file.owner != .none and owner.file.is_declaration) return true;
+                }
             }
         }
         // Reflecting on the global object can observe declarations without
@@ -3202,7 +3589,9 @@ pub const Program = struct {
             self.global_interface_uses = null;
             interface_uses.deinit();
         }
-        const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports);
+        const needed = try self.computeNeededFiles(&globals);
+        defer if (needed) |mask| self.gpa.free(mask);
+        const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports, needed);
         defer self.gpa.free(provider_order);
         for (provider_order) |file_index| {
             const f = self.files.items[file_index];
@@ -3213,6 +3602,7 @@ pub const Program = struct {
             try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
         }
         for (compilation_order) |file_index| {
+            if (needed) |mask| if (!mask[file_index]) continue;
             const f = self.files.items[file_index];
             if (!f.present or f.redirect_target != null) continue;
             if (!needsCompilation(f, shared_options)) continue;
@@ -3603,7 +3993,9 @@ pub const Program = struct {
             self.global_interface_uses = null;
             interface_uses.deinit();
         }
-        const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports);
+        const needed = try self.computeNeededFiles(&globals);
+        defer if (needed) |mask| self.gpa.free(mask);
+        const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports, needed);
         defer self.gpa.free(provider_order);
         for (provider_order) |file_index| {
             const f = self.files.items[file_index];
@@ -3614,6 +4006,7 @@ pub const Program = struct {
             try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
         }
         for (compilation_order) |file_index| {
+            if (needed) |mask| if (!mask[file_index]) continue;
             const f = self.files.items[file_index];
             if (!f.present or f.redirect_target != null) continue;
             if (!needsCompilation(f, shared_options)) {
@@ -6221,7 +6614,9 @@ pub const Program = struct {
             self.global_interface_uses = null;
             interface_uses.deinit();
         }
-        const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports);
+        const needed = try self.computeNeededFiles(&globals);
+        defer if (needed) |mask| self.gpa.free(mask);
+        const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports, needed);
         defer self.gpa.free(provider_order);
         if (provider_order.len >= 4) {
             try self.compileProvidersInWaves(
@@ -6232,6 +6627,7 @@ pub const Program = struct {
                 &declarations,
                 program_exported_classes,
                 &globals,
+                needed,
             );
         } else {
             for (provider_order) |file_index| {
@@ -6239,7 +6635,8 @@ pub const Program = struct {
                 if (!needsCompilation(f, shared_options)) continue;
                 var file_opts = shared_options;
                 var other_uncompiled = false;
-                for (self.files.items) |other| {
+                for (self.files.items, 0..) |other, other_idx| {
+                    if (needed) |mask| if (!mask[other_idx]) continue;
                     if (other != f and needsCompilation(other, shared_options)) {
                         other_uncompiled = true;
                         break;
@@ -6266,9 +6663,10 @@ pub const Program = struct {
                 @constCast(program_commonjs_exports),
                 &declarations,
                 &globals,
+                needed,
             );
         } else {
-            try self.compileFilesParallelWithTypedGlobals(shared_options, workers, &globals);
+            try self.compileFilesParallelWithTypedGlobals(shared_options, workers, &globals, needed);
         }
 
         try self.appendProgramDiagnostics(options, &globals);
@@ -6283,6 +6681,7 @@ pub const Program = struct {
         declarations: *declaration_graph.Graph,
         program_exported_classes: []const ts_driver.ProgramExportedClass,
         globals: *const BoundGlobals,
+        needed: ?[]const bool,
     ) ProgramError!void {
         const file_count = self.files.items.len;
         const in_provider = try self.gpa.alloc(bool, file_count);
@@ -6309,7 +6708,8 @@ pub const Program = struct {
             if (head_file.compiler_library_root or fileContributesGlobals(globals, head_file)) {
                 var file_opts = options;
                 var other_uncompiled = false;
-                for (self.files.items) |other| {
+                for (self.files.items, 0..) |other, other_idx| {
+                    if (needed) |mask| if (!mask[other_idx]) continue;
                     if (other != head_file and needsCompilation(other, options)) {
                         other_uncompiled = true;
                         break;
@@ -6374,12 +6774,14 @@ pub const Program = struct {
         program_commonjs_exports: []ts_driver.ProgramCommonJsExport,
         declarations: *declaration_graph.Graph,
         globals: *const BoundGlobals,
+        needed: ?[]const bool,
     ) ProgramError!void {
         const completed = try self.gpa.alloc(bool, self.files.items.len);
         defer self.gpa.free(completed);
         var remaining: usize = 0;
-        for (self.files.items, completed) |file, *done| {
-            done.* = file.redirect_target != null or !needsCompilation(file, options);
+        for (self.files.items, completed, 0..) |file, *done, idx| {
+            const skipped = if (needed) |mask| !mask[idx] else false;
+            done.* = skipped or file.redirect_target != null or !needsCompilation(file, options);
             if (!done.*) remaining += 1;
         }
 
@@ -6441,10 +6843,12 @@ pub const Program = struct {
         options: ts_driver.CompileOptions,
         workers: ?usize,
         globals: *const BoundGlobals,
+        needed: ?[]const bool,
     ) ProgramError!void {
         var pending: std.ArrayListUnmanaged(usize) = .empty;
         defer pending.deinit(self.gpa);
         for (self.files.items, 0..) |f, idx| {
+            if (needed) |mask| if (!mask[idx]) continue;
             if (needsCompilation(f, options)) try pending.append(self.gpa, idx);
         }
         try self.compileFileIndicesParallelReleasing(options, workers, pending.items, globals, true);
