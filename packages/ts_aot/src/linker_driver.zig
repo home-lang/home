@@ -1407,6 +1407,10 @@ test "AOT native binary matches Node.js on fractional constructor arguments and 
         \\const u = new Uses(2, xs, "hello");
         \\console.log(u.item, xs[2], u.ch, u.code, u.rep, u.part, u.bits, u.sum, u.label, u.len);
         \\console.log(xs[u.index()], "hello"[u.index()], xs[u.len]);
+        \\function heightOf(r: Rect): number { return r.h; }
+        \\function applyTo(cb: (r: Rect) => number, r: Rect): number { return cb(r); }
+        \\function doubled(r: Rect): number { const k = 2; const g = (q: Rect): number => q.h * k; return g(r); }
+        \\console.log(heightOf(new Rect(1, 2.5)), applyTo(heightOf, new Rect(1, 5)), doubled(new Rect(1, 3)));
     ;
     const entry_path = dir ++ "/ctor_args_entry.ts";
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
@@ -1450,6 +1454,7 @@ test "AOT native binary matches Node.js on fractional constructor arguments and 
         \\3 2.5 1.5
         \\30 90 ll 108 abab llo|l 9 5 i=2 2
         \\20 e 90
+        \\2.5 5 6
         \\
     ;
     try testing.expectEqualStrings(expected, aot_run.stdout);

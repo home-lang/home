@@ -147,6 +147,10 @@ pub const LowerContext = struct {
     fn_float_param_masks: std.StringHashMap(u64),
     /// Names of fields stored as f64 and of functions, methods and getters returning f64.
     float_names: std.StringHashMap(void),
+    /// Signature a top-level function has when called through a closure. `call_closure` sites cannot see
+    /// that a function was promoted to f64, so they rely on this one and reach it through an adapter.
+    callback_sigs: std.StringHashMap(CallbackSig),
+    callback_adapters: std.StringHashMap([]const u8),
     owned_param_slices: std.ArrayListUnmanaged([]ir.ValType) = .empty,
     enum_members: std.StringHashMap(EnumConstVal),
     module_globals: std.StringHashMap(ModuleGlobalInfo),
@@ -194,6 +198,8 @@ pub const LowerContext = struct {
             .fn_param_types = std.StringHashMap([]const ir.ValType).init(allocator),
             .fn_float_param_masks = std.StringHashMap(u64).init(allocator),
             .float_names = std.StringHashMap(void).init(allocator),
+            .callback_sigs = std.StringHashMap(CallbackSig).init(allocator),
+            .callback_adapters = std.StringHashMap([]const u8).init(allocator),
             .enum_members = std.StringHashMap(EnumConstVal).init(allocator),
             .module_globals = std.StringHashMap(ModuleGlobalInfo).init(allocator),
             .class_static_fields = std.StringHashMap(ModuleGlobalInfo).init(allocator),
@@ -212,6 +218,8 @@ pub const LowerContext = struct {
             ctx.fn_param_types.deinit();
             ctx.fn_float_param_masks.deinit();
             ctx.float_names.deinit();
+            ctx.callback_sigs.deinit();
+            ctx.callback_adapters.deinit();
             for (ctx.owned_param_slices.items) |sl| allocator.free(sl);
             ctx.owned_param_slices.deinit(allocator);
             ctx.enum_members.deinit();
@@ -262,7 +270,7 @@ pub const LowerContext = struct {
                         const ptys = try computeFnParamTypes(allocator, &mod.hir, &mod.sint, s, false, sema, fmask);
                         try ctx.owned_param_slices.append(allocator, ptys);
                         try ctx.fn_param_types.put(fname, ptys);
-                        var rty = inferFnReturnType(&mod.hir, &mod.sint, s, sema, &ctx.float_names);
+                        var rty = inferFnReturnType(&mod.hir, &mod.sint, s, sema, null);
                         if (rty == .i64_t and (fp.return_type == hir_mod.none_node_id or isNumberTypeAnnotation(&mod.hir, &mod.sint, fp.return_type))) {
                             for (ptys) |pt| {
                                 if (pt == .f64_t) {
@@ -271,6 +279,7 @@ pub const LowerContext = struct {
                                 }
                             }
                         }
+                        try ctx.callback_sigs.put(fname, .{ .params = ptys, .ret = rty });
                         try ctx.putFnSig(fname, rty, inferFnReturnShape(&mod.hir, &mod.sint, s, sema));
                         if (rty == .f64_t) try ctx.float_names.put(fname, {});
                         if (rty == .i64_t) try int_fns.append(allocator, .{ .sym = fname, .name = fname, .mod = mod, .node = s });
@@ -699,6 +708,45 @@ pub const LowerContext = struct {
         return self.lowerFunctionWithCaptures(mod, sym_name, fn_id, class_name, &.{});
     }
 
+    /// Symbol to store in a closure for top-level function `name`: the function itself, or an adapter
+    /// with its callback signature when the direct one differs.
+    fn callbackSymbol(self: *LowerContext, name: []const u8) ![]const u8 {
+        if (self.callback_adapters.get(name)) |sym| return sym;
+        const sig = self.callback_sigs.get(name) orelse return name;
+        const params = self.fn_param_types.get(name) orelse return name;
+        const ret = self.fn_return_types.get(name) orelse return name;
+        if (ret == sig.ret and std.mem.eql(ir.ValType, params, sig.params)) return name;
+
+        const sym = try std.fmt.allocPrint(self.allocator, "__cb_{s}", .{name});
+        {
+            errdefer self.allocator.free(sym);
+            try self.owned_keys.append(self.allocator, sym);
+        }
+        try self.callback_adapters.put(name, sym);
+        var f = try ir.FunctionIr.init(self.allocator, sym, sig.ret);
+        errdefer f.deinit();
+        const entry = try f.addBlock();
+        const args = try self.allocator.alloc(ir.ValueId, sig.params.len);
+        defer self.allocator.free(args);
+        for (sig.params, 0..) |ty, i| {
+            try f.param_types.append(self.allocator, ty);
+            args[i] = try f.emit(entry, .{ .id = 0, .op = .param, .ty = ty, .imm_i64 = @intCast(i) });
+        }
+        for (args, params) |*arg, want| arg.* = try emitNumberAs(&f, entry, arg.*, want);
+        const span = try f.emitCallArgs(args);
+        const result = try f.emit(entry, .{
+            .id = 0,
+            .op = .call_static,
+            .ty = ret,
+            .symbol = try f.internSymbol(name),
+            .args_start = span.start,
+            .args_len = span.len,
+        });
+        _ = try f.emit(entry, .{ .id = 0, .op = .ret, .ty = .void_t, .a = try emitNumberAs(&f, entry, result, sig.ret) });
+        try self.module_ir.functions.append(self.allocator, f);
+        return sym;
+    }
+
     fn lowerFunctionWithCaptures(
         self: *LowerContext,
         mod: *const mg.LoadedModule,
@@ -708,7 +756,7 @@ pub const LowerContext = struct {
         captures: []const CaptureSpec,
     ) !ir.FunctionIr {
         const fp = hir_mod.fnDeclOf(&mod.hir, fn_id);
-        const ret_ty = self.fn_return_types.get(sym_name) orelse inferFnReturnType(&mod.hir, &mod.sint, fn_id, self.sema, &self.float_names);
+        const ret_ty = self.fn_return_types.get(sym_name) orelse inferFnReturnType(&mod.hir, &mod.sint, fn_id, self.sema, null);
         var f = try ir.FunctionIr.init(self.allocator, sym_name, ret_ty);
         errdefer f.deinit();
         f.is_async = fp.flags.is_async;
@@ -812,7 +860,8 @@ pub const LowerContext = struct {
                 try builder.lowerStmt(fp.body);
             } else {
                 // Arrow expression body: `(x) => x * 2`
-                const rv = try builder.lowerExpr(fp.body);
+                const raw = try builder.lowerExpr(fp.body);
+                const rv = try emitNumberAs(&f, builder.cur_block, raw, f.return_type);
                 _ = try f.emit(builder.cur_block, .{ .id = 0, .op = .ret, .ty = .void_t, .a = rv });
             }
         }
@@ -823,6 +872,23 @@ pub const LowerContext = struct {
         return f;
     }
 };
+
+const CallbackSig = struct {
+    params: []const ir.ValType,
+    ret: ir.ValType,
+};
+
+/// Convert between the two representations of a JavaScript number; other types pass through.
+fn emitNumberAs(f: *ir.FunctionIr, block: ir.BlockId, v: ir.ValueId, want: ir.ValType) !ir.ValueId {
+    const have = f.insts.items[v].ty;
+    if (want == .f64_t and (have == .i64_t or have == .i32_t or have == .bool_t)) {
+        return f.emit(block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = v });
+    }
+    if ((want == .i64_t or want == .i32_t) and have == .f64_t) {
+        return f.emit(block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = v });
+    }
+    return v;
+}
 
 const FinallyEntry = struct {
     block: NodeId,
@@ -2277,7 +2343,7 @@ const FnBuilder = struct {
                         .id = 0,
                         .op = .alloc_closure,
                         .ty = .js_closure_t,
-                        .symbol = try self.f.internSymbol(name),
+                        .symbol = try self.f.internSymbol(try self.ctx.callbackSymbol(name)),
                     });
                 }
                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
@@ -10390,12 +10456,7 @@ const FnBuilder = struct {
         for (args, 0..) |*av, ai| {
             if (ai >= ptys.len) break;
             const want = ptys[ai];
-            const have = self.f.insts.items[av.*].ty;
-            if (want == .f64_t and (have == .i64_t or have == .i32_t or have == .bool_t)) {
-                av.* = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = av.* });
-            } else if ((want == .i64_t or want == .i32_t) and have == .f64_t) {
-                av.* = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = av.* });
-            }
+            av.* = try emitNumberAs(self.f, self.cur_block, av.*, want);
         }
     }
 
@@ -11128,7 +11189,7 @@ fn subtreeHasFloatOrName(hir: *const Hir, sint: *const StringInterner, id: NodeI
     };
 }
 
-fn inferFnReturnType(hir: *const Hir, sint: *const StringInterner, fn_id: NodeId, sema: *const sema_mod.ProgramSema, float_names: *const std.StringHashMap(void)) ir.ValType {
+fn inferFnReturnType(hir: *const Hir, sint: *const StringInterner, fn_id: NodeId, sema: *const sema_mod.ProgramSema, float_names: ?*const std.StringHashMap(void)) ir.ValType {
     const fp = hir_mod.fnDeclOf(hir, fn_id);
     if (fp.return_type != hir_mod.none_node_id) {
         const decl = typeFromHir(hir, sint, fp.return_type, sema);
