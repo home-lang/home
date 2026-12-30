@@ -40393,11 +40393,14 @@ pub const Checker = struct {
     /// `return`, returns undefined once another path returns a value.
     fn collectBodyReturnTypes(self: *Checker, body: NodeId, out: *std.ArrayListUnmanaged(TypeId)) CheckError!void {
         try self.collectReturnTypes(body, out);
-        if (self.strict_flags.strict_null_checks and out.items.len > 0 and
-            (self.fnBodyHasBareReturn(body) or !self.statementDefinitelyExits(body)))
-        {
+        if (out.items.len > 0 and self.bodyMayReturnWithoutValue(body)) {
             try out.append(self.gpa, types.Primitive.undefined_t);
         }
+    }
+
+    fn bodyMayReturnWithoutValue(self: *Checker, body: NodeId) bool {
+        return self.strict_flags.strict_null_checks and
+            (self.fnBodyHasBareReturn(body) or !self.statementDefinitelyExits(body));
     }
 
     fn collectReturnTypes(
@@ -40496,6 +40499,7 @@ pub const Checker = struct {
             .switch_case => {
                 for (hir_mod.switchCaseStmts(self.hir, node)) |s| try self.collectReturnExpressions(s, out);
             },
+            .labeled_stmt => try self.collectReturnExpressions(hir_mod.labeledStmtOf(self.hir, node).body, out),
             else => {},
         }
     }
@@ -145050,6 +145054,9 @@ pub const Checker = struct {
                         try self.checkExpression(expression);
                     try self.appendUniqueTypeId(&return_types, expression_t);
                 }
+                if (return_types.items.len > 0 and self.bodyMayReturnWithoutValue(f.body)) {
+                    try self.appendUniqueTypeId(&return_types, types.Primitive.undefined_t);
+                }
                 const return_t = switch (return_types.items.len) {
                     0 => self.valuelessBlockBodyReturnType(f.body),
                     1 => return_types.items[0],
@@ -182152,7 +182159,7 @@ pub const Checker = struct {
                     if (return_t == types.Primitive.none) return_t = try self.checkExpression(return_expression);
                     if (!try self.checkerAssignableExpressionTo(return_expression, return_t, target_return)) return false;
                 }
-                if (self.fnBodyHasBareReturn(function.body) and
+                if (self.bodyMayReturnWithoutValue(function.body) and
                     !try self.checkerAssignableTo(types.Primitive.undefined_t, target_return))
                 {
                     return false;
@@ -210493,6 +210500,10 @@ pub const Checker = struct {
             else
                 try self.checkExpression(expression);
             if (!try self.expressionNodeAssignableToTarget(expression, expression_t, target_ret)) return false;
+        }
+        if (self.bodyMayReturnWithoutValue(function.body)) {
+            return target_ret == types.Primitive.void_t or
+                try self.checkerAssignableTo(types.Primitive.undefined_t, target_ret);
         }
         return true;
     }
@@ -336114,4 +336125,18 @@ test "checker: an argument its type parameter constraint rejects is reported" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a callback that can end without a value does not fit one that returns a number" {
+    const b = try newBoundSetup(
+        \\declare function sort(f: (a: number, b: number) => number): void; sort((a, b) => { if (a) return 1; return b; }); sort((a, b) => { if (a) return 1; else return b; }); sort(a => { throw a; }); sort((a, b) => { switch (a) { case 1: return 1; default: return b; } });
+        \\declare function each(f: (a: number) => number | undefined): void; each(a => { if (a) return 1; }); declare function run(f: (a: number) => void): void; run(a => { if (a) return 1; }); declare function eff(f: () => void | (() => void)): void; eff(() => { if (1 as number) return () => {}; });
+        \\sort((a, b) => { if (a) return a - b; });
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
