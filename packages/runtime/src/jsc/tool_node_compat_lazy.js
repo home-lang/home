@@ -8273,6 +8273,94 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
 
   };
 
+
+  out.initBunCsrf = function initBunCsrf(bunTarget) {
+    if (!bunTarget.CSRF && builtins.crypto) {
+      let csrfObj = null;
+      const getCsrf = () => {
+        if (!csrfObj) csrfObj = builtins._ensureMiscExt().createCsrf();
+        return csrfObj;
+      };
+      Object.defineProperty(bunTarget, 'CSRF', {
+        get: getCsrf,
+        set(v) { Object.defineProperty(bunTarget, 'CSRF', { value: v, writable: true, enumerable: true, configurable: true }); },
+        enumerable: true,
+        configurable: true,
+      });
+      if (builtins.bun && typeof builtins.bun === 'object' && builtins.bun !== bunTarget) {
+        Object.defineProperty(builtins.bun, 'CSRF', {
+          get: getCsrf,
+          set(v) { Object.defineProperty(builtins.bun, 'CSRF', { value: v, writable: true, enumerable: true, configurable: true }); },
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    }
+
+  };
+
+  out.initObjectUrls = function initObjectUrls() {
+  // URL.createObjectURL / URL.revokeObjectURL / buffer.resolveObjectURL
+  if (typeof globalThis.URL === 'function' && builtins.crypto) {
+    const objectURLStore = new Map();
+    if (typeof globalThis.URL.createObjectURL !== 'function') {
+      globalThis.URL.createObjectURL = function createObjectURL(blob) {
+        if (!blob || typeof blob !== 'object' || typeof blob.arrayBuffer !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "obj" argument must be an instance of Blob.', TypeError);
+        }
+        const id = `blob:nodedata:${builtins.crypto.randomUUID()}`;
+        objectURLStore.set(id, blob);
+        return id;
+      };
+    }
+    if (typeof globalThis.URL.revokeObjectURL !== 'function') {
+      globalThis.URL.revokeObjectURL = function revokeObjectURL(url) {
+        if (arguments.length < 1) {
+          throw nodeErr('ERR_MISSING_ARGS', 'The "id" argument must be specified', TypeError);
+        }
+        objectURLStore.delete(String(url));
+      };
+    }
+    const origCanParse = typeof globalThis.URL.canParse === 'function' ? globalThis.URL.canParse.bind(globalThis.URL) : null;
+    // Fast path for unambiguous pure-ASCII http(s) domain URLs (alphanumeric labels
+    // with an ASCII-letter-leading final label so IPv4/numeric/punycode hosts still
+    // go through the full WHATWG parser, valid u16 port, safe ASCII path/query/hash).
+    const fastHttpUrlRe = /^https?:\/\/(?:[A-Za-z0-9]+\.)+[A-Za-z][A-Za-z0-9]*(?::(?:[0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:\/[A-Za-z0-9._~!$&'()*+,;=:@\/-]*)?(?:\?[A-Za-z0-9._~!$&'()*+,;=:@\/?-]*)?(?:#[A-Za-z0-9._~!$&'()*+,;=:@\/?-]*)?$/;
+    globalThis.URL.canParse = function canParse(input, base = undefined) {
+      if (arguments.length < 1) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
+      }
+      if (base === undefined && typeof input === 'string' && fastHttpUrlRe.test(input)) {
+        return true;
+      }
+      if (origCanParse && (base === undefined || (input !== undefined && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(String(base))))) {
+        return arguments.length >= 2 && base !== undefined ? origCanParse(input, base) : origCanParse(input);
+      }
+      try {
+        // eslint-disable-next-line no-new
+        if (base !== undefined) new globalThis.URL(input, base);
+        else new globalThis.URL(input);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (builtins.url && builtins.url.URL) {
+      builtins.url.URL.createObjectURL = globalThis.URL.createObjectURL;
+      builtins.url.URL.revokeObjectURL = globalThis.URL.revokeObjectURL;
+      builtins.url.URL.canParse = globalThis.URL.canParse;
+    }
+    if (builtins.buffer && typeof builtins.buffer.resolveObjectURL !== 'function') {
+      builtins.buffer.resolveObjectURL = function resolveObjectURL(id) {
+        if (typeof id !== 'string') return undefined;
+        return objectURLStore.get(id);
+      };
+    }
+  }
+
+
+  };
+
   return out;
 };
 
@@ -12637,4 +12725,812 @@ globalThis.__home_tool_init_app_bunfile = function(deps) {
 
 
   return { bunFile: _bunFile, bunWrite: _bunWrite };
+};
+
+globalThis.__home_tool_init_test_fallbacks = function(deps) {
+  const { builtins, win32Path, posixPath, eventsApi } = deps;
+    if (builtins.vm) {
+      const vmContexts = new WeakSet();
+      builtins.vm.createContext = function createContext(sandbox = {}) {
+        const obj = sandbox && typeof sandbox === 'object' ? sandbox : {};
+        vmContexts.add(obj);
+        return obj;
+      };
+      builtins.vm.isContext = function isContext(obj) {
+        return Boolean(obj && typeof obj === 'object' && vmContexts.has(obj));
+      };
+      builtins.vm.runInContext = function runInContext(code, context) {
+        if (!vmContexts.has(context)) throw Object.assign(new TypeError('The "contextifiedObject" argument must be an vm.Context'), { code: 'ERR_INVALID_ARG_TYPE' });
+        const fn = new Function('__sandbox__', `with (__sandbox__) { return eval(${JSON.stringify(String(code))}); }`);
+        return fn(context);
+      };
+      builtins.vm.runInNewContext = function runInNewContext(code, sandbox = {}) {
+        const ctx = builtins.vm.createContext(sandbox);
+        return builtins.vm.runInContext(code, ctx);
+      };
+    }
+    // Full path.win32 surface in test mode (keeps home-tool run win32_path_profile.mjs intact)
+    if (win32Path && typeof win32Path.join !== 'function') {
+      const checkStrPath = p => {
+        if (typeof p !== 'string') throw Object.assign(new TypeError('The "path" argument must be of type string'), { code: 'ERR_INVALID_ARG_TYPE' });
+      };
+      win32Path.join = function join(...parts) {
+        for (const p of parts) checkStrPath(p);
+        const filtered = parts.filter(p => p.length > 0);
+        if (filtered.length === 0) return '.';
+        let joined = filtered.join('\\');
+        if (!/^[\\\/]{2}[^\\\/]/.test(filtered[0])) {
+          joined = joined.replace(/^[\\\/]{2,}/, '\\');
+        }
+        return win32Path.normalize(joined);
+      };
+      win32Path.basename = function basename(p, suffix) {
+        checkStrPath(p);
+        if (suffix !== undefined) checkStrPath(suffix);
+        let end = p.length;
+        while (end > 0 && (p[end - 1] === '\\' || p[end - 1] === '/')) end--;
+        if (end === 0) return '';
+        let start = end - 1;
+        while (start >= 0 && p[start] !== '\\' && p[start] !== '/') start--;
+        if (start < 0 && end >= 2 && p[1] === ':') start = 1;
+        let base = p.slice(start + 1, end);
+        if (suffix && base.endsWith(suffix) && base.length >= suffix.length) {
+          base = base.slice(0, base.length - suffix.length);
+        }
+        return base;
+      };
+      win32Path.dirname = function dirname(p) {
+        checkStrPath(p);
+        if (p.length === 0) return '.';
+        let end = p.length;
+        while (end > 1 && (p[end - 1] === '\\' || p[end - 1] === '/')) end--;
+        const hasDrive = p.length >= 2 && p[1] === ':' && /[A-Za-z]/.test(p[0]);
+        const rootEnd = hasDrive ? (end > 2 && (p[2] === '\\' || p[2] === '/') ? 3 : 2) : (p[0] === '\\' || p[0] === '/' ? 1 : 0);
+        let idx = end - 1;
+        while (idx >= rootEnd && p[idx] !== '\\' && p[idx] !== '/') idx--;
+        if (idx < rootEnd) return rootEnd > 0 ? p.slice(0, rootEnd) : '.';
+        while (idx > rootEnd && (p[idx - 1] === '\\' || p[idx - 1] === '/')) idx--;
+        return p.slice(0, idx) || (rootEnd > 0 ? p.slice(0, rootEnd) : '.');
+      };
+      win32Path.extname = function extname(p) {
+        checkStrPath(p);
+        const base = win32Path.basename(p);
+        const dot = base.lastIndexOf('.');
+        if (dot <= 0) return '';
+        return base.slice(dot);
+      };
+      win32Path.resolve = function resolve(...args) {
+        let resolvedDevice = '';
+        let resolvedTail = '';
+        let resolvedAbsolute = false;
+        for (let i = args.length - 1; i >= -1; i--) {
+          const p = i >= 0 ? args[i] : process.cwd();
+          checkStrPath(p);
+          if (p.length === 0) continue;
+          const m = /^([A-Za-z]:)?([\\\/])?/.exec(p);
+          const dev = (m && m[1]) || '';
+          const isAbs = Boolean(m && m[2]);
+          if (dev && resolvedDevice && dev.toLowerCase() !== resolvedDevice.toLowerCase()) continue;
+          if (!resolvedDevice && dev) resolvedDevice = dev;
+          const tail = p.slice(dev.length);
+          resolvedTail = tail + (resolvedTail ? '\\' + resolvedTail : '');
+          resolvedAbsolute = isAbs || resolvedAbsolute;
+          if (resolvedAbsolute && resolvedDevice) break;
+        }
+        const norm = win32Path.normalize((resolvedDevice || '') + (resolvedAbsolute ? '\\' : '') + resolvedTail);
+        return norm;
+      };
+      win32Path.parse = function parse(p) {
+        checkStrPath(p);
+        const base = win32Path.basename(p);
+        const ext = win32Path.extname(p);
+        const dir = win32Path.dirname(p);
+        const name = ext ? base.slice(0, -ext.length) : base;
+        const m = /^([A-Za-z]:[\\\/]?|[\\\/]{2}[^\\\/]+[\\\/][^\\\/]+[\\\/]?|[\\\/])/.exec(p);
+        const root = m ? m[1] : '';
+        return { root, dir: p ? dir : '', base, ext, name };
+      };
+      function formatExtNode(ext) {
+        return ext ? `${ext[0] === '.' ? '' : '.'}${ext}` : '';
+      }
+      function formatPathNode(sep, obj) {
+        if (obj === null || typeof obj !== 'object') {
+          throw Object.assign(new TypeError('The "pathObject" argument must be of type object'), { code: 'ERR_INVALID_ARG_TYPE' });
+        }
+        const dir = obj.dir || obj.root;
+        const base = obj.base || `${obj.name || ''}${formatExtNode(obj.ext)}`;
+        if (!dir) return base;
+        return dir === obj.root ? `${dir}${base}` : `${dir}${sep}${base}`;
+      }
+      posixPath.format = function format(obj) {
+        return formatPathNode('/', obj);
+      };
+      win32Path.format = function format(obj) {
+        return formatPathNode('\\', obj);
+      };
+      win32Path.relative = function relative(from, to) {
+        checkStrPath(from);
+        checkStrPath(to);
+        if (from === to) return '';
+        const fromOrig = win32Path.resolve(from);
+        const toOrig = win32Path.resolve(to);
+        if (fromOrig === toOrig) return '';
+        const splitWinRoot = (p) => {
+          if (p.length >= 2 && p[0] === '\\' && p[1] === '\\') {
+            let s1 = p.indexOf('\\', 2);
+            if (s1 === -1) return { root: p, tail: '' };
+            let s2 = p.indexOf('\\', s1 + 1);
+            if (s2 === -1) return { root: p, tail: '' };
+            return { root: p.slice(0, s2 + 1), tail: p.slice(s2 + 1) };
+          }
+          if (p.length >= 2 && /[A-Za-z]/.test(p[0]) && p[1] === ':') {
+            const hasSlash = p.length >= 3 && p[2] === '\\';
+            const rootEnd = hasSlash ? 3 : 2;
+            return { root: p.slice(0, rootEnd), tail: p.slice(rootEnd) };
+          }
+          if (p.length >= 1 && p[0] === '\\') return { root: '\\', tail: p.slice(1) };
+          return { root: '', tail: p };
+        };
+        const fParts = splitWinRoot(fromOrig);
+        const tParts = splitWinRoot(toOrig);
+        // Full Unicode case-insensitive root comparison (drive letter or UNC \\server\share)
+        if (fParts.root.toLowerCase() !== tParts.root.toLowerCase()) return toOrig;
+        const fSegs = fParts.tail ? fParts.tail.split('\\').filter(Boolean) : [];
+        const tSegs = tParts.tail ? tParts.tail.split('\\').filter(Boolean) : [];
+        // Compare segment-by-segment with full Unicode .toLowerCase() so lowercase length
+        // expansions (e.g. Turkish U+0130 -> i+U+0307) never misalign boundaries, and
+        // original destination spelling in tSegs is preserved verbatim.
+        let common = 0;
+        const limit = Math.min(fSegs.length, tSegs.length);
+        while (common < limit && fSegs[common].toLowerCase() === tSegs[common].toLowerCase()) {
+          common++;
+        }
+        const out = [];
+        for (let i = common; i < fSegs.length; i++) out.push('..');
+        for (let i = common; i < tSegs.length; i++) out.push(tSegs[i]);
+        return out.join('\\');
+      };
+      win32Path.toNamespacedPath = function toNamespacedPath(p) {
+        if (typeof p !== 'string' || p.length === 0) return p;
+        const resolved = win32Path.resolve(p);
+        if (resolved.length >= 3) {
+          if (resolved.startsWith('\\\\')) {
+            if (resolved[2] !== '?' && resolved[2] !== '.') return `\\\\?\\UNC\\${resolved.slice(2)}`;
+          } else if (/^[A-Za-z]:\\/.test(resolved)) {
+            return `\\\\?\\${resolved}`;
+          }
+        }
+        return p;
+      };
+      win32Path.matchesGlob = function matchesGlob(pathStr, pattern) {
+        checkStrPath(pathStr);
+        checkStrPath(pattern);
+        return posixPath.matchesGlob(pathStr.replace(/\\/g, '/'), pattern.replace(/\\/g, '/'));
+      };
+    }
+    // node:domain basic compatibility in test mode
+    if (!builtins.domain) {
+      class Domain extends eventsApi.EventEmitter {
+        constructor() { super(); this.members = []; }
+        add(emitter) { this.members.push(emitter); }
+        remove(emitter) { const i = this.members.indexOf(emitter); if (i >= 0) this.members.splice(i, 1); }
+        run(fn, ...args) {
+          try { return fn.apply(this, args); }
+          catch (err) { this.emit('error', err); }
+        }
+        bind(cb) {
+          const self = this;
+          return function(...args) { return self.run(cb, ...args); };
+        }
+        intercept(cb) {
+          const self = this;
+          return function(err, ...args) {
+            if (err) { self.emit('error', err); return; }
+            return self.run(cb, ...args);
+          };
+        }
+        enter() {}
+        exit() {}
+        dispose() { this.members.length = 0; }
+      }
+      const domainApi = { Domain, create: () => new Domain(), active: null };
+      builtins.domain = builtins['node:domain'] = domainApi;
+    }
+
+};
+
+globalThis.__home_tool_init_http_fallback = function(deps) {
+  const { builtins, httpMod, bunApi, bufferApi, EventEmitterCls, rawHttpApi } = deps;
+        const STATUS_CODES = {
+          100: 'Continue', 101: 'Switching Protocols', 200: 'OK', 201: 'Created', 202: 'Accepted',
+          204: 'No Content', 206: 'Partial Content', 301: 'Moved Permanently', 302: 'Found',
+          303: 'See Other', 304: 'Not Modified', 307: 'Temporary Redirect', 308: 'Permanent Redirect',
+          400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found',
+          405: 'Method Not Allowed', 408: 'Request Timeout', 409: 'Conflict', 410: 'Gone',
+          411: 'Length Required', 413: 'Payload Too Large', 414: 'URI Too Long', 415: 'Unsupported Media Type',
+          418: "I'm a Teapot", 422: 'Unprocessable Entity', 429: 'Too Many Requests',
+          500: 'Internal Server Error', 501: 'Not Implemented', 502: 'Bad Gateway',
+          503: 'Service Unavailable', 504: 'Gateway Timeout',
+        };
+        const METHODS = ['DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT', 'TRACE', 'CONNECT'];
+        const SHARED_SOCKET = { remoteAddress: '127.0.0.1', remotePort: 0, remoteFamily: 'IPv4', destroy() {}, end() {}, setTimeout() {} };
+        function parseRawHeaderLines(raw) {
+          const headers = Object.create(null);
+          const rawHeaders = [];
+          if (!raw) return { headers, rawHeaders };
+          let pos = 0;
+          const len = raw.length;
+          while (pos < len) {
+            let nl = raw.indexOf('\r\n', pos);
+            if (nl === -1) nl = len;
+            const colon = raw.indexOf(':', pos);
+            if (colon > pos && colon < nl) {
+              const k = raw.slice(pos, colon).trim();
+              const v = raw.slice(colon + 1, nl).trim();
+              const lk = k.toLowerCase();
+              headers[lk] = lk in headers ? headers[lk] + ', ' + v : v;
+              rawHeaders.push(k, v);
+            }
+            pos = nl + 2;
+          }
+          return { headers, rawHeaders };
+        }
+        class IncomingMessage extends EventEmitterCls {
+          constructor(init) {
+            super();
+            this.httpVersion = '1.1';
+            this.httpVersionMajor = 1;
+            this.httpVersionMinor = 1;
+            this.method = (init && init.method) || 'GET';
+            this.url = (init && init.url) || '/';
+            this.statusCode = init && init.statusCode !== undefined ? init.statusCode : null;
+            this.statusMessage = init && init.statusMessage !== undefined ? init.statusMessage : null;
+            this._rawHeaderStr = init && typeof init.rawHeaderStr === 'string' ? init.rawHeaderStr : null;
+            this._headersParsed = null;
+            if (this._rawHeaderStr === null) {
+              this.headers = Object.create(null);
+              this.rawHeaders = [];
+              if (init && init.headers) {
+                for (const [k, v] of init.headers) {
+                  const lk = String(k).toLowerCase();
+                  this.headers[lk] = lk in this.headers ? `${this.headers[lk]}, ${v}` : String(v);
+                  this.rawHeaders.push(String(k), String(v));
+                }
+              }
+            }
+            this.complete = false;
+            this.aborted = false;
+            this.readableEnded = false;
+            this.socket = SHARED_SOCKET;
+            this.connection = SHARED_SOCKET;
+            this._enc = null;
+            this._bodyBytes = (init && init.bodyBytes) || null;
+            this._delivered = false;
+          }
+          get headers() {
+            if (!this._headersParsed) this._headersParsed = parseRawHeaderLines(this._rawHeaderStr);
+            return this._headersParsed.headers;
+          }
+          set headers(v) {
+            Object.defineProperty(this, 'headers', { value: v, writable: true, enumerable: true, configurable: true });
+          }
+          get rawHeaders() {
+            if (!this._headersParsed) this._headersParsed = parseRawHeaderLines(this._rawHeaderStr);
+            return this._headersParsed.rawHeaders;
+          }
+          set rawHeaders(v) {
+            Object.defineProperty(this, 'rawHeaders', { value: v, writable: true, enumerable: true, configurable: true });
+          }
+          setEncoding(enc) { this._enc = enc; return this; }
+          resume() { this._deliverBody(); return this; }
+          pause() { return this; }
+          destroy() { this.aborted = true; this.emit('close'); return this; }
+          on(ev, fn) {
+            super.on(ev, fn);
+            if (ev === 'data' || ev === 'end') this._deliverBody();
+            return this;
+          }
+          _deliverBody() {
+            if (this._delivered) return;
+            this._delivered = true;
+            queueMicrotask(() => {
+              if (this._bodyBytes && this._bodyBytes.byteLength > 0) {
+                const buf = bufferApi.Buffer.from(this._bodyBytes);
+                this.emit('data', this._enc ? buf.toString(this._enc) : buf);
+              }
+              this.complete = true;
+              this.readableEnded = true;
+              this.emit('end');
+              this.emit('close');
+            });
+          }
+          async *[Symbol.asyncIterator]() {
+            if (this._bodyBytes && this._bodyBytes.byteLength > 0) {
+              const buf = bufferApi.Buffer.from(this._bodyBytes);
+              yield this._enc ? buf.toString(this._enc) : buf;
+            }
+            this.complete = true;
+            this.readableEnded = true;
+          }
+        }
+        class ServerResponse extends EventEmitterCls {
+          constructor(onFinish, rawReqId, rawFinishFn) {
+            super();
+            this.statusCode = 200;
+            this.statusMessage = '';
+            this.headersSent = false;
+            this.writableEnded = false;
+            this.writableFinished = false;
+            this.finished = false;
+            this._headers = null;
+            this._rawHdrLines = '';
+            this._hasCL = false;
+            this._hasConn = false;
+            this._chunks = null;
+            this._onFinish = onFinish;
+            this._rawReqId = rawReqId || 0;
+            this._rawFinishFn = rawFinishFn || null;
+          }
+          _ensureHeaders() {
+            if (!this._headers) this._headers = Object.create(null);
+            return this._headers;
+          }
+          setHeader(name, value) {
+            const orig = String(name);
+            const lk = orig.toLowerCase();
+            this._ensureHeaders()[lk] = [orig, Array.isArray(value) ? value.join(', ') : String(value)];
+            return this;
+          }
+          getHeader(name) {
+            if (!this._headers) return undefined;
+            const e = this._headers[String(name).toLowerCase()];
+            return e ? e[1] : undefined;
+          }
+          getHeaders() {
+            const o = Object.create(null);
+            if (this._headers) {
+              for (const k in this._headers) o[k] = this._headers[k][1];
+            }
+            return o;
+          }
+          getHeaderNames() { return this._headers ? Object.keys(this._headers) : []; }
+          hasHeader(name) { return this._headers ? (String(name).toLowerCase() in this._headers) : false; }
+          removeHeader(name) { if (this._headers) delete this._headers[String(name).toLowerCase()]; }
+          writeHead(statusCode, statusMessage, headers) {
+            this.statusCode = Number(statusCode);
+            if (typeof statusMessage === 'object' && statusMessage !== null) { headers = statusMessage; statusMessage = undefined; }
+            if (typeof statusMessage === 'string') this.statusMessage = statusMessage;
+            if (headers && typeof headers === 'object') {
+              if (this._rawFinishFn && !this._headers && !Array.isArray(headers)) {
+                let lines = this._rawHdrLines;
+                for (const k in headers) {
+                  const v = headers[k];
+                  if (v === undefined) continue;
+                  const lk = k.toLowerCase();
+                  if (lk === 'content-length') this._hasCL = true;
+                  else if (lk === 'connection') this._hasConn = true;
+                  else if (lk === 'transfer-encoding') continue;
+                  lines += k + ': ' + (Array.isArray(v) ? v.join(', ') : String(v)) + '\r\n';
+                }
+                this._rawHdrLines = lines;
+              } else if (Array.isArray(headers)) {
+                for (let i = 0; i + 1 < headers.length; i += 2) this.setHeader(headers[i], headers[i + 1]);
+              } else {
+                for (const k in headers) this.setHeader(k, headers[k]);
+              }
+            }
+            this.headersSent = true;
+            return this;
+          }
+          write(chunk, encoding, cb) {
+            if (typeof encoding === 'function') { cb = encoding; encoding = 'utf8'; }
+            if (chunk !== undefined && chunk !== null) {
+              if (!this._chunks) this._chunks = [];
+              const buf = bufferApi.Buffer.isBuffer(chunk) ? chunk : (ArrayBuffer.isView(chunk) ? bufferApi.Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : bufferApi.Buffer.from(String(chunk), encoding || 'utf8'));
+              this._chunks.push(buf);
+            }
+            this.headersSent = true;
+            if (typeof cb === 'function') queueMicrotask(cb);
+            return true;
+          }
+          end(chunk, encoding, cb) {
+            if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
+            else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+            if (this.writableEnded) { if (typeof cb === 'function') queueMicrotask(cb); return this; }
+            this.headersSent = true;
+            this.writableEnded = true;
+            this.writableFinished = true;
+            this.finished = true;
+
+            if (this._rawFinishFn) {
+              let rawHdrs = this._rawHdrLines;
+              let hasCL = this._hasCL;
+              let hasConn = this._hasConn;
+              if (this._headers) {
+                for (const lk in this._headers) {
+                  if (lk === 'transfer-encoding') continue;
+                  if (lk === 'content-length') hasCL = true;
+                  else if (lk === 'connection') hasConn = true;
+                  const pair = this._headers[lk];
+                  rawHdrs += pair[0] + ': ' + pair[1] + '\r\n';
+                }
+              }
+              let bodyArg = null;
+              if (!this._chunks) {
+                if (typeof chunk === 'string' && (!encoding || encoding === 'utf8' || encoding === 'utf-8')) {
+                  bodyArg = chunk;
+                } else if (chunk instanceof Uint8Array) {
+                  bodyArg = chunk;
+                } else if (chunk !== undefined && chunk !== null) {
+                  bodyArg = ArrayBuffer.isView(chunk)
+                    ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+                    : bufferApi.Buffer.from(String(chunk), encoding || 'utf8');
+                }
+              } else {
+                if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
+                bodyArg = this._chunks.length === 1 ? this._chunks[0] : bufferApi.Buffer.concat(this._chunks);
+              }
+              this._rawFinishFn(this._rawReqId, this.statusCode, rawHdrs, bodyArg, hasCL, hasConn);
+              const ev = this._events;
+              if (typeof cb === 'function' || (ev && (ev.finish || ev.close))) {
+                queueMicrotask(() => {
+                  this.emit('finish');
+                  this.emit('close');
+                  if (typeof cb === 'function') cb();
+                });
+              }
+              return this;
+            }
+
+            if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
+            const body = this._chunks ? (this._chunks.length === 1 ? this._chunks[0] : bufferApi.Buffer.concat(this._chunks)) : new Uint8Array(0);
+            const hdrs = {};
+            if (this._headers) {
+              for (const lk in this._headers) {
+                const pair = this._headers[lk];
+                hdrs[pair[0]] = pair[1];
+              }
+            }
+            if (this._onFinish) this._onFinish(new Response(body, { status: this.statusCode, statusText: this.statusMessage || STATUS_CODES[this.statusCode] || '', headers: hdrs }));
+            const ev = this._events;
+            if (typeof cb === 'function' || (ev && (ev.finish || ev.close))) {
+              queueMicrotask(() => {
+                this.emit('finish');
+                this.emit('close');
+                if (typeof cb === 'function') cb();
+              });
+            }
+            return this;
+          }
+          flushHeaders() { this.headersSent = true; }
+          destroy() { this.end(); return this; }
+        }
+        function HttpServer(optsOrListener, maybeListener) {
+          if (!(this instanceof HttpServer)) return new HttpServer(optsOrListener, maybeListener);
+          EventEmitterCls.call(this);
+          const listener = typeof optsOrListener === 'function' ? optsOrListener : maybeListener;
+          if (typeof listener === 'function') this.on('request', listener);
+          this._srv = null;
+          this.listening = false;
+          this.timeout = 0;
+          this.keepAliveTimeout = 5000;
+          this.headersTimeout = 60000;
+          this.maxHeadersCount = null;
+          this._unrefed = false;
+          this._pendingResolves = new Set();
+        }
+        Object.setPrototypeOf(HttpServer.prototype, EventEmitterCls.prototype);
+        Object.setPrototypeOf(HttpServer, EventEmitterCls);
+        HttpServer.prototype.listen = function listen(portOrOpts, hostOrCb, backlogOrCb, maybeCb) {
+          let port = 0, hostname = '127.0.0.1', cb = null;
+          if (typeof portOrOpts === 'function') { cb = portOrOpts; }
+          else if (portOrOpts && typeof portOrOpts === 'object') {
+            port = Number(portOrOpts.port || 0);
+            hostname = portOrOpts.host || portOrOpts.hostname || '127.0.0.1';
+            cb = typeof hostOrCb === 'function' ? hostOrCb : null;
+          } else {
+            port = Number(portOrOpts || 0);
+            if (typeof hostOrCb === 'function') cb = hostOrCb;
+            else if (typeof hostOrCb === 'string') {
+              hostname = hostOrCb;
+              cb = typeof backlogOrCb === 'function' ? backlogOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+            } else {
+              cb = typeof backlogOrCb === 'function' ? backlogOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+            }
+          }
+          if (hostname === '::' || hostname === '0.0.0.0') hostname = '127.0.0.1';
+          if (typeof cb === 'function') this.once('listening', cb);
+          const self = this;
+          try {
+            if (rawHttpApi) {
+              const finishRaw = rawHttpApi.finish;
+              const actualPort = rawHttpApi.serve(hostname, port, function onRawHttp(reqId, method, targetUrl, rawHeadersStr, bodyBytes) {
+                const req = new IncomingMessage({
+                  method,
+                  url: targetUrl,
+                  rawHeaderStr: rawHeadersStr,
+                  bodyBytes,
+                });
+                const res = new ServerResponse(null, reqId, finishRaw);
+                try {
+                  self.emit('request', req, res);
+                } catch {
+                  if (!res.writableEnded) {
+                    res.writableEnded = true;
+                    finishRaw(reqId, 500, '', '', false, false);
+                  }
+                }
+              });
+              if (actualPort === null || actualPort === undefined) {
+                const err = new Error(`Failed to start server on ${hostname}:${port}`);
+                err.code = 'EADDRINUSE';
+                throw err;
+              }
+              let rawStopped = false;
+              this._srv = {
+                port: actualPort,
+                hostname,
+                stop() {
+                  if (rawStopped) return;
+                  rawStopped = true;
+                  rawHttpApi.stop(actualPort);
+                },
+              };
+            } else {
+              this._srv = bunApi.serve({
+                port,
+                hostname,
+                async fetch(webReq) {
+                  let bodyBytes = null;
+                  if (webReq.method !== 'GET' && webReq.method !== 'HEAD') {
+                    try { bodyBytes = new Uint8Array(await webReq.arrayBuffer()); } catch { bodyBytes = new Uint8Array(0); }
+                  }
+                  const parsedUrl = new URL(webReq.url);
+                  const req = new IncomingMessage({
+                    method: webReq.method,
+                    url: parsedUrl.pathname + parsedUrl.search,
+                    headers: Array.from(webReq.headers.entries()),
+                    bodyBytes,
+                  });
+                  return await new Promise(resolve => {
+                    let done = false;
+                    const finish = response => {
+                      if (done) return;
+                      done = true;
+                      self._pendingResolves.delete(finish);
+                      resolve(response);
+                    };
+                    self._pendingResolves.add(finish);
+                    const res = new ServerResponse(finish);
+                    try {
+                      self.emit('request', req, res);
+                    } catch {
+                      finish(new Response('', { status: 500 }));
+                    }
+                  });
+                },
+              });
+            }
+            this.listening = true;
+            queueMicrotask(() => this.emit('listening'));
+          } catch (err) {
+            queueMicrotask(() => this.emit('error', err));
+          }
+          return this;
+        };
+        HttpServer.prototype.address = function address() {
+          if (!this._srv) return null;
+          return { address: this._srv.hostname || '127.0.0.1', family: 'IPv4', port: this._srv.port };
+        };
+        HttpServer.prototype.close = function close(cb) {
+          for (const finish of Array.from(this._pendingResolves)) {
+            finish(new Response('', { status: 503 }));
+          }
+          this._pendingResolves.clear();
+          if (this._srv) {
+            try { this._srv.stop(true); } catch {}
+            this._srv = null;
+          }
+          this.listening = false;
+          queueMicrotask(() => {
+            this.emit('close');
+            if (typeof cb === 'function') cb();
+          });
+          return this;
+        };
+        HttpServer.prototype.closeAllConnections = function closeAllConnections() { return this.close(); };
+        HttpServer.prototype.closeIdleConnections = function closeIdleConnections() {};
+        HttpServer.prototype.ref = function ref() { this._unrefed = false; return this; };
+        HttpServer.prototype.unref = function unref() {
+          this._unrefed = true;
+          const self = this;
+          const t = timers.setTimeout(() => {
+            if (self._unrefed && self._pendingResolves.size === 0 && self._srv) {
+              try { self._srv.stop(true); } catch {}
+              self._srv = null;
+              self.listening = false;
+            }
+          }, 150);
+          if (t && typeof t.unref === 'function') t.unref();
+          return this;
+        };
+        HttpServer.prototype.setTimeout = function setTimeout(ms, cb) {
+          this.timeout = ms;
+          if (typeof cb === 'function') this.on('timeout', cb);
+          return this;
+        };
+
+        class ClientRequest extends EventEmitterCls {
+          constructor(urlOrOpts, optsOrCb, maybeCb) {
+            super();
+            let opts = {}, cb = null;
+            if (typeof urlOrOpts === 'string' || urlOrOpts instanceof URL) {
+              const u = new URL(String(urlOrOpts));
+              opts = { protocol: u.protocol, hostname: u.hostname, port: u.port, path: u.pathname + u.search };
+              if (typeof optsOrCb === 'function') cb = optsOrCb;
+              else { Object.assign(opts, optsOrCb || {}); cb = maybeCb; }
+            } else {
+              opts = Object.assign({}, urlOrOpts || {});
+              cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+            }
+            this._opts = opts;
+            this._bodyChunks = [];
+            this._reqHeaders = Object.assign({}, opts.headers || {});
+            this.method = (opts.method || 'GET').toUpperCase();
+            this.path = opts.path || '/';
+            this.destroyed = false;
+            this.aborted = false;
+            this.finished = false;
+            this.writableEnded = false;
+            this.socket = { destroy() {}, end() {}, setTimeout() {}, ref() {}, unref() {} };
+            if (typeof cb === 'function') this.once('response', cb);
+          }
+          setHeader(k, v) { this._reqHeaders[k] = v; return this; }
+          getHeader(k) { return this._reqHeaders[k]; }
+          removeHeader(k) { delete this._reqHeaders[k]; }
+          write(chunk) {
+            if (chunk !== undefined && chunk !== null) {
+              this._bodyChunks.push(bufferApi.Buffer.isBuffer(chunk) ? chunk : bufferApi.Buffer.from(String(chunk)));
+            }
+            return true;
+          }
+          abort() { this.aborted = true; this.destroyed = true; this.emit('abort'); this.emit('close'); }
+          destroy(err) {
+            if (this.destroyed) return this;
+            this.destroyed = true;
+            if (err && this.listenerCount('error') > 0) this.emit('error', err);
+            this.emit('close');
+            return this;
+          }
+          setTimeout(ms, cb) { if (typeof cb === 'function') this.on('timeout', cb); return this; }
+          flushHeaders() {}
+          end(chunk, encoding, cb) {
+            if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
+            else if (typeof encoding === 'function') { cb = encoding; }
+            if (chunk !== undefined && chunk !== null) this.write(chunk);
+            if (this.writableEnded || this.destroyed) return this;
+            this.writableEnded = true;
+            this.finished = true;
+            const opts = this._opts;
+            const proto = opts.protocol || 'http:';
+            let rawHost = opts.hostname || opts.host || '127.0.0.1';
+            let port = opts.port;
+            if (typeof rawHost === 'string' && rawHost.includes(':') && !rawHost.startsWith('[')) {
+              const idx = rawHost.lastIndexOf(':');
+              if (!port) port = rawHost.slice(idx + 1);
+              rawHost = rawHost.slice(0, idx);
+            }
+            if (rawHost === 'localhost' || rawHost === '::1' || rawHost === '[::1]') rawHost = '127.0.0.1';
+            const portPart = port ? `:${port}` : '';
+            const fullUrl = `${proto}//${rawHost}${portPart}${this.path}`;
+            const fetchInit = { method: this.method, headers: this._reqHeaders };
+            if (this._bodyChunks.length > 0 && this.method !== 'GET' && this.method !== 'HEAD') {
+              fetchInit.body = bufferApi.Buffer.concat(this._bodyChunks);
+            }
+            if (typeof cb === 'function') queueMicrotask(cb);
+            globalThis.fetch(fullUrl, fetchInit).then(async webRes => {
+              if (this.destroyed) return;
+              const bytes = new Uint8Array(await webRes.arrayBuffer());
+              if (this.destroyed) return;
+              const res = new IncomingMessage({
+                statusCode: webRes.status,
+                statusMessage: webRes.statusText || STATUS_CODES[webRes.status] || '',
+                headers: Array.from(webRes.headers.entries()),
+                bodyBytes: bytes,
+              });
+              this.emit('response', res);
+              this.emit('finish');
+            }, err => {
+              if (this.destroyed) return;
+              if (this.listenerCount('error') > 0) this.emit('error', err);
+            });
+            return this;
+          }
+        }
+        function nodeHttpRequest(urlOrOpts, optsOrCb, maybeCb) {
+          return new ClientRequest(urlOrOpts, optsOrCb, maybeCb);
+        }
+        function Agent(options) {
+          if (!(this instanceof Agent)) return new Agent(options);
+          EventEmitterCls.call(this);
+          this.options = Object.assign({}, options || {});
+          this.defaultPort = this.options.defaultPort || 80;
+          this.protocol = this.options.protocol || 'http:';
+          this.maxSockets = this.options.maxSockets !== undefined ? this.options.maxSockets : Infinity;
+          this.maxTotalSockets = this.options.maxTotalSockets !== undefined ? this.options.maxTotalSockets : Infinity;
+          this.maxFreeSockets = this.options.maxFreeSockets !== undefined ? this.options.maxFreeSockets : 256;
+          this.keepAlive = Boolean(this.options.keepAlive);
+          this.keepAliveMsecs = this.options.keepAliveMsecs || 1000;
+          this.sockets = Object.create(null);
+          this.freeSockets = Object.create(null);
+          this.requests = Object.create(null);
+          if (typeof this.maxTotalSockets === 'number' && (Number.isNaN(this.maxTotalSockets) || this.maxTotalSockets <= 0)) {
+            const e = new RangeError('maxTotalSockets must be > 0');
+            e.code = 'ERR_OUT_OF_RANGE';
+            throw e;
+          }
+        }
+        Object.setPrototypeOf(Agent.prototype, EventEmitterCls.prototype);
+        Object.setPrototypeOf(Agent, EventEmitterCls);
+        Agent.defaultMaxSockets = Infinity;
+        Agent.prototype.getName = function getName(options = {}) {
+          let name = (options.host || 'localhost') + ':';
+          if (options.port) name += options.port;
+          name += ':';
+          if (options.localAddress) name += options.localAddress;
+          if (options.family === 4 || options.family === 6) name += `:${options.family}`;
+          if (options.socketPath) name += `:${options.socketPath}`;
+          return name;
+        };
+        Agent.prototype.addRequest = function addRequest() {};
+        Agent.prototype.destroy = function destroy() {
+          this.sockets = Object.create(null);
+          this.freeSockets = Object.create(null);
+          this.requests = Object.create(null);
+        };
+        httpMod.STATUS_CODES = STATUS_CODES;
+        httpMod.METHODS = METHODS;
+        httpMod.Server = HttpServer;
+        httpMod.IncomingMessage = IncomingMessage;
+        httpMod.ServerResponse = ServerResponse;
+        httpMod.OutgoingMessage = ServerResponse;
+        httpMod.ClientRequest = ClientRequest;
+        httpMod.Agent = Agent;
+        httpMod.globalAgent = new Agent();
+        httpMod.maxHeaderSize = 16384;
+        httpMod.createServer = function createServer(opts, listener) { return new HttpServer(opts, listener); };
+        httpMod.request = nodeHttpRequest;
+        httpMod.get = function get(urlOrOpts, optsOrCb, maybeCb) {
+          const req = nodeHttpRequest(urlOrOpts, optsOrCb, maybeCb);
+          req.end();
+          return req;
+        };
+        httpMod.validateHeaderName = function validateHeaderName(name) {
+          if (typeof name !== 'string' || !name.length || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+            const e = new TypeError(`Header name must be a valid HTTP token ["${name}"]`);
+            e.code = 'ERR_INVALID_HTTP_TOKEN';
+            throw e;
+          }
+        };
+        httpMod.validateHeaderValue = function validateHeaderValue(name, value) {
+          if (value === undefined) {
+            const e = new TypeError(`Invalid value "undefined" for header "${name}"`);
+            e.code = 'ERR_HTTP_INVALID_HEADER_VALUE';
+            throw e;
+          }
+          if (/[^\t\x20-\x7e\x80-\xff]/.test(String(value))) {
+            const e = new TypeError(`Invalid character in header content ["${name}"]`);
+            e.code = 'ERR_INVALID_CHAR';
+            throw e;
+          }
+        };
+        builtins.http = httpMod;
+        builtins['node:http'] = httpMod;
+        builtins._http_agent = builtins['node:_http_agent'] = { Agent, globalAgent: httpMod.globalAgent };
+        builtins._http_common = builtins['node:_http_common'] = { methods: METHODS, CRLF: '\r\n', chunkExpression: /(?:^|\W)chunked(?:$|\W)/i };
+        builtins._http_client = builtins['node:_http_client'] = { ClientRequest };
+        builtins._http_incoming = builtins['node:_http_incoming'] = { IncomingMessage };
+        builtins._http_outgoing = builtins['node:_http_outgoing'] = { OutgoingMessage: ServerResponse, validateHeaderName: httpMod.validateHeaderName, validateHeaderValue: httpMod.validateHeaderValue };
+        builtins._http_server = builtins['node:_http_server'] = { Server: HttpServer, ServerResponse, STATUS_CODES };
+
 };
