@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-29 23:38 UTC",
-  "git_sha": "3019ae44f",
+  "generated_at": "2026-12-30 05:46 UTC",
+  "git_sha": "5c1bea487",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 195,
+      "passed": 192,
       "skipped": 16,
-      "failed": 54,
-      "pass_rate_pct": 78.31,
-      "coverage_pct": 73.58,
-      "elapsed_sec": 150.0,
+      "failed": 57,
+      "pass_rate_pct": 77.11,
+      "coverage_pct": 72.45,
+      "elapsed_sec": 153.1,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1297,12 +1297,12 @@
           "coverage_pct": 100.0
         },
         "child_process": {
-          "passed": 7,
+          "passed": 6,
           "skipped": 0,
-          "failed": 1,
+          "failed": 2,
           "total": 8,
-          "pass_rate_pct": 87.5,
-          "coverage_pct": 87.5
+          "pass_rate_pct": 75.0,
+          "coverage_pct": 75.0
         },
         "console": {
           "passed": 2,
@@ -1489,12 +1489,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 17,
+          "passed": 15,
           "skipped": 3,
-          "failed": 2,
+          "failed": 4,
           "total": 22,
-          "pass_rate_pct": 89.5,
-          "coverage_pct": 77.3
+          "pass_rate_pct": 78.9,
+          "coverage_pct": 68.2
         },
         "url": {
           "passed": 9,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 15
+          "count": 16
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -1567,7 +1567,11 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 'Uncaught uncaughtException: TypeError [ERR_INVALID_ARG_TYPE]: The \"encoding\" argument must be of type s",
+          "error": "'TypeError: The \"encoding\" argument must be of type string. Received an instance of Object\\n' +",
+          "count": 1
+        },
+        {
+          "error": "Error: Inline snapshot mismatch:",
           "count": 1
         },
         {
@@ -1579,11 +1583,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c0f::64', family: 6 } to equal { address: '2a00:<line>:c0f::8b', family: 6 }",
+          "error": "Error: Expected { address: '2a00:<line>:c15::8b', family: 6 } to equal { address: '2a00:<line>:c15::64', family: 6 }",
           "count": 1
         },
         {
-          "error": "Error: Expected \"Error: ENOENT: no such file or directory, stat '/nonexistent-path/does-not-exist.txt'\\n    at fsOperati",
+          "error": "Error: Expected \"Error: ENOENT: no such file or directory, open '/nonexistent-path/does-not-exist.txt'\\n\" +",
           "count": 1
         },
         {
@@ -1611,7 +1615,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: RangeError: Invalid string length",
+          "error": "Error: Expected 1 to be 0",
           "count": 1
         },
         {
@@ -1627,11 +1631,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 27.0234375 < 25",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: boom\\n    at <anonymous> (/tmp/sourcemap-truncated-vlq_8HwM6M/entry.",
+          "error": "Error: Expected 25.15234375 < 25",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2694,
-      "skipped": 96,
-      "failed": 28,
-      "pass_rate_pct": 98.97,
-      "coverage_pct": 95.6,
-      "elapsed_sec": 646.8,
+      "passed": 2690,
+      "skipped": 98,
+      "failed": 30,
+      "pass_rate_pct": 98.9,
+      "coverage_pct": 95.46,
+      "elapsed_sec": 563.2,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2049,12 +2049,12 @@
           "coverage_pct": 98.5
         },
         "https": {
-          "passed": 60,
+          "passed": 59,
           "skipped": 2,
-          "failed": 0,
+          "failed": 1,
           "total": 62,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 96.8
+          "pass_rate_pct": 98.3,
+          "coverage_pct": 95.2
         },
         "icu": {
           "passed": 2,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 259,
+          "passed": 258,
           "skipped": 0,
-          "failed": 1,
+          "failed": 2,
           "total": 260,
-          "pass_rate_pct": 99.6,
-          "coverage_pct": 99.6
+          "pass_rate_pct": 99.2,
+          "coverage_pct": 99.2
         },
         "streams": {
           "passed": 1,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 137,
-          "skipped": 13,
-          "failed": 1,
+          "passed": 133,
+          "skipped": 15,
+          "failed": 3,
           "total": 151,
-          "pass_rate_pct": 99.3,
-          "coverage_pct": 90.7
+          "pass_rate_pct": 97.8,
+          "coverage_pct": 88.1
         },
         "tty": {
           "passed": 3,
@@ -2529,12 +2529,12 @@
           "coverage_pct": 100.0
         },
         "util": {
-          "passed": 16,
+          "passed": 17,
           "skipped": 4,
-          "failed": 2,
+          "failed": 1,
           "total": 22,
-          "pass_rate_pct": 88.9,
-          "coverage_pct": 72.7
+          "pass_rate_pct": 94.4,
+          "coverage_pct": 77.3
         },
         "v8": {
           "passed": 5,
@@ -2545,12 +2545,12 @@
           "coverage_pct": 100.0
         },
         "vm": {
-          "passed": 93,
+          "passed": 94,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 97,
-          "pass_rate_pct": 95.9,
-          "coverage_pct": 95.9
+          "pass_rate_pct": 96.9,
+          "coverage_pct": 96.9
         },
         "warn": {
           "passed": 1,
@@ -2643,7 +2643,15 @@
           "count": 1
         },
         {
+          "error": "Uncaught uncaughtException: Error: error:0f000076:SSL routines:OPENSSL_internal:INVALID_COMMAND",
+          "count": 1
+        },
+        {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream2-writable.js (0 pass, 0 skip, 0 todo",
+          "count": 1
+        },
+        {
+          "error": "at assertMultiKeyUnsupported (/root/home-compat/packages/runtime/test/test/js/node/test/common/boringssl.js:<line>)",
           "count": 1
         },
         {
@@ -2651,7 +2659,7 @@
           "count": 1
         },
         {
-          "error": "'/root/home-compat/packages/runtime/test/test/js/node/test/fixtures/keys/rsa_cert.crt:2: Expression expected. (TS1109)\\n",
+          "error": "'Uncaught uncaughtException: Error: cannot emit module /root/home-compat/packages/runtime/test/test/js/node/test/fixture",
           "count": 1
         },
         {
@@ -2674,7 +2682,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 37.4,
+      "elapsed_sec": 35.5,
       "categories": {
         "buffer": {
           "passed": 0,
