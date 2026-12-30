@@ -7191,6 +7191,39 @@ fn strRepeatCannotOverflowJsMax(mod: *const ir.ModuleIr, f: *const ir.FunctionIr
     return false;
 }
 
+/// Remove unused `str_repeat`s that are proven not to throw. `deadCodeElimination` keeps every
+/// `str_repeat` because it cannot see the string table, so it cannot tell a safe one from one that
+/// must still raise its RangeError (negative count, or a result that may be too long).
+fn removeUnusedSafeRepeats(allocator: std.mem.Allocator, mod: *const ir.ModuleIr, f: *ir.FunctionIr, stats: *OptStats) !void {
+    const n = f.insts.items.len;
+    const used = try allocator.alloc(bool, n);
+    defer allocator.free(used);
+    var changed = true;
+    // Removing `s.repeat(a).repeat(b)` can leave `s.repeat(a)` unused, so repeat until stable.
+    while (changed) {
+        changed = false;
+        @memset(used, false);
+        for (f.insts.items) |inst| {
+            if (inst.dead) continue;
+            for ([_]ir.ValueId{ inst.a, inst.b, inst.c }) |v| {
+                if (v != ir.NONE_VAL) used[v] = true;
+            }
+            for (f.argSlice(inst)) |v| {
+                if (v != ir.NONE_VAL) used[v] = true;
+            }
+        }
+        for (f.insts.items) |*inst| {
+            if (inst.dead or inst.op != .str_repeat or used[inst.id]) continue;
+            if (inst.a == ir.NONE_VAL or inst.b == ir.NONE_VAL) continue;
+            if (f.insts.items[inst.a].ty != .js_string_t or f.insts.items[inst.b].op != .const_i64) continue;
+            if (!strRepeatCannotOverflowJsMax(mod, f, inst.a, f.insts.items[inst.b].imm_i64)) continue;
+            inst.dead = true;
+            stats.dead_insts_removed += 1;
+            changed = true;
+        }
+    }
+}
+
 /// Module-level compile-time constant string folding & string peepholes: collapses `str_len`,
 /// `str_eq`, `str_ends_with`, `str_index_of`, `str_char_code_at`, `str_concat`, `str_trim`,
 /// `str_to_upper`, `str_to_lower`, `str_repeat`, `str_slice`, `str_substring`, `i64_to_str`,
@@ -7969,6 +8002,7 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
             }
         }
         if (remap) |r| applyValueRemap(f, r);
+        try removeUnusedSafeRepeats(allocator, mod, f, stats);
     }
 }
 
@@ -9695,7 +9729,7 @@ test "SSA optimizer cancels odd-mul eq, flips double-neg/not sub, collapses min/
     const mx100 = try f.emit(b0, .{ .id = 0, .op = .math_max, .ty = .i64_t, .a = a, .b = k100 });
     const mn_contra = try f.emit(b0, .{ .id = 0, .op = .math_min, .ty = .i64_t, .a = mx100, .b = k50 });
 
-    // 3. str_len(sa.repeat(3)) -> str_len(sa) * 3; sa.repeat(0).length -> 0; (sa + sb).endsWith(sb) -> true; (sa + sb).indexOf(sa) -> 0
+    // 3. sa.repeat(3).length stays (`sa` may be long enough to throw); sa.repeat(0).length -> 0; (sa + sb).endsWith(sb) -> true; (sa + sb).indexOf(sa) -> 0
     const rep3 = try f.emit(b0, .{ .id = 0, .op = .str_repeat, .ty = .js_string_t, .a = sa, .b = k3 });
     const r3len = try f.emit(b0, .{ .id = 0, .op = .str_len, .ty = .i64_t, .a = rep3 });
     const rep0 = try f.emit(b0, .{ .id = 0, .op = .str_repeat, .ty = .js_string_t, .a = sa, .b = k0 });
@@ -9721,28 +9755,31 @@ test "SSA optimizer cancels odd-mul eq, flips double-neg/not sub, collapses min/
     var saw_eq_ab = false;
     var saw_sub_ba = false;
     var saw_min_a50 = false;
-    var saw_len_mul3 = false;
+    var repeat_cnt: usize = 0;
+    var saw_len_rep3 = false;
     var saw_const_50 = false;
     for (fn0.insts.items) |inst| {
         if (inst.dead) continue;
         // All eliminated intermediate/string ops must be completely gone!
         try testing.expect(inst.op != .bit_not);
         try testing.expect(inst.op != .math_max);
-        try testing.expect(inst.op != .str_repeat);
+        if (inst.op == .str_repeat) repeat_cnt += 1;
         try testing.expect(inst.op != .str_concat);
         try testing.expect(inst.op != .str_ends_with);
         try testing.expect(inst.op != .str_index_of);
         if (inst.op == .cmp_eq and inst.a == a and inst.b == b) saw_eq_ab = true;
         if (inst.op == .sub_i64 and inst.a == b and inst.b == a) saw_sub_ba = true;
         if (inst.op == .math_min and inst.a == a and fn0.insts.items[inst.b].op == .const_i64 and fn0.insts.items[inst.b].imm_i64 == 50) saw_min_a50 = true;
-        if (inst.op == .mul_i64 and fn0.insts.items[inst.a].op == .str_len and fn0.insts.items[inst.a].a == sa and
-            fn0.insts.items[inst.b].op == .const_i64 and fn0.insts.items[inst.b].imm_i64 == 3) saw_len_mul3 = true;
+        if (inst.op == .str_len and fn0.insts.items[inst.a].op == .str_repeat and fn0.insts.items[inst.a].a == sa and
+            fn0.insts.items[fn0.insts.items[inst.a].b].imm_i64 == 3) saw_len_rep3 = true;
         if (inst.op == .const_i64 and inst.imm_i64 == 50) saw_const_50 = true;
     }
     try testing.expect(saw_eq_ab);
     try testing.expect(saw_sub_ba);
     try testing.expect(saw_min_a50);
-    try testing.expect(saw_len_mul3);
+    // Only `sa.repeat(3)` is left: it must still throw its RangeError when `sa` is too long.
+    try testing.expectEqual(@as(usize, 1), repeat_cnt);
+    try testing.expect(saw_len_rep3);
     try testing.expect(saw_const_50);
 }
 
@@ -9779,7 +9816,7 @@ test "SSA optimizer folds (a&b)^(a|b), distributive bit/mul combines, indexOf VR
     const a5 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = a, .b = k5 });
     const mul_plus_x = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = a5, .b = a });
 
-    // 3. VRP: sa.indexOf(sb) >= -1 -> true; string: (sa + sb) === sa -> sb.length === 0; sa.repeat(3).endsWith(sa) -> true
+    // 3. VRP: sa.indexOf(sb) >= -1 -> true; string: (sa + sb) === sa -> sb.length === 0; sa.repeat(3).endsWith(sa) stays (may throw)
     const idx = try f.emit(b0, .{ .id = 0, .op = .str_index_of, .ty = .i64_t, .a = sa, .b = sb });
     const idx_ge = try f.emit(b0, .{ .id = 0, .op = .cmp_ge, .ty = .bool_t, .a = idx, .b = km1 });
     const cat = try f.emit(b0, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = sa, .b = sb });
@@ -9803,14 +9840,14 @@ test "SSA optimizer folds (a&b)^(a|b), distributive bit/mul combines, indexOf VR
     var saw_and_15 = false;
     var saw_mul_6 = false;
     var saw_len_sb_eq0 = false;
+    var saw_rep_ends_with = false;
     for (fn0.insts.items) |inst| {
         if (inst.dead) continue;
         try testing.expect(inst.op != .bit_or);
         try testing.expect(inst.op != .str_index_of);
         try testing.expect(inst.op != .str_concat);
         try testing.expect(inst.op != .str_eq);
-        try testing.expect(inst.op != .str_repeat);
-        try testing.expect(inst.op != .str_ends_with);
+        if (inst.op == .str_ends_with and fn0.insts.items[inst.a].op == .str_repeat and fn0.insts.items[inst.a].a == sa) saw_rep_ends_with = true;
         if (inst.op == .bit_xor and inst.a == a and inst.b == b) saw_xor_ab = true;
         if (inst.op == .bit_and and inst.a == a and fn0.insts.items[inst.b].op == .const_i64 and fn0.insts.items[inst.b].imm_i64 == 15) saw_and_15 = true;
         if (inst.op == .mul_i64 and inst.a == a and fn0.insts.items[inst.b].op == .const_i64 and fn0.insts.items[inst.b].imm_i64 == 6) saw_mul_6 = true;
@@ -9821,6 +9858,7 @@ test "SSA optimizer folds (a&b)^(a|b), distributive bit/mul combines, indexOf VR
     try testing.expect(saw_and_15);
     try testing.expect(saw_mul_6);
     try testing.expect(saw_len_sb_eq0);
+    try testing.expect(saw_rep_ends_with);
 }
 
 test "SSA optimizer folds f64 double-neg sub, chained shifts, extreme-bound cmps, nested repeat, and concat-suffix endsWith" {
@@ -9889,25 +9927,25 @@ test "SSA optimizer folds f64 double-neg sub, chained shifts, extreme-bound cmps
     var saw_fsub_ba = false;
     var saw_shl_5 = false;
     var saw_shr_63 = false;
-    var saw_len_mul6 = false;
+    var saw_len_rep6 = false;
     for (fn0.insts.items) |inst| {
         if (inst.dead) continue;
         try testing.expect(inst.op != .neg_f64);
         try testing.expect(inst.op != .ushr);
         try testing.expect(inst.op != .cmp_ge);
         try testing.expect(inst.op != .cmp_gt);
-        try testing.expect(inst.op != .str_repeat);
         try testing.expect(inst.op != .str_concat);
         try testing.expect(inst.op != .str_ends_with);
         if (inst.op == .sub_f64 and inst.a == fb and inst.b == fa) saw_fsub_ba = true;
         if (inst.op == .shl and inst.a == x and fn0.insts.items[inst.b].op == .const_i64 and fn0.insts.items[inst.b].imm_i64 == 5) saw_shl_5 = true;
         if (inst.op == .shr and inst.a == x and fn0.insts.items[inst.b].op == .const_i64 and fn0.insts.items[inst.b].imm_i64 == 63) saw_shr_63 = true;
-        if (inst.op == .mul_i64 and fn0.insts.items[inst.a].op == .str_len and fn0.insts.items[inst.b].op == .const_i64 and fn0.insts.items[inst.b].imm_i64 == 6) saw_len_mul6 = true;
+        if (inst.op == .str_len and fn0.insts.items[inst.a].op == .str_repeat and fn0.insts.items[inst.a].a == s and
+            fn0.insts.items[fn0.insts.items[inst.a].b].imm_i64 == 6) saw_len_rep6 = true;
     }
     try testing.expect(saw_fsub_ba);
     try testing.expect(saw_shl_5);
     try testing.expect(saw_shr_63);
-    try testing.expect(saw_len_mul6);
+    try testing.expect(saw_len_rep6);
 }
 
 test "SSA optimizer flips negated float cmps, eliminates shift/mul pow2 mods, combines range cmps, and folds concat-head string ops" {
@@ -10039,7 +10077,7 @@ test "SSA optimizer simplifies abs-zero/f64-lt0 cmps, factors distributive bitwi
     const ym = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .i64_t, .a = y, .b = m });
     const dist = try f.emit(b0, .{ .id = 0, .op = .bit_xor, .ty = .i64_t, .a = xm, .b = ym });
 
-    // 3. s.repeat(3).charCodeAt(0) -> s.charCodeAt(0); s.repeat(2) === s.repeat(3) -> s.length == 0
+    // 3. s.repeat(3).charCodeAt(0) -> s.charCodeAt(0); s.repeat(2) === s.repeat(3) stays (either may throw)
     const r2 = try f.emit(b0, .{ .id = 0, .op = .str_repeat, .ty = .js_string_t, .a = s, .b = k2 });
     const r3 = try f.emit(b0, .{ .id = 0, .op = .str_repeat, .ty = .js_string_t, .a = s, .b = k3 });
     const cc0 = try f.emit(b0, .{ .id = 0, .op = .str_char_code_at, .ty = .i64_t, .a = r3, .b = k0 });
@@ -10063,12 +10101,12 @@ test "SSA optimizer simplifies abs-zero/f64-lt0 cmps, factors distributive bitwi
     var bit_and_cnt: usize = 0;
     var saw_x_eq_0 = false;
     var saw_cc0_s = false;
+    var saw_repeat_eq = false;
     for (fn0.insts.items) |inst| {
         if (inst.dead) continue;
         try testing.expect(inst.op != .math_abs);
         try testing.expect(inst.op != .cmp_lt);
-        try testing.expect(inst.op != .str_repeat);
-        try testing.expect(inst.op != .str_eq);
+        if (inst.op == .str_eq and fn0.insts.items[inst.a].op == .str_repeat and fn0.insts.items[inst.b].op == .str_repeat) saw_repeat_eq = true;
         if (inst.op == .bit_and) bit_and_cnt += 1;
         if (inst.op == .cmp_eq and inst.a == x and fn0.insts.items[inst.b].op == .const_i64 and fn0.insts.items[inst.b].imm_i64 == 0) saw_x_eq_0 = true;
         if (inst.op == .str_char_code_at and inst.a == s) saw_cc0_s = true;
@@ -10076,4 +10114,59 @@ test "SSA optimizer simplifies abs-zero/f64-lt0 cmps, factors distributive bitwi
     try testing.expectEqual(@as(usize, 1), bit_and_cnt);
     try testing.expect(saw_x_eq_0);
     try testing.expect(saw_cc0_s);
+    try testing.expect(saw_repeat_eq);
+}
+
+test "SSA optimizer folds and removes str_repeat only when it is proven not to throw" {
+    const testing = std.testing;
+    const max_len: i64 = 0x0FFF_FFF0;
+    const Case = struct { text: ?[]const u8, count: i64, kept: bool };
+    const cases = [_]Case{
+        // Too long to become a constant string, but proven to fit: the repeat goes away.
+        .{ .text = "ab", .count = 100_000, .kept = false },
+        .{ .text = "ab", .count = max_len / 2, .kept = false },
+        // One past the maximum length, a negative count and an unknown string can all throw.
+        .{ .text = "ab", .count = max_len / 2 + 1, .kept = true },
+        .{ .text = "ab", .count = -1, .kept = true },
+        .{ .text = null, .count = 3, .kept = true },
+    };
+    // Each case runs with the repeat used in one of these ways.
+    const Use = enum { unused, len, ends_with, eq_base, nested_len };
+    for (cases) |case| {
+        for (std.enums.values(Use)) |use| {
+            var mod = ir.ModuleIr.init(testing.allocator);
+            defer mod.deinit();
+            var f = try ir.FunctionIr.init(testing.allocator, "repeatSafety", .i64_t);
+            try f.param_types.append(testing.allocator, .js_string_t);
+            const b0 = try f.addBlock();
+            const p = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_string_t, .imm_i64 = 0 });
+            const s = if (case.text) |t|
+                try f.emit(b0, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = try mod.addString(t) })
+            else
+                p;
+            const k = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = case.count });
+            const k1 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+            const rep = try f.emit(b0, .{ .id = 0, .op = .str_repeat, .ty = .js_string_t, .a = s, .b = k });
+            const res = switch (use) {
+                .unused => k1,
+                .len => try f.emit(b0, .{ .id = 0, .op = .str_len, .ty = .i64_t, .a = rep }),
+                .ends_with => try f.emit(b0, .{ .id = 0, .op = .str_ends_with, .ty = .bool_t, .a = rep, .b = s }),
+                .eq_base => try f.emit(b0, .{ .id = 0, .op = .str_eq, .ty = .bool_t, .a = rep, .b = s }),
+                .nested_len => blk: {
+                    const outer = try f.emit(b0, .{ .id = 0, .op = .str_repeat, .ty = .js_string_t, .a = rep, .b = k1 });
+                    break :blk try f.emit(b0, .{ .id = 0, .op = .str_len, .ty = .i64_t, .a = outer });
+                },
+            };
+            _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = res });
+            try mod.functions.append(testing.allocator, f);
+
+            _ = try optimizeModule(testing.allocator, &mod, .O2);
+            try mod.verify();
+            var kept = false;
+            for (mod.functions.items[0].insts.items) |inst| {
+                if (!inst.dead and inst.op == .str_repeat) kept = true;
+            }
+            try testing.expectEqual(case.kept, kept);
+        }
+    }
 }
