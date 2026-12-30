@@ -241,6 +241,13 @@ pub fn buildLinkArgv(
     const is_host = (opts.target == TargetTriple.host());
     if (is_host) {
         try argv.append(allocator, "cc");
+        // `cc` builds for the machine, which differs from the host target when an x64 compiler
+        // runs on Apple Silicon under Rosetta.
+        switch (opts.target) {
+            .aarch64_macos => try argv.appendSlice(allocator, &.{ "-arch", "arm64" }),
+            .x86_64_macos => try argv.appendSlice(allocator, &.{ "-arch", "x86_64" }),
+            else => {},
+        }
     } else {
         try argv.append(allocator, "zig");
         try argv.append(allocator, "cc");
@@ -1527,6 +1534,14 @@ test "linker_driver Wave 12A: cache_salt invalidation, Windows /OPT:REF /SUBSYST
         for (argv.items) |arg| {
             if (std.mem.eql(u8, arg, lib)) break;
         } else return error.MissingSystemLibrary;
+    }
+
+    // Verify a macOS host link names the architecture, so `cc` does not pick the machine's.
+    if (builtin.os.tag == .macos) {
+        var host_argv = try buildLinkArgv(testing.allocator, &.{"a.o"}, "app", .{});
+        defer host_argv.deinit(testing.allocator);
+        try testing.expectEqualStrings("-arch", host_argv.items[1]);
+        try testing.expectEqualStrings(if (builtin.cpu.arch == .aarch64) "arm64" else "x86_64", host_argv.items[2]);
     }
 
     // Verify in-process Mach-O LC_CODE_SIGNATURE detection.
