@@ -2319,7 +2319,7 @@
       }
       const f = globalThis.__home_tool_glob_factory;
       delete globalThis.__home_tool_glob_factory;
-      _lazyGlobCtor = typeof f === 'function' ? f(nativeGlob) : class Glob {};
+      _lazyGlobCtor = typeof f === 'function' ? f(nativeGlob, isTestMode || isAppMode) : class Glob {};
       Object.defineProperty(bunApi, 'Glob', { value: _lazyGlobCtor, writable: true, enumerable: true, configurable: true });
     }
     return _lazyGlobCtor;
@@ -2914,7 +2914,11 @@
     for (let i = 0; i < bunExtrasPreserve.length; i++) {
       const k = bunExtrasPreserve[i];
       const d = Object.getOwnPropertyDescriptor(bunApi, k);
-      if (d) { saved[k] = d; savedPresent[k] = true; }
+      if (d) {
+        saved[k] = d;
+        savedPresent[k] = true;
+        if (d.get || d.set) delete bunApi[k];
+      }
     }
     for (let i = 0; i < bunExtrasProps.length; i++) {
       const k = bunExtrasProps[i];

@@ -1,6 +1,6 @@
 (function() {
-  globalThis.__home_tool_glob_factory = function(native) {
-    const isCompatOrApp = Boolean(globalThis.__home_tool_test_mode || globalThis.__home_tool_app_mode);
+  globalThis.__home_tool_glob_factory = function(native, compatOrApp) {
+    const isCompatOrApp = compatOrApp !== undefined ? Boolean(compatOrApp) : Boolean(globalThis.__home_tool_test_mode || globalThis.__home_tool_app_mode);
     const patterns = new WeakMap();
     function patternFor(receiver) {
       if (!patterns.has(receiver)) throw new TypeError('Invalid Glob receiver');
