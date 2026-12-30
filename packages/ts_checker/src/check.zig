@@ -200935,8 +200935,10 @@ pub const Checker = struct {
                 continue;
             }
             if (arg_t == types.Primitive.any or arg_t == types.Primitive.unknown or arg_t == types.Primitive.never) continue;
-            if (arg_t == types.Primitive.string_t and self.containsTemplateLiteralType(constraint)) {
-                // The message names the literal that no template accepts.
+            if ((arg_t == types.Primitive.string_t and self.containsTemplateLiteralType(constraint)) or
+                ((arg_t == types.Primitive.string_t or arg_t == types.Primitive.number_t) and try self.typeIsLiteralKeyDomain(constraint)))
+            {
+                // The message names the literal that the constraint rejects.
                 arg_t = self.literalizeForAsConst(args[i], arg_t) catch arg_t;
             }
             if (self.functionObjectTargetAcceptsArgument(arg_t, constraint, 0)) continue;
@@ -337212,4 +337214,18 @@ test "checker: rest keys outside the constraint are reported" {
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
     try T.expectEqualStrings("Argument of type '\"z\"' is not assignable to parameter of type '\"a\" | \"b\"'.", b.base.checker.diagnostics.items[0].message);
+}
+
+test "checker: an argument outside a literal constraint is named by its literal" {
+    const b = try newBoundSetup(
+        \\declare function one<K extends "a">(k: K): K; one("a");
+        \\one("z");
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+    try T.expectEqualStrings("Argument of type '\"z\"' is not assignable to parameter of type '\"a\"'.", b.base.checker.diagnostics.items[0].message);
 }
