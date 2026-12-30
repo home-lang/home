@@ -40,6 +40,7 @@ const profiler_mod = @import("profiler.zig");
 const AllocationProfiler = profiler_mod.AllocationProfiler;
 const repl = @import("repl.zig");
 const lint_cmd = @import("lint_command.zig");
+const dx_cli = @import("dx_cli.zig");
 const package_cmd = @import("package_command.zig");
 const build_cli_options = @import("build_cli_options.zig");
 const home_test = @import("home_test");
@@ -434,8 +435,11 @@ fn printUsage() void {
         \\                     Statically verify Home contracts, report open goals (HM91xx), and identify check elisions
         \\  tsc [tsc options]  Type-check and build TypeScript, a drop-in for `tsc`
         \\  explain <code>     Explain a diagnostic code
-        \\  lint <file>        Lint and show diagnostics
-        \\  lint --fix <file>  Lint and auto-fix issues
+        \\  lint <file>        Lint and show diagnostics (reuses pickier; --fix, --dry-run, --dead, --reporter=stylish|compact|json)
+        \\  lint --fix <file>  Lint and auto-fix issues (overlay-verified for .home)
+        \\  map [path]         Map declarations, signatures (--sig), docs (--docs), and call deps (--deps, --json)
+        \\  show <sym>...      Inspect symbol signatures, docs (--docs), and callers (--callers, --json)
+        \\  guide [topic|list] Print offline Home language, ownership, contracts, effects, and traps guides
         \\  fmt <file>         Format and auto-fix (alias for lint --fix)
         \\  fix [path]         Lint, auto-fix, and format Home files
         \\  dev [script|file]  Run the best local development workflow
@@ -2239,7 +2243,7 @@ fn cleanCommand() !void {
 }
 
 fn completionsCommand(shell_name: []const u8) !void {
-    const cli_commands = "init parse ast check verify tsc explain lint fmt fix dev lsp symbols docs completions doctor clean ci api-diff size run repl build compile watch test t profile package add install remove update outdated audit x exec create pkg publish pack help";
+    const cli_commands = "init parse ast check verify tsc explain lint fmt fix map show guide cache dev lsp symbols docs completions doctor clean ci api-diff size run repl build compile watch test t profile package add install remove update outdated audit x exec create pkg publish pack help";
     const pkg_commands = "init add remove update install tools toolchain search info audit dedupe link unlink publish pack version doctor clean size tree why outdated declarations types d.hm api-diff docs run scripts login logout whoami";
 
     if (std.mem.eql(u8, shell_name, "bash")) {
@@ -7418,6 +7422,21 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, command, "symbols")) {
         const target = if (args.len >= 3) args[2] else "src";
         try symbolsCommand(allocator, target);
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "map")) {
+        try dx_cli.mapCommand(allocator, args[2..], g_io);
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "show")) {
+        try dx_cli.showCommand(allocator, args[2..], g_io);
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "guide")) {
+        try dx_cli.guideCommand(args[2..]);
         return;
     }
 
