@@ -276,7 +276,7 @@ pub const ModernTest = struct {
 
             var expect_val = Expect{
                 .allocator = self.allocator,
-                .value = 0,
+                .value = .{ .int_val = 0 },
                 .value_is_bool = false,
                 .failures = &self.failures,
             };
