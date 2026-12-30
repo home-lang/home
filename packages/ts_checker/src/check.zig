@@ -134925,12 +134925,23 @@ pub const Checker = struct {
                         present_t orelse current_target_t,
                         if (present_t != null) try self.fallbackBranchType(a.value, value_t) else value_t,
                     );
+                    if (a.op == .nullish_coalesce and present_t == null and assignment_result_t != types.Primitive.none) {
+                        assignment_result_t = try self.memberLogicalAssignmentFlowType(
+                            current_target_t,
+                            a.value,
+                            value_t,
+                            assignment_result_t,
+                            .nullish,
+                        );
+                    }
                 }
+                // `(list ??= []).push(1)` leaves `list` present from here on.
+                const sets_target = (a.op == .logical_or or a.op == .nullish_coalesce) and
+                    !self.typeIsAnyLike(target_t) and target_t != types.Primitive.unknown;
                 if (target_kind == .identifier) {
-                    _ = try self.shadowMemberNarrowsForAssignment(
-                        hir_mod.identifierOf(self.hir, a.target).name,
-                        null,
-                    );
+                    const name = hir_mod.identifierOf(self.hir, a.target).name;
+                    _ = try self.shadowMemberNarrowsForAssignment(name, null);
+                    if (sets_target and assignment_result_t != types.Primitive.none) try self.recordNarrow(name, assignment_result_t);
                 } else if (target_kind == .member_access) {
                     if (self.identifierRootedMemberKey(a.target)) |key| {
                         const had_exact_narrow = self.lookupMemberNarrow(key) != null;
@@ -134942,7 +134953,7 @@ pub const Checker = struct {
                             // writes restore the declared getter type.
                             const flow_t = try self.memberAssignmentFlowType(node, read_t, assignment_result_t);
                             try self.recordMemberNarrow(key, if (try self.assignmentFlowValueFitsTarget(flow_t, read_t)) flow_t else read_t);
-                        } else if (((a.op == null and try self.memberAssignmentCanCreateFlow(node, a.target)) or had_exact_narrow or had_descendant_narrow) and assignment_result_t != types.Primitive.none) {
+                        } else if (((a.op == null and try self.memberAssignmentCanCreateFlow(node, a.target)) or sets_target or had_exact_narrow or had_descendant_narrow) and assignment_result_t != types.Primitive.none) {
                             // A data-property write establishes flow, replacing
                             // a prior guard after descendants are invalidated.
                             const flow_t = if (a.op == null)
@@ -134959,7 +134970,7 @@ pub const Checker = struct {
                         // A first write establishes flow just as a write
                         // replacing a prior guard does. Descendant paths were
                         // invalidated above before publishing the new value.
-                        if (((a.op == null and try self.memberAssignmentCanCreateFlow(node, a.target)) or had_exact_narrow or had_descendant_narrow) and assignment_result_t != types.Primitive.none) {
+                        if (((a.op == null and try self.memberAssignmentCanCreateFlow(node, a.target)) or sets_target or had_exact_narrow or had_descendant_narrow) and assignment_result_t != types.Primitive.none) {
                             const flow_t = if (a.op == null)
                                 try self.memberAssignmentFlowType(node, target_t, assignment_result_t)
                             else
@@ -336333,4 +336344,18 @@ test "checker: a destructured callback parameter reads its contextual type" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a logical assignment narrows its target wherever it stands" {
+    const b = try newBoundSetup(
+        \\let a: number[] | undefined; (a ??= []).push(1); a.push(2); let b: { v?: string } | undefined; (b ??= { v: "a" }).v; (b.v ??= "z").length; b.v.length; let c: string | null = null as string | null; (c ||= "x").length; c.length;
+        \\class L { m?: { n: number }; get() { return this.m ??= { n: 1 }; } up() { (this.m ??= { n: 1 }).n; this.m.n.toFixed(); const x: { n: number } = this.get(); } } const o: { x?: { y: number } } = {}; (o.x ??= { y: 1 }).y; o.x.y.toFixed(); const r: number[] = (a ??= []);
+        \\let d: number | undefined; (d ??= 1).toFixed(); const bad: string = d;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
