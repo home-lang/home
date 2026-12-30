@@ -98,7 +98,7 @@ pub fn computeModuleHashWithSalt(
     source_bytes: []const u8,
 ) [64]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("home-aot-v15\x00");
+    hasher.update("home-aot-v16\x00");
     hasher.update(target.zigTriple());
     hasher.update("\x00");
     hasher.update(@tagName(level));

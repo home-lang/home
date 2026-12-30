@@ -1540,49 +1540,55 @@ pub const X64SsaBackend = struct {
         if (rex != 0x40) try self.asm_buf.code.append(self.asm_buf.allocator, rex);
     }
 
+    /// The low 3 bits of an XMM number, for a ModRM field. The 4th bit goes in the REX prefix:
+    /// left in, it changes the neighbouring ModRM field, so `movapd xmm0, xmm9` writes xmm1.
+    fn xmmLow3(x: u4) u8 {
+        return x & 7;
+    }
+
     fn emitMovapdXmmXmm(self: *X64SsaBackend, dst: u4, src: u4) !void {
         if (dst == src) return;
         try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
         try self.emitRexXmm(false, dst >= 8, src >= 8);
-        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x28, 0xC0 | (@as(u8, @truncate(dst)) << 3) | @as(u8, @truncate(src)) });
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x28, 0xC0 | (xmmLow3(dst) << 3) | xmmLow3(src) });
     }
 
     fn emitXorpdXmm(self: *X64SsaBackend, dst: u4) !void {
         try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
         try self.emitRexXmm(false, dst >= 8, dst >= 8);
-        const r3: u8 = @truncate(dst);
+        const r3 = xmmLow3(dst);
         try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x57, 0xC0 | (r3 << 3) | r3 });
     }
 
     fn emitMovqGprToXmm(self: *X64SsaBackend, dst: u4, src: x64.Register) !void {
         try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
         try self.emitRexXmm(true, dst >= 8, src.needsRexPrefix());
-        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x6E, 0xC0 | (@as(u8, @truncate(dst)) << 3) | src.encodeModRM() });
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x6E, 0xC0 | (xmmLow3(dst) << 3) | src.encodeModRM() });
     }
 
     fn emitMovqXmmToGpr(self: *X64SsaBackend, dst: x64.Register, src: u4) !void {
         try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
         try self.emitRexXmm(true, src >= 8, dst.needsRexPrefix());
-        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x7E, 0xC0 | (@as(u8, @truncate(src)) << 3) | dst.encodeModRM() });
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x7E, 0xC0 | (xmmLow3(src) << 3) | dst.encodeModRM() });
     }
 
     fn emitSse2SdOp(self: *X64SsaBackend, opc: u8, dst: u4, src: u4) !void {
         try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
         try self.emitRexXmm(false, dst >= 8, src >= 8);
-        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, opc, 0xC0 | (@as(u8, @truncate(dst)) << 3) | @as(u8, @truncate(src)) });
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, opc, 0xC0 | (xmmLow3(dst) << 3) | xmmLow3(src) });
     }
 
     fn emitRoundsd(self: *X64SsaBackend, dst: u4, src: u4, mode: u8) !void {
         try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
         try self.emitRexXmm(false, dst >= 8, src >= 8);
-        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x3A, 0x0B, 0xC0 | (@as(u8, @truncate(dst)) << 3) | @as(u8, @truncate(src)), mode });
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x3A, 0x0B, 0xC0 | (xmmLow3(dst) << 3) | xmmLow3(src), mode });
     }
 
     /// Direct `movsd xmm, [rbp/rsp + disp]` (avoids bouncing spilled floats through `.rax`).
     fn emitMovsdXmmMem(self: *X64SsaBackend, dst: u4, base: x64.Register, disp: i32) !void {
         try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
         try self.emitRexXmm(false, dst >= 8, base.needsRexPrefix());
-        const reg_bits: u8 = @as(u8, @truncate(dst)) << 3;
+        const reg_bits: u8 = xmmLow3(dst) << 3;
         const rm_bits: u8 = base.encodeModRM();
         if (disp >= -128 and disp <= 127) {
             try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x10, 0x40 | reg_bits | rm_bits });
@@ -1601,7 +1607,7 @@ pub const X64SsaBackend = struct {
     fn emitMovsdMemXmm(self: *X64SsaBackend, base: x64.Register, disp: i32, src: u4) !void {
         try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
         try self.emitRexXmm(false, src >= 8, base.needsRexPrefix());
-        const reg_bits: u8 = @as(u8, @truncate(src)) << 3;
+        const reg_bits: u8 = xmmLow3(src) << 3;
         const rm_bits: u8 = base.encodeModRM();
         if (disp >= -128 and disp <= 127) {
             try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x11, 0x40 | reg_bits | rm_bits });
@@ -2800,7 +2806,7 @@ pub const X64SsaBackend = struct {
                     0x66,
                 });
                 try self.emitRexXmm(false, dst_x >= 8, false);
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x57, 0xC1 | (@as(u8, @truncate(dst_x)) << 3) }); // xorpd dst_x, xmm1
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x57, 0xC1 | (xmmLow3(dst_x) << 3) }); // xorpd dst_x, xmm1
                 try self.storeXmmToVal(plan, inst.id, dst_x);
             },
             .i64_to_f64 => {
@@ -2810,7 +2816,7 @@ pub const X64SsaBackend = struct {
                 // cvtsi2sd xmm(dst_x), ra: F2 REX.W 0F 2A /r
                 try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
                 try self.emitRexXmm(true, dst_x >= 8, ra.needsRexPrefix());
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2A, 0xC0 | (@as(u8, @truncate(dst_x)) << 3) | ra.encodeModRM() });
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2A, 0xC0 | (xmmLow3(dst_x) << 3) | ra.encodeModRM() });
                 try self.storeXmmToVal(plan, inst.id, dst_x);
             },
             .f64_to_i64 => {
@@ -2820,7 +2826,7 @@ pub const X64SsaBackend = struct {
                 // cvttsd2si dst, xmm(xa): F2 REX.W 0F 2C /r
                 try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
                 try self.emitRexXmm(true, dst.needsRexPrefix(), xa >= 8);
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2C, 0xC0 | (@as(u8, dst.encodeModRM()) << 3) | @as(u8, @truncate(xa)) });
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2C, 0xC0 | (@as(u8, dst.encodeModRM()) << 3) | xmmLow3(xa) });
                 try self.storeRegToVal(plan, inst.id, dst);
             },
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
@@ -2837,7 +2843,7 @@ pub const X64SsaBackend = struct {
                     try self.asm_buf.xorReg32Reg32(dst, dst);
                     try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
                     try self.emitRexXmm(false, u_lhs >= 8, u_rhs >= 8);
-                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2E, 0xC0 | (@as(u8, @truncate(u_lhs)) << 3) | @as(u8, @truncate(u_rhs)) }); // ucomisd
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2E, 0xC0 | (xmmLow3(u_lhs) << 3) | xmmLow3(u_rhs) }); // ucomisd
                     const set_op: u8 = switch (inst.op) {
                         .cmp_gt, .cmp_lt => 0x97, // seta (CF=0 && ZF=0 -> false on NaN!)
                         .cmp_ge, .cmp_le => 0x93, // setae (CF=0 -> false on NaN!)
@@ -3114,7 +3120,7 @@ pub const X64SsaBackend = struct {
                         0x66,
                     });
                     try self.emitRexXmm(false, dst_x >= 8, false);
-                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x54, 0xC1 | (@as(u8, @truncate(dst_x)) << 3) }); // andpd dst_x, xmm1
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x54, 0xC1 | (xmmLow3(dst_x) << 3) }); // andpd dst_x, xmm1
                     try self.storeXmmToVal(plan, inst.id, dst_x);
                 } else {
                     // Branchless i64 abs directly into `dst` without clobbering `rdx`:
@@ -4221,10 +4227,10 @@ pub const X64SsaBackend = struct {
                 const xa = try self.loadValToXmm(plan, inst.a, 0);
                 try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
                 try self.emitRexXmm(false, xa >= 8, xa >= 8);
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2E, 0xC0 | (@as(u8, @truncate(xa)) << 3) | @as(u8, @truncate(xa)) }); // ucomisd xa, xa
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2E, 0xC0 | (xmmLow3(xa) << 3) | xmmLow3(xa) }); // ucomisd xa, xa
                 try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
                 try self.emitRexXmm(true, xa >= 8, dst.needsRexPrefix());
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x7E, 0xC0 | (@as(u8, @truncate(xa)) << 3) | dst.encodeModRM() }); // movq dst, xa
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x7E, 0xC0 | (xmmLow3(xa) << 3) | dst.encodeModRM() }); // movq dst, xa
                 try self.asm_buf.movRegImm64(.r10, @bitCast(aot_rt.nanbox.CANON_NAN));
                 const rex_cm: u8 = 0x49 | (if (dst.needsRexPrefix()) @as(u8, 0x04) else 0);
                 try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex_cm, 0x0F, 0x4A, 0xC2 | (@as(u8, dst.encodeModRM()) << 3) }); // cmovp dst, r10
@@ -4301,7 +4307,7 @@ pub const X64SsaBackend = struct {
                 // movq xmm(dst_x), ra: 66 REX.W(+R if dst_x>=8)(+B if ra) 0F 6E C0|((dst_x&7)<<3)|ra
                 try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
                 try self.emitRexXmm(true, dst_x >= 8, ra.needsRexPrefix());
-                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x6E, 0xC0 | (@as(u8, @truncate(dst_x & 7)) << 3) | ra.encodeModRM() });
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x6E, 0xC0 | (xmmLow3(dst_x) << 3) | ra.encodeModRM() });
                 const br_done = self.asm_buf.code.items.len;
                 try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, 0x00 }); // jmp done
                 const slow_pos = self.asm_buf.code.items.len;
@@ -4311,7 +4317,7 @@ pub const X64SsaBackend = struct {
                 if (dst_x != 0) {
                     try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
                     if (dst_x >= 8) try self.asm_buf.code.append(self.asm_buf.allocator, 0x44);
-                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x10, 0xC0 | (@as(u8, @truncate(dst_x & 7)) << 3) });
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x10, 0xC0 | (xmmLow3(dst_x) << 3) });
                 }
                 const done_pos = self.asm_buf.code.items.len;
                 self.asm_buf.code.items[br_done + 1] = @intCast(done_pos - (br_done + 2));
@@ -4503,6 +4509,31 @@ test "X64SsaBackend sign-extends negative imm32 and preserves Win64 shadow space
     for ([_]u8{ 0xE0, 0xE8, 0xF0, 0xF8 }) |modrm| {
         try testing.expect(std.mem.indexOf(u8, f1_code, &.{ 0x66, 0x48, 0x0F, 0x6E, modrm }) == null);
     }
+}
+
+test "X64SsaBackend encodes xmm8 to xmm15 as the source and with 32-bit displacements" {
+    const testing = std.testing;
+    var be = X64SsaBackend.init(testing.allocator, .sysv, .macho);
+    defer be.deinit();
+    const code = &be.asm_buf.code;
+
+    try be.emitMovapdXmmXmm(0, 9); // must not write xmm1
+    try testing.expectEqualSlices(u8, &.{ 0x66, 0x41, 0x0F, 0x28, 0xC1 }, code.items);
+    code.clearRetainingCapacity();
+    try be.emitMovapdXmmXmm(10, 15);
+    try testing.expectEqualSlices(u8, &.{ 0x66, 0x45, 0x0F, 0x28, 0xD7 }, code.items);
+    code.clearRetainingCapacity();
+    try be.emitSse2SdOp(0x5E, 0, 9); // divsd xmm0, xmm9
+    try testing.expectEqualSlices(u8, &.{ 0xF2, 0x41, 0x0F, 0x5E, 0xC1 }, code.items);
+    code.clearRetainingCapacity();
+    try be.emitRoundsd(2, 11, 1);
+    try testing.expectEqualSlices(u8, &.{ 0x66, 0x41, 0x0F, 0x3A, 0x0B, 0xD3, 0x01 }, code.items);
+    code.clearRetainingCapacity();
+    try be.emitMovsdXmmMem(9, .rbp, -512); // must stay a memory operand
+    try testing.expectEqualSlices(u8, &.{ 0xF2, 0x44, 0x0F, 0x10, 0x8D, 0x00, 0xFE, 0xFF, 0xFF }, code.items);
+    code.clearRetainingCapacity();
+    try be.emitMovsdMemXmm(.rbp, -512, 9);
+    try testing.expectEqualSlices(u8, &.{ 0xF2, 0x44, 0x0F, 0x11, 0x8D, 0x00, 0xFE, 0xFF, 0xFF }, code.items);
 }
 
 test "X64SsaBackend emits fused cmp+select CMOVcc, 3-operand IMUL imm8, and TEST r,r for signed zero cmp" {
