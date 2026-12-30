@@ -43725,7 +43725,9 @@ pub const Checker = struct {
                     return;
                 }
             }
-            self.scanVarianceWithMappedReads(m.constraint, param_id, position, saw_co, saw_ct, visited, scope, arena);
+            // More keys make a type with more properties: `{ [P in "a" | "b"]: X }`
+            // is assignable to `{ [P in "a"]: X }`.
+            self.scanVarianceWithMappedReads(m.constraint, param_id, flipVariance(position), saw_co, saw_ct, visited, scope, arena);
             self.scanVarianceWithMappedReads(m.template, param_id, position, saw_co, saw_ct, visited, scope, arena);
             return;
         }
@@ -110875,24 +110877,39 @@ pub const Checker = struct {
         const info = self.generic_aliases.get(source_name) orelse return null;
         if (info.params.len != source_args.len) return null;
         if (try self.aliasVarianceNeedsStructuralComparison(info)) return null;
+        // Unrelated keys can still make related objects, as with the optional
+        // properties of `{ [P in K]?: X }`, so those compare their members.
+        const unrelated: ?bool = if (self.typeMapsOverKeys(info.body)) null else false;
 
         for (info.params, source_args, target_args) |param_t, source_arg, target_arg| {
             const variance = self.typeParameterVariance(param_t);
             switch (variance) {
                 .covariant => {
-                    if (!try self.typeArgumentAssignableTo(source_arg, target_arg)) return false;
+                    if (!try self.typeArgumentAssignableTo(source_arg, target_arg)) return unrelated;
                 },
                 .contravariant => {
-                    if (!try self.typeArgumentAssignableTo(target_arg, source_arg)) return false;
+                    if (!try self.typeArgumentAssignableTo(target_arg, source_arg)) return unrelated;
                 },
                 .invariant => {
-                    if (!try self.typeArgumentAssignableTo(source_arg, target_arg)) return false;
-                    if (!try self.typeArgumentAssignableTo(target_arg, source_arg)) return false;
+                    if (!try self.typeArgumentAssignableTo(source_arg, target_arg)) return unrelated;
+                    if (!try self.typeArgumentAssignableTo(target_arg, source_arg)) return unrelated;
                 },
                 .bivariant => {},
             }
         }
         return true;
+    }
+
+    /// A mapped type whose keys come from a type parameter itself rather
+    /// than from the properties of one.
+    fn typeMapsOverKeys(self: *Checker, t: TypeId) bool {
+        if (t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(t);
+        if (flags.is_intersection) {
+            for (self.interner.intersectionMembers(t)) |member| if (self.typeMapsOverKeys(member)) return true;
+            return false;
+        }
+        return flags.is_mapped and self.homomorphicMappedTypeParameter(t) == null;
     }
 
     fn nestedGenericInstantiationVarianceMismatch(
@@ -110986,6 +111003,8 @@ pub const Checker = struct {
 
     fn mappedConstraintCovers(self: *Checker, source_constraint: TypeId, target_constraint: TypeId) bool {
         if (source_constraint == target_constraint) return true;
+        if (source_constraint < self.interner.pool.typeCount() and self.interner.pool.flagsOf(source_constraint).is_union and
+            std.mem.indexOfScalar(TypeId, self.interner.unionMembers(source_constraint), target_constraint) != null) return true;
         const source_operand = self.directKeyofOperand(source_constraint) orelse return false;
         const target_operand = self.constrainedKeyofOperand(target_constraint, 0) orelse return false;
         return self.typeParameterConstraintChainContains(source_operand, target_operand);
@@ -111010,6 +111029,7 @@ pub const Checker = struct {
         }
         const source_flags = self.interner.pool.flagsOf(source_t);
         const target_flags = self.interner.pool.flagsOf(target_t);
+        if (target_flags.is_union and std.mem.indexOfScalar(TypeId, self.interner.unionMembers(target_t), source_t) != null) return true;
         if (source_flags.is_signature and target_flags.is_signature) {
             return self.strictCallableSubtype(source_t, target_t);
         }
@@ -177121,15 +177141,16 @@ pub const Checker = struct {
             info = self.generic_aliases.get(source_ref.name) orelse return null;
         }
 
+        const unrelated: ?bool = if (self.typeMapsOverKeys(info.body)) null else false;
         for (info.params, source_args, target_args) |param_t, source_arg_node, target_arg_node| {
             const source_arg = try self.lowererLowerWithTypeParams(source_arg_node);
             const target_arg = try self.lowererLowerWithTypeParams(target_arg_node);
             switch (self.typeParameterVariance(param_t)) {
-                .covariant => if (!try self.typeArgumentAssignableTo(source_arg, target_arg)) return false,
-                .contravariant => if (!try self.typeArgumentAssignableTo(target_arg, source_arg)) return false,
+                .covariant => if (!try self.typeArgumentAssignableTo(source_arg, target_arg)) return unrelated,
+                .contravariant => if (!try self.typeArgumentAssignableTo(target_arg, source_arg)) return unrelated,
                 .invariant => {
-                    if (!try self.typeArgumentAssignableTo(source_arg, target_arg)) return false;
-                    if (!try self.typeArgumentAssignableTo(target_arg, source_arg)) return false;
+                    if (!try self.typeArgumentAssignableTo(source_arg, target_arg)) return unrelated;
+                    if (!try self.typeArgumentAssignableTo(target_arg, source_arg)) return unrelated;
                 },
                 .bivariant => {},
             }
@@ -336904,4 +336925,18 @@ test "checker: an alias whose instances have different properties names the miss
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_missing_required, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a mapped type with more keys is assignable to one with fewer" {
+    const b = try newBoundSetup(
+        \\type M<K extends string> = { [P in K]: number }; declare let m1: M<"p" | "q">; declare let m2: M<"p">; m2 = m1; const w: M<string> = m1; const v: M<"p"> = w; type O<K extends string> = { [P in K]?: number }; declare let o1: O<"p" | "q">; declare let o2: O<"p">; o1 = o2; o2 = o1;
+        \\type V<K extends string, T> = { [P in K]: T }; declare let v1: V<"p" | "q", number>; declare let v2: V<"p", number | string>; v2 = v1; interface Y<K extends string> { m: M<K> } declare let y1: Y<"p" | "q">; declare let y2: Y<"p">; y2 = y1; function g<K extends string>(a: M<K>, c: M<K | "z">) { a = c; }
+        \\m1 = m2;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_missing_required, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
