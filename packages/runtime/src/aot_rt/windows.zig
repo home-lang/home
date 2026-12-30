@@ -121,6 +121,7 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const INVALID_FILE_ATTRIBUTES: u32 = 0xffff_ffff;
+const LCMAP_LOWERCASE: u32 = 0x100;
 const FILE_TYPE_CHAR: u32 = 2;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00a8;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xa000_000c;
@@ -164,6 +165,7 @@ extern "kernel32" fn GetProcessAffinityMask(process: HANDLE, process_mask: *usiz
 extern "kernel32" fn GetActiveProcessorCount(group: u16) callconv(.winapi) u32;
 extern "kernel32" fn GetSystemInfo(info: *SystemInfo) callconv(.winapi) void;
 extern "kernel32" fn GlobalMemoryStatusEx(status: *MemoryStatus) callconv(.winapi) c_int;
+extern "kernel32" fn LCMapStringEx(locale: [*:0]const u16, flags: u32, src: [*]const u16, src_len: c_int, dst: [*]u16, dst_len: c_int, version: ?*anyopaque, reserved: ?*anyopaque, sort_handle: usize) callconv(.winapi) c_int;
 extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 extern "ntdll" fn RtlGetVersion(info: *VersionInfo) callconv(.winapi) i32;
 extern "ntdll" fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *anyopaque, len: u32, returned: ?*u32) callconv(.winapi) i32;
@@ -205,6 +207,15 @@ fn toWide(path: []const u8, buf: *WidePath) ?[*:0]const u16 {
 fn toNarrow(wide: []const u16, out: []u8) ?[]u8 {
     if (std.unicode.calcWtf8Len(wide) > out.len) return null;
     return out[0..std.unicode.wtf16LeToWtf8(out, wide)];
+}
+
+/// Lowercases in place, one unit for each unit and the same in every locale.
+pub fn lowercase(units: []u16) void {
+    // The call takes no empty text.
+    if (units.len == 0) return;
+    const invariant_locale = std.unicode.wtf8ToWtf16LeStringLiteral("");
+    const len: c_int = @intCast(units.len);
+    _ = LCMapStringEx(invariant_locale, LCMAP_LOWERCASE, units.ptr, len, units.ptr, len, null, null, 0);
 }
 
 /// Takes the `\\?\` form of a full path back to the one people write.

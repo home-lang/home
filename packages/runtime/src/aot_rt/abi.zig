@@ -9,6 +9,7 @@ const cs = @import("compiled_shape.zig");
 const sm = @import("stackmap.zig");
 const fm = @import("feature_mask.zig");
 const windows = @import("windows.zig");
+const path_win32 = @import("path_win32.zig");
 
 const Value = nb.Value;
 const StrCell = nb.StrCell;
@@ -6894,6 +6895,74 @@ pub export fn __home_rt_buf_write_int(buf_opt: ?*PackedArray, val: i64, off_raw:
     return off_raw + @as(i64, @intCast(width));
 }
 
+/// `path.win32` for programs that run on Windows. The functions below it are
+/// those of every other system.
+const windows_path = struct {
+    const Allocator = std.mem.Allocator;
+
+    const Host = struct {
+        pub fn cwd(_: Host, a: Allocator) ?[]const u8 {
+            var buf: [4096]u8 = undefined;
+            return a.dupe(u8, windows.currentDir(&buf) orelse return null) catch null;
+        }
+
+        /// Command prompts keep the directory of each drive in a variable such
+        /// as `=C:`.
+        pub fn driveCwd(_: Host, a: Allocator, device: []const u8) ?[]const u8 {
+            const name = std.mem.concat(a, u8, &.{ "=", device }) catch return null;
+            const dir = windows.getenvAlloc(a, name) orelse return null;
+            return if (dir.len > 0) dir else null;
+        }
+
+        pub fn lower(_: Host, units: []u16) void {
+            windows.lowercase(units);
+        }
+    };
+
+    fn text(s_opt: ?*const SimpleStr) []const u8 {
+        return if (s_opt) |s| s.slice() else "";
+    }
+
+    fn list(a: Allocator, arr_opt: ?*const PackedArray) Allocator.Error![]const []const u8 {
+        const arr = arr_opt orelse return &.{};
+        const items = arr.data orelse return &.{};
+        const out = try a.alloc([]const u8, @intCast(arr.len));
+        for (out, items[0..out.len]) |*to, item| to.* = text(@ptrFromInt(item));
+        return out;
+    }
+
+    /// Calls a function of `path_win32` with memory of its own.
+    fn call(comptime function: anytype, args: anytype) ?*SimpleStr {
+        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena.deinit();
+        return strCopyNursery(@call(.auto, function, .{arena.allocator()} ++ args) catch return null);
+    }
+
+    fn join(a: Allocator, arr_opt: ?*const PackedArray) Allocator.Error![]const u8 {
+        return path_win32.join(a, try list(a, arr_opt));
+    }
+
+    fn resolve(a: Allocator, arr_opt: ?*const PackedArray) Allocator.Error![]const u8 {
+        return path_win32.resolve(a, Host{}, try list(a, arr_opt));
+    }
+
+    fn relative(a: Allocator, from: []const u8, to: []const u8) Allocator.Error![]const u8 {
+        return path_win32.relative(a, Host{}, from, to);
+    }
+
+    fn parsePart(path: []const u8, part_kind: i64) []const u8 {
+        const parsed = path_win32.parse(path);
+        return switch (part_kind) {
+            0 => parsed.root,
+            1 => parsed.dir,
+            2 => parsed.base,
+            3 => parsed.ext,
+            4 => parsed.name,
+            else => "",
+        };
+    }
+};
+
 fn normalizePosixSlice(raw: []const u8) ?*SimpleStr {
     if (raw.len == 0) return strCopyNursery(".");
     const is_abs = (raw[0] == '/');
@@ -6928,11 +6997,13 @@ fn normalizePosixSlice(raw: []const u8) ?*SimpleStr {
 }
 
 pub export fn __home_rt_path_normalize(p_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) return windows_path.call(path_win32.normalize, .{windows_path.text(p_opt)});
     const raw = if (p_opt) |p| p.slice() else "";
     return normalizePosixSlice(raw);
 }
 
 pub export fn __home_rt_path_join(arr_opt: ?*const PackedArray) callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) return windows_path.call(windows_path.join, .{arr_opt});
     const arr = arr_opt orelse return strCopyNursery(".");
     const n: usize = @intCast(arr.len);
     const items = arr.data orelse return strCopyNursery(".");
@@ -6951,6 +7022,7 @@ pub export fn __home_rt_path_join(arr_opt: ?*const PackedArray) callconv(.c) ?*S
 }
 
 pub export fn __home_rt_path_basename(p_opt: ?*const SimpleStr, ext_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) return strCopyNursery(path_win32.basename(windows_path.text(p_opt), windows_path.text(ext_opt)));
     const raw = if (p_opt) |p| p.slice() else "";
     var end = raw.len;
     while (end > 0 and raw[end - 1] == '/') end -= 1;
@@ -6968,6 +7040,7 @@ pub export fn __home_rt_path_basename(p_opt: ?*const SimpleStr, ext_opt: ?*const
 }
 
 pub export fn __home_rt_path_dirname(p_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) return strCopyNursery(path_win32.dirname(windows_path.text(p_opt)));
     const raw = if (p_opt) |p| p.slice() else "";
     if (raw.len == 0) return strCopyNursery(".");
     var end = raw.len;
@@ -6982,6 +7055,7 @@ pub export fn __home_rt_path_dirname(p_opt: ?*const SimpleStr) callconv(.c) ?*Si
 }
 
 pub export fn __home_rt_path_extname(p_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) return strCopyNursery(path_win32.extname(windows_path.text(p_opt)));
     const raw = if (p_opt) |p| p.slice() else "";
     var end = raw.len;
     while (end > 0 and raw[end - 1] == '/') end -= 1;
@@ -6995,6 +7069,7 @@ pub export fn __home_rt_path_extname(p_opt: ?*const SimpleStr) callconv(.c) ?*Si
 }
 
 pub export fn __home_rt_path_is_absolute(p_opt: ?*const SimpleStr) callconv(.c) i64 {
+    if (comptime is_windows) return if (path_win32.isAbsolute(windows_path.text(p_opt))) 1 else 0;
     const raw = if (p_opt) |p| p.slice() else "";
     return if (raw.len > 0 and raw[0] == '/') 1 else 0;
 }
@@ -7023,6 +7098,7 @@ fn resolveOnePath(raw: []const u8) ?*SimpleStr {
 }
 
 pub export fn __home_rt_path_resolve(arr_opt: ?*const PackedArray) callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) return windows_path.call(windows_path.resolve, .{arr_opt});
     var acc = std.ArrayList(u8).empty;
     defer acc.deinit(std.heap.c_allocator);
     var is_abs = false;
@@ -7068,6 +7144,7 @@ pub export fn __home_rt_path_resolve(arr_opt: ?*const PackedArray) callconv(.c) 
 }
 
 pub export fn __home_rt_path_relative(from_opt: ?*const SimpleStr, to_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) return windows_path.call(windows_path.relative, .{ windows_path.text(from_opt), windows_path.text(to_opt) });
     const f_raw = if (from_opt) |p| p.slice() else "";
     const t_raw = if (to_opt) |p| p.slice() else "";
     const f_abs = (resolveOnePath(f_raw) orelse return __home_rt_str_from_lit("", 0)).slice();
@@ -7650,6 +7727,7 @@ pub export fn __home_rt_fs_rm_recursive(p_opt: ?*const SimpleStr) callconv(.c) v
 }
 
 pub export fn __home_rt_path_parse_part(p_opt: ?*const SimpleStr, part_kind: i64) callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) return strCopyNursery(windows_path.parsePart(windows_path.text(p_opt), part_kind));
     const sl = if (p_opt) |p| p.slice() else "";
     if (sl.len == 0) return __home_rt_str_from_lit("", 0);
     const is_abs = sl[0] == '/';
@@ -7683,6 +7761,13 @@ pub export fn __home_rt_path_format(
     name_opt: ?*const SimpleStr,
     ext_opt: ?*const SimpleStr,
 ) callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) return windows_path.call(path_win32.format, .{path_win32.Parsed{
+        .dir = windows_path.text(dir_opt),
+        .root = windows_path.text(root_opt),
+        .base = windows_path.text(base_opt),
+        .name = windows_path.text(name_opt),
+        .ext = windows_path.text(ext_opt),
+    }});
     const dir_sl = if (dir_opt) |s| s.slice() else "";
     const root_sl = if (root_opt) |s| s.slice() else "";
     const base_sl = if (base_opt) |s| s.slice() else "";
@@ -9339,7 +9424,7 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     _ = __home_rt_packed_arr_push(b_list, @intFromPtr(b_fill));
     const b_cat = __home_rt_buf_concat(b_list).?;
     try testing.expectEqualStrings("HomeAAAA", __home_rt_utf8_decode(b_cat).?.slice());
-    // Buffer compare & binary read/write + POSIX path helpers
+    // Buffer compare & binary read/write
     try testing.expectEqual(@as(i64, 0), __home_rt_buf_compare(u8_a, u8_a));
     try testing.expectEqual(@as(i64, -1), __home_rt_buf_compare(u8_a, b_cat));
     const rw = __home_rt_buf_alloc(8, 0).?;
@@ -9347,26 +9432,7 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     try testing.expectEqual(@as(i64, 6), __home_rt_buf_write_int(rw, -50000, 2, 4)); // i32LE
     try testing.expectEqual(@as(i64, 0x1234), __home_rt_buf_read_int(rw, 0, 2)); // u16BE
     try testing.expectEqual(@as(i64, -50000), __home_rt_buf_read_int(rw, 2, 9)); // i32LE
-    try testing.expectEqualStrings("/a/c/d", __home_rt_path_normalize(__home_rt_str_from_lit("/a/b/../c/./d", 13)).?.slice());
-    try testing.expectEqualStrings("file", __home_rt_path_basename(__home_rt_str_from_lit("/a/b/file.ts", 12), __home_rt_str_from_lit(".ts", 3)).?.slice());
-    try testing.expectEqualStrings("/a/b", __home_rt_path_dirname(__home_rt_str_from_lit("/a/b/c.ts", 9)).?.slice());
-    try testing.expectEqualStrings(".md", __home_rt_path_extname(__home_rt_str_from_lit("index.coffee.md", 15)).?.slice());
-    try testing.expectEqualStrings("", __home_rt_path_extname(__home_rt_str_from_lit(".index", 6)).?.slice());
-    try testing.expectEqual(@as(i64, 1), __home_rt_path_is_absolute(__home_rt_str_from_lit("/usr/bin", 8)));
-    try testing.expectEqual(@as(i64, 0), __home_rt_path_is_absolute(__home_rt_str_from_lit("rel/path", 8)));
-    // path.resolve / path.relative, Buffer float/double/BigInt64, os.*, and fs sync I/O
-    const r_segs = __home_rt_packed_arr_new(4).?;
-    _ = __home_rt_packed_arr_push(r_segs, @intFromPtr(__home_rt_str_from_lit("/a/b", 4)));
-    _ = __home_rt_packed_arr_push(r_segs, @intFromPtr(__home_rt_str_from_lit("c", 1)));
-    _ = __home_rt_packed_arr_push(r_segs, @intFromPtr(__home_rt_str_from_lit("../d", 4)));
-    try testing.expectEqualStrings("/a/b/d", __home_rt_path_resolve(r_segs).?.slice());
-    try testing.expectEqualStrings(
-        "../../impl/bbb",
-        __home_rt_path_relative(
-            __home_rt_str_from_lit("/data/orandea/test/aaa", 22),
-            __home_rt_str_from_lit("/data/orandea/impl/bbb", 22),
-        ).?.slice(),
-    );
+    // Buffer float/double/BigInt64, os.*, and fs sync I/O
     const fbuf = __home_rt_buf_alloc(20, 0).?;
     try testing.expectEqual(@as(i64, 4), __home_rt_buf_write_f64(fbuf, 1.5, 0, 0));
     try testing.expectEqual(@as(i64, 12), __home_rt_buf_write_f64(fbuf, 3.25, 4, 3));
@@ -9398,23 +9464,6 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     try testing.expect(__home_rt_fs_realpath(td).?.len > 0);
     __home_rt_fs_rm_recursive(td);
     try testing.expectEqual(@as(i64, 0), __home_rt_fs_exists(td));
-    // path.parse parts & path.format
-    const pex = __home_rt_str_from_lit("/home/user/dir/file.txt", 23);
-    try testing.expectEqualStrings("/", __home_rt_path_parse_part(pex, 0).?.slice());
-    try testing.expectEqualStrings("/home/user/dir", __home_rt_path_parse_part(pex, 1).?.slice());
-    try testing.expectEqualStrings("file.txt", __home_rt_path_parse_part(pex, 2).?.slice());
-    try testing.expectEqualStrings(".txt", __home_rt_path_parse_part(pex, 3).?.slice());
-    try testing.expectEqualStrings("file", __home_rt_path_parse_part(pex, 4).?.slice());
-    try testing.expectEqualStrings(
-        "/a/b/idx.ts",
-        __home_rt_path_format(
-            __home_rt_str_from_lit("/a/b", 4),
-            null,
-            null,
-            __home_rt_str_from_lit("idx", 3),
-            __home_rt_str_from_lit(".ts", 3),
-        ).?.slice(),
-    );
     // Array.prototype.with & crypto.randomBytes
     const w_arr = __home_rt_packed_arr_new(3).?;
     _ = __home_rt_packed_arr_push(w_arr, 10);
@@ -9725,4 +9774,100 @@ test "AOT runtime os: every value the system reports" {
     } else {
         try testing.expect(machine.len > 0 and version.len > 0);
     }
+}
+
+test "AOT runtime path: the results of path.posix" {
+    if (is_windows) return error.SkipZigTest;
+    const testing = std.testing;
+    try testing.expectEqualStrings("/a/c/d", __home_rt_path_normalize(__home_rt_str_from_lit("/a/b/../c/./d", 13)).?.slice());
+    try testing.expectEqualStrings("file", __home_rt_path_basename(__home_rt_str_from_lit("/a/b/file.ts", 12), __home_rt_str_from_lit(".ts", 3)).?.slice());
+    try testing.expectEqualStrings("/a/b", __home_rt_path_dirname(__home_rt_str_from_lit("/a/b/c.ts", 9)).?.slice());
+    try testing.expectEqualStrings(".md", __home_rt_path_extname(__home_rt_str_from_lit("index.coffee.md", 15)).?.slice());
+    try testing.expectEqualStrings("", __home_rt_path_extname(__home_rt_str_from_lit(".index", 6)).?.slice());
+    try testing.expectEqual(@as(i64, 1), __home_rt_path_is_absolute(__home_rt_str_from_lit("/usr/bin", 8)));
+    try testing.expectEqual(@as(i64, 0), __home_rt_path_is_absolute(__home_rt_str_from_lit("rel/path", 8)));
+    const r_segs = __home_rt_packed_arr_new(4).?;
+    _ = __home_rt_packed_arr_push(r_segs, @intFromPtr(__home_rt_str_from_lit("/a/b", 4)));
+    _ = __home_rt_packed_arr_push(r_segs, @intFromPtr(__home_rt_str_from_lit("c", 1)));
+    _ = __home_rt_packed_arr_push(r_segs, @intFromPtr(__home_rt_str_from_lit("../d", 4)));
+    try testing.expectEqualStrings("/a/b/d", __home_rt_path_resolve(r_segs).?.slice());
+    try testing.expectEqualStrings(
+        "../../impl/bbb",
+        __home_rt_path_relative(
+            __home_rt_str_from_lit("/data/orandea/test/aaa", 22),
+            __home_rt_str_from_lit("/data/orandea/impl/bbb", 22),
+        ).?.slice(),
+    );
+    const pex = __home_rt_str_from_lit("/home/user/dir/file.txt", 23);
+    try testing.expectEqualStrings("/", __home_rt_path_parse_part(pex, 0).?.slice());
+    try testing.expectEqualStrings("/home/user/dir", __home_rt_path_parse_part(pex, 1).?.slice());
+    try testing.expectEqualStrings("file.txt", __home_rt_path_parse_part(pex, 2).?.slice());
+    try testing.expectEqualStrings(".txt", __home_rt_path_parse_part(pex, 3).?.slice());
+    try testing.expectEqualStrings("file", __home_rt_path_parse_part(pex, 4).?.slice());
+    try testing.expectEqualStrings(
+        "/a/b/idx.ts",
+        __home_rt_path_format(
+            __home_rt_str_from_lit("/a/b", 4),
+            null,
+            null,
+            __home_rt_str_from_lit("idx", 3),
+            __home_rt_str_from_lit(".ts", 3),
+        ).?.slice(),
+    );
+}
+
+test "AOT runtime path: the results of path.win32" {
+    if (!is_windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const S = struct {
+        fn str(text: []const u8) ?*const SimpleStr {
+            return strCopyNursery(text);
+        }
+
+        fn arr(texts: []const []const u8) ?*const PackedArray {
+            const out = __home_rt_packed_arr_new(@intCast(@max(texts.len, 1))).?;
+            for (texts) |text| _ = __home_rt_packed_arr_push(out, @intFromPtr(str(text).?));
+            return out;
+        }
+
+        fn expect(expected: []const u8, actual: ?*const SimpleStr) !void {
+            try std.testing.expectEqualStrings(expected, actual.?.slice());
+        }
+    };
+    // `path_win32.zig` has the many cases. These go through the calls programs make.
+    try S.expect("C:\\a\\c\\d", __home_rt_path_normalize(S.str("C:/a/b/../c/./d")));
+    try S.expect("\\\\server\\share\\a", __home_rt_path_join(S.arr(&.{ "//server/share", "b", "../a" })));
+    try S.expect(".", __home_rt_path_join(S.arr(&.{})));
+    try S.expect("file", __home_rt_path_basename(S.str("C:\\a/file.ts"), S.str(".ts")));
+    try S.expect("file.ts", __home_rt_path_basename(S.str("C:file.ts"), null));
+    try S.expect("C:\\", __home_rt_path_dirname(S.str("C:\\a")));
+    try S.expect(".md", __home_rt_path_extname(S.str("a.b\\index.coffee.md")));
+    try testing.expectEqual(@as(i64, 1), __home_rt_path_is_absolute(S.str("C:\\x")));
+    try testing.expectEqual(@as(i64, 1), __home_rt_path_is_absolute(S.str("/x")));
+    try testing.expectEqual(@as(i64, 0), __home_rt_path_is_absolute(S.str("C:x")));
+
+    try S.expect("C:\\a\\b\\d", __home_rt_path_resolve(S.arr(&.{ "C:\\a\\b", "c", "../d" })));
+    const cwd = __home_rt_process_cwd().?.slice();
+    try testing.expectEqual(@as(i64, 1), __home_rt_path_is_absolute(S.str(cwd)));
+    try S.expect(cwd, __home_rt_path_resolve(S.arr(&.{})));
+    try S.expect(cwd, __home_rt_path_resolve(null));
+    try S.expect(__home_rt_path_join(S.arr(&.{ cwd, "a" })).?.slice(), __home_rt_path_resolve(S.arr(&.{"a"})));
+    try S.expect("a", __home_rt_path_relative(S.str(""), S.str("a")));
+    if (std.ascii.isAlphabetic(cwd[0])) {
+        // The root of the drive of the current directory, and `a` on that drive.
+        try S.expect(cwd[0..3], __home_rt_path_resolve(S.arr(&.{"/"})));
+        try S.expect(__home_rt_path_join(S.arr(&.{ cwd, "a" })).?.slice(), __home_rt_path_resolve(S.arr(&.{&.{ cwd[0], ':', 'a' }})));
+    }
+
+    try S.expect("..\\..\\impl\\bbb", __home_rt_path_relative(S.str("C:\\orandea\\test\\aaa"), S.str("c:/orandea/impl/bbb")));
+    try S.expect("D:\\b", __home_rt_path_relative(S.str("C:\\a"), S.str("D:\\b")));
+    // The case of letters outside ASCII, some of which change their length in bytes.
+    try S.expect("x", __home_rt_path_relative(S.str("C:\\\u{c9}\u{23a}"), S.str("C:\\\u{e9}\u{2c65}\\x")));
+
+    const file = S.str("\\\\server\\share\\dir\\file.txt");
+    for ([_][]const u8{ "\\\\server\\share\\", "\\\\server\\share\\dir", "file.txt", ".txt", "file", "" }, 0..) |part, kind| {
+        try S.expect(part, __home_rt_path_parse_part(file, @intCast(kind)));
+    }
+    try S.expect("C:\\a\\idx.ts", __home_rt_path_format(S.str("C:\\a"), null, null, S.str("idx"), S.str("ts")));
+    try S.expect("C:\\idx.ts", __home_rt_path_format(null, S.str("C:\\"), S.str("idx.ts"), null, null));
 }
