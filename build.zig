@@ -2737,6 +2737,13 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    // The system libraries `packages/ts_aot/src/linker_driver.zig` names for compiled programs.
+    if (target.result.os.tag == .windows) {
+        for ([_][]const u8{ "bcrypt", "advapi32", "userenv", "ntdll" }) |name| {
+            aot_rt_pkg.linkSystemLibrary(name, .{});
+            home_aot_rt_lib.root_module.linkSystemLibrary(name, .{});
+        }
+    }
     home_aot_rt_lib.link_function_sections = true;
     home_aot_rt_lib.link_data_sections = true;
     const home_aot_rt_step = b.step("home-aot-rt", "Build Home's zero-JIT modular AOT runtime static archive (libhome-aot-rt.a)");

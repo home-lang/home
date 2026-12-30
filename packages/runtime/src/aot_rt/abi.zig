@@ -8,6 +8,7 @@ const nb = @import("nanbox.zig");
 const cs = @import("compiled_shape.zig");
 const sm = @import("stackmap.zig");
 const fm = @import("feature_mask.zig");
+const windows = @import("windows.zig");
 
 const Value = nb.Value;
 const StrCell = nb.StrCell;
@@ -135,7 +136,6 @@ const win32 = struct {
     extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) c_int;
     extern "kernel32" fn QueryPerformanceFrequency(frequency: *i64) callconv(.winapi) c_int;
     extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
-    extern "kernel32" fn GetCurrentDirectoryA(nBufferLength: u32, lpBuffer: [*]u8) callconv(.winapi) u32;
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
     extern "bcrypt" fn BCryptGenRandom(hAlgorithm: ?*anyopaque, pbBuffer: [*]u8, cbBuffer: u32, dwFlags: u32) callconv(.winapi) i32;
 };
@@ -6232,12 +6232,20 @@ pub export fn __home_rt_process_argv() callconv(.c) ?*PackedArray {
     return arr;
 }
 
+/// An environment variable on Windows, null when it is not set.
+fn envCopy(name: []const u8) ?*SimpleStr {
+    const value = windows.getenvAlloc(std.heap.c_allocator, name) orelse return null;
+    defer std.heap.c_allocator.free(value);
+    return strCopyNursery(value);
+}
+
 pub export fn __home_rt_process_env_get(key_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
     const key = (key_opt orelse return null).slice();
     if (key.len == 0 or key.len >= 512) return null;
     var zbuf: [512]u8 = undefined;
     @memcpy(zbuf[0..key.len], key);
     zbuf[key.len] = 0;
+    if (comptime is_windows) return envCopy(key);
     const raw = std.c.getenv(@ptrCast(&zbuf)) orelse return null;
     return strCopyNursery(std.mem.span(raw));
 }
@@ -6245,9 +6253,7 @@ pub export fn __home_rt_process_env_get(key_opt: ?*const SimpleStr) callconv(.c)
 pub export fn __home_rt_process_cwd() callconv(.c) ?*SimpleStr {
     var buf: [4096]u8 = undefined;
     if (comptime is_windows) {
-        const len = win32.GetCurrentDirectoryA(buf.len, &buf);
-        if (len == 0 or len >= buf.len) return __home_rt_str_from_lit("", 0);
-        return strCopyNursery(buf[0..len]);
+        return strCopyNursery(windows.currentDir(&buf) orelse "");
     }
     const p = std.c.getcwd(&buf, buf.len) orelse return __home_rt_str_from_lit("", 0);
     return strCopyNursery(std.mem.sliceTo(p[0..buf.len], 0));
@@ -7167,11 +7173,39 @@ extern "c" fn gethostname(name: [*]u8, len: usize) c_int;
 extern "c" fn sysconf(name: c_int) c_long;
 
 pub export fn __home_rt_os_homedir() callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) {
+        if (envCopy("USERPROFILE")) |dir| {
+            if (dir.len > 0) return dir;
+        }
+        var buf: [4096]u8 = undefined;
+        return strCopyNursery(windows.profileDir(&buf) orelse "");
+    }
     const raw = std.c.getenv("HOME") orelse return __home_rt_str_from_lit("", 0);
     return strCopyNursery(std.mem.span(raw));
 }
 
+/// The variables Node reads, in its order.
+fn windowsTmpdir() ?*SimpleStr {
+    for ([_][]const u8{ "TEMP", "TMP" }) |name| {
+        const dir = envCopy(name) orelse continue;
+        const sl = dir.slice();
+        if (sl.len == 0) continue;
+        // `C:\` keeps its separator.
+        if (sl.len > 1 and sl[sl.len - 1] == '\\' and sl[sl.len - 2] != ':') return strCopyNursery(sl[0 .. sl.len - 1]);
+        return dir;
+    }
+    for ([_][]const u8{ "SystemRoot", "windir" }) |name| {
+        const root = envCopy(name) orelse continue;
+        if (root.len == 0) continue;
+        const dir = std.mem.concat(std.heap.c_allocator, u8, &.{ root.slice(), "\\temp" }) catch return null;
+        defer std.heap.c_allocator.free(dir);
+        return strCopyNursery(dir);
+    }
+    return strCopyNursery("\\temp");
+}
+
 pub export fn __home_rt_os_tmpdir() callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) return windowsTmpdir();
     if (std.c.getenv("TMPDIR")) |raw| {
         const sl = std.mem.span(raw);
         if (sl.len > 0) return stripTrailingSlashNorm(sl);
@@ -7180,6 +7214,10 @@ pub export fn __home_rt_os_tmpdir() callconv(.c) ?*SimpleStr {
 }
 
 pub export fn __home_rt_os_hostname() callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) {
+        var name: [1024]u8 = undefined;
+        return strCopyNursery(windows.hostname(&name) orelse "");
+    }
     var buf: [256]u8 = @splat(0);
     if (gethostname(&buf, buf.len - 1) != 0) return __home_rt_str_from_lit("", 0);
     return strCopyNursery(std.mem.sliceTo(&buf, 0));
@@ -7187,6 +7225,7 @@ pub export fn __home_rt_os_hostname() callconv(.c) ?*SimpleStr {
 
 pub export fn __home_rt_os_parallelism() callconv(.c) i64 {
     const builtin = @import("builtin");
+    if (comptime is_windows) return windows.parallelism();
     const sc_nprocs: c_int = if (builtin.os.tag == .macos) 58 else 84; // _SC_NPROCESSORS_ONLN
     const n = sysconf(sc_nprocs);
     return if (n > 0) @intCast(n) else 1;
@@ -7213,6 +7252,7 @@ fn fsThrowErrno(msg: []const u8) void {
 pub export fn __home_rt_fs_exists(p_opt: ?*const SimpleStr) callconv(.c) i64 {
     var zbuf: [4096]u8 = undefined;
     const zp = pathToZ(p_opt, &zbuf) orelse return 0;
+    if (comptime is_windows) return if (windows.exists(std.mem.span(zp))) 1 else 0;
     return if (std.c.access(zp, 0) == 0) 1 else 0;
 }
 
@@ -7222,6 +7262,15 @@ fn fsWriteRawBytes(p_opt: ?*const SimpleStr, bytes: []const u8, append_i: i64) v
         fsThrowErrno("ERR_INVALID_ARG_VALUE: invalid path");
         return;
     };
+    if (comptime is_windows) {
+        const file = windows.File.openWrite(std.mem.span(zp), append_i != 0) orelse {
+            fsThrowErrno("EIO: failed to open file for writing");
+            return;
+        };
+        defer file.close();
+        if (!file.writeAll(bytes)) fsThrowErrno("EIO: short write");
+        return;
+    }
     const flags: std.c.O = if (append_i != 0)
         .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }
     else
@@ -7268,36 +7317,66 @@ pub export fn __home_rt_fs_write_buf(p_opt: ?*const SimpleStr, arr_opt: ?*const 
     fsWriteRawBytes(p_opt, tmp, append_i);
 }
 
+/// A file open for reading. `read` gives zero at the end and null on an error.
+const ReadFile = if (is_windows) struct {
+    file: windows.File,
+
+    fn open(path: [*:0]const u8) ?ReadFile {
+        return .{ .file = windows.File.openRead(std.mem.span(path)) orelse return null };
+    }
+
+    fn read(self: ReadFile, buf: []u8) ?usize {
+        return self.file.read(buf);
+    }
+
+    fn close(self: ReadFile) void {
+        self.file.close();
+    }
+} else struct {
+    fd: c_int,
+
+    fn open(path: [*:0]const u8) ?ReadFile {
+        const fd = std.c.open(path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        return if (fd < 0) null else .{ .fd = fd };
+    }
+
+    fn read(self: ReadFile, buf: []u8) ?usize {
+        while (true) {
+            const nr = std.c.read(self.fd, buf.ptr, buf.len);
+            if (nr >= 0) return @intCast(nr);
+            if (std.c._errno().* != @intFromEnum(std.c.E.INTR)) return null;
+        }
+    }
+
+    fn close(self: ReadFile) void {
+        _ = std.c.close(self.fd);
+    }
+};
+
 fn fsReadAllAlloc(p_opt: ?*const SimpleStr) ?[]u8 {
     var zbuf: [4096]u8 = undefined;
     const zp = pathToZ(p_opt, &zbuf) orelse {
         fsThrowErrno("ERR_INVALID_ARG_VALUE: invalid path");
         return null;
     };
-    const fd = std.c.open(zp, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) {
+    const file = ReadFile.open(zp) orelse {
         fsThrowErrno("ENOENT: failed to open file for reading");
         return null;
-    }
-    defer _ = std.c.close(fd);
+    };
+    defer file.close();
     var out = std.ArrayList(u8).empty;
     var chunk: [4096]u8 = undefined;
     while (true) {
-        const nr = std.c.read(fd, &chunk, chunk.len);
-        if (nr > 0) {
-            out.appendSlice(std.heap.c_allocator, chunk[0..@intCast(nr)]) catch {
-                out.deinit(std.heap.c_allocator);
-                return null;
-            };
-        } else if (nr == 0) {
-            break;
-        } else if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) {
-            continue;
-        } else {
+        const nr = file.read(&chunk) orelse {
             out.deinit(std.heap.c_allocator);
             fsThrowErrno("EIO: failed to read file");
             return null;
-        }
+        };
+        if (nr == 0) break;
+        out.appendSlice(std.heap.c_allocator, chunk[0..nr]) catch {
+            out.deinit(std.heap.c_allocator);
+            return null;
+        };
     }
     return out.toOwnedSlice(std.heap.c_allocator) catch {
         out.deinit(std.heap.c_allocator);
@@ -7319,6 +7398,35 @@ pub export fn __home_rt_fs_read_buf(p_opt: ?*const SimpleStr) callconv(.c) ?*Pac
     return arr;
 }
 
+/// Windows takes both separators in a path.
+fn isPathSep(c: u8) bool {
+    return if (comptime is_windows) windows.isSep(c) else c == '/';
+}
+
+fn makeDir(path: [*:0]const u8) void {
+    if (comptime is_windows) {
+        _ = windows.mkdir(std.mem.span(path));
+    } else {
+        _ = std.c.mkdir(path, 0o755);
+    }
+}
+
+fn removeDir(path: [*:0]const u8) void {
+    if (comptime is_windows) {
+        _ = windows.rmdir(std.mem.span(path));
+    } else {
+        _ = std.c.rmdir(path);
+    }
+}
+
+fn removeFile(path: [*:0]const u8) void {
+    if (comptime is_windows) {
+        _ = windows.unlink(std.mem.span(path));
+    } else {
+        _ = std.c.unlink(path);
+    }
+}
+
 pub export fn __home_rt_fs_mkdir(p_opt: ?*const SimpleStr, recursive_i: i64) callconv(.c) void {
     const sl = (p_opt orelse return).slice();
     if (sl.len == 0 or sl.len >= 4096) return;
@@ -7326,23 +7434,23 @@ pub export fn __home_rt_fs_mkdir(p_opt: ?*const SimpleStr, recursive_i: i64) cal
     if (recursive_i != 0) {
         for (sl, 0..) |c, i| {
             zbuf[i] = c;
-            if (c == '/' and i > 0) {
+            if (isPathSep(c) and i > 0) {
                 zbuf[i] = 0;
-                _ = std.c.mkdir(@ptrCast(&zbuf), 0o755);
-                zbuf[i] = '/';
+                makeDir(@ptrCast(&zbuf));
+                zbuf[i] = c;
             }
         }
     } else {
         @memcpy(zbuf[0..sl.len], sl);
     }
     zbuf[sl.len] = 0;
-    _ = std.c.mkdir(@ptrCast(&zbuf), 0o755);
+    makeDir(@ptrCast(&zbuf));
 }
 
 pub export fn __home_rt_fs_unlink(p_opt: ?*const SimpleStr) callconv(.c) void {
     var zbuf: [4096]u8 = undefined;
     const zp = pathToZ(p_opt, &zbuf) orelse return;
-    _ = std.c.unlink(zp);
+    removeFile(zp);
 }
 
 pub export fn __home_rt_fs_rename(old_opt: ?*const SimpleStr, new_opt: ?*const SimpleStr) callconv(.c) void {
@@ -7350,6 +7458,10 @@ pub export fn __home_rt_fs_rename(old_opt: ?*const SimpleStr, new_opt: ?*const S
     var z2: [4096]u8 = undefined;
     const zp1 = pathToZ(old_opt, &z1) orelse return;
     const zp2 = pathToZ(new_opt, &z2) orelse return;
+    if (comptime is_windows) {
+        _ = windows.rename(std.mem.span(zp1), std.mem.span(zp2));
+        return;
+    }
     _ = std.c.rename(zp1, zp2);
 }
 
@@ -7359,15 +7471,49 @@ pub export fn __home_rt_fs_copy_file(src_opt: ?*const SimpleStr, dst_opt: ?*cons
     fsWriteRawBytes(dst_opt, bytes, 0);
 }
 
+/// The entries of a directory without `.` and `..`. A name is valid until the next call.
+const OpenDir = if (is_windows) struct {
+    dir: windows.Dir,
+
+    fn open(path: [*:0]const u8) ?OpenDir {
+        return .{ .dir = windows.Dir.open(std.mem.span(path)) orelse return null };
+    }
+
+    fn next(self: *OpenDir) ?[]const u8 {
+        return self.dir.next();
+    }
+
+    fn close(self: *OpenDir) void {
+        self.dir.close();
+    }
+} else struct {
+    dir: *std.c.DIR,
+
+    fn open(path: [*:0]const u8) ?OpenDir {
+        return .{ .dir = std.c.opendir(path) orelse return null };
+    }
+
+    fn next(self: *OpenDir) ?[]const u8 {
+        while (std.c.readdir(self.dir)) |ent| {
+            const name = std.mem.sliceTo(&ent.name, 0);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            return name;
+        }
+        return null;
+    }
+
+    fn close(self: *OpenDir) void {
+        _ = std.c.closedir(self.dir);
+    }
+};
+
 pub export fn __home_rt_fs_readdir(p_opt: ?*const SimpleStr) callconv(.c) ?*PackedArray {
     var zbuf: [4096]u8 = undefined;
     const zp = pathToZ(p_opt, &zbuf) orelse return __home_rt_packed_arr_new(0);
-    const dir = std.c.opendir(zp) orelse return __home_rt_packed_arr_new(0);
-    defer _ = std.c.closedir(dir);
+    var dir = OpenDir.open(zp) orelse return __home_rt_packed_arr_new(0);
+    defer dir.close();
     const out = __home_rt_packed_arr_new(8) orelse return null;
-    while (std.c.readdir(dir)) |ent| {
-        const name = std.mem.sliceTo(&ent.name, 0);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+    while (dir.next()) |name| {
         if (strCopyNursery(name)) |ss| {
             _ = __home_rt_packed_arr_push(out, @intFromPtr(ss));
         }
@@ -7391,6 +7537,16 @@ const PathStat = struct { mode: u32, size: i64, mtime_sec: i64, mtime_nsec: i64 
 /// What is at a path, or at the end of its links when `follow` is set.
 /// On Linux `std.c` has `statx` and no `stat`.
 fn statPath(path: [*:0]const u8, follow: bool) ?PathStat {
+    if (comptime is_windows) {
+        const st = windows.stat(std.mem.span(path), follow) orelse return null;
+        const mode: u32 = switch (st.kind) {
+            .file => 0o100000,
+            .directory => 0o040000,
+            .symlink => 0o120000,
+            .character_device => 0o020000,
+        };
+        return .{ .mode = mode, .size = st.size, .mtime_sec = st.mtime_sec, .mtime_nsec = st.mtime_nsec };
+    }
     const flags: u32 = if (follow) 0 else std.c.AT.SYMLINK_NOFOLLOW;
     if (comptime @import("builtin").os.tag == .linux) {
         var stx: std.os.linux.Statx = undefined;
@@ -7439,6 +7595,7 @@ pub export fn __home_rt_fs_realpath(p_opt: ?*const SimpleStr) callconv(.c) ?*Sim
     var zbuf: [4096]u8 = undefined;
     const zp = pathToZ(p_opt, &zbuf) orelse return __home_rt_str_from_lit("", 0);
     var out_buf: [4096]u8 = undefined;
+    if (comptime is_windows) return strCopyNursery(windows.realpath(std.mem.span(zp), &out_buf) orelse (p_opt.?).slice());
     const res = realpath(zp, &out_buf) orelse return strCopyNursery((p_opt.?).slice());
     return strCopyNursery(std.mem.span(res));
 }
@@ -7447,6 +7604,7 @@ pub export fn __home_rt_fs_mkdtemp(prefix_opt: ?*const SimpleStr) callconv(.c) ?
     const sl = (prefix_opt orelse return __home_rt_str_from_lit("", 0)).slice();
     if (sl.len + 7 >= 4096) return __home_rt_str_from_lit("", 0);
     var tmpl: [4096]u8 = undefined;
+    if (comptime is_windows) return strCopyNursery(windows.mkdtemp(sl, &tmpl, fillCsprngBytes) orelse "");
     @memcpy(tmpl[0..sl.len], sl);
     @memcpy(tmpl[sl.len .. sl.len + 6], "XXXXXX");
     tmpl[sl.len + 6] = 0;
@@ -7457,32 +7615,31 @@ pub export fn __home_rt_fs_mkdtemp(prefix_opt: ?*const SimpleStr) callconv(.c) ?
 pub export fn __home_rt_fs_rmdir(p_opt: ?*const SimpleStr) callconv(.c) void {
     var zbuf: [4096]u8 = undefined;
     const zp = pathToZ(p_opt, &zbuf) orelse return;
-    _ = std.c.rmdir(zp);
+    removeDir(zp);
 }
 
 fn fsRmTreeZ(zp: [*:0]const u8, depth: u8) void {
     if (depth >= 64) return;
     const st = statPath(zp, false) orelse return;
     if ((st.mode & 0o170000) == 0o040000) {
-        if (std.c.opendir(zp)) |dir| {
-            defer _ = std.c.closedir(dir);
+        if (OpenDir.open(zp)) |opened| {
+            var dir = opened;
+            defer dir.close();
             const base = std.mem.span(zp);
             var child_buf: [4096]u8 = undefined;
-            while (std.c.readdir(dir)) |ent| {
-                const name = std.mem.sliceTo(&ent.name, 0);
-                if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-                const need_sep: usize = if (base.len > 0 and base[base.len - 1] != '/') 1 else 0;
+            while (dir.next()) |name| {
+                const need_sep: usize = if (base.len > 0 and !isPathSep(base[base.len - 1])) 1 else 0;
                 if (base.len + need_sep + name.len + 1 >= child_buf.len) continue;
                 @memcpy(child_buf[0..base.len], base);
-                if (need_sep == 1) child_buf[base.len] = '/';
+                if (need_sep == 1) child_buf[base.len] = if (is_windows) '\\' else '/';
                 @memcpy(child_buf[base.len + need_sep .. base.len + need_sep + name.len], name);
                 child_buf[base.len + need_sep + name.len] = 0;
                 fsRmTreeZ(@ptrCast(&child_buf), depth + 1);
             }
         }
-        _ = std.c.rmdir(zp);
+        removeDir(zp);
     } else {
-        _ = std.c.unlink(zp);
+        removeFile(zp);
     }
 }
 
@@ -7721,6 +7878,10 @@ pub export fn __home_rt_fs_symlink(target_opt: ?*const SimpleStr, link_opt: ?*co
     var z2: [4096]u8 = undefined;
     const zp1 = pathToZ(target_opt, &z1) orelse return;
     const zp2 = pathToZ(link_opt, &z2) orelse return;
+    if (comptime is_windows) {
+        _ = windows.symlink(std.mem.span(zp1), std.mem.span(zp2));
+        return;
+    }
     _ = symlink(zp1, zp2);
 }
 
@@ -7728,6 +7889,7 @@ pub export fn __home_rt_fs_readlink(p_opt: ?*const SimpleStr) callconv(.c) ?*Sim
     var zbuf: [4096]u8 = undefined;
     const zp = pathToZ(p_opt, &zbuf) orelse return __home_rt_str_from_lit("", 0);
     var out_buf: [4096]u8 = undefined;
+    if (comptime is_windows) return strCopyNursery(windows.readlink(std.mem.span(zp), &out_buf) orelse "");
     const n = readlink(zp, &out_buf, out_buf.len);
     if (n <= 0) return __home_rt_str_from_lit("", 0);
     return strCopyNursery(out_buf[0..@intCast(n)]);
@@ -7736,12 +7898,20 @@ pub export fn __home_rt_fs_readlink(p_opt: ?*const SimpleStr) callconv(.c) ?*Sim
 pub export fn __home_rt_fs_chmod(p_opt: ?*const SimpleStr, mode_raw: i64) callconv(.c) void {
     var zbuf: [4096]u8 = undefined;
     const zp = pathToZ(p_opt, &zbuf) orelse return;
+    if (comptime is_windows) {
+        _ = windows.chmod(std.mem.span(zp), @truncate(@as(u64, @bitCast(mode_raw))));
+        return;
+    }
     _ = chmod(zp, @truncate(@as(u64, @bitCast(mode_raw))));
 }
 
 pub export fn __home_rt_fs_truncate(p_opt: ?*const SimpleStr, len_raw: i64) callconv(.c) void {
     var zbuf: [4096]u8 = undefined;
     const zp = pathToZ(p_opt, &zbuf) orelse return;
+    if (comptime is_windows) {
+        _ = windows.truncate(std.mem.span(zp), @max(len_raw, 0));
+        return;
+    }
     _ = truncate(zp, if (len_raw < 0) 0 else len_raw);
 }
 
@@ -7774,6 +7944,7 @@ pub export fn __home_rt_os_totalmem() callconv(.c) i64 {
         }
         return 0;
     }
+    if (comptime is_windows) return windows.totalMemory();
     const pages = sysconf(85); // _SC_PHYS_PAGES on Linux
     const pgsz = sysconf(30); // _SC_PAGESIZE on Linux
     if (pages > 0 and pgsz > 0) return @as(i64, @intCast(pages)) * @as(i64, @intCast(pgsz));
@@ -7781,10 +7952,12 @@ pub export fn __home_rt_os_totalmem() callconv(.c) i64 {
 }
 
 pub export fn __home_rt_process_pid() callconv(.c) i64 {
+    if (comptime is_windows) return windows.pid();
     return @intCast(getpid());
 }
 
 pub export fn __home_rt_process_ppid() callconv(.c) i64 {
+    if (comptime is_windows) return windows.parentPid();
     return @intCast(getppid());
 }
 
@@ -8209,12 +8382,17 @@ extern "c" fn utimes(path: [*:0]const u8, times: *const [2]std.c.timeval) c_int;
 pub export fn __home_rt_fs_access(p_opt: ?*const SimpleStr, mode_raw: i64) callconv(.c) i64 {
     var zbuf: [4096]u8 = undefined;
     const zp = pathToZ(p_opt, &zbuf) orelse return -1;
+    if (comptime is_windows) return if (windows.access(std.mem.span(zp), mode_raw & 2 != 0)) 0 else -1;
     return if (access(zp, @intCast(mode_raw)) == 0) 0 else -1;
 }
 
 pub export fn __home_rt_fs_utimes(p_opt: ?*const SimpleStr, atime_s: f64, mtime_s: f64) callconv(.c) void {
     var zbuf: [4096]u8 = undefined;
     const zp = pathToZ(p_opt, &zbuf) orelse return;
+    if (comptime is_windows) {
+        _ = windows.utimes(std.mem.span(zp), atime_s, mtime_s);
+        return;
+    }
     const a_sec_f = @floor(atime_s);
     const m_sec_f = @floor(mtime_s);
     const tv = [2]std.c.timeval{
@@ -8225,11 +8403,18 @@ pub export fn __home_rt_fs_utimes(p_opt: ?*const SimpleStr, atime_s: f64, mtime_
 }
 
 pub export fn __home_rt_os_release() callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) {
+        var buf: [64]u8 = undefined;
+        return strCopyNursery(windows.release(&buf));
+    }
     const u = std.posix.uname();
     return strCopyNursery(std.mem.sliceTo(&u.release, 0));
 }
 
 pub export fn __home_rt_os_machine() callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) {
+        return strCopyNursery(windows.machine());
+    }
     const u = std.posix.uname();
     return strCopyNursery(std.mem.sliceTo(&u.machine, 0));
 }
@@ -8247,6 +8432,7 @@ pub export fn __home_rt_os_uptime() callconv(.c) i64 {
         }
         return 0;
     }
+    if (comptime is_windows) return windows.uptimeSeconds();
     var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
     if (std.c.clock_gettime(.MONOTONIC, &ts) == 0 and ts.sec > 0) return @intCast(ts.sec);
     return 0;
@@ -8255,13 +8441,18 @@ pub export fn __home_rt_os_uptime() callconv(.c) i64 {
 extern "c" fn getloadavg(loadavg: [*]f64, nelem: c_int) c_int;
 
 pub export fn __home_rt_os_version() callconv(.c) ?*SimpleStr {
+    if (comptime is_windows) {
+        var buf: [1024]u8 = undefined;
+        return strCopyNursery(windows.version(&buf));
+    }
     const u = std.posix.uname();
     return strCopyNursery(std.mem.sliceTo(&u.version, 0));
 }
 
 pub export fn __home_rt_os_loadavg() callconv(.c) ?*PackedArray {
     var av = [3]f64{ 0.0, 0.0, 0.0 };
-    _ = getloadavg(&av, 3);
+    // Windows keeps no load average, and Node reports zeros there.
+    if (comptime !is_windows) _ = getloadavg(&av, 3);
     const arr = __home_rt_packed_arr_new(3) orelse return null;
     for (av) |v| _ = __home_rt_packed_arr_push(arr, @bitCast(v));
     return arr;
@@ -8944,6 +9135,7 @@ pub export fn __home_rt_os_freemem() callconv(.c) i64 {
         }
         return 0;
     }
+    if (comptime is_windows) return windows.freeMemory();
     const pages = sysconf(86); // _SC_AVPHYS_PAGES on Linux
     const pgsz = sysconf(30); // _SC_PAGESIZE on Linux
     if (pages > 0 and pgsz > 0) return @as(i64, @intCast(pages)) * @as(i64, @intCast(pgsz));
