@@ -109364,7 +109364,7 @@ pub const Checker = struct {
         if ((try self.constructorVisibilityMismatch(source_t, target_t)) != null) return false;
         if (try self.nestedSignatureKindMismatch(source_t, target_t, 0)) return false;
         if (!try self.signaturePredicatesAssignable(source_t, target_t)) return false;
-        if (!try self.signatureThisTypesAssignable(source_t, target_t)) return false;
+        if (!try self.signatureThisTypesAssignable(source_t, target_t, self.strict_flags.strict_function_types)) return false;
         if (self.bareSignatureMissingRequiredObjectMembers(source_t, target_t)) return false;
         if (!try self.objectMemberSignatureThisTypesAssignable(source_t, target_t)) return false;
         if (try self.overloadedSignatureSetRelation(source_t, target_t)) |ok| return ok;
@@ -111488,13 +111488,18 @@ pub const Checker = struct {
         return payload.this_type;
     }
 
-    fn signatureThisTypesAssignable(self: *Checker, source_t: TypeId, target_t: TypeId) CheckError!bool {
+    /// Whether the `this` a source signature needs fits the one its target
+    /// is called with. Unless `strict_variance`, as in tsc's
+    /// `compareSignaturesRelated`, either may be the narrower one.
+    fn signatureThisTypesAssignable(self: *Checker, source_t: TypeId, target_t: TypeId, strict_variance: bool) CheckError!bool {
         if (!self.interner.isSignature(source_t) or !self.interner.isSignature(target_t)) return true;
         const source_this_raw = self.signatureThisParam(source_t) orelse return true;
         if (source_this_raw == types.Primitive.void_t) return true;
         const target_this_raw = self.signatureThisParam(target_t) orelse return true;
         const source_this = self.thisTypeMarkerConstraint(source_this_raw) orelse source_this_raw;
         const target_this = self.thisTypeMarkerConstraint(target_this_raw) orelse target_this_raw;
+        if (!strict_variance and
+            (self.engine.isAssignableTo(source_this, target_this) catch return error.OutOfMemory)) return true;
         return self.engine.isAssignableTo(target_this, source_this) catch return error.OutOfMemory;
     }
 
@@ -111781,7 +111786,9 @@ pub const Checker = struct {
             for (source_members) |sm| {
                 if (sm.name != tm.name) continue;
                 if (!self.interner.isSignature(sm.type) or !self.interner.isSignature(tm.type)) break;
-                if (!try self.signatureThisTypesAssignable(sm.type, tm.type)) return false;
+                // Methods stay bivariant under strictFunctionTypes.
+                const strict_variance = self.strict_flags.strict_function_types and !tm.is_method;
+                if (!try self.signatureThisTypesAssignable(sm.type, tm.type, strict_variance)) return false;
                 break;
             }
         }
@@ -188838,7 +188845,7 @@ pub const Checker = struct {
         // signature even when its ordinary parameters/return type match.
         // Dropping a branch based only on erased payloads can invent a
         // narrowing promise or discard a required receiver.
-        if (!(self.signatureThisTypesAssignable(source, target) catch false)) return false;
+        if (!(self.signatureThisTypesAssignable(source, target, true) catch false)) return false;
         const t_ret = self.interner.signatureReturn(target) orelse types.Primitive.any;
         if (t_ret != types.Primitive.void_t and t_ret != types.Primitive.any and
             !(self.signaturePredicatesAssignable(source, target) catch false)) return false;
@@ -214890,7 +214897,7 @@ pub const Checker = struct {
 
     fn functionExpressionParametersAssignableToTarget(self: *Checker, source_t: TypeId, target_t: TypeId) CheckError!bool {
         if (!self.interner.isSignature(source_t) or !self.interner.isSignature(target_t)) return true;
-        if (!try self.signatureThisTypesAssignable(source_t, target_t)) return false;
+        if (!try self.signatureThisTypesAssignable(source_t, target_t, self.strict_flags.strict_function_types)) return false;
         if (self.generic_signature_params.get(source_t) != null and
             self.generic_signature_params.get(target_t) != null)
         {
@@ -220886,7 +220893,7 @@ pub const Checker = struct {
         source: TypeId,
         target: TypeId,
     ) CheckError!?DiagnosticChainEntry {
-        if (try self.signatureThisTypesAssignable(source, target)) return null;
+        if (try self.signatureThisTypesAssignable(source, target, self.strict_flags.strict_function_types)) return null;
         const arena = self.diag_arena.allocator();
         var entry: DiagnosticChainEntry = .{
             .code = TsCodes.signature_this_types_incompatible,
@@ -321463,6 +321470,27 @@ test "checker: parity final generic thenables validate explicit this for calls a
         TsCodes.this_context_not_assignable,
         "The 'this' context of type 'EPromise<number, string>' is not assignable to method's 'this' of type 'EPromise<never, string>'.",
     ));
+}
+
+test "checker: the this parameters of methods compare in either direction" {
+    const source =
+        \\interface P { m(this: { a: 1 }): void } interface Q { m(this: { a: 1; b: 2 }): void } interface Z { m(this: { c: 3 }): void }
+        \\declare let p: P, q: Q, z: Z; p = q; q = p;
+        \\class E<L, A> { x: L; y: A; m(this: E<never, A>): A { return null as any; } }
+        \\declare const e: E<number, never>; const f: E<number, string> = e;
+        \\p = z;
+        \\interface P1 { m: (this: { a: 1 }) => void } interface Q1 { m: (this: { a: 1; b: 2 }) => void }
+        \\declare let p1: P1, q1: Q1; q1 = p1; p1 = q1;
+    ;
+    for ([_]bool{ false, true }) |strict_function_types| {
+        const b = try newBoundSetup(source);
+        defer destroyBoundSetup(b);
+        b.base.checker.setStrictFlags(.{ .strict_function_types = strict_function_types });
+        try b.base.checker.checkSourceFile(b.base.root);
+        // `p = z`, and `p1 = q1` when functions in properties are strict.
+        try T.expectEqual(@as(usize, if (strict_function_types) 2 else 1), checkerCountCode(b.base, TsCodes.type_not_assignable));
+        try T.expectEqual(@as(usize, if (strict_function_types) 2 else 1), b.base.checker.diagnostics.items.len);
+    }
 }
 
 test "checker: generic intersection inference uses array iteration elements" {
