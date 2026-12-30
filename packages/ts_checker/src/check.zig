@@ -13170,7 +13170,7 @@ pub const Checker = struct {
                     try self.applyInstanceofFallthroughJoin(i.cond);
                     try self.applyConditionalIdentifierAssignmentFlow(node, &incoming_assignments);
                     if (then_flow.changed.count() != 0) {
-                        var skipped = try self.snapshotGuardBranch(i.cond, false, null);
+                        var skipped = try self.snapshotGuardBranch(i.cond, false, null, true);
                         defer skipped.deinit(self.gpa);
                         std.mem.swap(@TypeOf(skipped.members), &else_flow.end, &skipped.members);
                         try self.joinMemberBranchFlows(&then_flow, &else_flow);
@@ -159331,11 +159331,12 @@ pub const Checker = struct {
         first: NodeId,
         first_when_true: bool,
         second: ?NodeId,
+        second_when_true: bool,
     ) CheckError!FlowNarrowSnapshot {
         try self.pushNarrowScope();
         defer self.popNarrowScope();
         try self.applyTypeGuard(first, first_when_true);
-        if (second) |node| try self.applyTypeGuard(node, true);
+        if (second) |node| try self.applyTypeGuard(node, second_when_true);
 
         var snapshot: FlowNarrowSnapshot = .{};
         errdefer snapshot.deinit(self.gpa);
@@ -159350,21 +159351,41 @@ pub const Checker = struct {
         return snapshot;
     }
 
-    fn applyTrueOrBranchJoin(self: *Checker, lhs: NodeId, rhs: NodeId) CheckError!void {
-        var lhs_true = try self.snapshotGuardBranch(lhs, true, null);
-        defer lhs_true.deinit(self.gpa);
-        var rhs_true = try self.snapshotGuardBranch(lhs, false, rhs);
-        defer rhs_true.deinit(self.gpa);
+    /// `a || b` holds through `a`, or through `b` once `a` failed; `a && b`
+    /// fails the same two ways. A reference both ways narrow has the union.
+    /// `let x: string | boolean;` that nothing assigns reads as its declared type.
+    fn variableIsNeverAssigned(self: *Checker, node: NodeId, name: hir_mod.StringId) CheckError!bool {
+        const decl = self.visibleVariableDeclarationBefore(node, name) orelse return false;
+        switch (self.hir.kindOf(decl)) {
+            .let_decl, .var_decl => {},
+            else => return false,
+        }
+        if (hir_mod.varDeclOf(self.hir, decl).init != hir_mod.none_node_id or
+            self.declarationSourceHasLeadingDeclare(decl) or self.declarationLineHasDeclare(decl)) return false;
+        const parent = self.hir.parentOf(decl);
+        if (parent != hir_mod.none_node_id) switch (self.hir.kindOf(parent)) {
+            .for_of_stmt, .for_in_stmt => return false,
+            else => {},
+        };
+        return (try self.identifierWriteSummary()).get(name) == null;
+    }
 
-        var name_it = lhs_true.names.iterator();
+    fn applyGuardBranchJoin(self: *Checker, lhs: NodeId, rhs: NodeId, when_true: bool) CheckError!void {
+        var lhs_branch = try self.snapshotGuardBranch(lhs, when_true, null, when_true);
+        defer lhs_branch.deinit(self.gpa);
+        var rhs_branch = try self.snapshotGuardBranch(lhs, !when_true, rhs, when_true);
+        defer rhs_branch.deinit(self.gpa);
+
+        var name_it = lhs_branch.names.iterator();
         while (name_it.next()) |entry| {
-            const rhs_t = rhs_true.names.get(entry.key_ptr.*) orelse continue;
+            const rhs_t = rhs_branch.names.get(entry.key_ptr.*) orelse continue;
+            if (!when_true and try self.variableIsNeverAssigned(rhs, entry.key_ptr.*)) continue;
             const joined = try self.internConditionalUnion(&.{ entry.value_ptr.*, rhs_t });
             try self.recordNarrow(entry.key_ptr.*, joined);
         }
-        var member_it = lhs_true.members.iterator();
+        var member_it = lhs_branch.members.iterator();
         while (member_it.next()) |entry| {
-            const rhs_t = rhs_true.members.get(entry.key_ptr.*) orelse continue;
+            const rhs_t = rhs_branch.members.get(entry.key_ptr.*) orelse continue;
             const joined = try self.internConditionalUnion(&.{ entry.value_ptr.*, rhs_t });
             try self.recordMemberNarrow(entry.key_ptr.*, joined);
         }
@@ -159814,6 +159835,8 @@ pub const Checker = struct {
                         return;
                     } else if (try self.applyFalseAndEqualityChain(l.lhs, l.rhs)) {
                         return;
+                    } else {
+                        try self.applyGuardBranchJoin(l.lhs, l.rhs, false);
                     }
                     return;
                 },
@@ -159822,7 +159845,7 @@ pub const Checker = struct {
                         if (try self.applyTrueOrTypeofChain(l.lhs, l.rhs)) return;
                         if (try self.applyTrueOrEqualityChain(l.lhs, l.rhs)) return;
                         if (try self.applyTrueOrPredicateCallChain(l.lhs, l.rhs)) return;
-                        try self.applyTrueOrBranchJoin(l.lhs, l.rhs);
+                        try self.applyGuardBranchJoin(l.lhs, l.rhs, true);
                     } else {
                         try self.applyTypeGuard(l.lhs, false);
                         try self.applyTypeGuard(l.rhs, false);
@@ -336160,6 +336183,19 @@ test "checker: an assignment in a condition narrows its target" {
     const b = try newBoundSetup(
         \\type M = { v: number }; declare function next(): M | null; let m: M | null; while ((m = next())) m.v.toFixed(); if ((m = next())) { m.v.toFixed(); } for (; (m = next()); ) m.v.toFixed(); let k: M | null; if ((k = next()) && k.v) k.v.toFixed(); function f() { let n: M | null; while ((n = next()) !== null) n.v.toFixed(); let o: M | undefined | null; if (!(o = next())) return 0; return o.v; } f().toFixed();
         \\if ((m = next())) { const bad: string = m.v; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: the else of a && check keeps what either side can leave" {
+    const b = try newBoundSetup(
+        \\type J = { a: number } | string | null; function f(x: J) { if (x && typeof x === "object") { x.a.toFixed(); } else { const y: string | null = x; } } function g(x: J) { if (x !== null && typeof x !== "string") return x.a; const y: string | null = x; return 0; } function h(x: J) { return x && typeof x === "object" ? x.a : x === null ? 0 : x.length; }
+        \\function k(x: J) { if (x && typeof x === "object") { x.a; } else { const bad: string = x; } }
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
