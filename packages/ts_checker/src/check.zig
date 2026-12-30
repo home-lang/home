@@ -44482,7 +44482,10 @@ pub const Checker = struct {
                         if (self.interner.pool.flagsOf(narrowed_object_target).is_union) {
                             break :blk try self.unionObjectMethodParameterType(object_node, parent, node, p, narrowed_object_target);
                         }
-                        const member_name = self.propertyNameFromKeyNode(property.key) orelse break :blk null;
+                        const member_name = (if (property.is_computed)
+                            try self.classMemberNameFromPropertyKey(property.key, true)
+                        else
+                            self.propertyNameFromKeyNode(property.key)) orelse break :blk null;
                         object_member_target = try self.contextualObjectLiteralMemberTarget(narrowed_object_target, member_name);
                         if (object_member_target == null and !object_context_claimed) {
                             object_member_target = try self.programContextualObjectLiteralMemberType(object_node, member_name);
@@ -179802,8 +179805,11 @@ pub const Checker = struct {
             const property = hir_mod.objectPropertyOf(self.hir, property_node);
             const value_kind = self.hir.kindOf(property.value);
             if (value_kind != .fn_decl and value_kind != .fn_expr and value_kind != .arrow_fn) continue;
-            if (property.is_computed) continue;
-            const name = self.propertyNameFromKeyNode(property.key) orelse continue;
+            // `{ [Symbol.toPrimitive]: hint => 1 }` has a known name too.
+            const name = (if (property.is_computed)
+                try self.classMemberNameFromPropertyKey(property.key, true)
+            else
+                self.propertyNameFromKeyNode(property.key)) orelse continue;
             const member_t = (try self.contextualObjectLiteralMemberTarget(target_t, name)) orelse continue;
             const signature = self.firstSignatureType(member_t) orelse continue;
             const val_t = self.hir.typeOf(property.value);
@@ -336737,4 +336743,17 @@ test "checker: a method takes only known keys of its own type parameter" {
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
     try T.expectEqualStrings("Argument of type 'string' is not assignable to parameter of type 'keyof T'.", b.base.checker.diagnostics.items[0].message);
+}
+
+test "checker: a callback under a symbol key gets its parameter type" {
+    const b = try newBoundSetup(
+        \\interface P { [Symbol.toPrimitive]: (h: string) => string; n: (x: number) => number } const p: P = { [Symbol.toPrimitive]: h => h.toUpperCase(), n: x => x + 1 }; declare function f(p: P): void; f({ [Symbol.toPrimitive]: h => h.trim(), ["n"]: x => x + 1 });
+        \\f({ [Symbol.toPrimitive]: h => h.nope, n: x => x });
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
