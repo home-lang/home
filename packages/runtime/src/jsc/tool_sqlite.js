@@ -138,7 +138,7 @@ globalThis.__home_tool_sqlite_factory = function(native, Buffer) {
     toJSON() { const s = stmtState(this, true); return { sql: this.toString(), isFinalized: s.finalized, paramsCount: s.finalized ? 0 : this.paramsCount, columnNames: s.finalized ? [] : this.columnNames }; }
     get native() { unsupported('Home does not expose unsafe SQLite statement pointers'); }
     get columnTypes() { unsupported('SQLite columnTypes metadata is not implemented'); }
-    get declaredTypes() { unsupported('SQLite declaredTypes metadata is not implemented'); }
+    get declaredTypes() { const s = stmtState(this); return call({ op: 'statement_info', statement: s.id }).declared_types; }
   }
   class Database {
     constructor(path = ':memory:', options = {}) {

@@ -12,6 +12,7 @@ extern "c" fn sqlite3_extended_errcode(Db) c_int;
 extern "c" fn sqlite3_error_offset(Db) c_int;
 extern "c" fn sqlite3_get_autocommit(Db) c_int;
 extern "c" fn sqlite3_stmt_readonly(Stmt) c_int;
+extern "c" fn sqlite3_column_decltype(Stmt, c_int) [*c]const u8;
 extern "c" fn sqlite3_bind_parameter_name(Stmt, c_int) [*c]const u8;
 extern "c" fn sqlite3_expanded_sql(Stmt) [*c]u8;
 extern "c" fn sqlite3_free(?*anyopaque) void;
@@ -36,6 +37,7 @@ pub const Request = struct {
 pub const Response = struct {
     id: ?u64 = null,
     columns: ?[]const []const u8 = null,
+    declared_types: ?[]const ?[]const u8 = null,
     names: ?[]const ?[]const u8 = null,
     readonly: ?bool = null,
     reader: ?bool = null,
@@ -118,12 +120,17 @@ pub const Pool = struct {
         const count: usize = @intCast(statement_value.columnCount());
         const columns = try allocator.alloc([]const u8, count);
         for (columns, 0..) |*name, index| name.* = try allocator.dupe(u8, statement_value.columnName(@intCast(index)));
+        const declared_types = try allocator.alloc(?[]const u8, count);
+        for (declared_types, 0..) |*decl, index| {
+            const pointer = sqlite3_column_decltype(statement_value.stmt, @intCast(index));
+            decl.* = if (pointer == null) null else try allocator.dupe(u8, std.mem.span(pointer));
+        }
         const names = try allocator.alloc(?[]const u8, @intCast(statement_value.paramCount()));
         for (names, 1..) |*name, index| {
             const pointer = sqlite3_bind_parameter_name(statement_value.stmt, @intCast(index));
             name.* = if (pointer == null) null else try allocator.dupe(u8, std.mem.span(pointer));
         }
-        return .{ .columns = columns, .names = names, .readonly = sqlite3_stmt_readonly(statement_value.stmt) != 0, .reader = count > 0 };
+        return .{ .columns = columns, .declared_types = declared_types, .names = names, .readonly = sqlite3_stmt_readonly(statement_value.stmt) != 0, .reader = count > 0 };
     }
     fn wrapInteger(text: []const u8) !i64 {
         if (text.len == 0) return error.InvalidBinding;
@@ -342,7 +349,12 @@ test "native SQLite executes rows bindings changes and real constraint failures"
     const db = (try pool.perform(a, .{ .op = .open })).id.?;
     const created = try pool.perform(a, .{ .op = .exec, .database = db, .sql = "CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT UNIQUE); INSERT INTO items(value) VALUES ('one'); INSERT INTO items(value) VALUES ('two')" });
     try std.testing.expectEqual(@as(i64, 2), created.changes);
-    const stmt = (try pool.perform(a, .{ .op = .prepare, .database = db, .sql = "SELECT id, value FROM items WHERE id > ? ORDER BY id" })).id.?;
+    const stmt = (try pool.perform(a, .{ .op = .prepare, .database = db, .sql = "SELECT id, value, id + 1 AS next_id FROM items WHERE id > ? ORDER BY id" })).id.?;
+    const stmt_info = try pool.perform(a, .{ .op = .statement_info, .statement = stmt });
+    try std.testing.expectEqual(@as(usize, 3), stmt_info.declared_types.?.len);
+    try std.testing.expectEqualStrings("INTEGER", stmt_info.declared_types.?[0].?);
+    try std.testing.expectEqualStrings("TEXT", stmt_info.declared_types.?[1].?);
+    try std.testing.expectEqual(@as(?[]const u8, null), stmt_info.declared_types.?[2]);
     const result = try pool.perform(a, .{ .op = .execute, .statement = stmt, .bindings = .{ .specified = true, .values = &.{.{ .kind = .integer, .value = "0" }} } });
     try std.testing.expectEqual(@as(usize, 2), result.rows.?.len);
     try std.testing.expectEqualStrings("1", result.rows.?[0][0].value);

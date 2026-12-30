@@ -1490,7 +1490,7 @@ pub fn build(b: *std.Build) void {
         const sqlite_unsupported = b.addRunArtifact(exe);
         sqlite_unsupported.setCwd(b.path("packages/runtime/test/tool_modules"));
         sqlite_unsupported.addArgs(&.{ "run-profile", "bun_sqlite_unsupported.mjs" });
-        sqlite_unsupported.expectStdOutEqual("HOME SQLITE UNSUPPORTED 12 REFUSALS OK\n");
+        sqlite_unsupported.expectStdOutEqual("HOME SQLITE UNSUPPORTED 11 REFUSALS OK\n");
         home_runtime_smoke_step.dependOn(&sqlite_unsupported.step);
 
         const tool_dns_tests = b.addTest(.{

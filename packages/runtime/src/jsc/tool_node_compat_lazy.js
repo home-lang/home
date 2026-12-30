@@ -13528,12 +13528,16 @@ globalThis.__home_tool_init_app_bunfile = function(deps) {
     BunFile.prototype.writer = function fileWriter() {
       const s = getBunFileState(this);
       const chunks = [];
+      let hasFlushed = false;
       let ended = false;
       const flushSync = () => {
         const total = chunks.reduce((acc, b) => acc + b.byteLength, 0);
-        if (chunks.length > 0 || !ended) {
+        if (chunks.length > 0 || (!hasFlushed && !ended)) {
           const out = chunks.length > 0 ? concatUint8(chunks) : new Uint8Array(0);
-          fs.writeFileSync(s.path, BufferCtor.from(out.buffer, out.byteOffset, out.byteLength));
+          const buf = BufferCtor.from(out.buffer, out.byteOffset, out.byteLength);
+          if (hasFlushed) fs.appendFileSync(s.path, buf);
+          else fs.writeFileSync(s.path, buf);
+          hasFlushed = true;
           chunks.length = 0;
         }
         return total;

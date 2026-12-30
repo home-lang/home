@@ -17,13 +17,18 @@ try {
   const stmt = db.prepare('SELECT 1');
   unsupported(() => stmt.native);
   unsupported(() => stmt.columnTypes);
-  unsupported(() => stmt.declaredTypes);
+  const exprDecl = stmt.declaredTypes;
+  if (!Array.isArray(exprDecl) || exprDecl.length !== 1 || exprDecl[0] !== null) throw new Error('Expected [null] declaredTypes for expression');
   stmt.finalize();
   unsupported(() => Database.setCustomSQLite('must-not-load'));
   unsupported(() => Database.deserialize(new Uint8Array(0)));
-  db.run('CREATE TABLE x(n INTEGER)');
-  unsupported(() => db.transaction(async () => { db.run('INSERT INTO x VALUES(1)'); })());
+  db.run('CREATE TABLE x(n INTEGER, label TEXT)');
+  const typedStmt = db.prepare('SELECT n, label FROM x');
+  const typedDecl = typedStmt.declaredTypes;
+  if (typedDecl[0] !== 'INTEGER' || typedDecl[1] !== 'TEXT') throw new Error('Unexpected declaredTypes for table columns');
+  typedStmt.finalize();
+  unsupported(() => db.transaction(async () => { db.run('INSERT INTO x VALUES(1, \'a\')'); })());
   if (db.query('SELECT COUNT(*) AS n FROM x').get().n !== 0) throw new Error('Refused async transaction committed writes');
-  if (refusals !== 12) throw new Error('Incomplete unsupported-profile checks');
-  console.log('HOME SQLITE UNSUPPORTED 12 REFUSALS OK');
+  if (refusals !== 11) throw new Error('Incomplete unsupported-profile checks');
+  console.log('HOME SQLITE UNSUPPORTED 11 REFUSALS OK');
 } finally { db.close(true); }
