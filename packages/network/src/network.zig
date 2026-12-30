@@ -369,6 +369,14 @@ pub const TcpListener = struct {
     /// Bind using an explicitly supplied I/O implementation.
     pub fn bindWithIo(io: std.Io, address: Address) !TcpListener {
         const io_address = address.toIo();
+        if (comptime builtin.os.tag == .windows) {
+            // std.Io binds listeners there in a mode that shares a live port
+            // with another listener. A plain bind refuses, so try that first.
+            if (io_address.getPort() != 0) {
+                const probe = try io_address.bind(io, .{ .mode = .stream, .protocol = .tcp });
+                probe.close(io);
+            }
+        }
         const server = try io_address.listen(io, .{
             .kernel_backlog = 128,
             // std.Io enables SO_REUSEPORT together with SO_REUSEADDR here,
