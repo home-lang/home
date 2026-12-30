@@ -53,7 +53,10 @@ appendFileSync(process.env.TS_EXACT_LOG, JSON.stringify({
     );
 
     expect(command.exitCode).toBe(0);
-    expect(command.stderr.toString()).toBe("");
+    // On a busy machine a run lasts long enough for run-bounded to report its memory.
+    const unexpected = command.stderr.toString().split("\n")
+      .filter((line) => !line.startsWith("run-bounded: peak tree footprint "));
+    expect(unexpected.join("\n")).toBe("");
     expect(command.stdout.toString()).toContain("START=5 LIMIT=2");
     expect(command.stdout.toString()).toContain("START=7 LIMIT=2");
     expect(command.stdout.toString()).toContain("START=9 LIMIT=1");
