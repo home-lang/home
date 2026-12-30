@@ -49,6 +49,11 @@ description: "Normative architecture invariants, canonical package owners, cache
 | `HOME_ZIG_TLS_ROOT` | `build.zig` | Overrides path to the `zig-tls` checkout (`pantry/zig-tls`, `$HOME/Code/Libraries/zig-tls`). |
 | `HOME_RUN_SOUND` | `src/main.zig` | `1` enables `home.sound` (`HM9001`–`HM9009`) by default. |
 | `HOME_CALLS` | `src/main.zig` | `1` appends opt-in local CLI timing/command records to `~/.home/calls.jsonl` (never transmitted). |
+| `HOME_RT_LOCKDEP` | `packages/threading/src/lockdep.zig` | `1` or `strict` enables runtime lock-order inversion & waker-under-lock detection (`0 B` mapped when off). |
+| `HOME_PERF_WARN` | `packages/diagnostics/src/perf_alarms.zig` | `1` emits at most one `perf warning:` to stderr on unexplained compiler wall time or cache bypasses. |
+| `HOME_BUDGET_AUDIT` | `packages/types/src/budget_audit.zig` | Enables static transitive call-graph heap-allocation audit for `@budget(max_heap_allocs: 0)` roots. |
+| `HOME_TASKS_STATS` | `packages/async/src/clotmon.zig` | Emits zero-alloc `home.tasks.stats.v1` NDJSON scheduler telemetry lines. |
+| `NO_COLOR` / `FORCE_COLOR` | `packages/diagnostics/src/terminal_render.zig` | Controls ANSI emission (`no-color.org` precedence). |
 
 ## PR Review Checklist
 

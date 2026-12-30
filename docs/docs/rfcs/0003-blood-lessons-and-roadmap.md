@@ -84,3 +84,17 @@ Home intentionally **does not** adopt the following Blood choices:
 4. **Track 4 (P1)**: Static `needs`/`provide` capability system (`service`/`layer`) and Pantry/manifest `caps`, `allow_ffi`, `allow_callbacks`, and transitive `Grant` sandboxing.
 5. **Track 5 (P1/P2)**: External pruned cache (`~/.cache/home`, `home cache prune`), `Tape` property shrinking + `hm1_` replay tokens, deterministic `SimClock`/`SimFs`/`SimNet`, `verify` model checker (`Model`, `Proof`, `ReachTracker`), event-driven `TaskScope.raceAll`.
 6. **Track 6 (P2)**: `@derive(SoA)` & sandboxed `@deriver`, `std.hot` generational handle table, `home bench` & `home profile --save/--compare`, `--emit-header`, and CI ratchets.
+
+---
+
+## 4. Wave 2 Deep-Dive Additions (32 Additional High-Leverage Improvements)
+
+A deeper audit of Blood's runtime (`std/rt`), diagnostics (`compiler/diag`), emitter (`compiler/emit`), test runner (`compiler/runner`), `std/`, `pkg/`, and verification harnesses (`apps/bdev`, `tools/bconform`, `tools/diff-fuzz`) adds five concrete Wave 2 implementation groups:
+
+| Group | Wave 2 Additions | Target Home Owners |
+|---|---|---|
+| **W2.1 Runtime Reliability & OS** | Opt-in lock-order inversion detector (`HOME_RT_LOCKDEP=1\|strict`), async-signal-safe `SIGTERM` latch (`sigterm_latch`), adaptive zero-idle-CPU scheduler monitor (`Clotmon`), threadless indexed 4-ary `TimerHeap`, tri-state OS capability probing (`Caps`: `Yes`/`No`/`Denied`). | `packages/threading/`, `packages/signal/`, `packages/async/`, `packages/platform/` |
+| **W2.2 Diagnostics, Perf & Codegen** | Compiler perf alarms (`HOME_PERF_WARN=1`), deduplicated causal borrow/move notes, Scalpel 4-tier color depth (`Mono`/`C16`/`C256`/`Truecolor`) + `NO_COLOR`/`FORCE_COLOR` policy, terminal escape-sequence hazard sanitizer, contiguous 4/8-byte LE load merge (`byte_load_opt`), tamper-evident `OutputReceipt` link proof, static transitive heap-budget audit (`HOME_BUDGET_AUDIT`). | `packages/diagnostics/`, `packages/optimizer/`, `packages/cache/`, `packages/types/` |
+| **W2.3 Testing, Fuzzing & Bench** | ASCII RS/US framed test expect markers (`\x1eHOME_EXPECT_V2\x1f`), checkout-token `Gen` capability over `Tape` with `sometimes` coverage, interleaved ABBA statistical `strobe` benchmark runner with stdout checksum guard, cross-backend `diff-fuzz` program generator & `ddmin` shrinker. | `packages/testing/`, `packages/profiler/`, `packages/fuzz/` |
+| **W2.4 Data Structures & Security** | Hybrid dense-bitset / sparse-set `Worklist` & `IdSet` (`DenseSparse`), zero-copy streaming RFC 8259 `JsonFramer`, secret-safe `Redacted<T>` + accumulated layered config, comment-preserving CST TOML editor, probabilistic sketches (`BloomFilter`, `CountMinSketch`, `HyperLogLog`), non-page-crossing SIMD `loadTail`. | `packages/collections/`, `packages/json/`, `packages/config/`, `packages/toml/` |
+| **W2.5 Agent MCP, Migrations & CI** | Built-in `home mcp` JSON-RPC server (`home_map`, `home_show`, `home_guide`, `home_lint`), declarative `home rewrite` migration engine, deterministic SwiftPM C-ABI bridge generator (`home-swift`), monotonic CI TSV ratchet verifier, universal black-box CLI contract checker (`bconform` contract suite), and hermetic release artifact & `UPGRADE.md` validator. | `src/`, `packages/ffi/`, `scripts/`, `tools/ratchets/` |
