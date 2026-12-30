@@ -2378,6 +2378,7 @@ pub fn build(b: *std.Build) void {
 
     // TS-parity Phase 6 — conformance harness.
     const ts_conformance_pkg = createPackage(b, "packages/ts_conformance/src/ts_conformance.zig", target, optimize, zig_test_framework);
+    ts_conformance_pkg.link_libc = true;
     ts_conformance_pkg.addImport("hir", hir_pkg);
     ts_conformance_pkg.addImport("ts_driver", ts_driver_pkg);
     ts_conformance_pkg.addImport("ts_diagnostics", ts_diagnostics_pkg);
@@ -2407,6 +2408,7 @@ pub fn build(b: *std.Build) void {
 
     // TS-parity Phase 5 §11.6 — persistent compilation cache.
     const ts_cache_pkg = createPackage(b, "packages/ts_cache/src/ts_cache.zig", target, optimize, zig_test_framework);
+    ts_cache_pkg.link_libc = true;
     // ts_driver consumes ts_cache for the emitWithCache fast path.
     ts_driver_pkg.addImport("ts_cache", ts_cache_pkg);
     // ts_program uses ts_cache for the multi-file emitAllToCache path.
