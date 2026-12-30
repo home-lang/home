@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Run all TypeScript CLI compatibility suites against `home-tsc`.
 
-Supports both full mode (all 30 standalone `scripts/tests/test-ts-*.py` suites,
-used in CI) and `--fast` mode (high-signal subset for pre-commit hooks).
+Supports both full mode (every standalone `scripts/tests/test-ts-*.py` suite,
+used in CI) and `--fast` mode (high-signal subset for pre-commit hooks). A suite
+that requires `--mode` runs once per mode. `--shard I/N` runs one part of the
+list, so that CI can spread it over several machines.
 """
 from __future__ import annotations
 
@@ -11,9 +13,8 @@ import concurrent.futures
 import glob
 import os
 from pathlib import Path
+import re
 import shutil
-import signal
-import subprocess
 import sys
 import tempfile
 import time
@@ -46,22 +47,47 @@ EXCLUDED_SUITES = {
 }
 
 
+# The suites' recorded controls come from these two compilers.
+NATIVE_VERSION = "7.0.2"
+CLASSIC_VERSION = "5.7.3"
+FAILURE_LINES = 25
+
+
+def read_help(script: Path) -> str:
+    _, help_out, help_err = run_captured([sys.executable, str(script), "--help"], timeout=60)
+    return help_out + help_err
+
+
+def required_modes(help_txt: str) -> list[str]:
+    """Return the values of a required `--mode`; argparse brackets an optional one."""
+    usage = " ".join(help_txt.split("\n\n", 1)[0].split())
+    match = re.search(r"(?<!\[)--mode \{([^}]+)\}", usage)
+    return match[1].split(",") if match else []
+
+
+def parse_shard(value: str) -> tuple[int, int]:
+    match = re.fullmatch(r"([1-9]\d*)/([1-9]\d*)", value)
+    if not match or int(match[1]) > int(match[2]):
+        raise argparse.ArgumentTypeError(f"expected I/N with 1 <= I <= N, got {value!r}")
+    return int(match[1]), int(match[2])
+
+
 def run_suite(
     script: Path,
+    mode: str | None,
+    help_txt: str,
     home: Path,
     ref_native: Path,
     ref_classic: Path,
     out_root: Path,
     timeout: int,
 ) -> tuple[str, int, str, float]:
-    name = script.name
-    out_dir = out_root / name.removesuffix(".py")
-    _, help_out, help_err = run_captured(
-        [sys.executable, str(script), "--help"],
-        timeout=15,
-    )
-    help_txt = help_out + help_err
+    name = script.name if mode is None else f"{script.name} --mode {mode}"
+    label = script.stem if mode is None else f"{script.stem}-{mode}"
+    out_dir = out_root / label
     cmd = [sys.executable, str(script)]
+    if mode is not None:
+        cmd += ["--mode", mode]
     if "--home" in help_txt:
         cmd += ["--home", str(home)]
     if "--reference" in help_txt:
@@ -75,29 +101,46 @@ def run_suite(
     t0 = time.monotonic()
     rc, stdout, stderr = run_captured(cmd, timeout=timeout)
     dt = time.monotonic() - t0
+    logs = out_root / "logs"
+    logs.mkdir(exist_ok=True)
+    (logs / f"{label}.log").write_text(
+        f"$ {' '.join(cmd)}\nexit {rc} after {dt:.1f}s\n--- stdout\n{stdout}\n--- stderr\n{stderr}\n",
+        encoding="utf-8", errors="replace",
+    )
     lines = (stderr or stdout).strip().splitlines()
-    msg = lines[-1] if lines else ""
+    if rc == 0:
+        msg = lines[-1] if lines else ""
+    else:
+        # The last line alone is often only a closing bracket.
+        msg = "\n".join(f"      {line[:400]}" for line in lines[-FAILURE_LINES:])
     return (name, rc, msg, dt)
 
 
-def ensure_native_reference(native_path: Path) -> Path:
-    """Return an installed TypeScript 7.x CLI, bootstrapping via Pantry into a cache dir if needed."""
-    if native_path.is_file():
-        return native_path.resolve()
-    cache_root = Path.home() / ".cache/home-lang/ts-reference-7.0.2"
-    cached_tsc = cache_root / "node_modules/typescript/bin/tsc"
+def reference_path(version: str) -> Path:
+    return Path.home() / f".cache/home-lang/ts-reference-{version}/node_modules/typescript/bin/tsc"
+
+
+def ensure_reference(tsc: Path, version: str) -> Path:
+    """Return an installed TypeScript CLI, bootstrapping `version` into a cache dir if needed."""
+    if tsc.is_file():
+        return tsc.resolve()
+    cached_tsc = reference_path(version)
     if cached_tsc.is_file():
         return cached_tsc.resolve()
+    cache_root = cached_tsc.parents[3]
     cache_root.mkdir(parents=True, exist_ok=True)
     pkg_json = cache_root / "package.json"
-    pkg_json.write_text('{"name":"home-ts-reference","private":true,"dependencies":{"typescript":"7.0.2"}}\n', encoding="utf-8")
+    pkg_json.write_text(
+        f'{{"name":"home-ts-reference","private":true,"dependencies":{{"typescript":"{version}"}}}}\n',
+        encoding="utf-8",
+    )
     pantry = shutil.which("pantry")
     cmd = [pantry, "install"] if pantry else ["bun", "install", "--ignore-scripts"]
-    print(f"Bootstrapping TypeScript 7.0.2 reference compiler in {cache_root} via {cmd[0]}...", flush=True)
+    print(f"Bootstrapping TypeScript {version} reference compiler in {cache_root} via {cmd[0]}...", flush=True)
     proc = run_bounded(cmd, cwd=str(cache_root), timeout=180)
     if proc.timed_out or proc.returncode != 0 or not cached_tsc.is_file():
         raise SystemExit(
-            f"Failed to install TypeScript 7.0.2 reference compiler via {' '.join(cmd)}:\n{proc.stdout}\n{proc.stderr}"
+            f"Failed to install TypeScript {version} reference compiler via {' '.join(cmd)}:\n{proc.stdout}\n{proc.stderr}"
         )
     return cached_tsc.resolve()
 
@@ -110,29 +153,24 @@ def main() -> None:
         "--reference",
         dest="native",
         type=Path,
-        default=Path.home() / ".cache/home-lang/ts-reference-7.0.2/node_modules/typescript/bin/tsc",
+        default=reference_path(NATIVE_VERSION),
     )
     parser.add_argument(
         "--classic",
         type=Path,
-        default=Path("node_modules/typescript/bin/tsc"),
+        default=reference_path(CLASSIC_VERSION),
     )
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--fast", action="store_true", help="Run fast pre-commit subset")
     parser.add_argument("--jobs", type=int, default=min(2, max(1, (os.cpu_count() or 2) // 2)))
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--shard", type=parse_shard, default=(1, 1), metavar="I/N",
+                        help="Run only part I of N")
+    parser.add_argument("--list", action="store_true", help="Print the selected runs and exit")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
     home = args.home.resolve()
-    ref_classic = args.classic.resolve()
-    ref_native = ensure_native_reference(args.native)
-
-    if not home.is_file():
-        raise SystemExit(f"home-tsc not found at {home}; build with: zig build home-tsc -Doptimize=ReleaseFast -Denable_jsc=false")
-    if not ref_classic.is_file():
-        raise SystemExit(f"classic tsc not found at {ref_classic}; install deps via pantry")
-
     tests_dir = repo_root / "scripts/tests"
     if args.fast:
         scripts = [tests_dir / name for name in FAST_SUITES if (tests_dir / name).is_file()]
@@ -142,6 +180,21 @@ def main() -> None:
             for p in glob.glob(str(tests_dir / "test-ts-*.py"))
             if Path(p).name not in EXCLUDED_SUITES
         )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        helps = dict(zip(scripts, pool.map(read_help, scripts)))
+    runs = [(s, mode) for s in scripts for mode in (required_modes(helps[s]) or [None])]
+    index, count = args.shard
+    runs = runs[index - 1::count]
+    if args.list:
+        for script, mode in runs:
+            print(script.name if mode is None else f"{script.name} --mode {mode}")
+        return
+
+    if not home.is_file():
+        raise SystemExit(f"home-tsc not found at {home}; build with: zig build home-tsc -Doptimize=ReleaseFast -Denable_jsc=false")
+    ref_native = ensure_reference(args.native, NATIVE_VERSION)
+    ref_classic = ensure_reference(args.classic, CLASSIC_VERSION)
 
     temp_dir = None
     if args.output is not None:
@@ -164,19 +217,19 @@ def main() -> None:
         failed: list[tuple[str, int, str]] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futs = [
-                pool.submit(run_suite, s, home, ref_native, ref_classic, out_root, args.timeout)
-                for s in scripts
+                pool.submit(run_suite, s, mode, helps[s], home, ref_native, ref_classic, out_root, args.timeout)
+                for s, mode in runs
             ]
             for fut in concurrent.futures.as_completed(futs):
                 name, rc, msg, dt = fut.result()
                 if rc == 0:
                     passed.append(name)
-                    print(f"PASS  {name:44s} ({dt:5.1f}s) {msg[:80]}", flush=True)
+                    print(f"PASS  {name:60s} ({dt:5.1f}s) {msg[:80]}", flush=True)
                 else:
                     failed.append((name, rc, msg))
-                    print(f"FAIL  {name:44s} ({dt:5.1f}s) rc={rc}: {msg}", flush=True)
+                    print(f"FAIL  {name:60s} ({dt:5.1f}s) rc={rc}\n{msg}", flush=True)
         print(
-            f"\nTypeScript CLI compatibility: {len(passed)}/{len(scripts)} passed, {len(failed)} failed",
+            f"\nTypeScript CLI compatibility: {len(passed)}/{len(runs)} passed, {len(failed)} failed",
             flush=True,
         )
         if failed:
