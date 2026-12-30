@@ -9377,7 +9377,9 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     try testing.expect(__home_rt_os_parallelism() >= 1);
     try testing.expect(__home_rt_os_tmpdir().?.len > 0);
     try testing.expect(__home_rt_os_hostname().?.len > 0);
-    const fp = __home_rt_str_from_lit("/tmp/home_aot_rt_fs_unit_test.txt", 33);
+    // Windows has no `/tmp`.
+    const tmp = __home_rt_os_tmpdir().?;
+    const fp = __home_rt_str_concat_simple(tmp, __home_rt_str_from_lit("/home_aot_rt_fs_unit_test.txt", 29)).?;
     __home_rt_fs_write_str(fp, __home_rt_str_from_lit("hello", 5), 0);
     __home_rt_fs_write_str(fp, __home_rt_str_from_lit(" world", 6), 1);
     try testing.expectEqual(@as(i64, 1), __home_rt_fs_exists(fp));
@@ -9390,7 +9392,7 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     __home_rt_fs_unlink(fp);
     try testing.expectEqual(@as(i64, 0), __home_rt_fs_exists(fp));
     // mkdtemp + recursive rm + realpath
-    const td = __home_rt_fs_mkdtemp(__home_rt_str_from_lit("/tmp/home_aot_mkd_", 18)).?;
+    const td = __home_rt_fs_mkdtemp(__home_rt_str_concat_simple(tmp, __home_rt_str_from_lit("/home_aot_mkd_", 14))).?;
     try testing.expectEqual(@as(i64, 1), __home_rt_fs_exists(td));
     try testing.expectEqual(@as(i64, 1), __home_rt_fs_stat_i64(__home_rt_fs_stat_obj(td, 0), 2));
     try testing.expect(__home_rt_fs_realpath(td).?.len > 0);
@@ -9483,8 +9485,8 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     try testing.expectEqualStrings("16dbc8906763c7f048977a68f9d305f7", __home_rt_u8_to_hex(sc).?.slice());
     const hraw = __home_rt_crypto_hash_raw_str(0, __home_rt_str_from_lit("hello", 5)).?;
     try testing.expectEqualStrings("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", __home_rt_u8_to_hex(hraw).?.slice());
-    try testing.expectEqual(@as(i64, 0), __home_rt_fs_access(__home_rt_str_from_lit("/tmp", 4), 0));
-    try testing.expectEqual(@as(i64, -1), __home_rt_fs_access(__home_rt_str_from_lit("/tmp/nonexistent_home_aot_probe_999", 35), 0));
+    try testing.expectEqual(@as(i64, 0), __home_rt_fs_access(tmp, 0));
+    try testing.expectEqual(@as(i64, -1), __home_rt_fs_access(__home_rt_str_concat_simple(tmp, __home_rt_str_from_lit("/nonexistent_home_aot_probe_999", 31)), 0));
     try testing.expect(__home_rt_os_release().?.len > 0);
     try testing.expect(__home_rt_os_machine().?.len > 0);
     try testing.expect(__home_rt_os_uptime() > 0);
