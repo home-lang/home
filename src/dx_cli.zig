@@ -696,7 +696,16 @@ pub fn cacheCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, io
     defer allocator.free(cache_root);
 
     const max_bytes: u64 = max_gb *| (1024 * 1024 * 1024);
-    var files = std.ArrayList(struct { path: []u8, size: u64, mtime_ns: i96 }).empty;
+    const CacheFile = struct {
+        path: []u8,
+        size: u64,
+        mtime_ns: i96,
+
+        fn older(_: void, a: @This(), b: @This()) bool {
+            return a.mtime_ns < b.mtime_ns;
+        }
+    };
+    var files = std.ArrayList(CacheFile).empty;
     defer {
         for (files.items) |f| allocator.free(f.path);
         files.deinit(allocator);
@@ -733,11 +742,7 @@ pub fn cacheCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, io
     var removed: usize = 0;
     var reclaimed: u64 = 0;
     if (max_bytes == 0 or total > max_bytes) {
-        std.mem.sort(@TypeOf(files.items[0]), files.items, {}, struct {
-            fn lt(_: void, a: anytype, b: anytype) bool {
-                return a.mtime_ns < b.mtime_ns;
-            }
-        }.lt);
+        std.mem.sort(CacheFile, files.items, {}, CacheFile.older);
         var cur = total;
         for (files.items) |f| {
             if (cur <= target) break;
