@@ -7440,6 +7440,11 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, command, "cache")) {
+        try dx_cli.cacheCommand(allocator, args[2..], g_io);
+        return;
+    }
+
     if (std.mem.eql(u8, command, "docs")) {
         try docsCommand(allocator, args[2..]);
         return;

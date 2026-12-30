@@ -1,5 +1,9 @@
 const std = @import("std");
 const net = std.Io.net;
+pub const framed_key = @import("framed_key.zig");
+pub const CacheKeyBuilder = framed_key.CacheKeyBuilder;
+pub const resolveCacheRootAlloc = framed_key.resolveCacheRootAlloc;
+pub const pruneCacheDir = framed_key.pruneCacheDir;
 
 fn getTimestamp(io: std.Io) i64 {
     return std.Io.Clock.real.now(io).toSeconds();

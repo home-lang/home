@@ -656,6 +656,108 @@ pub fn guideCommand(args: []const [:0]const u8) !void {
     return error.UnknownTopic;
 }
 
+/// `home cache prune [--max-gb N] [--dry-run]` — manages external `~/.cache/home`.
+pub fn cacheCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, io: Io) !void {
+    if (args.len == 0 or !std.mem.eql(u8, args[0], "prune")) {
+        std.debug.print("Usage: home cache prune [--max-gb N] [--dry-run]\n", .{});
+        return error.InvalidArgument;
+    }
+    var max_gb: u64 = 10;
+    var dry_run = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--dry-run")) {
+            dry_run = true;
+        } else if (std.mem.eql(u8, args[i], "--max-gb") and i + 1 < args.len) {
+            i += 1;
+            max_gb = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArgument;
+        } else if (std.mem.startsWith(u8, args[i], "--max-gb=")) {
+            max_gb = std.fmt.parseInt(u64, args[i]["--max-gb=".len..], 10) catch return error.InvalidArgument;
+        } else {
+            return error.UnknownOption;
+        }
+    }
+
+    const cache_root = blk: {
+        if (std.c.getenv("HOME_CACHE_DIR")) |raw| {
+            const s = std.mem.span(raw);
+            if (s.len > 0) break :blk try allocator.dupe(u8, s);
+        }
+        if (std.c.getenv("XDG_CACHE_HOME")) |raw| {
+            const s = std.mem.span(raw);
+            if (s.len > 0) break :blk try std.fs.path.join(allocator, &.{ s, "home" });
+        }
+        if (std.c.getenv("HOME")) |raw| {
+            const s = std.mem.span(raw);
+            if (s.len > 0) break :blk try std.fs.path.join(allocator, &.{ s, ".cache", "home" });
+        }
+        break :blk try allocator.dupe(u8, ".home-cache");
+    };
+    defer allocator.free(cache_root);
+
+    const max_bytes: u64 = max_gb *| (1024 * 1024 * 1024);
+    var files = std.ArrayList(struct { path: []u8, size: u64, mtime_ns: i96 }).empty;
+    defer {
+        for (files.items) |f| allocator.free(f.path);
+        files.deinit(allocator);
+    }
+
+    const Collector = struct {
+        fn walk(alloc: std.mem.Allocator, io_ctx: Io, dir_path: []const u8, list: anytype) !void {
+            var dir = Io.Dir.cwd().openDir(io_ctx, dir_path, .{ .iterate = true }) catch return;
+            defer dir.close(io_ctx);
+            var it = dir.iterate();
+            while (try it.next(io_ctx)) |entry| {
+                const child = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
+                if (entry.kind == .directory) {
+                    defer alloc.free(child);
+                    try walk(alloc, io_ctx, child, list);
+                } else if (entry.kind == .file) {
+                    const st = Io.Dir.cwd().statFile(io_ctx, child, .{}) catch {
+                        alloc.free(child);
+                        continue;
+                    };
+                    try list.append(alloc, .{ .path = child, .size = st.size, .mtime_ns = st.mtime.nanoseconds });
+                } else {
+                    alloc.free(child);
+                }
+            }
+        }
+    };
+    try Collector.walk(allocator, io, cache_root, &files);
+
+    var total: u64 = 0;
+    for (files.items) |f| total += f.size;
+
+    const target: u64 = if (max_bytes == 0) 0 else (max_bytes * 85) / 100;
+    var removed: usize = 0;
+    var reclaimed: u64 = 0;
+    if (max_bytes == 0 or total > max_bytes) {
+        std.mem.sort(@TypeOf(files.items[0]), files.items, {}, struct {
+            fn lt(_: void, a: anytype, b: anytype) bool {
+                return a.mtime_ns < b.mtime_ns;
+            }
+        }.lt);
+        var cur = total;
+        for (files.items) |f| {
+            if (cur <= target) break;
+            if (!dry_run) Io.Dir.cwd().deleteFile(io, f.path) catch continue;
+            cur -|= f.size;
+            reclaimed += f.size;
+            removed += 1;
+        }
+    }
+
+    std.debug.print("Cache {s}: scanned {d} files ({d} bytes), {s} {d} files ({d} bytes)\n", .{
+        cache_root,
+        files.items.len,
+        total,
+        if (dry_run) "would remove" else "removed",
+        removed,
+        reclaimed,
+    });
+}
+
 /// Lightweight phase profiler (`--self-profile` / `--self-profile-json`).
 pub const SelfProfiler = struct {
     pub const Phase = struct {
