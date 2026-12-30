@@ -90,8 +90,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (strictMode ? !Object.is(a[i], b[i]) : a[i] !== b[i]) return false;
         }
       } else {
-        const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-        const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+        const ua = (a instanceof Uint8Array) ? a : new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+        const ub = (b instanceof Uint8Array) ? b : new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
         if (ua.length > 0) {
           const nativeCmp = globalThis.__home_tool_buf_compare;
           if (typeof nativeCmp === 'function') {
@@ -105,6 +105,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
           }
         }
+      }
+      if (typeof a.length === 'number' && Object.keys(a).length === a.length && Object.keys(b).length === b.length &&
+          (!strictMode || (Object.getOwnPropertySymbols(a).length === 0 && Object.getOwnPropertySymbols(b).length === 0))) {
+        return true;
       }
       // Fall through to check extra own properties / symbols on TypedArray/Buffer/DataView
     }

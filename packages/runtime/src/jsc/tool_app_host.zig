@@ -876,7 +876,7 @@ fn statusReason(status: u16) []const u8 {
 /// How many requests run at once. More wait their turn, as in Bun.
 const MAX_FETCH_SLOTS = 256;
 /// A response is read no further than this ahead of whoever is reading it.
-const FETCH_LIVE_LIMIT = 1024 * 1024;
+const FETCH_LIVE_LIMIT = 4 * 1024 * 1024;
 const FETCH_DISK_THRESHOLD = 256 * 1024;
 
 const FetchSlot = struct {
@@ -934,14 +934,16 @@ const FetchSlot = struct {
     }
 
     fn pushLive(self: *FetchSlot, allocator: std.mem.Allocator, bytes: []const u8) !void {
+        var should_wake = false;
         {
             _ = c.pthread_mutex_lock(&self.lock);
             defer _ = c.pthread_mutex_unlock(&self.lock);
             while (self.live.items.len >= FETCH_LIVE_LIMIT and !self.cancelled) _ = c.pthread_cond_wait(&self.room, &self.lock);
             if (self.cancelled) return error.Cancelled;
+            should_wake = self.live.items.len == 0;
             try self.live.appendSlice(allocator, bytes);
         }
-        wakeEventLoop();
+        if (should_wake) wakeEventLoop();
     }
 };
 
@@ -1273,7 +1275,7 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
         return;
     }
 
-    var transfer_buf: [8192]u8 = undefined;
+    var transfer_buf: [64 * 1024]u8 = undefined;
     var decompress_state: std.http.Decompress = undefined;
     const reader = if (slot.decompress) blk: {
         const decompress_buf: []u8 = switch (response.head.content_encoding) {
@@ -1289,7 +1291,7 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
         // Nobody knows when this ends: an event stream may stay open for days.
         slot.head_ready.store(true, .release);
         wakeEventLoop();
-        var part: [64 * 1024]u8 = undefined;
+        var part: [256 * 1024]u8 = undefined;
         while (true) {
             var target = [_][]u8{&part};
             const n = reader.readVec(&target) catch |err| switch (err) {

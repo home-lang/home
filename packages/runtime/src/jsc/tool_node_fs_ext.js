@@ -4094,6 +4094,8 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
       this._constructCb = cb;
       this.open();
     };
+    const origFsReadForStream = fsMod.read;
+    const origFsCloseForStream = fsMod.close;
     const fsReadScratchPool = [];
     ReadStream.prototype._read = function _read(n) {
       if (typeof this.fd !== 'number') {
@@ -4164,6 +4166,16 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
         );
         return;
       }
+      if (useScratch && readFn === origFsReadForStream && typeof fsMod.readSync === 'function') {
+        const fd = this.fd;
+        setImmediate(() => {
+          let bytesRead;
+          try { bytesRead = fsMod.readSync(fd, buf, 0, toRead, posArg); }
+          catch (e) { onReadDone(e, 0, buf); return; }
+          onReadDone(null, bytesRead, buf);
+        });
+        return;
+      }
       readFn(this.fd, buf, 0, toRead, posArg, onReadDone);
     };
     ReadStream.prototype._destroy = function _destroy(err, cb) {
@@ -4179,6 +4191,15 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
             return;
           }
           const closeFn = (this._fs && this._fs.close) || fsMod.close;
+          if (!this._fs && closeFn === origFsCloseForStream && typeof fsMod.closeSync === 'function') {
+            setImmediate(() => {
+              let closeErr = null;
+              try { fsMod.closeSync(fd); } catch (e) { closeErr = e; }
+              this.fd = null;
+              cb(err || closeErr);
+            });
+            return;
+          }
           closeFn(fd, (closeErr) => {
             this.fd = null;
             cb(err || closeErr);
