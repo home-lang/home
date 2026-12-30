@@ -453,6 +453,23 @@ fn linkBunNative(b: *std.Build, m: *std.Build.Module, target: std.Build.Resolved
     return true;
 }
 
+/// Link zlib. Unix hosts have it; Windows has no system copy, so build it from a source checkout.
+/// `optimize` is separate from the build's own mode because this is third-party C.
+fn linkZlib(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const root_option = b.option([]const u8, "zlib-root", "Path to the zlib source checkout for Windows (defaults to HOME_ZLIB_ROOT or pantry/zlib)");
+    if (target.result.os.tag != .windows) return module.linkSystemLibrary("z", .{});
+    const root = root_option orelse b.graph.environ_map.get("HOME_ZLIB_ROOT") orelse "pantry/zlib";
+    const library = b.addLibrary(.{
+        .name = "z",
+        .linkage = .static,
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    for ([_][]const u8{ "adler32", "compress", "crc32", "deflate", "infback", "inffast", "inflate", "inftrees", "trees", "uncompr", "zutil" }) |name| {
+        library.root_module.addCSourceFile(.{ .file = .{ .cwd_relative = b.pathJoin(&.{ root, b.fmt("{s}.c", .{name}) }) }, .flags = &.{} });
+    }
+    module.linkLibrary(library);
+}
+
 /// The TLS sessions of zig-tls, with its assembly: what tool_tls_engine.zig builds on.
 fn createZigTls(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -725,6 +742,7 @@ pub fn build(b: *std.Build) void {
     const lexer_pkg = createPackage(b, "packages/lexer/src/lexer.zig", target, optimize, zig_test_framework);
     const ast_pkg = createPackage(b, "packages/ast/src/ast.zig", target, optimize, zig_test_framework);
     const parser_pkg = createPackage(b, "packages/parser/src/parser.zig", target, optimize, zig_test_framework);
+    parser_pkg.link_libc = true; // The module resolver looks files up with access().
     const diagnostics_pkg = createPackage(b, "packages/diagnostics/src/diagnostics.zig", target, optimize, zig_test_framework);
     const types_pkg = createPackage(b, "packages/types/src/type_system.zig", target, optimize, zig_test_framework);
     const interpreter_pkg = createPackage(b, "packages/interpreter/src/interpreter.zig", target, optimize, zig_test_framework);
@@ -772,6 +790,7 @@ pub fn build(b: *std.Build) void {
     }
     const cache_pkg = createPackage(b, "packages/cache/src/ir_cache.zig", target, optimize, zig_test_framework);
     const cache_driver_pkg = createPackage(b, "packages/cache/src/cache.zig", target, optimize, zig_test_framework);
+    cache_driver_pkg.link_libc = true; // getenv
     const incremental_cache_pkg = createPackage(b, "packages/cache/src/incremental.zig", target, optimize, zig_test_framework);
     const dependency_tracker_pkg = createPackage(b, "packages/cache/src/dependency_tracker.zig", target, optimize, zig_test_framework);
     const threading_futex_pkg = createPackage(b, "packages/threading/src/futex.zig", target, optimize, zig_test_framework);
@@ -2630,7 +2649,7 @@ pub fn build(b: *std.Build) void {
     // Image processing package
     const image_pkg = createPackage(b, "packages/image/src/image.zig", target, optimize, zig_test_framework);
     image_pkg.link_libc = true;
-    image_pkg.linkSystemLibrary("z", .{});
+    linkZlib(b, image_pkg, target, opt_fast);
 
     // Home Runtime (Phase 12 substrate — Bun source copy in progress)
     // home_rt imports itself: copied-from-Bun source uses both

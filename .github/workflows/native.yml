@@ -83,6 +83,15 @@ jobs:
           ref: v0.4.6
           path: pantry/pickier
 
+      # The other systems have a zlib of their own to link.
+      - name: Checkout zlib for the image package (Windows)
+        if: matrix.platform == 'windows'
+        uses: actions/checkout@v6
+        with:
+          repository: madler/zlib
+          ref: v1.3.1
+          path: pantry/zlib
+
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
