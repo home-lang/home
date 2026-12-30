@@ -137022,6 +137022,8 @@ pub const Checker = struct {
                             if (self.hir.kindOf(c.callee) == .member_access and !receiver_specialized_signature) {
                                 effective_callee_t = try self.relowerSignatureParametersWithInferences(effective_callee_t, &call_subs);
                             }
+                        } else if (try self.reportInferredGenericRestConstraintMismatch(node, args, arg_types.items, effective_callee_t, &call_subs)) {
+                            explicit_type_arg_resolution_failed = true;
                         }
                     }
                     effective_callee_t = try self.expandConditionalParameters(effective_callee_t);
@@ -194878,6 +194880,7 @@ pub const Checker = struct {
         const params = self.interner.signatureParams(sig);
         if (params.len == 0) return false;
         const rest_param = params[params.len - 1];
+        if (try self.reportRestElementConstraintMismatch(args, arg_types, params.len - 1, rest_param, subs)) return true;
         if (rest_param >= self.interner.pool.typeCount() or
             !self.interner.pool.flagsOf(rest_param).is_type_parameter)
         {
@@ -194908,6 +194911,48 @@ pub const Checker = struct {
                 .{ source_name, target_name },
             ),
         });
+        return true;
+    }
+
+    /// `pick<T, K extends keyof T>(o: T, ...keys: K[])` takes only keys of `T`.
+    fn reportRestElementConstraintMismatch(
+        self: *Checker,
+        args: []const NodeId,
+        arg_types: []const TypeId,
+        fixed_count: usize,
+        rest_param: TypeId,
+        subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        if (rest_param >= self.interner.pool.typeCount()) return false;
+        const element = self.interner.objectNumberIndex(rest_param);
+        if (element == types.Primitive.none or !self.interner.isDirectTypeParameter(element)) return false;
+        const raw_constraint = self.typeParameterConstraint(element) orelse return false;
+        const constraint = try self.substituteType(raw_constraint, subs);
+        if (self.typeIsAnyLike(constraint) or constraint == types.Primitive.unknown or
+            constraint == types.Primitive.none or self.containsFreeTypeParameter(constraint)) return false;
+        // Literal keys only: other arguments are compared after instantiation.
+        if (!try self.typeIsLiteralKeyDomain(constraint)) return false;
+        for (args[@min(fixed_count, args.len)..], arg_types[@min(fixed_count, arg_types.len)..], fixed_count..) |arg, arg_t, i| {
+            if (self.hir.kindOf(arg) == .spread or self.typeIsAnyLike(arg_t) or self.containsFreeTypeParameter(arg_t)) continue;
+            const literal_t = try self.expressionLiteralType(arg, arg_t);
+            if (try self.genericConstraintAssignable(literal_t, constraint)) continue;
+            if (self.diagnosticExists(arg, TsCodes.argument_type_mismatch)) return true;
+            const msg = (try self.formatGenericKeyofConstraintArgumentNotAssignable(raw_constraint, args, arg_types, arg, arg_t, subs)) orelse
+                (try self.formatUnconstrainedGenericArgument(literal_t, constraint)) orelse
+                try self.formatArgumentNotAssignable(literal_t, constraint, i);
+            try self.report(arg, TsCodes.argument_type_mismatch, msg);
+            return true;
+        }
+        return false;
+    }
+
+    fn typeIsLiteralKeyDomain(self: *Checker, t: TypeId) CheckError!bool {
+        if (self.directKeyofOperand(t)) |operand| return !self.containsFreeTypeParameter(operand);
+        if (t >= self.interner.pool.typeCount()) return false;
+        if (!self.interner.pool.flagsOf(t).is_union) return self.isLiteralType(t);
+        for (self.interner.unionMembers(t)) |member| {
+            if (!self.isLiteralType(member)) return false;
+        }
         return true;
     }
 
@@ -337153,4 +337198,18 @@ test "checker: a key is inferred through an Extract filter" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: rest keys outside the constraint are reported" {
+    const b = try newBoundSetup(
+        \\declare function pick<T, K extends keyof T>(o: T, ...ks: K[]): K; const o = { a: 1, b: "x" }; pick(o, "a", "b"); pick(o); declare function lit<K extends "a" | "b">(...k: K[]): K; lit("a", "b"); lit();
+        \\pick(o, "z");
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+    try T.expectEqualStrings("Argument of type '\"z\"' is not assignable to parameter of type '\"a\" | \"b\"'.", b.base.checker.diagnostics.items[0].message);
 }
