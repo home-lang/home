@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v6
         with: { ref: 312700656c79f7300d2458e2a220eb4d8202c882 }
       - uses: actions/checkout@v6
-        with: { repository: zig-utils/zig-js, ref: 53fe5f046eb0b2d39d985857dee23e8e39cf2b14, path: deps/zig-js }
+        with: { repository: zig-utils/zig-js, ref: fb7a77375a2ad75027b6dadf8da2cbd8fc2c747a, path: deps/zig-js }
       - uses: actions/checkout@v6
         with: { repository: zig-utils/zig-tls, ref: v0.2.0, path: pantry/zig-tls }
       - uses: oven-sh/setup-bun@v2
@@ -34,6 +34,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: home-macos, path: homebin }
       - run: |
+          chmod 755 homebin/home
           curl -fsSLO https://github.com/stacksjs/harness/releases/download/v0.1.1/Buddy-0.1.1.dmg
           hdiutil attach -nobrowse -readonly -mountpoint "$PWD/mnt" Buddy-0.1.1.dmg >/dev/null
           cp -R mnt/Buddy.app . && hdiutil detach mnt >/dev/null
@@ -41,6 +42,9 @@ jobs:
           cp homebin/home Buddy.app/Contents/MacOS/Buddy; chmod 755 Buddy.app/Contents/MacOS/Buddy
           cp app/launcher.bundle.js Buddy.app/Contents/Resources/launcher.bundle.js
           printf '#!/bin/sh\nHOME_BE_TOOL=1 exec "$(dirname "$0")/../MacOS/Buddy" "$@"\n' > Buddy.app/Contents/Resources/bun
+      - run: HOME_BE_TOOL=1 ./homebin/home app/mb.js
+        env: { HOME_BE_TOOL: '1' }
+        continue-on-error: true
       - run: ./app/drive.sh home
       - if: always()
         uses: actions/upload-artifact@v4
