@@ -854,13 +854,21 @@ fn unifiedSourcePath(allocator: std.mem.Allocator, unified: []const u8, unified_
     return std.fs.path.resolve(allocator, &.{ std.fs.path.dirname(unified_path) orelse return error.InvalidUnifiedPath, included });
 }
 
+/// Compare with `expected` spelled with the separator of the build host.
+fn expectHostPath(expected: []const u8, actual: []const u8) !void {
+    const native = try std.testing.allocator.dupe(u8, expected);
+    defer std.testing.allocator.free(native);
+    std.mem.replaceScalar(u8, native, '/', std.fs.path.sep);
+    try std.testing.expectEqualStrings(native, actual);
+}
+
 test "owned unified source resolves selected relative and absolute header roots" {
     const relative = try unifiedSourcePath(std.testing.allocator, "#include \"../../../src/OtherMessagePortPipe.cpp\"\n#include \"../../../src/webcore/MessagePortPipe.cpp\"\n", "/bun/build/release/unified/unit.cpp", "MessagePortPipe.cpp");
     defer std.testing.allocator.free(relative);
-    try std.testing.expectEqualStrings("/bun/src/webcore/MessagePortPipe.cpp", relative);
+    try expectHostPath("/bun/src/webcore/MessagePortPipe.cpp", relative);
     const absolute = try unifiedSourcePath(std.testing.allocator, "#include \"/fixture/webcore/MessagePort.cpp\"\r\n", "/fixture/build/unified/unit.cpp", "MessagePort.cpp");
     defer std.testing.allocator.free(absolute);
-    try std.testing.expectEqualStrings("/fixture/webcore/MessagePort.cpp", absolute);
+    try expectHostPath("/fixture/webcore/MessagePort.cpp", absolute);
     try std.testing.expectError(error.MissingOwnedSource, unifiedSourcePath(std.testing.allocator, "#include \"OtherMessagePort.cpp\"\n", "/build/unit.cpp", "MessagePort.cpp"));
     try std.testing.expectError(error.DuplicateOwnedSource, unifiedSourcePath(std.testing.allocator, "#include \"MessagePort.cpp\"\n#include \"other/MessagePort.cpp\"\n", "/build/unit.cpp", "MessagePort.cpp"));
 }

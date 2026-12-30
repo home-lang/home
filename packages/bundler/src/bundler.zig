@@ -1279,7 +1279,10 @@ test "Bundler: bundleWithManifest emits expected JSON shape" {
     try T.expect(std.mem.indexOf(u8, result.manifest, "\"entries\":") != null);
     try T.expect(std.mem.indexOf(u8, result.manifest, "\"size\":") != null);
     // The registered entry path appears inside the manifest.
-    try T.expect(std.mem.indexOf(u8, result.manifest, path) != null);
+    // A JSON string escapes the separators of a Windows path.
+    const quoted = try std.json.Stringify.valueAlloc(T.allocator, path, .{});
+    defer T.allocator.free(quoted);
+    try T.expect(std.mem.indexOf(u8, result.manifest, quoted) != null);
     // The bundle is non-empty.
     try T.expect(result.bundle.len > 0);
 }
