@@ -92,6 +92,7 @@ jobs:
       # The build takes 14 minutes, and home-tsc-cli alone 6 GB, so the guard keeps its
       # default ceiling here; its check of the host is what protects the machine.
       - name: Build unified home binary against Pantry zig-js
+        id: build
         run: perl scripts/run-bounded.pl 1800 ./pantry/.bin/zig build home -Doptimize=ReleaseSafe -j2 --summary all
 
       - name: Keep the home binary
@@ -113,13 +114,16 @@ jobs:
             home-tool-file-url-smoke \
             -Doptimize=ReleaseSafe -j2 --summary all
 
+      # A failure in one suite must not hide the results of the next ones.
       - name: Run Bun & Node.js compatibility suites (first-party + curated upstream)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           HOME_RUN_MAX_MB: '3840'
         run: perl scripts/run-bounded.pl 600 python3 scripts/run-bun-node-compat.py --home zig-out/bin/home
 
       # Packaged apps load a different profile than `home run`, and only from an app layout.
       - name: Run packaged app tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           HOME_RUN_MAX_MB: '3840'
         run: perl scripts/run-bounded.pl 300 bun test ./tests/runtime/packaged-app.test.mjs
