@@ -2,10 +2,12 @@
 // Provides TCP/UDP sockets through Zig's injectable std.Io networking APIs.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
 const net = std.Io.net;
 const Allocator = std.mem.Allocator;
 const compat = @import("compat.zig");
+const windows_wait = @import("windows_wait.zig");
 
 // ==================== Core Types ====================
 
@@ -287,6 +289,11 @@ pub const TcpStream = struct {
         var data = [1][]u8{buffer};
         if (self.read_timeout == .none) return self.stream.read(self.io, &data);
 
+        if (comptime builtin.os.tag == .windows) {
+            try windows_wait.readable(self.io, self.stream.socket.handle, self.read_timeout);
+            return self.stream.read(self.io, &data);
+        }
+
         const result = try self.io.operateTimeout(.{ .net_read = .{
             .socket_handle = self.stream.socket.handle,
             .data = &data,
@@ -485,7 +492,10 @@ pub const UdpSocket = struct {
 
     /// Receive datagram
     pub fn recvFrom(self: *UdpSocket, buffer: []u8) !struct { size: usize, address: Address } {
-        const message = if (self.read_timeout == .none)
+        if (comptime builtin.os.tag == .windows) {
+            try windows_wait.readable(self.io, self.socket.handle, self.read_timeout);
+        }
+        const message = if (builtin.os.tag == .windows or self.read_timeout == .none)
             try self.socket.receive(self.io, buffer)
         else
             try self.socket.receiveTimeout(self.io, buffer, self.read_timeout);
@@ -518,6 +528,12 @@ pub fn isPortAvailable(port: u16) bool {
 pub fn isPortAvailableWithIo(io: std.Io, port: u16) bool {
     var listener = TcpListener.bindAnyWithIo(io, port) catch return false;
     listener.deinit();
+    if (comptime builtin.os.tag == .windows) {
+        // Windows lets a wildcard address share a port with a listener on one
+        // address, which then keeps receiving its connections.
+        var loopback = TcpListener.bindLocalhostWithIo(io, port) catch return false;
+        loopback.deinit();
+    }
     return true;
 }
 
