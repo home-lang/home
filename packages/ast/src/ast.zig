@@ -2389,6 +2389,8 @@ pub const TypeAliasDecl = struct {
     /// it can free without double-free or freeing into source memory.
     target_type: []const u8,
     target_type_owned: bool = false,
+    /// Optional refinement predicate (`type Percent = u64 where self <= 100`, RFC 0003).
+    refinement_predicate: ?*Expr = null,
     is_public: bool = false,
     attributes: []const Attribute = &.{},
 
@@ -2642,6 +2644,7 @@ pub const Program = struct {
             .TypeAliasDecl => |decl| {
                 if (decl.name_owned) allocator.free(decl.name);
                 if (decl.target_type_owned) allocator.free(decl.target_type);
+                if (decl.refinement_predicate) |pred| deinitExpr(pred, allocator);
                 deinitAttributes(decl.attributes, allocator);
                 allocator.destroy(decl);
             },

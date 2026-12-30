@@ -8431,6 +8431,9 @@ pub const axioms = @import("axioms.zig");
 /// Static contract obligation verifier and check-elimination analyzer (RFC 0002 Phase 2).
 pub const contract_verifier = @import("contract_verifier.zig");
 
+/// Small-TCB zero-search witness replay oracle, VerifiedUnit gate, @budget, and refinements (RFC 0003).
+pub const witness_oracle = @import("witness_oracle.zig");
+
 // =============================================================================
 // Tests
 // =============================================================================

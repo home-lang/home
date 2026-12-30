@@ -2705,6 +2705,11 @@ pub const Parser = struct {
             ast.SourceLocation.fromToken(type_token),
         );
 
+        // Optional refinement predicate: `type Percent = u64 where self <= 100` (RFC 0003).
+        if (self.match(&.{.Where})) {
+            type_alias_decl.refinement_predicate = try self.expression();
+        }
+
         return ast.Stmt{ .TypeAliasDecl = type_alias_decl };
     }
 
