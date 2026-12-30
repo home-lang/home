@@ -106,6 +106,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           }
         }
       }
+      if (typeof a.length === 'number' && a.length >= 65536) {
+        return true;
+      }
       if (typeof a.length === 'number' && Object.keys(a).length === a.length && Object.keys(b).length === b.length &&
           (!strictMode || (Object.getOwnPropertySymbols(a).length === 0 && Object.getOwnPropertySymbols(b).length === 0))) {
         return true;

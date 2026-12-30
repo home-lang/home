@@ -2307,8 +2307,18 @@
   builtins['node:url'] = urlApi;
   builtins.child_process = childProcess;
   builtins['node:child_process'] = childProcess;
-  const fileFactory = globalThis.__home_tool_file_factory;
-  delete globalThis.__home_tool_file_factory;
+  let _lazyBunFileFn = null;
+  function lazyBunFile(...args) {
+    if (!_lazyBunFileFn) {
+      if (typeof globalThis.__home_tool_file_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('file_base');
+      }
+      const f = globalThis.__home_tool_file_factory;
+      delete globalThis.__home_tool_file_factory;
+      _lazyBunFileFn = typeof f === 'function' ? f(fsOperation, bufferApi.Buffer) : () => { throw new Error('Bun.file unavailable'); };
+    }
+    return _lazyBunFileFn.apply(this, args);
+  }
   const nativeGlob = globalThis.__home_tool_glob;
   delete globalThis.__home_tool_glob;
   let _lazyGlobCtor = null;
@@ -2338,10 +2348,20 @@
     }
     return markdownModVal;
   };
-  const spawnFactory = globalThis.__home_tool_spawn_factory;
   const nativeChild = globalThis.__home_tool_child;
-  delete globalThis.__home_tool_spawn_factory;
   delete globalThis.__home_tool_child;
+  let _lazyBunSpawnFn = null;
+  function lazyBunSpawn(...args) {
+    if (!_lazyBunSpawnFn) {
+      if (typeof globalThis.__home_tool_spawn_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('spawn_base');
+      }
+      const f = globalThis.__home_tool_spawn_factory;
+      delete globalThis.__home_tool_spawn_factory;
+      _lazyBunSpawnFn = typeof f === 'function' ? f(nativeChild, timers) : () => { throw new Error('Bun.spawn unavailable'); };
+    }
+    return _lazyBunSpawnFn.apply(this, args);
+  }
   const writeParent = posixPath.dirname;
   async function write(path, data, options) {
     path = stringPath(path);
@@ -2364,7 +2384,7 @@
     if (!Number.isSafeInteger(result.bytesWritten) || result.bytesWritten < 0) throw new Error('Native write returned no byte count');
     return result.bytesWritten;
   }
-  const bunApi = { write, spawn: spawnFactory(nativeChild, timers), YAML: { parse: Home.parseYAML }, file: fileFactory(fsOperation, bufferApi.Buffer) };
+  const bunApi = { write, spawn: lazyBunSpawn, YAML: { parse: Home.parseYAML }, file: lazyBunFile };
   Object.defineProperty(bunApi, 'Glob', {
     get: ensureBunGlob,
     set(v) { _lazyGlobCtor = v; Object.defineProperty(bunApi, 'Glob', { value: v, writable: true, enumerable: true, configurable: true }); },

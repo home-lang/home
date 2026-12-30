@@ -93,6 +93,10 @@ fn evalLazyBuiltin(
         minified_js.tool_parse_args
     else if (std.mem.eql(u8, name, "glob"))
         minified_js.tool_glob
+    else if (std.mem.eql(u8, name, "file_base"))
+        minified_js.tool_file
+    else if (std.mem.eql(u8, name, "spawn_base"))
+        minified_js.tool_spawn
     else if (std.mem.eql(u8, name, "function_mocks"))
         minified_js.tool_function_mocks
     else
@@ -198,11 +202,9 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
         minified_js.tool_streams ++ "\n;\n" ++
         minified_js.tool_zlib ++ "\n;\n" ++
 
-        minified_js.tool_file ++ "\n;\n" ++
         minified_js.tool_async_hooks ++ "\n;\n" ++
         minified_js.tool_performance ++ "\n;\n" ++
         minified_js.tool_timers ++ "\n;\n" ++
-        minified_js.tool_spawn ++ "\n;\n" ++
         minified_js.tool_exec ++ "\n;\n" ++
         minified_js.tool_net ++ "\n;\n" ++
         minified_js.tool_dns ++ "\n;\n" ++

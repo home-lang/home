@@ -4573,5 +4573,2083 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
     return parseV8DateFallback;
   };
 
+  // ---- Lazy Wave F663: Section 3 node:util extensions ----
+  let _utilExtDone = false;
+  out.initUtilExt = function initUtilExt() {
+    if (_utilExtDone || !builtins.util) return;
+    _utilExtDone = true;
+    const util = builtins.util;
+    const lazyUtilKeys = ['debuglog', 'debug', 'parseEnv', 'getSystemErrorMap', 'getSystemErrorName', 'getSystemErrorMessage', 'diff', 'toUSVString'];
+    for (const k of lazyUtilKeys) {
+      if (util[k] && util[k].__home_lazy) delete util[k];
+      if (builtins['node:util'] && builtins['node:util'] !== util) {
+        if (builtins['node:util'][k] && builtins['node:util'][k].__home_lazy) delete builtins['node:util'][k];
+      }
+    }
+    const nodeDebugRaw = (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_DEBUG) || '';
+    const debugPatterns = nodeDebugRaw
+      .split(',')
+      .map(s => s.trim().toUpperCase())
+      .filter(Boolean)
+      .map(pat => new RegExp('^' + pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$'));
+
+    function isDebugEnabled(section) {
+      const upper = String(section).toUpperCase();
+      return debugPatterns.some(re => re.test(upper));
+    }
+
+    if (typeof util.debuglog !== 'function') {
+      util.debuglog = function debuglog(section, cb) {
+        if (typeof section !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "section" argument must be of type string.', TypeError);
+        }
+        const upper = section.toUpperCase();
+        const enabled = isDebugEnabled(upper);
+        const fn = function(...args) {
+          if (!enabled) return;
+          const formatted = typeof util.format === 'function' ? util.format(...args) : args.map(String).join(' ');
+          const pid = globalThis.process ? globalThis.process.pid : 0;
+          if (globalThis.process && globalThis.process.stderr && typeof globalThis.process.stderr.write === 'function') {
+            globalThis.process.stderr.write(`${upper} ${pid}: ${formatted}\n`);
+          }
+        };
+        Object.defineProperty(fn, 'enabled', { value: enabled, enumerable: true, configurable: true });
+        if (typeof cb === 'function') cb(fn);
+        return fn;
+      };
+      util.debug = util.debuglog;
+    }
+
+    if (typeof util.parseEnv !== 'function') {
+      util.parseEnv = function parseEnv(content) {
+        if (typeof content !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "content" argument must be of type string.', TypeError);
+        }
+        const out = {};
+        const text = content.replace(/\r\n?/g, '\n');
+        let i = 0;
+        const len = text.length;
+        while (i < len) {
+          // Skip leading whitespace and blank/comment lines
+          while (i < len && (text[i] === ' ' || text[i] === '\t' || text[i] === '\n')) i++;
+          if (i >= len) break;
+          if (text[i] === '#') {
+            while (i < len && text[i] !== '\n') i++;
+            continue;
+          }
+          if (text.startsWith('export', i) && (text[i + 6] === ' ' || text[i + 6] === '\t')) {
+            i += 6;
+            while (i < len && (text[i] === ' ' || text[i] === '\t')) i++;
+          }
+          const eqIdx = text.indexOf('=', i);
+          const nlIdx = text.indexOf('\n', i);
+          if (eqIdx === -1 || (nlIdx !== -1 && nlIdx < eqIdx)) {
+            i = nlIdx === -1 ? len : nlIdx + 1;
+            continue;
+          }
+          const key = text.slice(i, eqIdx).trim();
+          i = eqIdx + 1;
+          while (i < len && (text[i] === ' ' || text[i] === '\t')) i++;
+          let val = '';
+          if (i < len && (text[i] === '"' || text[i] === "'" || text[i] === '`')) {
+            const quote = text[i++];
+            const start = i;
+            let closed = false;
+            let buf = '';
+            while (i < len) {
+              const ch = text[i];
+              if (ch === quote) { i++; closed = true; break; }
+              if (quote === '"' && ch === '\\' && i + 1 < len) {
+                const nxt = text[i + 1];
+                if (nxt === 'n') { buf += '\n'; i += 2; continue; }
+                if (nxt === 'r') { buf += '\r'; i += 2; continue; }
+                if (nxt === 't') { buf += '\t'; i += 2; continue; }
+                if (nxt === '"' || nxt === '\\') { buf += nxt; i += 2; continue; }
+              }
+              buf += ch;
+              i++;
+            }
+            if (closed) {
+              val = buf;
+              while (i < len && text[i] !== '\n') i++;
+            } else {
+              const endLine = nlIdx === -1 ? len : nlIdx;
+              let raw = text.slice(start - 1, endLine);
+              const hashIdx = raw.indexOf('#');
+              if (hashIdx !== -1) raw = raw.slice(0, hashIdx);
+              val = raw.trim();
+              i = endLine;
+            }
+          } else {
+            const endLine = nlIdx === -1 ? len : nlIdx;
+            let raw = text.slice(i, endLine);
+            const hashIdx = raw.indexOf('#');
+            if (hashIdx !== -1) raw = raw.slice(0, hashIdx);
+            val = raw.trim();
+            i = endLine;
+          }
+          if (key) Object.defineProperty(out, key, { value: val, enumerable: true, writable: true, configurable: true });
+        }
+        return out;
+      };
+    }
+
+    // Wrap util.inherits with Node.js exact ERR_INVALID_ARG_TYPE messages in compat mode
+
+
+    const isLinuxSysErr = Boolean(globalThis.process && globalThis.process.platform === 'linux');
+    const SYS_ERRS = new Map(isLinuxSysErr ? [
+      [-1, ['EPERM', 'operation not permitted']],
+      [-2, ['ENOENT', 'no such file or directory']],
+      [-3, ['ESRCH', 'no such process']],
+      [-4, ['EINTR', 'interrupted system call']],
+      [-5, ['EIO', 'i/o error']],
+      [-6, ['ENXIO', 'no such device or address']],
+      [-7, ['E2BIG', 'argument list too long']],
+      [-9, ['EBADF', 'bad file descriptor']],
+      [-11, ['EAGAIN', 'resource temporarily unavailable']],
+      [-12, ['ENOMEM', 'not enough memory']],
+      [-13, ['EACCES', 'permission denied']],
+      [-14, ['EFAULT', 'bad address in system call argument']],
+      [-16, ['EBUSY', 'resource busy or locked']],
+      [-17, ['EEXIST', 'file already exists']],
+      [-18, ['EXDEV', 'cross-device link not permitted']],
+      [-19, ['ENODEV', 'no such device']],
+      [-20, ['ENOTDIR', 'not a directory']],
+      [-21, ['EISDIR', 'illegal operation on a directory']],
+      [-22, ['EINVAL', 'invalid argument']],
+      [-23, ['ENFILE', 'file table overflow']],
+      [-24, ['EMFILE', 'too many open files']],
+      [-25, ['ENOTTY', 'inappropriate ioctl for device']],
+      [-27, ['EFBIG', 'file too large']],
+      [-28, ['ENOSPC', 'no space left on device']],
+      [-29, ['ESPIPE', 'invalid seek']],
+      [-30, ['EROFS', 'read-only file system']],
+      [-31, ['EMLINK', 'too many links']],
+      [-32, ['EPIPE', 'broken pipe']],
+      [-33, ['EDOM', 'math argument out of domain of func']],
+      [-34, ['ERANGE', 'result too large']],
+      [-36, ['ENAMETOOLONG', 'name too long']],
+      [-38, ['ENOSYS', 'function not implemented']],
+      [-39, ['ENOTEMPTY', 'directory not empty']],
+      [-40, ['ELOOP', 'too many symbolic links encountered']],
+      [-84, ['EILSEQ', 'illegal byte sequence']],
+      [-88, ['ENOTSOCK', 'socket operation on non-socket']],
+      [-89, ['EDESTADDRREQ', 'destination address required']],
+      [-90, ['EMSGSIZE', 'message too long']],
+      [-91, ['EPROTOTYPE', 'protocol wrong type for socket']],
+      [-92, ['ENOPROTOOPT', 'protocol not available']],
+      [-93, ['EPROTONOSUPPORT', 'protocol not supported']],
+      [-95, ['ENOTSUP', 'operation not supported on socket']],
+      [-97, ['EAFNOSUPPORT', 'address family not supported']],
+      [-98, ['EADDRINUSE', 'address already in use']],
+      [-99, ['EADDRNOTAVAIL', 'address not available']],
+      [-100, ['ENETDOWN', 'network is down']],
+      [-101, ['ENETUNREACH', 'network is unreachable']],
+      [-103, ['ECONNABORTED', 'software caused connection abort']],
+      [-104, ['ECONNRESET', 'connection reset by peer']],
+      [-105, ['ENOBUFS', 'no buffer space available']],
+      [-106, ['EISCONN', 'socket is already connected']],
+      [-107, ['ENOTCONN', 'socket is not connected']],
+      [-110, ['ETIMEDOUT', 'connection timed out']],
+      [-111, ['ECONNREFUSED', 'connection refused']],
+      [-112, ['EHOSTDOWN', 'host is down']],
+      [-113, ['EHOSTUNREACH', 'host is unreachable']],
+      [-114, ['EALREADY', 'connection already in progress']],
+      [-115, ['EINPROGRESS', 'operation now in progress']],
+      [-125, ['ECANCELED', 'operation canceled']],
+      [-8, ['ENOEXEC', 'exec format error']],
+      [-26, ['ETXTBSY', 'text file is busy']],
+      [-108, ['ESHUTDOWN', 'cannot send after transport endpoint shutdown']],
+      [-49, ['EUNATCH', 'protocol driver not attached']],
+      [-61, ['ENODATA', 'no data available']],
+      [-64, ['ENONET', 'machine is not on the network']],
+      [-71, ['EPROTO', 'protocol error']],
+      [-75, ['EOVERFLOW', 'value too large for defined data type']],
+      [-84, ['EILSEQ', 'illegal byte sequence']],
+      [-94, ['ESOCKTNOSUPPORT', 'socket type not supported']],
+      [-121, ['EREMOTEIO', 'remote I/O error']],
+      [-3000, ['EAI_ADDRFAMILY', 'address family not supported']],
+      [-3001, ['EAI_AGAIN', 'temporary failure']],
+      [-3002, ['EAI_BADFLAGS', 'bad ai_flags value']],
+      [-3003, ['EAI_CANCELED', 'request canceled']],
+      [-3004, ['EAI_FAIL', 'permanent failure']],
+      [-3005, ['EAI_FAMILY', 'ai_family not supported']],
+      [-3006, ['EAI_MEMORY', 'out of memory']],
+      [-3007, ['EAI_NODATA', 'no address']],
+      [-3008, ['EAI_NONAME', 'unknown node or service']],
+      [-3009, ['EAI_OVERFLOW', 'argument buffer overflow']],
+      [-3010, ['EAI_SERVICE', 'service not available for socket type']],
+      [-3011, ['EAI_SOCKTYPE', 'socket type not supported']],
+      [-3013, ['EAI_BADHINTS', 'invalid value for hints']],
+      [-3014, ['EAI_PROTOCOL', 'resolved protocol is unknown']],
+      [-4028, ['EFTYPE', 'inappropriate file type or format']],
+      [-4080, ['ECHARSET', 'invalid Unicode character']],
+      [-4094, ['UNKNOWN', 'unknown error']],
+      [-4095, ['EOF', 'end of file']],
+    ] : [
+      [-1, ['EPERM', 'operation not permitted']],
+      [-2, ['ENOENT', 'no such file or directory']],
+      [-3, ['ESRCH', 'no such process']],
+      [-4, ['EINTR', 'interrupted system call']],
+      [-5, ['EIO', 'i/o error']],
+      [-6, ['ENXIO', 'no such device or address']],
+      [-7, ['E2BIG', 'argument list too long']],
+      [-9, ['EBADF', 'bad file descriptor']],
+      [-12, ['ENOMEM', 'not enough memory']],
+      [-13, ['EACCES', 'permission denied']],
+      [-14, ['EFAULT', 'bad address in system call argument']],
+      [-16, ['EBUSY', 'resource busy or locked']],
+      [-17, ['EEXIST', 'file already exists']],
+      [-18, ['EXDEV', 'cross-device link not permitted']],
+      [-19, ['ENODEV', 'no such device']],
+      [-20, ['ENOTDIR', 'not a directory']],
+      [-21, ['EISDIR', 'illegal operation on a directory']],
+      [-22, ['EINVAL', 'invalid argument']],
+      [-23, ['ENFILE', 'file table overflow']],
+      [-24, ['EMFILE', 'too many open files']],
+      [-25, ['ENOTTY', 'inappropriate ioctl for device']],
+      [-27, ['EFBIG', 'file too large']],
+      [-28, ['ENOSPC', 'no space left on device']],
+      [-29, ['ESPIPE', 'invalid seek']],
+      [-30, ['EROFS', 'read-only file system']],
+      [-31, ['EMLINK', 'too many links']],
+      [-32, ['EPIPE', 'broken pipe']],
+      [-33, ['EDOM', 'math argument out of domain of func']],
+      [-34, ['ERANGE', 'result too large']],
+      [-35, ['EAGAIN', 'resource temporarily unavailable']],
+      [-36, ['EINPROGRESS', 'operation now in progress']],
+      [-37, ['EALREADY', 'connection already in progress']],
+      [-38, ['ENOTSOCK', 'socket operation on non-socket']],
+      [-39, ['EDESTADDRREQ', 'destination address required']],
+      [-40, ['EMSGSIZE', 'message too long']],
+      [-41, ['EPROTOTYPE', 'protocol wrong type for socket']],
+      [-42, ['ENOPROTOOPT', 'protocol not available']],
+      [-43, ['EPROTONOSUPPORT', 'protocol not supported']],
+      [-45, ['EOPNOTSUPP', 'operation not supported on socket']],
+      [-47, ['EAFNOSUPPORT', 'address family not supported']],
+      [-48, ['EADDRINUSE', 'address already in use']],
+      [-49, ['EADDRNOTAVAIL', 'address not available']],
+      [-50, ['ENETDOWN', 'network is down']],
+      [-51, ['ENETUNREACH', 'network is unreachable']],
+      [-53, ['ECONNABORTED', 'software caused connection abort']],
+      [-54, ['ECONNRESET', 'connection reset by peer']],
+      [-55, ['ENOBUFS', 'no buffer space available']],
+      [-56, ['EISCONN', 'socket is already connected']],
+      [-57, ['ENOTCONN', 'socket is not connected']],
+      [-60, ['ETIMEDOUT', 'connection timed out']],
+      [-61, ['ECONNREFUSED', 'connection refused']],
+      [-62, ['ELOOP', 'too many symbolic links encountered']],
+      [-63, ['ENAMETOOLONG', 'name too long']],
+      [-64, ['EHOSTDOWN', 'host is down']],
+      [-65, ['EHOSTUNREACH', 'host is unreachable']],
+      [-66, ['ENOTEMPTY', 'directory not empty']],
+      [-78, ['ENOSYS', 'function not implemented']],
+      [-89, ['ECANCELED', 'operation canceled']],
+      [-92, ['EILSEQ', 'illegal byte sequence']],
+      [-3000, ['EAI_ADDRFAMILY', 'address family not supported']],
+      [-3001, ['EAI_AGAIN', 'temporary failure']],
+      [-3002, ['EAI_BADFLAGS', 'bad ai_flags value']],
+      [-3003, ['EAI_CANCELED', 'request canceled']],
+      [-3004, ['EAI_FAIL', 'permanent failure']],
+      [-3005, ['EAI_FAMILY', 'ai_family not supported']],
+      [-3006, ['EAI_MEMORY', 'out of memory']],
+      [-3007, ['EAI_NODATA', 'no address']],
+      [-3008, ['EAI_NONAME', 'unknown node or service']],
+      [-3009, ['EAI_OVERFLOW', 'argument buffer overflow']],
+      [-3010, ['EAI_SERVICE', 'service not available for socket type']],
+      [-3011, ['EAI_SOCKTYPE', 'socket type not supported']],
+      [-3013, ['EAI_BADHINTS', 'invalid value for hints']],
+      [-3014, ['EAI_PROTOCOL', 'resolved protocol is unknown']],
+      [-4028, ['EFTYPE', 'inappropriate file type or format']],
+      [-4080, ['ECHARSET', 'invalid Unicode character']],
+      [-4094, ['UNKNOWN', 'unknown error']],
+      [-4095, ['EOF', 'end of file']],
+    ]);
+    if (typeof util.getSystemErrorMap !== 'function') {
+      util.getSystemErrorMap = () => new Map(SYS_ERRS);
+    }
+    if (typeof util.getSystemErrorName !== 'function') {
+      util.getSystemErrorName = (err) => {
+        if (typeof err !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "err" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(err) || err >= 0) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "err" is out of range. It must be a negative integer.', RangeError);
+        }
+        const entry = SYS_ERRS.get(err);
+        return entry ? entry[0] : `Unknown system error ${err}`;
+      };
+    }
+    if (typeof util.getSystemErrorMessage !== 'function') {
+      util.getSystemErrorMessage = (err) => {
+        if (typeof err !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "err" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(err) || err >= 0) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "err" is out of range. It must be a negative integer.', RangeError);
+        }
+        const entry = SYS_ERRS.get(err);
+        return entry ? entry[1] : `Unknown system error ${err}`;
+      };
+    }
+    if (typeof util.diff !== 'function') {
+      util.diff = function diff(actual, expected) {
+        const a = typeof actual === 'string' ? actual.split('') : (Array.isArray(actual) ? actual : null);
+        const b = typeof expected === 'string' ? expected.split('') : (Array.isArray(expected) ? expected : null);
+        if (!a || !b) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "actual" and "expected" arguments must be strings or arrays.', TypeError);
+        }
+        const m = a.length;
+        const n = b.length;
+        const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+        for (let i = m - 1; i >= 0; i--) {
+          for (let j = n - 1; j >= 0; j--) {
+            dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+          }
+        }
+        const out = [];
+        let i = 0;
+        let j = 0;
+        while (i < m && j < n) {
+          if (a[i] === b[j]) { out.push([0, a[i]]); i++; j++; }
+          else if (dp[i + 1][j] >= dp[i][j + 1]) { out.push([1, a[i++]]); }
+          else { out.push([-1, b[j++]]); }
+        }
+        while (i < m) out.push([1, a[i++]]);
+        while (j < n) out.push([-1, b[j++]]);
+        return out;
+      };
+      if (builtins['node:util'] && builtins['node:util'] !== util) builtins['node:util'].diff = util.diff;
+    }
+    if (typeof util.toUSVString !== 'function') {
+      util.toUSVString = (str) => {
+        const s = String(str);
+        if (typeof s.toWellFormed === 'function') return s.toWellFormed();
+        let out = '';
+        for (let i = 0; i < s.length; i++) {
+          const c = s.charCodeAt(i);
+          if (c >= 0xd800 && c <= 0xdbff) {
+            const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+            if (next >= 0xdc00 && next <= 0xdfff) { out += s[i] + s[++i]; }
+            else out += '\ufffd';
+          } else if (c >= 0xdc00 && c <= 0xdfff) {
+            out += '\ufffd';
+          } else {
+            out += s[i];
+          }
+        }
+        return out;
+      };
+    }
+    if (typeof util.aborted !== 'function') {
+      util.aborted = (signal) => {
+        if (!signal || typeof signal !== 'object' || !('aborted' in signal)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "signal" argument must be an instance of AbortSignal.', TypeError);
+        }
+        if (signal.aborted) return Promise.resolve();
+        return new Promise((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+      };
+    }
+
+    if (builtins['node:util'] && builtins['node:util'] !== util) {
+      for (const k of lazyUtilKeys) {
+        if (k in util) builtins['node:util'][k] = util[k];
+      }
+    }
+  };
+
+  // ---- Lazy Wave F663: Section 13 Bun.file / Bun.write / Bun.Transpiler ----
+  let _bunFileTranspilerDone = false;
+  out.initBunFileTranspiler = function initBunFileTranspiler(origBunFile, origBunWrite, origTranspiler) {
+    if (_bunFileTranspilerDone || !globalThis.Bun) return;
+    _bunFileTranspilerDone = true;
+    if (typeof origBunFile === 'function') globalThis.Bun.file = origBunFile;
+    if (typeof origBunWrite === 'function') globalThis.Bun.write = origBunWrite;
+    if (origTranspiler !== undefined) {
+      Object.defineProperty(globalThis.Bun, 'Transpiler', { value: origTranspiler, writable: true, enumerable: true, configurable: true });
+    } else {
+      delete globalThis.Bun.Transpiler;
+    }
+  if (globalThis.Bun) {
+    if (typeof globalThis.Bun.file === 'function') {
+      const origBunFile = globalThis.Bun.file;
+      function makeSlicedBlob(fileObj, start, end, type) {
+        const sliced = {
+          get size() {
+            const total = fileObj.size || 0;
+            const s = start < 0 ? Math.max(total + start, 0) : Math.min(start || 0, total);
+            const e = end === undefined ? total : (end < 0 ? Math.max(total + end, 0) : Math.min(end, total));
+            return Math.max(0, e - s);
+          },
+          type: type || fileObj.type || '',
+          async bytes() {
+            const all = await fileObj.bytes();
+            return all.subarray(start, end);
+          },
+          async arrayBuffer() {
+            const b = await this.bytes();
+            return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+          },
+          async text() {
+            return new TextDecoder().decode(await this.bytes());
+          },
+          async json() {
+            return JSON.parse(await this.text());
+          },
+          slice(s2, e2, t2) {
+            const total = fileObj.size || 0;
+            const baseS = start < 0 ? Math.max(total + start, 0) : Math.min(start || 0, total);
+            const baseE = end === undefined ? total : (end < 0 ? Math.max(total + end, 0) : Math.min(end, total));
+            const subLen = Math.max(0, baseE - baseS);
+            const ns = baseS + (s2 < 0 ? Math.max(subLen + s2, 0) : Math.min(s2 || 0, subLen));
+            const ne = e2 === undefined ? baseE : baseS + (e2 < 0 ? Math.max(subLen + e2, 0) : Math.min(e2, subLen));
+            return makeSlicedBlob(fileObj, ns, ne, t2 || type);
+          },
+          stream() {
+            const self = this;
+            return new globalThis.ReadableStream({
+              async start(c) {
+                const b = await self.bytes();
+                if (b.byteLength > 0) c.enqueue(b);
+                c.close();
+              },
+            });
+          },
+        };
+        if (typeof globalThis.Blob === 'function' && globalThis.Blob.prototype) {
+          Object.setPrototypeOf(sliced, globalThis.Blob.prototype);
+        }
+        return sliced;
+      }
+      function normalizeCompatFilePath(target) {
+        if (typeof target === 'string') return target;
+        if (target && typeof target === 'object') {
+          if (typeof target.__homeFilePath === 'string') return target.__homeFilePath;
+          if ((typeof URL === 'function' && target instanceof URL) ||
+              (typeof target.href === 'string' && typeof target.protocol === 'string' && typeof target.pathname === 'string')) {
+            if (target.protocol !== 'file:') {
+              throw new TypeError('URL must be a non-empty "file:" path');
+            }
+            if (builtins.url && typeof builtins.url.fileURLToPath === 'function') {
+              return builtins.url.fileURLToPath(target);
+            }
+            return decodeURIComponent(target.pathname);
+          }
+          if (ArrayBuffer.isView(target)) {
+            return Buffer.from(target.buffer, target.byteOffset, target.byteLength).toString('utf8');
+          }
+          if (target instanceof ArrayBuffer) {
+            return Buffer.from(target).toString('utf8');
+          }
+        }
+        return String(target);
+      }
+      globalThis.Bun.file = function bunFileCompat(path, opts) {
+        if (typeof path === 'number' && builtins.fs) {
+          const fd = path;
+          const fsApi = builtins.fs;
+          const customType = (opts && typeof opts === 'object' && typeof opts.type === 'string') ? opts.type : 'application/octet-stream';
+          const readAllFd = () => {
+            const chunks = [];
+            let total = 0;
+            const bufSize = 16384;
+            while (true) {
+              const chunk = Buffer.alloc(bufSize);
+              const n = fsApi.readSync(fd, chunk, 0, bufSize, null);
+              if (!n || n <= 0) break;
+              chunks.push(n === bufSize ? chunk : Buffer.from(chunk.subarray(0, n)));
+              total += n;
+            }
+            const out = new Uint8Array(total);
+            let off = 0;
+            for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+            return out;
+          };
+          const fdFile = {
+            get size() {
+              try { return Number(fsApi.fstatSync(fd).size) || 0; } catch { return 0; }
+            },
+            type: customType,
+            name: '',
+            async exists() {
+              try { fsApi.fstatSync(fd); return true; } catch { return false; }
+            },
+            async bytes() { return readAllFd(); },
+            async arrayBuffer() {
+              const b = readAllFd();
+              return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+            },
+            async text() {
+              return Buffer.from(readAllFd()).toString('utf8');
+            },
+            async json() {
+              return JSON.parse(await this.text());
+            },
+            slice(start = 0, end = undefined, type = '') {
+              return makeSlicedBlob(fdFile, start, end, type);
+            },
+            stream() {
+              return new globalThis.ReadableStream({
+                async start(c) {
+                  const b = readAllFd();
+                  if (b.byteLength > 0) c.enqueue(b);
+                  c.close();
+                },
+              });
+            },
+            async stat() { return fsApi.fstatSync(fd); },
+          };
+          if (typeof globalThis.Blob === 'function' && globalThis.Blob.prototype) {
+            Object.setPrototypeOf(fdFile, globalThis.Blob.prototype);
+          }
+          return fdFile;
+        }
+        const normalizedPath = normalizeCompatFilePath(path);
+        const f = origBunFile(normalizedPath, opts);
+        if (f && typeof f === 'object') {
+          if (typeof globalThis.Blob === 'function' && globalThis.Blob.prototype && !(f instanceof globalThis.Blob)) {
+            const existingProto = Object.getPrototypeOf(f);
+            if (!existingProto || existingProto === Object.prototype) {
+              Object.setPrototypeOf(f, globalThis.Blob.prototype);
+            } else {
+              Object.setPrototypeOf(existingProto, globalThis.Blob.prototype);
+            }
+          }
+          if (opts && typeof opts === 'object' && typeof opts.type === 'string') {
+            try { Object.defineProperty(f, 'type', { value: opts.type, configurable: true, enumerable: false, writable: true }); } catch {}
+          } else if (typeof f.type === 'string' && f.type.includes('; charset=')) {
+            const normalized = f.type.replace('; charset=', ';charset=');
+            try { Object.defineProperty(f, 'type', { value: normalized, configurable: true, enumerable: false, writable: true }); } catch {}
+          }
+          if (typeof f.slice !== 'function') {
+            try {
+              Object.defineProperty(f, 'slice', {
+                value: function slice(start = 0, end = undefined, type = '') {
+                  return makeSlicedBlob(f, start, end, type);
+                },
+                configurable: true, enumerable: false, writable: true,
+              });
+            } catch {}
+          }
+          if (typeof f.stream !== 'function') {
+            try {
+              Object.defineProperty(f, 'stream', {
+                value: function streamFn() {
+                  return new globalThis.ReadableStream({
+                    async start(c) {
+                      const b = await f.bytes();
+                      if (b.byteLength > 0) c.enqueue(b);
+                      c.close();
+                    },
+                  });
+                },
+                configurable: true, enumerable: false, writable: true,
+              });
+            } catch {}
+          }
+          if (typeof f.stat !== 'function' && builtins.fs) {
+            try {
+              Object.defineProperty(f, 'stat', {
+                value: async () => builtins.fs.statSync(normalizedPath),
+                configurable: true, enumerable: false, writable: true,
+              });
+            } catch {}
+          }
+          if (typeof f.unlink !== 'function' && builtins.fs) {
+            const unlinkFn = async () => builtins.fs.unlinkSync(normalizedPath);
+            try {
+              Object.defineProperty(f, 'unlink', { value: unlinkFn, configurable: true, enumerable: false, writable: true });
+              Object.defineProperty(f, 'delete', { value: unlinkFn, configurable: true, enumerable: false, writable: true });
+            } catch {}
+          }
+        }
+        return f;
+      };
+      if (typeof globalThis.Bun.write === 'function') {
+        const origBunWrite = globalThis.Bun.write;
+        globalThis.Bun.write = function bunWriteCompat(dest, data, opts) {
+          if (dest && typeof dest === 'object' &&
+              ((typeof URL === 'function' && dest instanceof URL) ||
+               (typeof dest.href === 'string' && typeof dest.protocol === 'string' && typeof dest.pathname === 'string'))) {
+            dest = normalizeCompatFilePath(dest);
+          }
+          return origBunWrite.call(this, dest, data, opts);
+        };
+      }
+    }
+
+    function makeCompatTranspiler(OrigTranspiler) {
+      const kTransformEx = Symbol.for('home.internal.transpileEsm');
+      const transformEx = OrigTranspiler && typeof OrigTranspiler[kTransformEx] === 'function'
+        ? OrigTranspiler[kTransformEx]
+        : null;
+      if (transformEx) {
+        try { delete OrigTranspiler[kTransformEx]; } catch {}
+      }
+      const kScanModule = Symbol.for('home.internal.scanModule');
+      const scanModule = OrigTranspiler && OrigTranspiler[kScanModule];
+      try { delete OrigTranspiler[kScanModule]; } catch {}
+      const VALID_LOADERS = new Set(['js', 'jsx', 'ts', 'tsx']);
+      function scanSource(name, ownLoader, code, loader) {
+        let source = code;
+        if (ArrayBuffer.isView(code)) source = Buffer.from(code.buffer, code.byteOffset, code.byteLength).toString('utf8');
+        else if (code instanceof ArrayBuffer) source = Buffer.from(code).toString('utf8');
+        else if (typeof code !== 'string') throw new TypeError(`Expected code to be a string or Uint8Array for '${name}'.`);
+        const effective = loader === undefined ? ownLoader : loader;
+        if (!VALID_LOADERS.has(effective)) throw new TypeError(`Unsupported Transpiler loader: ${String(effective)}`);
+        return scanModule(source, effective === 'tsx' || effective === 'jsx');
+      }
+      return class Transpiler {
+        constructor(options = {}) {
+          if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+            throw new TypeError('Transpiler requires an options object');
+          }
+          const ldr = options.loader || 'ts';
+          if (!VALID_LOADERS.has(ldr)) {
+            throw new TypeError(`Unsupported Transpiler loader: ${String(ldr)}`);
+          }
+          this._loader = ldr;
+          this._target = options.target || 'browser';
+          this._define = options.define && typeof options.define === 'object' ? Object.entries(options.define) : null;
+          this._inner = new OrigTranspiler({ loader: 'ts' });
+        }
+        transformSync(code, loader) {
+          if (typeof code !== 'string') throw new TypeError('Transpiler source must be a string');
+          const effectiveLoader = loader !== undefined ? loader : this._loader;
+          if (!VALID_LOADERS.has(effectiveLoader)) {
+            throw new TypeError(`Unsupported Transpiler loader: ${String(effectiveLoader)}`);
+          }
+          let input = code;
+          if (this._define && this._define.length > 0) {
+            for (let i = 0; i < this._define.length; i++) {
+              const key = this._define[i][0];
+              const val = this._define[i][1];
+              const esc = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              input = input.replace(new RegExp(`(?<![A-Za-z0-9_$.])${esc}(?![A-Za-z0-9_$])`, 'g'), val);
+            }
+          }
+          const isTsx = effectiveLoader === 'tsx' || effectiveLoader === 'jsx';
+          if (transformEx) return transformEx(input, isTsx);
+          return this._inner.transformSync(input, 'ts');
+        }
+        async transform(code, loader) {
+          return this.transformSync(code, loader);
+        }
+        scanImports(code, loader) {
+          return scanSource('scanImports', this._loader, code, loader).imports;
+        }
+        scan(code, loader) {
+          const { imports, exports } = scanSource('scan', this._loader, code, loader);
+          // Bun leaves require() to scanImports.
+          return { exports, imports: imports.filter(item => item.kind !== 'require-call') };
+        }
+      };
+    }
+
+    if (typeof globalThis.Bun.Transpiler === 'function') {
+      globalThis.Bun.Transpiler = makeCompatTranspiler(globalThis.Bun.Transpiler);
+    } else {
+      let wrappedTranspiler;
+      Object.defineProperty(globalThis.Bun, 'Transpiler', {
+        configurable: true,
+        enumerable: true,
+        get() { return wrappedTranspiler; },
+        set(orig) {
+          wrappedTranspiler = typeof orig === 'function' ? makeCompatTranspiler(orig) : orig;
+        },
+      });
+    }
+  }
+
+  };
+
+  // ---- Lazy Wave F663: Section 16 Readable.from & Readable.prototype operators ----
+  let _readableOpsDone = false;
+  out.initReadableOps = function initReadableOps(Readable) {
+    if (_readableOpsDone || !Readable) return;
+    _readableOpsDone = true;
+    const ops = ['map', 'filter', 'forEach', 'toArray', 'some', 'find', 'every', 'flatMap', 'drop', 'take', 'reduce', 'compose'];
+    if (Readable.from && Readable.from.__home_lazy) delete Readable.from;
+    for (const k of ops) {
+      if (Readable.prototype[k] && Readable.prototype[k].__home_lazy) delete Readable.prototype[k];
+    }
+    if (Readable && typeof Readable.from !== 'function') {
+      Readable.from = function from(iterable, opts) {
+        const o = Object.assign({ objectMode: true }, opts || {});
+        const iter = typeof iterable === 'string'
+          ? [iterable][Symbol.iterator]()
+          : (iterable && typeof iterable[Symbol.asyncIterator] === 'function'
+              ? iterable[Symbol.asyncIterator]()
+              : iterable[Symbol.iterator]());
+        const isAsync = iterable && typeof iterable[Symbol.asyncIterator] === 'function';
+        let reading = false;
+        const r = new Readable({
+          ...o,
+          read() {
+            if (reading) return;
+            reading = true;
+            const step = () => {
+              if (r.destroyed) { reading = false; return; }
+              try {
+                const next = iter.next();
+                if (isAsync || (next && typeof next.then === 'function')) {
+                  next.then(({ done, value }) => {
+                    reading = false;
+                    if (done) r.push(null);
+                    else if (r.push(value)) step();
+                  }, (err) => { reading = false; r.destroy(err); });
+                } else {
+                  reading = false;
+                  if (next.done) r.push(null);
+                  else if (r.push(next.value)) step();
+                }
+              } catch (err) {
+                reading = false;
+                r.destroy(err);
+              }
+            };
+            step();
+          },
+        });
+        return r;
+      };
+    }
+
+    if (Readable && Readable.prototype) {
+      const RP = Readable.prototype;
+      if (typeof RP[Symbol.asyncIterator] !== 'function') {
+        RP[Symbol.asyncIterator] = async function*() {
+          const q = [];
+          let done = false;
+          let err = null;
+          let wake = null;
+          const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
+          this.on('data', (c) => { q.push(c); notify(); });
+          this.on('end', () => { done = true; notify(); });
+          this.on('close', () => { done = true; notify(); });
+          this.on('error', (e) => { err = e; done = true; notify(); });
+          while (true) {
+            while (q.length > 0) yield q.shift();
+            if (err) throw err;
+            if (done) return;
+            await new Promise((r) => { wake = r; });
+          }
+        };
+      }
+      if (typeof RP.map !== 'function') {
+        RP.map = function map(fn) {
+          if (typeof fn !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
+          const self = this;
+          return Readable.from((async function*() {
+            for await (const chunk of self) yield await fn(chunk);
+          })());
+        };
+      }
+      if (typeof RP.filter !== 'function') {
+        RP.filter = function filter(fn) {
+          if (typeof fn !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
+          const self = this;
+          return Readable.from((async function*() {
+            for await (const chunk of self) { if (await fn(chunk)) yield chunk; }
+          })());
+        };
+      }
+      if (typeof RP.flatMap !== 'function') {
+        RP.flatMap = function flatMap(fn) {
+          if (typeof fn !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
+          const self = this;
+          return Readable.from((async function*() {
+            for await (const chunk of self) {
+              const inner = await fn(chunk);
+              if (inner && typeof inner[Symbol.asyncIterator] === 'function') {
+                for await (const x of inner) yield x;
+              } else if (inner && typeof inner[Symbol.iterator] === 'function') {
+                for (const x of inner) yield x;
+              } else {
+                yield inner;
+              }
+            }
+          })());
+        };
+      }
+      if (typeof RP.drop !== 'function') {
+        RP.drop = function drop(limit) {
+          const n = Number(limit);
+          if (!Number.isInteger(n) || n < 0) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "limit" is out of range.', RangeError);
+          const self = this;
+          return Readable.from((async function*() {
+            let skipped = 0;
+            for await (const chunk of self) {
+              if (skipped < n) { skipped++; continue; }
+              yield chunk;
+            }
+          })());
+        };
+      }
+      if (typeof RP.take !== 'function') {
+        RP.take = function take(limit) {
+          const n = Number(limit);
+          if (!Number.isInteger(n) || n < 0) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "limit" is out of range.', RangeError);
+          const self = this;
+          return Readable.from((async function*() {
+            let taken = 0;
+            if (n === 0) return;
+            for await (const chunk of self) {
+              yield chunk;
+              if (++taken >= n) break;
+            }
+          })());
+        };
+      }
+      if (typeof RP.toArray !== 'function') {
+        RP.toArray = async function toArray() {
+          const arr = [];
+          for await (const chunk of this) arr.push(chunk);
+          return arr;
+        };
+      }
+      if (typeof RP.forEach !== 'function') {
+        RP.forEach = async function forEach(fn) {
+          if (typeof fn !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
+          for await (const chunk of this) await fn(chunk);
+        };
+      }
+      if (typeof RP.some !== 'function') {
+        RP.some = async function some(fn) {
+          for await (const chunk of this) { if (await fn(chunk)) return true; }
+          return false;
+        };
+      }
+      if (typeof RP.every !== 'function') {
+        RP.every = async function every(fn) {
+          for await (const chunk of this) { if (!(await fn(chunk))) return false; }
+          return true;
+        };
+      }
+      if (typeof RP.find !== 'function') {
+        RP.find = async function find(fn) {
+          for await (const chunk of this) { if (await fn(chunk)) return chunk; }
+          return undefined;
+        };
+      }
+      if (typeof RP.reduce !== 'function') {
+        RP.reduce = async function reduce(fn, initial) {
+          let hasAcc = arguments.length >= 2;
+          let acc = initial;
+          for await (const chunk of this) {
+            if (!hasAcc) { acc = chunk; hasAcc = true; }
+            else acc = await fn(acc, chunk);
+          }
+          if (!hasAcc) throw nodeErr('ERR_INVALID_STATE', 'Reduce of empty stream with no initial value', TypeError);
+          return acc;
+        };
+      }
+      if (typeof RP.compose !== 'function') {
+        RP.compose = function compose(target, options) {
+          if (target === undefined || target === null || (typeof target !== 'function' && typeof target !== 'object')) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "stream" argument must be an instance of Stream, Readable, Writable, or function.', TypeError);
+          }
+          if (options !== undefined && options !== null && typeof options !== 'object') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+          }
+          const sig = options && options.signal;
+          if (sig !== undefined) {
+            if (sig === null || typeof sig !== 'object' || typeof sig.aborted !== 'boolean' || typeof sig.addEventListener !== 'function') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+            }
+          }
+          const makeAbort = () => {
+            const e = nodeErr('ABORT_ERR', 'The operation was aborted');
+            e.name = 'AbortError';
+            if (sig && sig.reason !== undefined) e.cause = sig.reason;
+            return e;
+          };
+          let out;
+          if (typeof target === 'function') {
+            const self = this;
+            const gen = (async function* () {
+              if (sig && sig.aborted) throw makeAbort();
+              const res = target(self, options ? { signal: sig } : undefined);
+              if (res && typeof res[Symbol.asyncIterator] === 'function') {
+                for await (const item of res) {
+                  if (sig && sig.aborted) throw makeAbort();
+                  yield item;
+                }
+              } else if (res && typeof res[Symbol.iterator] === 'function') {
+                for (const item of res) {
+                  if (sig && sig.aborted) throw makeAbort();
+                  yield item;
+                }
+              }
+            })();
+            out = Readable.from(gen, sig ? { signal: sig } : undefined);
+          } else {
+            if (typeof target.write !== 'function') {
+              throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'stream\' must be writable.', TypeError);
+            }
+            out = this.pipe(target);
+          }
+          if (sig) {
+            const onAbort = () => {
+              const err = makeAbort();
+              if (typeof out.destroy === 'function' && !out.destroyed) out.destroy(err);
+              if (typeof this.destroy === 'function' && !this.destroyed) this.destroy(err);
+            };
+            if (sig.aborted) onAbort();
+            else sig.addEventListener('abort', onAbort, { once: true });
+          }
+          return out;
+        };
+      }
+    }
+
+  };
+
+  // ---- Lazy Wave F663: Section 20a makeReadableAsyncIterator ----
+  out.makeReadableAsyncIterator = function makeReadableAsyncIteratorEntry(readable, options) {
+    const stream = builtins.stream;
+    const Readable = stream && stream.Readable;
+    function makeReadableAsyncIterator(readable, options) {
+      const destroyOnReturn = !options || options.destroyOnReturn !== false;
+      const useReadPull = readable instanceof Readable && readable.read === Readable.prototype.read && readable._fd === undefined && readable.session === undefined;
+      if (useReadPull) {
+        let ended = Boolean(readable.readableEnded);
+        let closed = Boolean(readable.closed);
+        let err = readable.errored || null;
+        let prematureThrown = false;
+        const waiters = [];
+        let cleaned = false;
+        const notify = () => { while (waiters.length > 0) waiters.shift()(); };
+        const onReadable = () => notify();
+        const onEnd = () => { ended = true; notify(); };
+        const onError = (e) => { if (err === null) err = e; closed = true; notify(); };
+        const onClose = () => { closed = true; notify(); };
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          readable.removeListener('readable', onReadable);
+          readable.removeListener('end', onEnd);
+          readable.removeListener('error', onError);
+          readable.removeListener('close', onClose);
+          if (readable.destroyed && !readable.closed && readable.errored) {
+            readable.once('error', () => {});
+          }
+        };
+        if (!ended && !closed) {
+          readable.on('readable', onReadable);
+          readable.once('end', onEnd);
+          readable.once('error', onError);
+          readable.once('close', onClose);
+        } else {
+          cleaned = true;
+        }
+        let nextTail = Promise.resolve();
+        let inFlight = 0;
+        let errConsumed = false;
+        const nextPull = async () => {
+          while (true) {
+            if (errConsumed) {
+              cleanup();
+              return { value: undefined, done: true };
+            }
+            if (err !== null || readable.errored) {
+              const e = err || readable.errored;
+              err = null;
+              errConsumed = true;
+              cleanup();
+              throw e;
+            }
+            const value = readable.read();
+            if (value !== null) {
+              return { value, done: false };
+            }
+            if (err !== null || readable.errored) {
+              const e = err || readable.errored;
+              err = null;
+              errConsumed = true;
+              cleanup();
+              throw e;
+            }
+            if (ended || readable.readableEnded) {
+              cleanup();
+              return { value: undefined, done: true };
+            }
+            if (closed || readable.closed) {
+              cleanup();
+              if (!prematureThrown) {
+                prematureThrown = true;
+                throw nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close');
+              }
+              return { value: undefined, done: true };
+            }
+            await new Promise((r) => { waiters.push(r); });
+          }
+        };
+        return {
+          stream: readable,
+          next() {
+            const p = inFlight === 0 ? nextPull() : nextTail.then(nextPull);
+            inFlight++;
+            nextTail = p.then(() => { inFlight--; }, () => { inFlight--; });
+            return p;
+          },
+          async return(value) {
+            cleanup();
+            if (destroyOnReturn && !readable.destroyed) {
+              if (typeof readable.destroy === 'function') {
+                if (readable._deferDestroyOnReturn) {
+                  queueMicrotask(() => {
+                    if (!readable.destroyed) readable.destroy();
+                  });
+                } else {
+                  readable.destroy();
+                }
+              } else if (typeof readable.close === 'function') {
+                readable.close();
+              }
+            }
+            return { value, done: true };
+          },
+          async throw(e) {
+            cleanup();
+            if (destroyOnReturn && !readable.destroyed) {
+              if (typeof readable.destroy === 'function') readable.destroy(e);
+              else if (typeof readable.close === 'function') readable.close();
+            }
+            throw e;
+          },
+          [Symbol.asyncIterator]() { return this; },
+        };
+      }
+      const chunks = [];
+      let ended = Boolean(readable.readableEnded);
+      let closed = Boolean(readable.closed);
+      let err = readable.errored || null;
+      let prematureThrown = false;
+      const waiters = [];
+      let cleaned = false;
+      const notify = () => { while (waiters.length > 0) waiters.shift()(); };
+      const onData = (chunk) => {
+        chunks.push(chunk);
+        if (chunks.length >= 16 && typeof readable.pause === 'function') readable.pause();
+        queueMicrotask(notify);
+      };
+      const onEnd = () => { ended = true; notify(); };
+      const onError = (e) => { if (err === null) err = e; closed = true; notify(); };
+      const onClose = () => { closed = true; notify(); };
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        readable.removeListener('data', onData);
+        readable.removeListener('end', onEnd);
+        readable.removeListener('error', onError);
+        readable.removeListener('close', onClose);
+        if (readable.destroyed && !readable.closed && readable.errored) {
+          readable.once('error', () => {});
+        }
+      };
+      if (!ended && !closed) {
+        readable.on('data', onData);
+        readable.once('end', onEnd);
+        readable.once('error', onError);
+        readable.once('close', onClose);
+      } else {
+        cleaned = true;
+      }
+
+      const destroyOrCloseV1 = (errArg) => {
+        if (readable.destroyed) return;
+        const baseDestroy = stream.Stream && stream.Stream.prototype ? stream.Stream.prototype.destroy : null;
+        const hasOwnDestroy = typeof readable.destroy === 'function' && readable.destroy !== baseDestroy;
+        if (hasOwnDestroy) {
+          if (errArg !== undefined) readable.destroy(errArg);
+          else readable.destroy();
+        } else if (typeof readable.close === 'function') {
+          readable.close();
+        } else if (typeof readable.destroy === 'function') {
+          if (errArg !== undefined) readable.destroy(errArg);
+          else readable.destroy();
+        }
+      };
+      let nextDataTail = Promise.resolve();
+      let dataErrConsumed = false;
+      const nextData = async () => {
+        while (true) {
+          if (dataErrConsumed) {
+            cleanup();
+            return { value: undefined, done: true };
+          }
+          if (err !== null) {
+            const e = err;
+            err = null;
+            dataErrConsumed = true;
+            cleanup();
+            destroyOrCloseV1();
+            throw e;
+          }
+          if (chunks.length > 0) {
+            const value = chunks.shift();
+            if (chunks.length < 8 && !ended && !closed && typeof readable.resume === 'function' && readable.isPaused && readable.isPaused()) {
+              readable.resume();
+            }
+            return { value, done: false };
+          }
+          if (ended || readable.readableEnded) {
+            cleanup();
+            destroyOrCloseV1();
+            return { value: undefined, done: true };
+          }
+          if (closed || readable.closed) {
+            cleanup();
+            if (!prematureThrown) {
+              prematureThrown = true;
+              throw nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close');
+            }
+            return { value: undefined, done: true };
+          }
+          await new Promise((r) => { waiters.push(r); });
+        }
+      };
+      return {
+        stream: readable,
+        next() {
+          const p = nextDataTail.then(nextData);
+          nextDataTail = p.then(() => {}, () => {});
+          return p;
+        },
+        async return(value) {
+          cleanup();
+          if (destroyOnReturn) destroyOrCloseV1();
+          return { value, done: true };
+        },
+        async throw(e) {
+          cleanup();
+          if (destroyOnReturn) destroyOrCloseV1(e);
+          throw e;
+        },
+        [Symbol.asyncIterator]() { return this; },
+      };
+    }
+
+    return makeReadableAsyncIterator(readable, options);
+  };
+
+  // ---- Lazy Wave F663: Section 23d ShadowRealm ----
+  let _shadowRealmDone = false;
+  out.initShadowRealm = function initShadowRealm(NativeShadowRealm, origEvaluate, origImportValue) {
+    if (_shadowRealmDone || typeof NativeShadowRealm !== 'function') return;
+    _shadowRealmDone = true;
+    if (typeof origEvaluate === 'function') NativeShadowRealm.prototype.evaluate = origEvaluate;
+    if (typeof origImportValue === 'function') NativeShadowRealm.prototype.importValue = origImportValue;
+    delete globalThis.__home_shadow_realm_patched;
+    if (typeof globalThis.ShadowRealm === 'function' && !globalThis.__home_shadow_realm_patched) {
+      globalThis.__home_shadow_realm_patched = true;
+      const NativeShadowRealm = globalThis.ShadowRealm;
+      const origSrEvaluate = NativeShadowRealm.prototype.evaluate;
+      const srBridges = new WeakMap();
+      const srBootstrapCode = `(function() {
+        'use strict';
+        const desc = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
+        if (desc && typeof desc.get === 'function' && desc.configurable) {
+          const origGet = desc.get;
+          const origSet = desc.set;
+          const customStacks = new WeakMap();
+          let inPrepare = false;
+          const parseLine = (line) => {
+            const trimmed = line.trim();
+            if (!trimmed) return null;
+            const atIdx = trimmed.indexOf('@');
+            if (atIdx !== -1) {
+              const fn = trimmed.slice(0, atIdx);
+              const loc = trimmed.slice(atIdx + 1);
+              let file = loc, ln = 0, col = 0;
+              const m = /^(.*):(\\d+):(\\d+)$/.exec(loc);
+              if (m) { file = m[1] || '<anonymous>'; ln = Number(m[2]); col = Number(m[3]); }
+              return { fn: (fn === 'global code' || fn === 'eval code') ? '' : fn, file: file || '<anonymous>', ln, col };
+            }
+            const v8m = /^at\\s+(?:([^\\s(]+)\\s+\\()?(.*?)(?::(\\d+):(\\d+))?\\)?$/.exec(trimmed);
+            if (v8m) {
+              if (!v8m[1] && v8m[2] && v8m[2].indexOf('/') === -1 && v8m[2].indexOf(':') === -1 && v8m[2].indexOf('.') === -1 && v8m[2][0] !== '<') {
+                return { fn: v8m[2], file: '<anonymous>', ln: 0, col: 0 };
+              }
+              return { fn: v8m[1] || '', file: v8m[2] || '<anonymous>', ln: Number(v8m[3] || 0), col: Number(v8m[4] || 0) };
+            }
+            if (/^[A-Za-z_$][\\w$ .]*$/.test(trimmed)) {
+              const fn = (trimmed === 'global code' || trimmed === 'eval code') ? '' : trimmed;
+              return { fn, file: '<anonymous>', ln: 0, col: 0 };
+            }
+            return null;
+          };
+          const makeSite = (p) => ({
+            getFunctionName() { return p.fn || null; },
+            getFileName() { return p.file; },
+            getLineNumber() { return p.ln; },
+            getColumnNumber() { return p.col; },
+            toString() {
+              const loc = p.ln ? (p.file + ':' + p.ln + ':' + p.col) : p.file;
+              return p.fn ? (p.fn + ' (' + loc + ')') : loc;
+            },
+          });
+          Object.defineProperty(Error.prototype, 'stack', {
+            configurable: true,
+            enumerable: false,
+            get() {
+              if (this && typeof this === 'object' && customStacks.has(this)) {
+                return customStacks.get(this);
+              }
+              const raw = origGet.call(this);
+              if (typeof raw !== 'string') return raw;
+              const rawLines = raw.split('\\n');
+              const sites = [];
+              const formatted = [];
+              const errName = (this && this.name) ? String(this.name) : 'Error';
+              const firstLine = rawLines.length > 0 ? rawLines[0] : '';
+              const firstIsHeader = firstLine === errName || firstLine.startsWith(errName + ':') || /^[A-Za-z_$][\\w$]*Error(?::|$)/.test(firstLine);
+              const startIdx = firstIsHeader ? 1 : 0;
+              for (let i = startIdx; i < rawLines.length; i++) {
+                const p = parseLine(rawLines[i]);
+                if (p) {
+                  const cs = makeSite(p);
+                  sites.push(cs);
+                  formatted.push('    at ' + cs.toString());
+                } else if (rawLines[i]) {
+                  formatted.push(rawLines[i]);
+                }
+              }
+              if (!inPrepare && typeof Error.prepareStackTrace === 'function') {
+                inPrepare = true;
+                try {
+                  return Error.prepareStackTrace(this, sites);
+                } finally {
+                  inPrepare = false;
+                }
+              }
+              const name = (this && this.name) ? String(this.name) : 'Error';
+              const msg = (this && this.message) ? String(this.message) : '';
+              const header = msg ? (name + ': ' + msg) : name;
+              return formatted.length > 0 ? (header + '\\n' + formatted.join('\\n')) : header;
+            },
+            set(v) {
+              if (this && typeof this === 'object') customStacks.set(this, v);
+              if (typeof origSet === 'function') { try { origSet.call(this, v); } catch {} }
+            },
+          });
+        }
+        const mods = Object.create(null);
+        const getFromMod = (m, key) => {
+          if (Object.prototype.hasOwnProperty.call(m.getters, key)) return m.getters[key]();
+          if (Object.prototype.hasOwnProperty.call(m.vals, key)) return m.vals[key];
+          throw new TypeError('The requested module does not provide an export named ' + key);
+        };
+        const makeNs = (m) => {
+          const ns = Object.create(null);
+          const keys = new Set(Object.keys(m.vals).concat(Object.keys(m.getters)));
+          for (const k of keys) {
+            Object.defineProperty(ns, k, { enumerable: true, get() { return getFromMod(m, k); } });
+          }
+          Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module' });
+          return ns;
+        };
+        return function srBridge(op, id, arg1, arg2) {
+          if (op === 'has') return Object.prototype.hasOwnProperty.call(mods, id);
+          if (op === 'eval') {
+            const meta = JSON.parse(arg2);
+            const vals = Object.create(null);
+            const getters = Object.create(null);
+            const modRec = { vals, getters };
+            mods[id] = modRec;
+            const impScope = Object.create(null);
+            const prologue = [];
+            for (let i = 0; i < meta.imports.length; i++) {
+              const imp = meta.imports[i];
+              const depRec = mods[imp.resolved];
+              if (!depRec) throw new TypeError('Missing linked dependency: ' + imp.specifier);
+              for (let j = 0; j < imp.bindings.length; j++) {
+                const b = imp.bindings[j];
+                if (b.isNamespace) {
+                  impScope[b.local] = makeNs(depRec);
+                  prologue.push('const ' + b.local + ' = __srImp[' + JSON.stringify(b.local) + '];');
+                } else {
+                  const getterKey = '__g_' + i + '_' + j;
+                  impScope[getterKey] = () => getFromMod(depRec, b.imported);
+                  prologue.push('const ' + b.local + ' = __srImp[' + JSON.stringify(getterKey) + ']();');
+                }
+              }
+            }
+            const importMeta = { url: meta.url || '' };
+            const dynImport = () => Promise.reject(new TypeError('Dynamic import is not supported in ShadowRealm'));
+            const fn = new Function('__srImp', '__vmImportMeta', '__vmDynamicImport', '__vmExports', '__vmExportGetters', prologue.join('\\n') + '\\n' + arg1);
+            try {
+              fn(impScope, importMeta, dynImport, vals, getters);
+            } catch (err) {
+              delete mods[id];
+              throw err;
+            }
+            for (let i = 0; i < meta.reExports.length; i++) {
+              const re = meta.reExports[i];
+              const depRec = mods[re.resolved];
+              if (!depRec) continue;
+              if (re.all) {
+                if (re.alias) {
+                  const ns = makeNs(depRec);
+                  getters[re.alias] = () => ns;
+                } else {
+                  const depKeys = new Set(Object.keys(depRec.vals).concat(Object.keys(depRec.getters)));
+                  for (const k of depKeys) {
+                    if (k === 'default') continue;
+                    if (!Object.prototype.hasOwnProperty.call(getters, k) && !Object.prototype.hasOwnProperty.call(vals, k)) {
+                      getters[k] = () => getFromMod(depRec, k);
+                    }
+                  }
+                }
+              } else if (Array.isArray(re.names)) {
+                for (let j = 0; j < re.names.length; j++) {
+                  const pair = re.names[j];
+                  getters[pair.exported] = () => getFromMod(depRec, pair.imported);
+                }
+              }
+            }
+            return true;
+          }
+          if (op === 'get') {
+            const m = mods[id];
+            if (!m) throw new TypeError('Module not evaluated: ' + id);
+            return getFromMod(m, arg1);
+          }
+          return undefined;
+        };
+      })()`;
+
+      const ensureShadowRealmBridge = (realm) => {
+        let bridge = srBridges.get(realm);
+        if (!bridge) {
+          bridge = origSrEvaluate.call(realm, srBootstrapCode);
+          srBridges.set(realm, bridge);
+        }
+        return bridge;
+      };
+
+      const resolveShadowRealmPath = (spec, referrerDir) => {
+        const s = String(spec);
+        const urlMod = builtins.url || builtins['node:url'];
+        const pathMod = builtins.path || builtins['node:path'];
+        const fsMod = builtins.fs || builtins['node:fs'];
+        let candidate = null;
+        if (s.startsWith('file:')) {
+          try {
+            candidate = urlMod && typeof urlMod.fileURLToPath === 'function' ? urlMod.fileURLToPath(s) : null;
+          } catch {
+            throw new TypeError(`Cannot resolve module '${s}'`);
+          }
+        } else if (s.startsWith('./') || s.startsWith('../') || s.startsWith('/')) {
+          const baseDir = referrerDir || (globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '.');
+          candidate = pathMod ? pathMod.resolve(baseDir, s) : s;
+        } else {
+          throw new TypeError(`Cannot find module '${s}'`);
+        }
+        if (!candidate || !fsMod || !fsMod.existsSync(candidate)) {
+          throw new TypeError(`Cannot find module '${s}'`);
+        }
+        return candidate;
+      };
+
+      const loadModuleIntoShadowRealm = (bridge, filePath, stack) => {
+        if (bridge('has', filePath)) return;
+        if (stack.has(filePath)) return;
+        stack.add(filePath);
+        const fsMod = builtins.fs || builtins['node:fs'];
+        const pathMod = builtins.path || builtins['node:path'];
+        const urlMod = builtins.url || builtins['node:url'];
+        let code;
+        try {
+          code = fsMod.readFileSync(filePath, 'utf8');
+        } catch {
+          throw new TypeError(`Cannot read module '${filePath}'`);
+        }
+        const parsed = builtins.vm._parseEsmSource(code);
+        const dir = pathMod ? pathMod.dirname(filePath) : '.';
+        const resolvedImports = [];
+        for (let i = 0; i < parsed.imports.length; i++) {
+          const imp = parsed.imports[i];
+          const depPath = resolveShadowRealmPath(imp.specifier, dir);
+          loadModuleIntoShadowRealm(bridge, depPath, stack);
+          resolvedImports.push({ specifier: imp.specifier, resolved: depPath, bindings: imp.bindings });
+        }
+        const resolvedReExports = [];
+        for (let i = 0; i < parsed.reExports.length; i++) {
+          const re = parsed.reExports[i];
+          const depPath = resolveShadowRealmPath(re.specifier, dir);
+          loadModuleIntoShadowRealm(bridge, depPath, stack);
+          resolvedReExports.push({ specifier: re.specifier, resolved: depPath, all: re.all, alias: re.alias, names: re.names });
+        }
+        const fileUrl = urlMod && typeof urlMod.pathToFileURL === 'function' ? urlMod.pathToFileURL(filePath).href : `file://${filePath}`;
+        bridge('eval', filePath, parsed.transformedBody, JSON.stringify({
+          url: fileUrl,
+          imports: resolvedImports,
+          reExports: resolvedReExports,
+        }));
+      };
+
+      NativeShadowRealm.prototype.importValue = function importValue(specifier, exportName) {
+        return Promise.resolve().then(() => {
+          if (!(this instanceof NativeShadowRealm)) {
+            throw new TypeError('ShadowRealm.prototype.importValue requires that |this| be a ShadowRealm object');
+          }
+          if (typeof exportName !== 'string') {
+            throw new TypeError('The "exportName" argument must be of type string');
+          }
+          const bridge = ensureShadowRealmBridge(this);
+          const resolvedPath = resolveShadowRealmPath(specifier, null);
+          loadModuleIntoShadowRealm(bridge, resolvedPath, new Set());
+          return bridge('get', resolvedPath, exportName);
+        });
+      };
+
+      NativeShadowRealm.prototype.evaluate = function evaluate(sourceText) {
+        if (this instanceof NativeShadowRealm) {
+          try { ensureShadowRealmBridge(this); } catch {}
+        }
+        return origSrEvaluate.call(this, sourceText);
+      };
+    }
+
+  };
+
+  // ---- Lazy Wave F663: Section 29 POSIX constants ----
+  let _posixConstsDone = false;
+  out.initPosixConstants = function initPosixConstants(origOsConsts, origLegacyConsts, realLazyHooks) {
+    if (_posixConstsDone) return;
+    _posixConstsDone = true;
+    if (origOsConsts && !Object.isFrozen(origOsConsts)) {
+      const dlDesc = Object.getOwnPropertyDescriptor(origOsConsts, 'dlopen');
+      if (dlDesc && dlDesc.get) { try { delete origOsConsts.dlopen; } catch {} }
+    }
+    if (origLegacyConsts !== undefined) {
+      Object.defineProperty(builtins, 'constants', { value: origLegacyConsts, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(builtins, 'node:constants', { value: origLegacyConsts, writable: true, enumerable: true, configurable: true });
+    }
+    const lazyHooks = realLazyHooks && typeof realLazyHooks.onFsExt === 'function'
+      ? realLazyHooks
+      : { onFsExt(fn) { try { fn(builtins); } catch {} } };
+  {
+    const isDarwin = globalThis.process && globalThis.process.platform === 'darwin';
+    const posixErrnos = isDarwin ? {
+      E2BIG: 7, EACCES: 13, EADDRINUSE: 48, EADDRNOTAVAIL: 49, EAFNOSUPPORT: 47, EAGAIN: 35,
+      EALREADY: 37, EBADF: 9, EBADMSG: 94, EBUSY: 16, ECANCELED: 89, ECHILD: 10, ECONNABORTED: 53,
+      ECONNREFUSED: 61, ECONNRESET: 54, EDEADLK: 11, EDESTADDRREQ: 39, EDOM: 33, EDQUOT: 69,
+      EEXIST: 17, EFAULT: 14, EFBIG: 27, EHOSTUNREACH: 65, EIDRM: 90, EILSEQ: 92, EINPROGRESS: 36,
+      EINTR: 4, EINVAL: 22, EIO: 5, EISCONN: 56, EISDIR: 21, ELOOP: 62, EMFILE: 24, EMLINK: 31,
+      EMSGSIZE: 40, EMULTIHOP: 95, ENAMETOOLONG: 63, ENETDOWN: 50, ENETRESET: 52, ENETUNREACH: 51,
+      ENFILE: 23, ENOBUFS: 55, ENODATA: 96, ENODEV: 19, ENOENT: 2, ENOEXEC: 8, ENOLCK: 77,
+      ENOLINK: 97, ENOMEM: 12, ENOMSG: 91, ENOPROTOOPT: 42, ENOSPC: 28, ENOSR: 98, ENOSTR: 99,
+      ENOSYS: 78, ENOTCONN: 57, ENOTDIR: 20, ENOTEMPTY: 66, ENOTSOCK: 38, ENOTSUP: 45, ENOTTY: 25,
+      ENXIO: 6, EOPNOTSUPP: 102, EOVERFLOW: 84, EPERM: 1, EPIPE: 32, EPROTO: 100, EPROTONOSUPPORT: 43,
+      EPROTOTYPE: 41, ERANGE: 34, EROFS: 30, ESPIPE: 29, ESRCH: 3, ESTALE: 70, ETIME: 101,
+      ETIMEDOUT: 60, ETXTBSY: 26, EWOULDBLOCK: 35, EXDEV: 18,
+    } : {
+      E2BIG: 7, EACCES: 13, EADDRINUSE: 98, EADDRNOTAVAIL: 99, EAFNOSUPPORT: 97, EAGAIN: 11,
+      EALREADY: 114, EBADF: 9, EBADMSG: 74, EBUSY: 16, ECANCELED: 125, ECHILD: 10, ECONNABORTED: 103,
+      ECONNREFUSED: 111, ECONNRESET: 104, EDEADLK: 35, EDESTADDRREQ: 89, EDOM: 33, EDQUOT: 122,
+      EEXIST: 17, EFAULT: 14, EFBIG: 27, EHOSTUNREACH: 113, EIDRM: 43, EILSEQ: 84, EINPROGRESS: 115,
+      EINTR: 4, EINVAL: 22, EIO: 5, EISCONN: 106, EISDIR: 21, ELOOP: 40, EMFILE: 24, EMLINK: 31,
+      EMSGSIZE: 90, EMULTIHOP: 72, ENAMETOOLONG: 36, ENETDOWN: 100, ENETRESET: 102, ENETUNREACH: 101,
+      ENFILE: 23, ENOBUFS: 105, ENODATA: 61, ENODEV: 19, ENOENT: 2, ENOEXEC: 8, ENOLCK: 37,
+      ENOLINK: 67, ENOMEM: 12, ENOMSG: 42, ENOPROTOOPT: 92, ENOSPC: 28, ENOSR: 63, ENOSTR: 60,
+      ENOSYS: 38, ENOTCONN: 107, ENOTDIR: 20, ENOTEMPTY: 39, ENOTSOCK: 88, ENOTSUP: 95, ENOTTY: 25,
+      ENXIO: 6, EOPNOTSUPP: 95, EOVERFLOW: 75, EPERM: 1, EPIPE: 32, EPROTO: 71, EPROTONOSUPPORT: 93,
+      EPROTOTYPE: 91, ERANGE: 34, EROFS: 30, ESPIPE: 29, ESRCH: 3, ESTALE: 116, ETIME: 62,
+      ETIMEDOUT: 110, ETXTBSY: 26, EWOULDBLOCK: 11, EXDEV: 18,
+    };
+    const dlopenConsts = isDarwin
+      ? { RTLD_LAZY: 1, RTLD_NOW: 2, RTLD_GLOBAL: 8, RTLD_LOCAL: 4 }
+      : { RTLD_LAZY: 1, RTLD_NOW: 2, RTLD_GLOBAL: 256, RTLD_LOCAL: 0, RTLD_DEEPBIND: 8 };
+    const uvDirentConsts = {
+      UV_FS_SYMLINK_DIR: 1, UV_FS_SYMLINK_JUNCTION: 2,
+      UV_DIRENT_UNKNOWN: 0, UV_DIRENT_FILE: 1, UV_DIRENT_DIR: 2, UV_DIRENT_LINK: 3,
+      UV_DIRENT_FIFO: 4, UV_DIRENT_SOCKET: 5, UV_DIRENT_CHAR: 6, UV_DIRENT_BLOCK: 7,
+      UV_FS_O_FILEMAP: 0, UV_FS_O_TEMPORARY: 0, UV_FS_O_SHORT_LIVED: 0,
+      UV_FS_O_SEQUENTIAL: 0, UV_FS_O_RANDOM: 0,
+    };
+    const tlsCryptoConsts = {
+      OPENSSL_VERSION_NUMBER: 0x30500000,
+      TLS1_VERSION: 0x0301, TLS1_1_VERSION: 0x0302, TLS1_2_VERSION: 0x0303, TLS1_3_VERSION: 0x0304,
+      POINT_CONVERSION_COMPRESSED: 2, POINT_CONVERSION_UNCOMPRESSED: 4, POINT_CONVERSION_HYBRID: 6,
+      RSA_PKCS1_PADDING: 1, RSA_SSLV23_PADDING: 2, RSA_NO_PADDING: 3, RSA_PKCS1_OAEP_PADDING: 4,
+      RSA_X931_PADDING: 5, RSA_PKCS1_PSS_PADDING: 6,
+      SSL_OP_ALL: 0x80000050, SSL_OP_ALLOW_NO_DHE_KEX: 0x00000400,
+      SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION: 0x00040000,
+      SSL_OP_CIPHER_SERVER_PREFERENCE: 0x00400000, SSL_OP_CISCO_ANYCONNECT: 0x00008000,
+      SSL_OP_COOKIE_EXCHANGE: 0x00002000, SSL_OP_CRYPTOPRO_TLSEXT_BUG: 0x80000000,
+      SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS: 0x00000800, SSL_OP_LEGACY_SERVER_CONNECT: 0x00000004,
+      SSL_OP_NO_COMPRESSION: 0x00020000, SSL_OP_NO_ENCRYPT_THEN_MAC: 0x00080000,
+      SSL_OP_NO_QUERY_MTU: 0x00001000, SSL_OP_NO_RENEGOTIATION: 0x40000000,
+      SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION: 0x00010000,
+      SSL_OP_NO_SSLv2: 0, SSL_OP_NO_SSLv3: 0x02000000, SSL_OP_NO_TICKET: 0x00004000,
+      SSL_OP_NO_TLSv1: 0x04000000, SSL_OP_NO_TLSv1_1: 0x10000000,
+      SSL_OP_NO_TLSv1_2: 0x08000000, SSL_OP_NO_TLSv1_3: 0x20000000,
+      SSL_OP_PRIORITIZE_CHACHA: 0x00200000, SSL_OP_TLS_ROLLBACK_BUG: 0x00800000,
+      ENGINE_METHOD_RSA: 1, ENGINE_METHOD_DSA: 2, ENGINE_METHOD_DH: 4, ENGINE_METHOD_RAND: 8,
+      ENGINE_METHOD_EC: 2048, ENGINE_METHOD_CIPHERS: 64, ENGINE_METHOD_DIGESTS: 128,
+      ENGINE_METHOD_PKEY_METHS: 512, ENGINE_METHOD_PKEY_ASN1_METHS: 1024,
+      ENGINE_METHOD_ALL: 65535, ENGINE_METHOD_NONE: 0,
+      DH_CHECK_P_NOT_SAFE_PRIME: 2, DH_CHECK_P_NOT_PRIME: 1,
+      DH_UNABLE_TO_CHECK_GENERATOR: 4, DH_NOT_SUITABLE_GENERATOR: 8,
+      defaultCoreCipherList: 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384',
+      defaultCipherList: 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384',
+    };
+    if (builtins.os && builtins.os.constants) {
+      const osC = builtins.os.constants;
+      const mergedErrno = Object.freeze(Object.assign({}, posixErrnos, osC.errno || {}));
+      const mergedDlopen = Object.freeze(Object.assign({}, dlopenConsts, osC.dlopen || {}));
+      if (!Object.isFrozen(osC)) {
+        osC.errno = mergedErrno;
+        osC.dlopen = mergedDlopen;
+      } else {
+        const nextOsC = Object.freeze(Object.assign({}, osC, { errno: mergedErrno, dlopen: mergedDlopen }));
+        try { builtins.os.constants = nextOsC; } catch {}
+        if (builtins['node:os']) { try { builtins['node:os'].constants = nextOsC; } catch {} }
+      }
+    }
+    if (builtins.constants) {
+      const merged = Object.freeze(Object.assign({}, posixErrnos, dlopenConsts, uvDirentConsts, tlsCryptoConsts, builtins.constants));
+      builtins.constants = merged;
+      builtins['node:constants'] = merged;
+    }
+    lazyHooks.onFsExt((b) => {
+      if (b.fs && b.fs.constants) {
+        const targetFsConsts = b.fs.constants;
+        const uvKeys = Object.keys(uvDirentConsts);
+        for (let i = 0; i < uvKeys.length; i++) {
+          const k = uvKeys[i];
+          if (!Object.prototype.hasOwnProperty.call(targetFsConsts, k)) {
+            try { Object.defineProperty(targetFsConsts, k, { value: uvDirentConsts[k], enumerable: true, configurable: true }); } catch {}
+          }
+        }
+        const fsTargets = [
+          b['node:fs'],
+          b.fs.promises,
+          b['node:fs'] && b['node:fs'].promises,
+          b['fs/promises'],
+          b['node:fs/promises'],
+        ];
+        for (let i = 0; i < fsTargets.length; i++) {
+          const fm = fsTargets[i];
+          if (fm && fm.constants !== targetFsConsts) {
+            try { Object.defineProperty(fm, 'constants', { value: targetFsConsts, enumerable: true, configurable: true }); } catch {}
+          }
+        }
+      }
+    });
+  }
+
+
+  };
+
+  // ---- Lazy Wave F663: Section 30 node:tty ReadStream & WriteStream ----
+  let _ttyStreamsDone = false;
+  out.initTtyStreams = function initTtyStreams(origWriteStream) {
+    if (_ttyStreamsDone || !builtins.tty) return;
+    _ttyStreamsDone = true;
+    delete builtins.tty.ReadStream;
+    if (builtins['node:tty'] && builtins['node:tty'] !== builtins.tty) delete builtins['node:tty'].ReadStream;
+    Object.defineProperty(builtins.tty, 'WriteStream', { value: origWriteStream, writable: true, enumerable: true, configurable: true });
+    if (builtins['node:tty'] && builtins['node:tty'] !== builtins.tty) {
+      Object.defineProperty(builtins['node:tty'], 'WriteStream', { value: origWriteStream, writable: true, enumerable: true, configurable: true });
+    }
+  if (builtins.tty && builtins.stream) {
+    const BaseReadable = builtins.stream.Duplex || builtins.stream.Readable;
+    if (typeof builtins.tty.ReadStream !== 'function' && typeof BaseReadable === 'function') {
+      class ReadStream extends BaseReadable {
+        constructor(fd, options) {
+          if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff) {
+            const err = new RangeError('fd must be a positive integer');
+            err.code = 'ERR_INVALID_FD';
+            throw err;
+          }
+          if (!builtins.tty.isatty(fd)) {
+            const err = new Error('tty.ReadStream requires an actual terminal descriptor');
+            err.code = 'ERR_TTY_INIT_FAILED';
+            throw err;
+          }
+          super(options);
+          this.fd = fd;
+          this.isTTY = true;
+          this.isRaw = false;
+        }
+        setRawMode(flag) {
+          const raw = !!flag;
+          if (typeof this.fd === 'number' && this.fd >= 0 && typeof globalThis.__home_tool_pty_set_raw_mode === 'function') {
+            try { globalThis.__home_tool_pty_set_raw_mode(this.fd, raw); } catch {}
+          }
+          this.isRaw = raw;
+          return this;
+        }
+      }
+      builtins.tty.ReadStream = ReadStream;
+      if (builtins['node:tty']) builtins['node:tty'].ReadStream = ReadStream;
+    }
+    const OrigWriteStream = builtins.tty.WriteStream;
+    const BaseWritable = builtins.stream.Writable;
+    if (typeof BaseWritable === 'function') {
+      class CompatWriteStream extends BaseWritable {
+        constructor(fd, options) {
+          if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff) {
+            const err = new RangeError('fd must be a positive integer');
+            err.code = 'ERR_INVALID_FD';
+            throw err;
+          }
+          if (typeof OrigWriteStream === 'function' && builtins.tty.isatty && builtins.tty.isatty(fd) && (options === undefined || options === null)) {
+            try {
+              const real = new OrigWriteStream(fd);
+              real.clearLine = CompatWriteStream.prototype.clearLine;
+              real.clearScreenDown = CompatWriteStream.prototype.clearScreenDown;
+              real.cursorTo = CompatWriteStream.prototype.cursorTo;
+              real.moveCursor = CompatWriteStream.prototype.moveCursor;
+              return real;
+            } catch {}
+          }
+          super(options && typeof options === 'object' ? options : undefined);
+          this.fd = fd;
+          this.isTTY = true;
+          this.columns = 80;
+          this.rows = 24;
+        }
+        _write(chunk, encoding, callback) {
+          if (typeof callback === 'function') callback();
+        }
+        getWindowSize() { return [this.columns, this.rows]; }
+        clearLine(direction, callback) {
+          return builtins.readline.clearLine(this, direction, callback);
+        }
+        clearScreenDown(callback) {
+          return builtins.readline.clearScreenDown(this, callback);
+        }
+        cursorTo(x, y, callback) {
+          return builtins.readline.cursorTo(this, x, y, callback);
+        }
+        moveCursor(dx, dy, callback) {
+          return builtins.readline.moveCursor(this, dx, dy, callback);
+        }
+        getColorDepth(env) {
+          const e = (env !== undefined && env !== null && typeof env === 'object') ? env : ((globalThis.process && globalThis.process.env) || {});
+          if (e.FORCE_COLOR !== undefined) {
+            const fc = String(e.FORCE_COLOR).trim().toLowerCase();
+            if (fc === '' || fc === '1' || fc === 'true') return 4;
+            if (fc === '2') return 8;
+            if (fc === '3') return 24;
+            if (fc === '0' || fc === 'false') return 1;
+            return 4;
+          }
+          if ((e.NODE_DISABLE_COLORS !== undefined && e.NODE_DISABLE_COLORS !== '') ||
+              (e.NO_COLOR !== undefined && e.NO_COLOR !== '')) {
+            return 1;
+          }
+          const term = String(e.TERM || '').toLowerCase();
+          if (term === 'dumb') return 1;
+          const ct = String(e.COLORTERM || '').toLowerCase();
+          if (ct === 'truecolor' || ct === '24bit') return 24;
+          if (term.includes('256color') || term.includes('256')) return 8;
+          if (e.TERM_PROGRAM === 'iTerm.app') {
+            const ver = parseInt(String(e.TERM_PROGRAM_VERSION || '').split('.')[0], 10);
+            return ver >= 3 ? 24 : 8;
+          }
+          if (e.TERM_PROGRAM === 'Apple_Terminal') return 8;
+          if (/^(?:screen|xterm|vt100|vt220|rxvt|linux|cygwin)|color|ansi|tmux/i.test(term)) return 4;
+          if (e.CI) return 4;
+          return 1;
+        }
+        hasColors(count, env) {
+          if (env === undefined && (count === undefined || (typeof count === 'object' && count !== null))) {
+            env = count;
+            count = 16;
+          }
+          if (typeof count !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "count" argument must be of type number.', TypeError);
+          }
+          if (!Number.isInteger(count) || count < 2) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "count" is out of range. It must be >= 2. Received ${count}`, RangeError);
+          }
+          const depth = this.getColorDepth(env);
+          return count <= Math.pow(2, depth);
+        }
+      }
+      if (typeof OrigWriteStream === 'function') {
+        if (typeof OrigWriteStream.prototype.getColorDepth === 'function') {
+          CompatWriteStream.prototype.getColorDepth = OrigWriteStream.prototype.getColorDepth;
+        }
+        if (typeof OrigWriteStream.prototype.hasColors === 'function') {
+          CompatWriteStream.prototype.hasColors = OrigWriteStream.prototype.hasColors;
+        }
+      }
+      builtins.tty.WriteStream = CompatWriteStream;
+      if (builtins['node:tty']) builtins['node:tty'].WriteStream = CompatWriteStream;
+    }
+  }
+
+  };
+
+  // ---- Lazy Wave F663: Wave F102/F111/F122 buffer.transcode, copyBytesFrom, isUtf8, isAscii ----
+  let _bufWavesDone = false;
+  out.initBufferWaves = function initBufferWaves() {
+    if (_bufWavesDone) return;
+    _bufWavesDone = true;
+    if (builtins.buffer) {
+      if (builtins.buffer.transcode && builtins.buffer.transcode.__home_lazy) delete builtins.buffer.transcode;
+      if (builtins.buffer.isUtf8 && builtins.buffer.isUtf8.__home_lazy) delete builtins.buffer.isUtf8;
+      if (builtins.buffer.isAscii && builtins.buffer.isAscii.__home_lazy) delete builtins.buffer.isAscii;
+    }
+    if (Buffer && Buffer.copyBytesFrom && Buffer.copyBytesFrom.__home_lazy) delete Buffer.copyBytesFrom;
+  // ---- Wave F102: buffer.transcode(source, fromEnc, toEnc) ----
+  if (builtins.buffer) {
+    const normalizeTranscodeEnc = (enc) => {
+      if (typeof enc !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "encoding" argument must be of type string.', TypeError);
+      }
+      const lower = enc.toLowerCase();
+      if (lower === 'utf8' || lower === 'utf-8') return 'utf8';
+      if (lower === 'ucs2' || lower === 'ucs-2' || lower === 'utf16le' || lower === 'utf-16le') return 'utf16le';
+      if (lower === 'latin1' || lower === 'binary') return 'latin1';
+      if (lower === 'ascii') return 'ascii';
+      throw new Error('Unable to transcode Buffer [U_ILLEGAL_ARGUMENT_ERROR]');
+    };
+    builtins.buffer.transcode = function transcode(source, fromEnc, toEnc) {
+      if (!(source instanceof Uint8Array)) {
+        const recv = source === null ? 'null' : source === undefined ? 'undefined' : `type ${typeof source} (${String(source)})`;
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "source" argument must be an instance of Buffer or Uint8Array. Received ${recv}`, TypeError);
+      }
+      const from = normalizeTranscodeEnc(fromEnc);
+      const to = normalizeTranscodeEnc(toEnc);
+      if (source.byteLength === 0) return Buffer.alloc(0);
+      const srcBuf = Buffer.isBuffer(source) ? source : Buffer.from(source.buffer, source.byteOffset, source.byteLength);
+      const safeSrc = (from === 'utf16le' && (srcBuf.length & 1) === 1) ? srcBuf.subarray(0, srcBuf.length - 1) : srcBuf;
+      const str = safeSrc.toString(from);
+      if (to === 'ascii') {
+        const out = Buffer.allocUnsafe(str.length);
+        for (let i = 0; i < str.length; i++) {
+          const c = str.charCodeAt(i);
+          out[i] = c < 0x80 ? c : 0x3f; // '?'
+        }
+        return out;
+      }
+      if (to === 'latin1') {
+        const out = Buffer.allocUnsafe(str.length);
+        for (let i = 0; i < str.length; i++) {
+          const c = str.charCodeAt(i);
+          out[i] = c <= 0xff ? c : 0x3f; // '?'
+        }
+        return out;
+      }
+      return Buffer.from(str, to);
+    };
+    if (builtins['node:buffer'] && builtins['node:buffer'] !== builtins.buffer) {
+      builtins['node:buffer'].transcode = builtins.buffer.transcode;
+    }
+  }
+
+  // ---- Wave F111: Buffer.copyBytesFrom(view, offset, length) ----
+  if (Buffer && typeof Buffer.copyBytesFrom !== 'function') {
+    Buffer.copyBytesFrom = function copyBytesFrom(view, offset, length) {
+      if (!ArrayBuffer.isView(view) || view instanceof DataView) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "view" argument must be an instance of TypedArray.', TypeError);
+      }
+      const viewLen = view.length;
+      let start = 0;
+      if (offset !== undefined) {
+        if (typeof offset !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "offset" argument must be of type number.', TypeError);
+        if (!Number.isInteger(offset) || offset < 0) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. Received ${offset}`, RangeError);
+        start = offset;
+      }
+      if (start >= viewLen) return Buffer.alloc(0);
+      let count = viewLen - start;
+      if (length !== undefined) {
+        if (typeof length !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
+        if (!Number.isInteger(length) || length < 0) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. Received ${length}`, RangeError);
+        count = Math.min(length, count);
+      }
+      if (count === 0) return Buffer.alloc(0);
+      const bpe = view.BYTES_PER_ELEMENT || 1;
+      const byteStart = view.byteOffset + start * bpe;
+      const byteLen = count * bpe;
+      return Buffer.from(new Uint8Array(view.buffer, byteStart, byteLen));
+    };
+  }
+
+  // ---- Wave F122: buffer.isUtf8(input) & buffer.isAscii(input) ----
+  if (builtins.buffer) {
+    const extractBytes = (input) => {
+      if (ArrayBuffer.isView(input)) {
+        return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      }
+      if (input instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && input instanceof SharedArrayBuffer)) {
+        return new Uint8Array(input);
+      }
+      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "input" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.', TypeError);
+    };
+    if (typeof builtins.buffer.isAscii !== 'function') {
+      builtins.buffer.isAscii = function isAscii(input) {
+        const bytes = extractBytes(input);
+        for (let i = 0; i < bytes.length; i++) {
+          if (bytes[i] > 0x7f) return false;
+        }
+        return true;
+      };
+    }
+    if (typeof builtins.buffer.isUtf8 !== 'function') {
+      builtins.buffer.isUtf8 = function isUtf8(input) {
+        const bytes = extractBytes(input);
+        const len = bytes.length;
+        let i = 0;
+        while (i < len) {
+          const b0 = bytes[i];
+          if (b0 <= 0x7f) {
+            i++;
+          } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+            if (i + 1 >= len) return false;
+            const b1 = bytes[i + 1];
+            if ((b1 & 0xc0) !== 0x80) return false;
+            i += 2;
+          } else if (b0 >= 0xe0 && b0 <= 0xef) {
+            if (i + 2 >= len) return false;
+            const b1 = bytes[i + 1];
+            const b2 = bytes[i + 2];
+            if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) return false;
+            if (b0 === 0xe0 && b1 < 0xa0) return false; // overlong
+            if (b0 === 0xed && b1 >= 0xa0) return false; // UTF-16 surrogate
+            i += 3;
+          } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+            if (i + 3 >= len) return false;
+            const b1 = bytes[i + 1];
+            const b2 = bytes[i + 2];
+            const b3 = bytes[i + 3];
+            if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) return false;
+            if (b0 === 0xf0 && b1 < 0x90) return false; // overlong
+            if (b0 === 0xf4 && b1 > 0x8f) return false; // > U+10FFFF
+            i += 4;
+          } else {
+            return false;
+          }
+        }
+        return true;
+      };
+    }
+    if (builtins['node:buffer'] && builtins['node:buffer'] !== builtins.buffer) {
+      builtins['node:buffer'].isAscii = builtins.buffer.isAscii;
+      builtins['node:buffer'].isUtf8 = builtins.buffer.isUtf8;
+    }
+    if (typeof globalThis.Blob === 'function') {
+      if (typeof globalThis.Blob.prototype.bytes !== 'function') {
+        globalThis.Blob.prototype.bytes = async function bytes() {
+          return new Uint8Array(await this.arrayBuffer());
+        };
+      }
+      builtins.buffer.Blob = globalThis.Blob;
+      if (builtins['node:buffer']) builtins['node:buffer'].Blob = globalThis.Blob;
+    }
+    if (typeof globalThis.File === 'function') {
+      builtins.buffer.File = globalThis.File;
+      if (builtins['node:buffer']) builtins['node:buffer'].File = globalThis.File;
+    }
+  }
+
+  };
+
+  // ---- Lazy Wave F663: Wave F128 node:url fileURLToPath/pathToFileURL windows support ----
+  let _urlF128Done = false;
+  out.initUrlWin32 = function initUrlWin32(origFileURLToPath, origPathToFileURL) {
+    if (_urlF128Done || !builtins.url) return;
+    _urlF128Done = true;
+    builtins.url.fileURLToPath = origFileURLToPath;
+    builtins.url.pathToFileURL = origPathToFileURL;
+  if (builtins.url && typeof builtins.url.fileURLToPath === 'function' && typeof builtins.url.pathToFileURL === 'function') {
+    const urlMod = builtins.url;
+    const origFileURLToPath = urlMod.fileURLToPath;
+    const origPathToFileURL = urlMod.pathToFileURL;
+    const encodeUrlPath = (str) => {
+      let encoded = '';
+      for (const ch of str) {
+        const cp = ch.codePointAt(0);
+        if (cp > 0x7e) encoded += encodeURIComponent(ch);
+        else if (cp <= 0x20 || '"#%<>?[\\]^`{|}~'.includes(ch)) {
+          encoded += '%' + cp.toString(16).toUpperCase().padStart(2, '0');
+        } else {
+          encoded += ch;
+        }
+      }
+      return encoded;
+    };
+    const validateWinOpt = (options) => {
+      if (options === undefined) return undefined;
+      if (options === null || typeof options !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      if (options.windows !== undefined && typeof options.windows !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.windows" property must be of type boolean.', TypeError);
+      }
+      return options.windows;
+    };
+    const fileURLToPathCompat = function fileURLToPath(pathInput, options) {
+      const winFlag = validateWinOpt(options);
+      const isWin = winFlag !== undefined ? winFlag : (globalThis.process && globalThis.process.platform === 'win32');
+      if (!isWin) {
+        let uCheck = null;
+        if (typeof pathInput === 'string') {
+          try { uCheck = new URL(pathInput); } catch {}
+        } else if (pathInput instanceof URL) {
+          uCheck = pathInput;
+        }
+        if (uCheck) {
+          if (uCheck.protocol !== 'file:') {
+            throw nodeErr('ERR_INVALID_URL_SCHEME', 'The URL must be of scheme file', TypeError);
+          }
+          if (uCheck.hostname && uCheck.hostname !== 'localhost') {
+            const plat = (globalThis.process && globalThis.process.platform) || 'linux';
+            throw nodeErr('ERR_INVALID_FILE_URL_HOST', `File URL host must be "localhost" or empty on ${plat}`, TypeError);
+          }
+        }
+        return origFileURLToPath.call(this, pathInput);
+      }
+      let u;
+      if (typeof pathInput === 'string') {
+        u = new URL(pathInput);
+      } else if (pathInput instanceof URL) {
+        u = pathInput;
+      } else {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string or an instance of URL.', TypeError);
+      }
+      if (u.protocol !== 'file:') {
+        throw nodeErr('ERR_INVALID_URL_SCHEME', 'The URL must be of scheme file', TypeError);
+      }
+      const pathname = u.pathname;
+      if (/%2f|%5c/i.test(pathname)) {
+        throw nodeErr('ERR_INVALID_FILE_URL_PATH', 'File URL path must not include encoded \\ or / characters', TypeError);
+      }
+      let decoded;
+      try { decoded = decodeURIComponent(pathname); } catch {
+        throw nodeErr('ERR_INVALID_FILE_URL_PATH', 'File URL path contains invalid percent-encoding', TypeError);
+      }
+      const winPath = decoded.replace(/\//g, '\\');
+      if (u.hostname) {
+        const host = typeof urlMod.domainToUnicode === 'function' ? urlMod.domainToUnicode(u.hostname) : u.hostname;
+        return `\\\\${host}${winPath}`;
+      }
+      if (!/^\\[a-zA-Z]:/.test(winPath)) {
+        throw nodeErr('ERR_INVALID_FILE_URL_PATH', 'File URL path must be absolute', TypeError);
+      }
+      return winPath.slice(1);
+    };
+    const pathToFileURLCompat = function pathToFileURL(filepath, options) {
+      const winFlag = validateWinOpt(options);
+      const isWin = winFlag !== undefined ? winFlag : (globalThis.process && globalThis.process.platform === 'win32');
+      if (!isWin) {
+        return origPathToFileURL.call(this, filepath);
+      }
+      if (typeof filepath !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string.', TypeError);
+      }
+      const winPathApi = builtins.path && builtins.path.win32;
+      let resolved = winPathApi && typeof winPathApi.resolve === 'function' ? winPathApi.resolve(filepath) : filepath;
+      if ((filepath.endsWith('\\') || filepath.endsWith('/')) && !resolved.endsWith('\\')) resolved += '\\';
+      // UNC path \\host\share\...
+      if (resolved.startsWith('\\\\')) {
+        const rest = resolved.slice(2);
+        const slashIdx = rest.indexOf('\\');
+        if (slashIdx <= 0) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument "path" must be a valid UNC path.', TypeError);
+        }
+        const host = rest.slice(0, slashIdx);
+        const tail = rest.slice(slashIdx).replace(/\\/g, '/');
+        const out = new URL(`file://${host}${encodeUrlPath(tail)}`);
+        return out;
+      }
+      const normalized = '/' + resolved.replace(/\\/g, '/');
+      return new URL('file://' + encodeUrlPath(normalized));
+    };
+    const fileURLToPathBufferCompat = function fileURLToPathBuffer(pathInput, options) {
+      return Buffer.from(fileURLToPathCompat.call(this, pathInput, options), 'utf8');
+    };
+    urlMod.fileURLToPath = fileURLToPathCompat;
+    urlMod.pathToFileURL = pathToFileURLCompat;
+    urlMod.fileURLToPathBuffer = fileURLToPathBufferCompat;
+    if (builtins['node:url'] && builtins['node:url'] !== urlMod) {
+      builtins['node:url'].fileURLToPath = fileURLToPathCompat;
+      builtins['node:url'].pathToFileURL = pathToFileURLCompat;
+      builtins['node:url'].fileURLToPathBuffer = fileURLToPathBufferCompat;
+    }
+  }
+
+  };
+
+  // ---- Lazy Wave F663: Wave F182 atob / btoa ----
+  let _atobBtoaDone = false;
+  out.initAtobBtoa = function initAtobBtoa() {
+    if (_atobBtoaDone) return;
+    _atobBtoaDone = true;
+  {
+    const makeInvalidCharDomErr = (msg) => {
+      if (typeof globalThis.DOMException === 'function') return new globalThis.DOMException(msg, 'InvalidCharacterError');
+      const e = new Error(msg);
+      e.name = 'InvalidCharacterError';
+      e.code = 5;
+      return e;
+    };
+    const atobSpec = function atob(input) {
+      if (arguments.length < 1) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
+      }
+      if (typeof input === 'symbol') {
+        throw new TypeError('Cannot convert a Symbol value to a string');
+      }
+      let s = String(input).replace(/[\t\n\f\r ]+/g, '');
+      if (s.length % 4 === 0) {
+        s = s.replace(/==?$/, '');
+      }
+      if (s.length % 4 === 1 || /[^+/0-9A-Za-z]/.test(s)) {
+        throw makeInvalidCharDomErr('Invalid character');
+      }
+      const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+      let out = '';
+      let buf = 0;
+      let bits = 0;
+      for (let i = 0; i < s.length; i++) {
+        buf = (buf << 6) | B64.indexOf(s[i]);
+        bits += 6;
+        if (bits >= 8) {
+          bits -= 8;
+          out += String.fromCharCode((buf >>> bits) & 0xff);
+        }
+      }
+      return out;
+    };
+    const btoaSpec = function btoa(input) {
+      if (arguments.length < 1) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
+      }
+      if (typeof input === 'symbol') {
+        throw new TypeError('Cannot convert a Symbol value to a string');
+      }
+      const s = String(input);
+      const bytes = Buffer.allocUnsafe(s.length);
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c > 0xff) throw makeInvalidCharDomErr('Invalid character');
+        bytes[i] = c;
+      }
+      return bytes.toString('base64');
+    };
+    globalThis.atob = atobSpec;
+    globalThis.btoa = btoaSpec;
+    if (builtins.buffer) {
+      builtins.buffer.atob = atobSpec;
+      builtins.buffer.btoa = btoaSpec;
+    }
+    if (builtins['node:buffer'] && builtins['node:buffer'] !== builtins.buffer) {
+      builtins['node:buffer'].atob = atobSpec;
+      builtins['node:buffer'].btoa = btoaSpec;
+    }
+  }
+
+  };
+
   return out;
 };
