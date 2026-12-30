@@ -943,12 +943,18 @@ pub const BoundGlobals = struct {
     const Key = struct { name: hir_mod_ns.StringId, space: binder.Binder.Space };
     entries: std.AutoArrayHashMapUnmanaged(Key, std.ArrayListUnmanaged(BoundGlobal)) = .empty,
     contributor_files: std.AutoHashMapUnmanaged(*const File, void) = .empty,
+    contributor_keys: std.AutoHashMapUnmanaged(*const File, std.ArrayListUnmanaged(Key)) = .empty,
+    declared_type_dep_keys: std.ArrayListUnmanaged(Key) = .empty,
     implicit_root_keys: std.AutoHashMapUnmanaged(Key, void) = .empty,
 
     fn deinit(self: *BoundGlobals, gpa: std.mem.Allocator) void {
         for (self.entries.values()) |*owners| owners.deinit(gpa);
         self.entries.deinit(gpa);
         self.contributor_files.deinit(gpa);
+        var ckit = self.contributor_keys.valueIterator();
+        while (ckit.next()) |list| list.deinit(gpa);
+        self.contributor_keys.deinit(gpa);
+        self.declared_type_dep_keys.deinit(gpa);
         self.implicit_root_keys.deinit(gpa);
     }
 
@@ -1904,7 +1910,14 @@ pub const Program = struct {
                             try index.implicit_root_keys.put(self.gpa, key, {});
                         }
                     }
-                    try entry.value_ptr.append(self.gpa, .{ .file = f, .symbol = symbol });
+                    const owner: BoundGlobal = .{ .file = f, .symbol = symbol };
+                    try entry.value_ptr.append(self.gpa, owner);
+                    const ck = try index.contributor_keys.getOrPut(self.gpa, f);
+                    if (!ck.found_existing) ck.value_ptr.* = .empty;
+                    try ck.value_ptr.append(self.gpa, key);
+                    if (boundGlobalDeclaredTypeName(owner) != null) {
+                        try index.declared_type_dep_keys.append(self.gpa, key);
+                    }
                     file_contributed = true;
                 }
             }
@@ -1939,6 +1952,16 @@ pub const Program = struct {
 
     fn fileContributesGlobals(globals: *const BoundGlobals, file: *const File) bool {
         return globals.contributor_files.contains(file);
+    }
+
+    fn fileHasSharedGlobalOwners(globals: *const BoundGlobals, file: *const File) bool {
+        const keys = globals.contributor_keys.get(file) orelse return false;
+        for (keys.items) |key| {
+            if (globals.entries.get(key)) |owners| {
+                if (owners.items.len > 1) return true;
+            }
+        }
+        return false;
     }
 
     fn identifierIsValueReference(hir: *const hir_mod_ns.Hir, node: hir_mod_ns.NodeId) bool {
@@ -2571,7 +2594,7 @@ pub const Program = struct {
     fn requireInterfacesOfImports(
         self: *Program,
         file: *const File,
-        external: *const std.AutoHashMapUnmanaged(BoundGlobals.Key, void),
+        external: *const std.AutoArrayHashMapUnmanaged(BoundGlobals.Key, void),
         required: *std.AutoArrayHashMapUnmanaged(BoundGlobals.Key, void),
     ) ProgramError!void {
         const uses = self.global_interface_uses orelse return;
@@ -2603,15 +2626,28 @@ pub const Program = struct {
         errdefer result.deinit();
         const compilation = file.compilation orelse return result;
         if (globals.entries.count() == 0) return result;
+        var ready_contributors: std.ArrayListUnmanaged(*const File) = .empty;
+        defer ready_contributors.deinit(self.gpa);
+        {
+            self.owners_mutex.lock();
+            defer self.owners_mutex.unlock();
+            var fit = globals.contributor_files.keyIterator();
+            while (fit.next()) |owner_file_ptr| {
+                const owner_file = owner_file_ptr.*;
+                if (owner_file != file and owner_file.owner != .none) {
+                    ready_contributors.append(self.gpa, owner_file) catch return error.OutOfMemory;
+                }
+            }
+        }
+        if (ready_contributors.items.len == 0) return result;
         var references: ?GlobalReferenceNames = null;
         defer if (references) |*facts| facts.deinit(self.gpa);
-        var external_global_keys: std.AutoHashMapUnmanaged(BoundGlobals.Key, void) = .empty;
+        var external_global_keys: std.AutoArrayHashMapUnmanaged(BoundGlobals.Key, void) = .empty;
         defer external_global_keys.deinit(self.gpa);
-        for (globals.entries.keys(), globals.entries.values()) |key, owners| {
-            for (owners.items) |owner| {
-                if (owner.file != file and self.readFileOwner(owner.file) != .none) {
+        for (ready_contributors.items) |owner_file| {
+            if (globals.contributor_keys.get(owner_file)) |keys| {
+                for (keys.items) |key| {
                     try external_global_keys.put(self.gpa, key, {});
-                    break;
                 }
             }
         }
@@ -2622,19 +2658,25 @@ pub const Program = struct {
         };
         var required: std.AutoArrayHashMapUnmanaged(BoundGlobals.Key, void) = .empty;
         defer required.deinit(self.gpa);
-        for (globals.entries.keys(), globals.entries.values()) |key, owners| {
-            var has_candidate = external_global_keys.contains(key);
-            if (!has_candidate) {
-                for (owners.items) |owner| {
-                    if (boundGlobalDeclaredTypeName(owner)) |dep_name| {
-                        if (external_global_keys.contains(.{ .name = dep_name, .space = .type })) {
-                            has_candidate = true;
-                            break;
-                        }
+        for (external_global_keys.keys()) |key| {
+            const owners = globals.entries.get(key) orelse continue;
+            if (fileNeedsImportedGlobal(file, globals, key, owners.items, references_global_this, self.gpa, &references)) {
+                try required.put(self.gpa, key, {});
+            }
+        }
+        for (globals.declared_type_dep_keys.items) |key| {
+            if (external_global_keys.contains(key) or required.contains(key)) continue;
+            const owners = globals.entries.get(key) orelse continue;
+            var has_dep = false;
+            for (owners.items) |owner| {
+                if (boundGlobalDeclaredTypeName(owner)) |dep_name| {
+                    if (external_global_keys.contains(.{ .name = dep_name, .space = .type })) {
+                        has_dep = true;
+                        break;
                     }
                 }
             }
-            if (!has_candidate) continue;
+            if (!has_dep) continue;
             if (fileNeedsImportedGlobal(file, globals, key, owners.items, references_global_this, self.gpa, &references)) {
                 try required.put(self.gpa, key, {});
             }
@@ -3689,15 +3731,51 @@ pub const Program = struct {
         return try out.toOwnedSlice(self.gpa);
     }
 
-    fn collectProgramExportedClasses(self: *const Program) ProgramError![]const ts_driver.ProgramExportedClass {
+    fn programHasExportedClassCandidates(self: *const Program) bool {
         var has_class = false;
+        var has_export_or_ambient = false;
         for (self.files.items) |file| {
-            if (file.redirect_target == null and file.sourceContains("class")) {
-                has_class = true;
-                break;
+            if (!file.present or file.redirect_target != null) continue;
+            if (!has_class and file.sourceContains("class")) has_class = true;
+            if (!has_export_or_ambient) {
+                const c = file.compilation orelse continue;
+                if (c.root != hir_mod_ns.none_node_id and c.hir.kindOf(c.root) == .block_stmt) {
+                    for (hir_mod_ns.blockStmts(&c.hir, c.root)) |stmt| {
+                        const k = c.hir.kindOf(stmt);
+                        if (k == .export_decl or (k == .namespace_decl and hir_mod_ns.namespaceOf(&c.hir, stmt).is_string_named)) {
+                            has_export_or_ambient = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (has_class and has_export_or_ambient) return true;
+        }
+        return false;
+    }
+
+    fn programHasDeclarationGraphExports(self: *const Program) bool {
+        for (self.files.items) |file| {
+            if (!file.present or file.redirect_target != null) continue;
+            const c = file.compilation orelse continue;
+            for (c.module.symbols.items) |symbol| {
+                if (symbol.parent_scope == c.module.root and symbol.flags.is_export) return true;
+            }
+            if (c.root != hir_mod_ns.none_node_id and c.hir.kindOf(c.root) == .block_stmt) {
+                const is_js = jsdoc_types.isJavaScriptPath(file.path);
+                for (hir_mod_ns.blockStmts(&c.hir, c.root)) |stmt| {
+                    const k = c.hir.kindOf(stmt);
+                    if (k == .export_decl) return true;
+                    if (k == .namespace_decl and hir_mod_ns.namespaceOf(&c.hir, stmt).is_string_named) return true;
+                    if (is_js and k == .import_decl) return true;
+                }
             }
         }
-        if (!has_class) return &.{};
+        return false;
+    }
+
+    fn collectProgramExportedClasses(self: *const Program) ProgramError![]const ts_driver.ProgramExportedClass {
+        if (!self.programHasExportedClassCandidates()) return &.{};
         var sources: std.ArrayListUnmanaged(class_declarations.Source) = .empty;
         defer sources.deinit(self.gpa);
         for (self.files.items) |f| {
@@ -3796,16 +3874,24 @@ pub const Program = struct {
         var has_global_declarations = false;
         var ambient_modules: std.StringHashMapUnmanaged(void) = .empty;
         defer ambient_modules.deinit(self.gpa);
+        var needs_full_graph = false;
         for (self.files.items) |file| {
             if (!file.present or file.redirect_target != null) continue;
-            if (file.imports.items.len != 0) return self.collectProgramDeclarations();
-            // Ambient imports need exact declaration routes even when their
-            // specifiers do not resolve to a filesystem module.
             const compilation = file.compilation orelse continue;
-            if (ambientModuleNeedsProgramFacts(self.gpa, compilation, &ambient_modules) catch return error.OutOfMemory) return self.collectProgramDeclarations();
             if (!boundSourceIsExternalModule(compilation) and compilation.module.root.types.count() != 0) has_global_declarations = true;
             for (compilation.module.scopes.items) |scope| {
                 if (scope.kind == .namespace) has_global_declarations = true;
+            }
+            if (needs_full_graph) continue;
+            if (file.imports.items.len != 0) {
+                needs_full_graph = true;
+                continue;
+            }
+            // Ambient imports need exact declaration routes even when their
+            // specifiers do not resolve to a filesystem module.
+            if (ambientModuleNeedsProgramFacts(self.gpa, compilation, &ambient_modules) catch return error.OutOfMemory) {
+                needs_full_graph = true;
+                continue;
             }
             // A dependency-free const enum may still reference members in a
             // different declaration fragment. Its checker needs the merged
@@ -3815,12 +3901,20 @@ pub const Program = struct {
                 while (node < compilation.hir.nodeCount()) : (node += 1) {
                     if (compilation.hir.kindOf(node) == .enum_decl and
                         hir_mod_ns.enumOf(&compilation.hir, node).is_const)
-                        return self.collectProgramDeclarations();
+                    {
+                        needs_full_graph = true;
+                        break;
+                    }
                 }
+                if (needs_full_graph) continue;
             }
             for (compilation.module.symbols.items) |symbol| {
-                if (symbol.flags.is_import) return self.collectProgramDeclarations();
+                if (symbol.flags.is_import) {
+                    needs_full_graph = true;
+                    break;
+                }
             }
+            if (needs_full_graph) continue;
             // Inline import types and dynamic ambient imports have no bound
             // import symbol and no filesystem edge, but need the same graph.
             if (std.mem.indexOf(u8, compilation.source, "import") != null or
@@ -3829,8 +3923,11 @@ pub const Program = struct {
                 var references: std.ArrayListUnmanaged(StaticModuleReference) = .empty;
                 defer references.deinit(self.gpa);
                 try appendStaticModuleReferences(self.gpa, compilation, &references);
-                if (references.items.len != 0) return self.collectProgramDeclarations();
+                if (references.items.len != 0) needs_full_graph = true;
             }
+        }
+        if (needs_full_graph and self.programHasDeclarationGraphExports()) {
+            return self.collectProgramDeclarations();
         }
         return if (has_global_declarations) self.collectProgramDeclarationGraph(true) else declaration_graph.Graph.init(self.gpa);
     }
@@ -4710,6 +4807,7 @@ pub const Program = struct {
         file: *File,
         exported_classes: []const ts_driver.ProgramExportedClass,
     ) ProgramError!void {
+        if (exported_classes.len == 0) return;
         const compilation = file.compilation orelse return;
         if (!compilation.checked_types_ready or !jsdoc_types.isJavaScriptPath(file.path)) return;
         try self.populateCheckedJavaScriptStaticClassMethods(file, exported_classes);
@@ -6139,10 +6237,24 @@ pub const Program = struct {
             for (provider_order) |file_index| {
                 const f = self.files.items[file_index];
                 if (!needsCompilation(f, shared_options)) continue;
-                try self.compileFileWithTypedGlobals(f, shared_options, &globals);
-                try self.populateProgramCommonJsExportSchemas(f, @constCast(program_commonjs_exports));
-                try self.populateCheckedExportSchemas(f, &declarations, program_exported_classes);
-                try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
+                var file_opts = shared_options;
+                var other_uncompiled = false;
+                for (self.files.items) |other| {
+                    if (other != f and needsCompilation(other, shared_options)) {
+                        other_uncompiled = true;
+                        break;
+                    }
+                }
+                if (!other_uncompiled and shared_options.release_checked_types and !f.is_declaration and !fileHasSharedGlobalOwners(&globals, f)) {
+                    file_opts.skip_mapped_origin_flush = true;
+                    file_opts.skip_take_checked_types = true;
+                }
+                try self.compileFileWithTypedGlobals(f, file_opts, &globals);
+                if (other_uncompiled) {
+                    try self.populateProgramCommonJsExportSchemas(f, @constCast(program_commonjs_exports));
+                    try self.populateCheckedExportSchemas(f, &declarations, program_exported_classes);
+                    try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
+                }
             }
         }
         if (self.programCommonJsExportsNeedDependencyChecking(program_commonjs_exports) or
@@ -6195,10 +6307,24 @@ pub const Program = struct {
             }
             const head_file = self.files.items[head_idx];
             if (head_file.compiler_library_root or fileContributesGlobals(globals, head_file)) {
-                try self.compileFileWithTypedGlobals(head_file, options, globals);
-                try self.populateProgramCommonJsExportSchemas(head_file, program_commonjs_exports);
-                try self.populateCheckedExportSchemas(head_file, declarations, program_exported_classes);
-                try self.populateCheckedJavaScriptClassMethods(head_file, program_exported_classes);
+                var file_opts = options;
+                var other_uncompiled = false;
+                for (self.files.items) |other| {
+                    if (other != head_file and needsCompilation(other, options)) {
+                        other_uncompiled = true;
+                        break;
+                    }
+                }
+                if (!other_uncompiled and options.release_checked_types and !head_file.is_declaration and !fileHasSharedGlobalOwners(globals, head_file)) {
+                    file_opts.skip_mapped_origin_flush = true;
+                    file_opts.skip_take_checked_types = true;
+                }
+                try self.compileFileWithTypedGlobals(head_file, file_opts, globals);
+                if (other_uncompiled) {
+                    try self.populateProgramCommonJsExportSchemas(head_file, program_commonjs_exports);
+                    try self.populateCheckedExportSchemas(head_file, declarations, program_exported_classes);
+                    try self.populateCheckedJavaScriptClassMethods(head_file, program_exported_classes);
+                }
                 completed[head_idx] = true;
                 pos += 1;
                 continue;
@@ -6231,11 +6357,10 @@ pub const Program = struct {
             if (ready.items.len == 0) {
                 try ready.append(self.gpa, head_idx);
             }
-            try self.compileFileIndicesParallel(options, workers, ready.items, globals);
+            try self.compileFileIndicesParallelWithCjs(options, workers, ready.items, globals, false, program_commonjs_exports);
             for (ready.items) |idx| {
                 const f = self.files.items[idx];
                 completed[idx] = true;
-                try self.populateProgramCommonJsExportSchemas(f, program_commonjs_exports);
                 try self.populateCheckedExportSchemas(f, declarations, program_exported_classes);
                 try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
             }
@@ -6344,6 +6469,18 @@ pub const Program = struct {
         globals: ?*const BoundGlobals,
         release: bool,
     ) ProgramError!void {
+        return self.compileFileIndicesParallelWithCjs(options, workers, pending, globals, release, null);
+    }
+
+    fn compileFileIndicesParallelWithCjs(
+        self: *Program,
+        options: ts_driver.CompileOptions,
+        workers: ?usize,
+        pending: []const usize,
+        globals: ?*const BoundGlobals,
+        release: bool,
+        cjs_exports_to_populate: ?[]ts_driver.ProgramCommonJsExport,
+    ) ProgramError!void {
         if (pending.len == 0) return;
         const cpu_count = std.Thread.getCpuCount() catch 1;
         const n = @max(1, workers orelse @min(cpu_count, 8));
@@ -6391,6 +6528,7 @@ pub const Program = struct {
                 opts: ts_driver.CompileOptions,
                 pending_slice: []const usize,
                 global_index: ?*const BoundGlobals,
+                cjs_exports: ?[]ts_driver.ProgramCommonJsExport,
                 cur: *std.atomic.Value(usize),
                 fail: *std.atomic.Value(u32),
                 err_slot: *std.atomic.Value(u8),
@@ -6400,16 +6538,29 @@ pub const Program = struct {
                     if (i >= pending_slice.len) return;
                     const idx = pending_slice[i];
                     const f = prog.files.items[idx];
+                    var file_opts = opts;
+                    if (opts.release_checked_types and !f.is_declaration and
+                        (global_index == null or !fileContributesGlobals(global_index.?, f)))
+                    {
+                        file_opts.skip_mapped_origin_flush = true;
+                        file_opts.skip_take_checked_types = true;
+                    }
                     if (global_index) |index|
-                        prog.compileFileWithTypedGlobals(f, opts, index) catch |err| {
+                        prog.compileFileWithTypedGlobals(f, file_opts, index) catch |err| {
                             recordError(err_slot, fail, err);
                             continue;
                         }
                     else
-                        prog.compileFile(f, opts) catch |err| {
+                        prog.compileFile(f, file_opts) catch |err| {
                             recordError(err_slot, fail, err);
                             continue;
                         };
+                    if (cjs_exports) |exports| {
+                        prog.populateProgramCommonJsExportSchemas(f, exports) catch |err| {
+                            recordError(err_slot, fail, err);
+                            continue;
+                        };
+                    }
                     prog.releaseCheckedFile(f, opts, global_index);
                 }
             }
@@ -6524,18 +6675,18 @@ pub const Program = struct {
             }
         }
         if (worker_count <= 1) {
-            Worker.run(self, effective_options, pending, globals, &cursor, &failures, &first_error);
+            Worker.run(self, effective_options, pending, globals, cjs_exports_to_populate, &cursor, &failures, &first_error);
         } else {
             const helper_count = worker_count - 1;
             var threads = self.gpa.alloc(std.Thread, helper_count) catch return error.OutOfMemory;
             defer self.gpa.free(threads);
             var spawned: usize = 0;
             for (threads) |*t| {
-                t.* = std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Worker.run, .{ self, effective_options, pending, globals, &cursor, &failures, &first_error }) catch break;
+                t.* = std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Worker.run, .{ self, effective_options, pending, globals, cjs_exports_to_populate, &cursor, &failures, &first_error }) catch break;
                 spawned += 1;
             }
             // Put the calling thread to work alongside helpers instead of idling in join().
-            Worker.run(self, effective_options, pending, globals, &cursor, &failures, &first_error);
+            Worker.run(self, effective_options, pending, globals, cjs_exports_to_populate, &cursor, &failures, &first_error);
             for (threads[0..spawned]) |t| t.join();
         }
 

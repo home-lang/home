@@ -17,6 +17,9 @@ pub const GlobalInterfaceUses = struct {
     /// Filled as importers ask, by when the files they import are checked and
     /// the types those left to inference are known.
     uses: std.AutoHashMapUnmanaged(*const schema.Declaration, Uses) = .empty,
+    /// Declarations whose transitive closure is known to reference zero global
+    /// interface names and zero global value names.
+    empty_transitive: std.AutoHashMapUnmanaged(*const schema.Declaration, void) = .empty,
 
     const Uses = struct {
         names: []const []const u8,
@@ -61,15 +64,36 @@ pub const GlobalInterfaceUses = struct {
         values: *Names,
     ) !void {
         const roots = self.roots.get(path) orelse return;
+        const names_before = names.count();
+        const values_before = values.count();
         var pending: std.ArrayListUnmanaged(*const schema.Declaration) = .empty;
         defer pending.deinit(self.gpa);
-        try pending.appendSlice(self.gpa, roots.items);
+        var newly_visited: std.ArrayListUnmanaged(*const schema.Declaration) = .empty;
+        defer newly_visited.deinit(self.gpa);
+        for (roots.items) |declaration| {
+            if (!self.empty_transitive.contains(declaration)) {
+                try pending.append(self.gpa, declaration);
+            }
+        }
+        if (pending.items.len == 0) return;
         while (pending.pop()) |declaration| {
+            if (self.empty_transitive.contains(declaration)) continue;
             if ((try visited.getOrPut(self.gpa, declaration)).found_existing) continue;
+            try newly_visited.append(self.gpa, declaration);
             const found = try self.usesOf(declaration);
             for (found.names) |name| try names.put(self.gpa, name, {});
             for (found.values) |name| try values.put(self.gpa, name, {});
-            try pending.appendSlice(self.gpa, found.declarations);
+            for (found.declarations) |dep| {
+                if (!self.empty_transitive.contains(dep)) {
+                    try pending.append(self.gpa, dep);
+                }
+            }
+        }
+        if (names.count() == names_before and values.count() == values_before and newly_visited.items.len > 0) {
+            const arena = self.arena.allocator();
+            for (newly_visited.items) |declaration| {
+                try self.empty_transitive.put(arena, declaration, {});
+            }
         }
     }
 

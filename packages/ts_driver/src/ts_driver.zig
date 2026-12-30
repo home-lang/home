@@ -585,6 +585,14 @@ pub const CompileOptions = struct {
     /// types. The checker imports only records whose keys and values are
     /// independent of the source owner's HIR node identity.
     program_checked_types: []const *const ts_checker.CheckedTypes = &.{},
+    /// When true, no other compilation in the program will import this file's
+    /// `CheckedTypes`, so lazy mapped-type origin recipes do not need eager
+    /// materialization at `takeCheckedTypes`.
+    skip_mapped_origin_flush: bool = false,
+    /// When true, no other file will import this compilation's `CheckedTypes`
+    /// and `release_checked_types` would immediately drop it, so skip taking
+    /// `CheckedTypes` at the end of checking.
+    skip_take_checked_types: bool = false,
     /// Program-level relative module interface augmentations discovered
     /// in sibling files.
     module_interface_augmentations: []const ModuleInterfaceAugmentation = &.{},
@@ -3264,6 +3272,7 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     if (options.program_checked_types.len > 0) {
         try checker.importProgramTypeMetadata(options.program_checked_types);
     }
+    checker.skip_mapped_origin_flush = options.skip_mapped_origin_flush;
     if (options.ambient_global_namespace_roots.len > 0) {
         checker.setAmbientGlobalNamespaceRoots(options.ambient_global_namespace_roots);
     }
@@ -3489,9 +3498,13 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     sortDiagnosticsBySourceOrder(c.diagnostics.items);
     deduplicateSortedDiagnostics(gpa, &c.diagnostics);
 
-    try checker.nameProgramGlobalTypes(options.program_checked_types);
-    try checker.takeCheckedTypes(&c.checked_types);
-    c.checked_types_ready = c.root != hir_mod.none_node_id;
+    if (!options.skip_take_checked_types) {
+        try checker.nameProgramGlobalTypes(options.program_checked_types);
+        try checker.takeCheckedTypes(&c.checked_types);
+        c.checked_types_ready = c.root != hir_mod.none_node_id;
+    } else {
+        c.checked_types_ready = false;
+    }
     c.check_state = if (options.no_check) .unchecked else .checked;
 }
 
