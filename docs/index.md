@@ -12,6 +12,7 @@ description: Build native executables with no garbage collector, drop in for tsc
     <a class="hb-announce" href="/docs/COMPATIBILITY_STATUS">
       <span class="hb-announce-dot" aria-hidden="true"></span>
       <span>98.9% Node.js · 98.3% TS conformance</span>
+      <svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg>
     </a>
     <div class="hb-pitch-main">
       <img class="hb-mark" src="/favicon.svg" width="52" height="52" alt="Home programming language mark">
@@ -107,7 +108,7 @@ $ <span class="tok-fn">home</span> compile server.ts --aot --trim -o server
             <div class="hb-tel-row"><span class="hb-tel-k">TypeScript</span><span class="hb-tel-v">2.00x faster</span><span class="hb-tel-sub">Startup vs tsc 7.1, 30/30 suites</span></div>
             <div class="hb-tel-row"><span class="hb-tel-k">Node.js runtime</span><span class="hb-tel-v">98.9% parallel</span><span class="hb-tel-sub">1,213 / 1,213 core exports</span></div>
           </div>
-          <div class="hb-tel-foot"><span>Pinned M3 Pro runs</span><a href="/docs/PARITY-STATUS">Inspect data</a></div>
+          <div class="hb-tel-foot"><span>Pinned M3 Pro runs</span><a class="hb-inline-link" href="/docs/PARITY-STATUS"><span>Inspect data</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></a></div>
         </aside>
       </div>
     </div>
@@ -117,13 +118,13 @@ $ <span class="tok-fn">home</span> compile server.ts --aot --trim -o server
 <section class="hb-pane hb-metrics" aria-label="Verified parity metrics">
   <div class="hb-metrics-grid">
     <div><span class="hb-metric-val">3,778 / 3,842</span><span class="hb-metric-lbl">TypeScript conformance runnable cases passing (98.3%)</span></div>
-    <div><span class="hb-metric-val">2,691 / 2,720</span><span class="hb-metric-lbl">Official Node.js test/parallel passing (98.9%)</span></div>
+    <div><span class="hb-metric-val">2,690 / 2,720</span><span class="hb-metric-lbl">Official Node.js test/parallel passing (98.9%)</span></div>
     <div><span class="hb-metric-val">5.8 ms / 34 KB</span><span class="hb-metric-lbl">JS/TS AOT cold start and binary size on ast_transform</span></div>
     <div><span class="hb-metric-val">1,213 / 1,213</span><span class="hb-metric-lbl">Node.js v22 core exports across 53 built-in modules</span></div>
   </div>
   <div class="hb-metrics-foot">
     <span>Generated directly from the repository's parity and benchmark harnesses on pinned hardware.</span>
-    <a href="/docs/COMPATIBILITY_STATUS">See live compatibility roadmap</a>
+    <a class="hb-inline-link" href="/docs/COMPATIBILITY_STATUS"><span>See live compatibility roadmap</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></a>
   </div>
 </section>
 
@@ -154,7 +155,7 @@ $ <span class="tok-fn">home</span> compile server.ts --aot --trim -o server
           <li><svg class="hb-cap-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span>Ownership and borrowing settled at compile time with zero collector pauses.</span></li>
           <li><svg class="hb-cap-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span>Direct C FFI and freestanding --kernel builds with no hidden runtime.</span></li>
         </ul>
-        <a class="hb-text-link" href="/docs/features/pattern-matching">Explore language features</a>
+        <a class="hb-text-link" href="/docs/features/pattern-matching"><span>Explore language features</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></a>
       </div>
       <div class="hb-code-card">
         <div class="hb-code-card-head"><span>router.home</span><span>native arm64 / x86-64</span></div>
@@ -182,7 +183,7 @@ $ <span class="tok-fn">home</span> compile server.ts --aot --trim -o server
           <li><svg class="hb-cap-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span>30 / 30 TypeScript CLI and checker parity suites green.</span></li>
           <li><svg class="hb-cap-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span>76 / 80 LSP 3.17 / 3.18 methods routed for mixed TS and .home repos.</span></li>
         </ul>
-        <a class="hb-text-link" href="/docs/features/typescript">How the TypeScript compiler works</a>
+        <a class="hb-text-link" href="/docs/features/typescript"><span>How the TypeScript compiler works</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></a>
       </div>
       <div class="hb-code-card">
         <div class="hb-code-card-head"><span>terminal</span><span>drop-in tsc</span></div>
@@ -206,7 +207,7 @@ $ <span class="tok-fn">home</span> tsc --watch</code></pre>
           <li><svg class="hb-cap-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span>3.7 MiB peak memory and 34 KB trimmed native executable on ast_transform.</span></li>
           <li><svg class="hb-cap-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span>Byte-identical checksums verified across every benchmark run.</span></li>
         </ul>
-        <a class="hb-text-link" href="/docs/TS_AOT_SUBSET">Read the AOT specification</a>
+        <a class="hb-text-link" href="/docs/TS_AOT_SUBSET"><span>Read the AOT specification</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></a>
       </div>
       <div class="hb-code-card">
         <div class="hb-code-card-head"><span>terminal</span><span>--aot --trim</span></div>
@@ -225,11 +226,11 @@ $ ./my-cli --bench
         <h3>Native Node.js and Bun compatibility</h3>
         <p>Run scripts, servers, and test suites through Home's unified runtime backed by zig-js and native Zig crypto, TLS, HTTP/2, zstd, and SQLite bindings.</p>
         <ul class="hb-cap-points">
-          <li><svg class="hb-cap-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span>2,691 / 2,720 runnable official Node.js test/parallel suites passing (98.9%).</span></li>
+          <li><svg class="hb-cap-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span>2,690 / 2,720 runnable official Node.js test/parallel suites passing (98.9%).</span></li>
           <li><svg class="hb-cap-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span>100% Node.js v22 core API surface (1,213 / 1,213 exports across 53 modules).</span></li>
           <li><svg class="hb-cap-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span>Native Bun.serve, Bun.password, Bun.zstd, bun:sqlite, and bun:test runner.</span></li>
         </ul>
-        <a class="hb-text-link" href="/docs/PARITY-NODE">Inspect Node.js and Bun parity</a>
+        <a class="hb-text-link" href="/docs/PARITY-NODE"><span>Inspect Node.js and Bun parity</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></a>
       </div>
       <div class="hb-code-card">
         <div class="hb-code-card-head"><span>api.ts</span><span>home run</span></div>
@@ -255,7 +256,7 @@ db.<span class="tok-fn">run</span>(<span class="tok-str">'CREATE TABLE items (id
           <li><svg class="hb-cap-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span>Pure Zig wasm32-wasi backend with WAT disassembly and AST inspection.</span></li>
           <li><svg class="hb-cap-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span>Try Home directly in the browser with shareable URLs and zero install.</span></li>
         </ul>
-        <a class="hb-text-link" href="/docs/playground">Open the Web Playground</a>
+        <a class="hb-text-link" href="/docs/playground"><span>Open the Web Playground</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></a>
       </div>
       <div class="hb-code-card">
         <div class="hb-code-card-head"><span>lookup.home</span><span>comptime + wasm32</span></div>
@@ -293,7 +294,7 @@ db.<span class="tok-fn">run</span>(<span class="tok-str">'CREATE TABLE items (id
         </tbody>
       </table>
     </div>
-    <a class="hb-text-link" href="/docs/TS_PERFORMANCE">Read the 5-compiler benchmark matrix</a>
+    <a class="hb-text-link" href="/docs/TS_PERFORMANCE"><span>Read the 5-compiler benchmark matrix</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></a>
   </div>
   <div class="hb-pane hb-bench-pane">
     <span class="hb-bench-eyebrow">Ahead-of-Time Codegen</span>
@@ -312,7 +313,7 @@ db.<span class="tok-fn">run</span>(<span class="tok-str">'CREATE TABLE items (id
         </tbody>
       </table>
     </div>
-    <a class="hb-text-link" href="/docs/TS_AOT_SUBSET">Explore the JS/TS AOT subset</a>
+    <a class="hb-text-link" href="/docs/TS_AOT_SUBSET"><span>Explore the JS/TS AOT subset</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></a>
   </div>
 </section>
 
@@ -324,32 +325,32 @@ db.<span class="tok-fn">run</span>(<span class="tok-str">'CREATE TABLE items (id
   <div class="hb-pillars">
     <a class="hb-pillar" href="/docs/use-cases/systems">
       <span class="hb-pillar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></span>
-      <h3>Systems programming</h3>
+      <h3><span>Systems programming</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></h3>
       <p>Native x86-64 and AArch64 binaries with predictable latency and direct C FFI.</p>
     </a>
     <a class="hb-pillar" href="/docs/use-cases/games">
       <span class="hb-pillar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="10" rx="4"/><path d="M7 11v2M6 12h2M16 11h.01M18 13h.01"/></svg></span>
-      <h3>Game development</h3>
+      <h3><span>Game development</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></h3>
       <p>Hold a 16ms frame budget with compile-time ownership and zero GC pauses.</p>
     </a>
     <a class="hb-pillar" href="/docs/use-cases/web-services">
       <span class="hb-pillar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18"/></svg></span>
-      <h3>Web services</h3>
+      <h3><span>Web services</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></h3>
       <p>HTTP routing, typed SQLite and Postgres access, and JSON compiled into one binary.</p>
     </a>
     <a class="hb-pillar" href="/docs/use-cases/cli-tools">
       <span class="hb-pillar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg></span>
-      <h3>CLI tools</h3>
+      <h3><span>CLI tools</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></h3>
       <p>Single-file distribution with instant cold start and kilobyte-scale AOT executables.</p>
     </a>
     <a class="hb-pillar" href="/docs/use-cases/operating-systems">
       <span class="hb-pillar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v16H4z"/><path d="M4 9h16M9 9v11"/></svg></span>
-      <h3>Operating systems</h3>
+      <h3><span>Operating systems</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></h3>
       <p>Freestanding --kernel builds with no allocator and no runtime underneath.</p>
     </a>
     <a class="hb-pillar" href="/docs/use-cases/typescript-migration">
       <span class="hb-pillar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h12l-3-3M20 16H8l3 3"/></svg></span>
-      <h3>TypeScript migration</h3>
+      <h3><span>TypeScript migration</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></h3>
       <p>Check existing TypeScript today, compile hot paths AOT, and move to Home at your pace.</p>
     </a>
   </div>
@@ -385,11 +386,11 @@ $ ./hello
   <div class="hb-status-list" aria-label="Component readiness">
     <div class="hb-status-row"><span class="hb-status-name">Lexer, parser, type inference</span><span class="hb-status-pill hb-status-pill--ready">Usable today</span><span class="hb-status-note">Covers the documented language surface and is regression-gated on every commit.</span></div>
     <div class="hb-status-row"><span class="hb-status-name">TypeScript checking (home tsc)</span><span class="hb-status-pill hb-status-pill--ready">Usable today</span><span class="hb-status-note">3,778 / 3,842 runnable conformance cases (98.3%), 30 / 30 CLI parity suites, 76 / 80 LSP methods.</span></div>
-    <div class="hb-status-row"><span class="hb-status-name">Node.js &amp; Bun runtime</span><span class="hb-status-pill hb-status-pill--ready">Usable today</span><span class="hb-status-note">2,691 / 2,720 official Node.js test/parallel passing (98.9%) and 1,213 / 1,213 core exports across 53 modules.</span></div>
+    <div class="hb-status-row"><span class="hb-status-name">Node.js &amp; Bun runtime</span><span class="hb-status-pill hb-status-pill--ready">Usable today</span><span class="hb-status-note">2,690 / 2,720 official Node.js test/parallel passing (98.9%) and 1,213 / 1,213 core exports across 53 modules.</span></div>
     <div class="hb-status-row"><span class="hb-status-name">WebAssembly &amp; browser playground</span><span class="hb-status-pill hb-status-pill--ready">Usable today</span><span class="hb-status-note">Pure Zig wasm32-wasi backend and ~358 KiB client-side browser compiler with WAT and AST views.</span></div>
     <div class="hb-status-row"><span class="hb-status-name">Native &amp; JS/TS AOT codegen</span><span class="hb-status-pill hb-status-pill--active">Maturing</span><span class="hb-status-note">Direct x86-64 and AArch64 emitters, freestanding --kernel builds, and whole-program JS/TS AOT.</span></div>
   </div>
-  <a class="hb-text-link" href="/docs/CAPABILITY_MATRIX">Read the full capability matrix</a>
+  <a class="hb-text-link" href="/docs/CAPABILITY_MATRIX"><span>Read the full capability matrix</span><svg class="hb-link-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 5l7 7-7 7"/></svg></a>
 </section>
 
 <section class="hb-pair" aria-label="Questions and getting started">

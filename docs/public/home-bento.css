@@ -15,27 +15,37 @@ html:has(.hb-page) {
   --hb-inset: clamp(1.4rem, 3.8vw, 3.6rem);
   --hb-nav-h: var(--bp-nav-height, 64px);
   --hb-row-h: clamp(540px, calc(100svh - var(--hb-nav-h) - 12px), 780px);
+  --hb-dur: 150ms;
+  --hb-ease: ease-in-out;
 
   --hb-canvas: #eae6e1;
   --hb-pane: #fdfcfb;
   --hb-pane-2: #f4f1ed;
   --hb-line: rgba(28, 25, 23, 0.09);
+  --hb-line-strong: rgba(28, 25, 23, 0.22);
   --hb-ink: #171412;
   --hb-muted: rgba(28, 25, 23, 0.68);
   --hb-soft: rgba(28, 25, 23, 0.05);
-  --hb-soft-hover: rgba(28, 25, 23, 0.09);
+  --hb-soft-hover: rgba(28, 25, 23, 0.1);
   --hb-dot: rgba(28, 25, 23, 0.14);
 
   --hb-accent: #c2410c;
+  --hb-accent-hover: #9a3412;
   --hb-accent-soft: rgba(194, 65, 12, 0.1);
+  --hb-accent-border: rgba(194, 65, 12, 0.32);
   --hb-pill-bg: #c2410c;
   --hb-pill-hover: #9a3412;
   --hb-pill-fg: #ffffff;
   --hb-pill-disc: rgba(255, 255, 255, 0.2);
+  --hb-pill-disc-hover: rgba(255, 255, 255, 0.3);
+  --hb-pill-glow: 0 10px 24px -10px rgba(194, 65, 12, 0.56), 0 2px 6px -2px rgba(194, 65, 12, 0.28);
+  --hb-ghost-glow: 0 8px 20px -12px rgba(23, 20, 18, 0.28);
+  --hb-card-glow: 0 14px 30px -18px rgba(23, 20, 18, 0.22);
 
   --hb-term-bg: #0e0c0b;
   --hb-term-bg-2: #161311;
   --hb-term-line: rgba(245, 243, 241, 0.1);
+  --hb-term-line-strong: rgba(251, 146, 60, 0.34);
   --hb-term-ink: #f5f3f1;
   --hb-term-muted: rgba(245, 243, 241, 0.68);
 }
@@ -45,18 +55,112 @@ html.dark:has(.hb-page) {
   --hb-pane: #131110;
   --hb-pane-2: #1b1816;
   --hb-line: rgba(245, 243, 241, 0.09);
+  --hb-line-strong: rgba(245, 243, 241, 0.24);
   --hb-ink: #f6f4f0;
   --hb-muted: rgba(245, 243, 241, 0.68);
   --hb-soft: rgba(245, 243, 241, 0.06);
-  --hb-soft-hover: rgba(245, 243, 241, 0.11);
+  --hb-soft-hover: rgba(245, 243, 241, 0.12);
   --hb-dot: rgba(245, 243, 241, 0.12);
 
   --hb-accent: #fb923c;
+  --hb-accent-hover: #fdba74;
   --hb-accent-soft: rgba(251, 146, 60, 0.14);
+  --hb-accent-border: rgba(251, 146, 60, 0.38);
   --hb-pill-bg: #f6f4f0;
   --hb-pill-hover: #ffffff;
   --hb-pill-fg: #1c120d;
   --hb-pill-disc: rgba(28, 18, 13, 0.12);
+  --hb-pill-disc-hover: rgba(28, 18, 13, 0.2);
+  --hb-pill-glow: 0 10px 26px -10px rgba(251, 146, 60, 0.45), 0 2px 8px -2px rgba(255, 255, 255, 0.18);
+  --hb-ghost-glow: 0 8px 20px -12px rgba(0, 0, 0, 0.55);
+  --hb-card-glow: 0 16px 34px -18px rgba(0, 0, 0, 0.65);
+}
+
+/* Crisp 150ms ease-in-out micro-interactions for BunPress navbar & footer on home */
+html:has(.hb-page) .BPNavBarTitle,
+html:has(.hb-page) .BPNavBarMenu-link,
+html:has(.hb-page) .BPNavBarMenu-group-button,
+html:has(.hb-page) .BPNavBarSearch,
+html:has(.hb-page) .BPMega-item,
+html:has(.hb-page) .BPMega-footer-link,
+html:has(.hb-page) .BPNavToggle,
+html:has(.hb-page) .BPNavScreen-link,
+html:has(.hb-page) .BPNavScreen-summary,
+html:has(.hb-page) .BPNav button,
+html:has(.hb-page) .BPNav a,
+html:has(.hb-page) .BPFooter a {
+  transition:
+    color var(--hb-dur) var(--hb-ease),
+    background-color var(--hb-dur) var(--hb-ease),
+    border-color var(--hb-dur) var(--hb-ease),
+    opacity var(--hb-dur) var(--hb-ease),
+    transform var(--hb-dur) var(--hb-ease),
+    box-shadow var(--hb-dur) var(--hb-ease);
+}
+
+html:has(.hb-page) .BPNavBarTitle:hover {
+  opacity: 0.84;
+}
+
+html:has(.hb-page) .BPNavBarTitle:active,
+html:has(.hb-page) .BPNavBarMenu-group-button:active,
+html:has(.hb-page) .BPNavBarSearch:active,
+html:has(.hb-page) .BPNavToggle:active,
+html:has(.hb-page) .BPNav button:active {
+  transform: scale(0.98);
+}
+
+html:has(.hb-page) .BPNavBarMenu-link {
+  position: relative;
+}
+
+html:has(.hb-page) .BPNavBarMenu-link::after,
+html:has(.hb-page) .BPFooter a::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -2px;
+  height: 1.5px;
+  border-radius: 999px;
+  background: currentColor;
+  transform: scaleX(0);
+  transform-origin: left center;
+  opacity: 0;
+  transition: transform var(--hb-dur) var(--hb-ease), opacity var(--hb-dur) var(--hb-ease);
+}
+
+html:has(.hb-page) .BPNavBarMenu-link:hover::after,
+html:has(.hb-page) .BPFooter a:hover::after {
+  transform: scaleX(1);
+  opacity: 0.72;
+}
+
+html:has(.hb-page) .BPFooter a {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+html:has(.hb-page) .BPNavBarMenu-group-button .chevron {
+  transition: transform var(--hb-dur) var(--hb-ease), opacity var(--hb-dur) var(--hb-ease);
+}
+
+html:has(.hb-page) .BPNavBarMenu-group-button:hover .chevron {
+  transform: translateY(1px);
+}
+
+html:has(.hb-page) .BPNavBarSearch:hover {
+  border-color: var(--hb-accent-border);
+  box-shadow: var(--hb-ghost-glow);
+}
+
+html:has(.hb-page) .BPMega-item:hover {
+  transform: translateX(2px);
+}
+
+html:has(.hb-page) .BPMega-item:active {
+  transform: translateX(1px) scale(0.99);
 }
 
 /* Full-bleed canvas behind the cinema-bento shell */
@@ -80,6 +184,13 @@ html:has(.hb-page) .BPHome-content > .container.bp-doc.vp-doc {
 /* Override vp-doc link, code, and pre specificity across the landing page */
 .vp-doc .hb-page a {
   text-decoration: none;
+  transition:
+    color var(--hb-dur) var(--hb-ease),
+    background-color var(--hb-dur) var(--hb-ease),
+    border-color var(--hb-dur) var(--hb-ease),
+    box-shadow var(--hb-dur) var(--hb-ease),
+    transform var(--hb-dur) var(--hb-ease),
+    opacity var(--hb-dur) var(--hb-ease);
 }
 
 .vp-doc .hb-page a.hb-pill--primary,
@@ -119,13 +230,26 @@ html:has(.hb-page) .BPHome-content > .container.bp-doc.vp-doc {
   color: var(--hb-accent);
 }
 
+.vp-doc .hb-page a.hb-text-link:hover,
+.vp-doc .hb-page .hb-metrics-foot a:hover {
+  color: var(--hb-accent-hover);
+}
+
 .vp-doc .hb-page .hb-tel-foot a {
   color: #fdba74;
 }
 
-.vp-doc .hb-page .hb-cta-card a.hb-pill--primary,
-.vp-doc .hb-page .hb-cta-card a.hb-pill--primary:hover {
+.vp-doc .hb-page .hb-tel-foot a:hover {
+  color: #fed7aa;
+}
+
+.vp-doc .hb-page .hb-cta-card a.hb-pill--primary {
   background: #fdfcfb;
+  color: #1c120d;
+}
+
+.vp-doc .hb-page .hb-cta-card a.hb-pill--primary:hover {
+  background: #ffffff;
   color: #1c120d;
 }
 
@@ -288,6 +412,67 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   font-weight: 450;
 }
 
+/* Shared animated arrow cue for links and cards */
+.hb-link-arrow {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  transition: transform var(--hb-dur) var(--hb-ease), opacity var(--hb-dur) var(--hb-ease);
+}
+
+/* Inline animated-underline links */
+.hb-inline-link,
+.hb-text-link {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.36rem;
+  font-weight: 600;
+  transition:
+    color var(--hb-dur) var(--hb-ease),
+    opacity var(--hb-dur) var(--hb-ease),
+    transform var(--hb-dur) var(--hb-ease);
+}
+
+.hb-inline-link::after,
+.hb-text-link::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 1.15rem;
+  bottom: -2px;
+  height: 1.5px;
+  border-radius: 999px;
+  background: currentColor;
+  transform: scaleX(0);
+  transform-origin: left center;
+  opacity: 0;
+  transition: transform var(--hb-dur) var(--hb-ease), opacity var(--hb-dur) var(--hb-ease);
+}
+
+.hb-inline-link:hover::after,
+.hb-text-link:hover::after {
+  transform: scaleX(1);
+  opacity: 0.85;
+}
+
+.hb-inline-link:hover .hb-link-arrow,
+.hb-text-link:hover .hb-link-arrow {
+  transform: translateX(3px);
+}
+
+.hb-inline-link:active,
+.hb-text-link:active {
+  opacity: 0.78;
+}
+
+.hb-inline-link:focus-visible,
+.hb-text-link:focus-visible {
+  outline: 2px solid var(--hb-accent);
+  outline-offset: 4px;
+  border-radius: 4px;
+}
+
 /* Pill buttons */
 .hb-pill {
   display: inline-flex;
@@ -300,7 +485,13 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   font-size: 0.9rem;
   font-weight: 600;
   white-space: nowrap;
-  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+  transition:
+    background-color var(--hb-dur) var(--hb-ease),
+    color var(--hb-dur) var(--hb-ease),
+    border-color var(--hb-dur) var(--hb-ease),
+    box-shadow var(--hb-dur) var(--hb-ease),
+    transform var(--hb-dur) var(--hb-ease),
+    opacity var(--hb-dur) var(--hb-ease);
 }
 
 .hb-pill:focus-visible {
@@ -308,15 +499,22 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   outline-offset: 3px;
 }
 
+.hb-pill:active {
+  transform: translateY(0) scale(0.98);
+}
+
 .hb-pill--primary {
   background: var(--hb-pill-bg);
   color: var(--hb-pill-fg);
   padding-right: 0.42rem;
+  box-shadow: 0 4px 12px -6px rgba(194, 65, 12, 0.35);
 }
 
 .hb-pill--primary:hover {
   background: var(--hb-pill-hover);
   color: var(--hb-pill-fg);
+  transform: translateY(-1px);
+  box-shadow: var(--hb-pill-glow);
 }
 
 .hb-pill-disc {
@@ -326,11 +524,24 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   height: 1.85rem;
   border-radius: 999px;
   background: var(--hb-pill-disc);
+  transition:
+    background-color var(--hb-dur) var(--hb-ease),
+    transform var(--hb-dur) var(--hb-ease);
+}
+
+.hb-pill--primary:hover .hb-pill-disc {
+  background: var(--hb-pill-disc-hover);
+  transform: translateX(2px);
 }
 
 .hb-pill-disc svg {
   width: 15px;
   height: 15px;
+  transition: transform var(--hb-dur) var(--hb-ease);
+}
+
+.hb-pill--primary:hover .hb-pill-disc svg {
+  transform: translateX(1px);
 }
 
 .hb-pill--ghost {
@@ -341,7 +552,10 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
 
 .hb-pill--ghost:hover {
   background: var(--hb-soft-hover);
+  border-color: var(--hb-line-strong);
   color: var(--hb-ink);
+  transform: translateY(-1px);
+  box-shadow: var(--hb-ghost-glow);
 }
 
 .hb-pill--glass {
@@ -352,7 +566,10 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
 
 .hb-pill--glass:hover {
   background: rgba(18, 12, 10, 0.56);
+  border-color: rgba(253, 252, 251, 0.48);
   color: #ffffff;
+  transform: translateY(-1px);
+  box-shadow: 0 10px 24px -12px rgba(0, 0, 0, 0.55);
 }
 
 /* ==========================================================================
@@ -376,20 +593,48 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   align-self: flex-start;
   display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.34rem 0.85rem;
+  gap: 0.48rem;
+  padding: 0.34rem 0.78rem 0.34rem 0.85rem;
   border-radius: 999px;
   background: var(--hb-soft);
   border: 1px solid var(--hb-line);
   color: var(--hb-muted);
   font-size: 0.78rem;
   font-weight: 600;
-  transition: background-color 0.16s ease, color 0.16s ease;
+  transition:
+    background-color var(--hb-dur) var(--hb-ease),
+    border-color var(--hb-dur) var(--hb-ease),
+    color var(--hb-dur) var(--hb-ease),
+    transform var(--hb-dur) var(--hb-ease),
+    box-shadow var(--hb-dur) var(--hb-ease);
 }
 
 .hb-announce:hover {
   background: var(--hb-soft-hover);
+  border-color: var(--hb-accent-border);
   color: var(--hb-ink);
+  transform: translateY(-1px);
+  box-shadow: var(--hb-ghost-glow);
+}
+
+.hb-announce:hover .hb-link-arrow {
+  transform: translateX(3px);
+  color: var(--hb-accent);
+}
+
+.hb-announce:active {
+  transform: translateY(0) scale(0.985);
+}
+
+.hb-announce:focus-visible {
+  outline: 2px solid var(--hb-accent);
+  outline-offset: 3px;
+}
+
+.hb-announce .hb-link-arrow {
+  width: 13px;
+  height: 13px;
+  opacity: 0.72;
 }
 
 .hb-announce-dot {
@@ -457,6 +702,15 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   font-size: 0.74rem;
   line-height: 1.4;
   overflow-x: auto;
+  transition:
+    border-color var(--hb-dur) var(--hb-ease),
+    background-color var(--hb-dur) var(--hb-ease),
+    box-shadow var(--hb-dur) var(--hb-ease);
+}
+
+.hb-install:hover {
+  border-color: var(--hb-line-strong);
+  box-shadow: var(--hb-ghost-glow);
 }
 
 .hb-install-prompt {
@@ -574,12 +828,21 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   color: var(--hb-term-muted);
   cursor: pointer;
   border: 1px solid transparent;
-  transition: background-color 0.14s ease, color 0.14s ease;
+  transition:
+    background-color var(--hb-dur) var(--hb-ease),
+    color var(--hb-dur) var(--hb-ease),
+    border-color var(--hb-dur) var(--hb-ease),
+    transform var(--hb-dur) var(--hb-ease);
 }
 
 .hb-win-tab:hover {
   color: var(--hb-term-ink);
-  background: rgba(245, 243, 241, 0.08);
+  background: rgba(245, 243, 241, 0.09);
+  border-color: rgba(245, 243, 241, 0.14);
+}
+
+.hb-win-tab:active {
+  transform: scale(0.97);
 }
 
 .hb-win-status {
@@ -677,6 +940,16 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   border-radius: 10px;
   border: 1px solid var(--hb-term-line);
   background: rgba(255, 255, 255, 0.025);
+  transition:
+    background-color var(--hb-dur) var(--hb-ease),
+    border-color var(--hb-dur) var(--hb-ease),
+    transform var(--hb-dur) var(--hb-ease);
+}
+
+.hb-tel-row:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--hb-term-line-strong);
+  transform: translateY(-1px);
 }
 
 .hb-tel-k {
@@ -719,8 +992,7 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
 }
 
 .hb-tel-foot a:hover {
-  text-decoration: underline;
-  text-underline-offset: 3px;
+  color: #fed7aa;
 }
 
 /* Zero-JS radio switching for hero tabs */
@@ -811,8 +1083,7 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
 }
 
 .hb-metrics-foot a:hover {
-  text-decoration: underline;
-  text-underline-offset: 3px;
+  color: var(--hb-accent-hover);
 }
 
 /* ==========================================================================
@@ -846,12 +1117,23 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   font-size: 0.85rem;
   font-weight: 600;
   cursor: pointer;
-  transition: background-color 0.14s ease, color 0.14s ease;
+  transition:
+    background-color var(--hb-dur) var(--hb-ease),
+    color var(--hb-dur) var(--hb-ease),
+    border-color var(--hb-dur) var(--hb-ease),
+    transform var(--hb-dur) var(--hb-ease),
+    box-shadow var(--hb-dur) var(--hb-ease);
 }
 
 .hb-tab-pill:hover {
   color: var(--hb-ink);
   background: var(--hb-soft-hover);
+  border-color: var(--hb-line-strong);
+  transform: translateY(-1px);
+}
+
+.hb-tab-pill:active {
+  transform: translateY(0) scale(0.98);
 }
 
 .hb-cap-panel {
@@ -903,18 +1185,13 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
 }
 
 .hb-text-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
   margin-top: 1.35rem;
   color: var(--hb-accent);
   font-size: 0.9rem;
-  font-weight: 600;
 }
 
 .hb-text-link:hover {
-  text-decoration: underline;
-  text-underline-offset: 4px;
+  color: var(--hb-accent-hover);
 }
 
 .hb-code-card {
@@ -923,6 +1200,14 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   border: 1px solid var(--hb-term-line);
   color: var(--hb-term-ink);
   overflow: hidden;
+  transition:
+    border-color var(--hb-dur) var(--hb-ease),
+    box-shadow var(--hb-dur) var(--hb-ease);
+}
+
+.hb-code-card:hover {
+  border-color: var(--hb-term-line-strong);
+  box-shadow: 0 18px 38px -22px rgba(8, 4, 2, 0.55);
 }
 
 .hb-code-card-head {
@@ -1052,6 +1337,14 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   border-bottom: 0;
 }
 
+.hb-table tbody tr {
+  transition: background-color var(--hb-dur) var(--hb-ease);
+}
+
+.hb-table tbody tr:hover {
+  background: var(--hb-soft);
+}
+
 .hb-table th.num,
 .hb-table td.num {
   text-align: right;
@@ -1078,20 +1371,39 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
 .hb-pillars {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: clamp(1.5rem, 2.8vw, 2.4rem) clamp(1.25rem, 2.4vw, 2.25rem);
+  gap: clamp(0.85rem, 1.8vw, 1.25rem);
 }
 
 .hb-pillar {
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
+  padding: 1.15rem 1.2rem;
   color: inherit;
-  border-radius: 10px;
+  border-radius: 14px;
+  border: 1px solid var(--hb-line);
+  background: transparent;
+  transition:
+    background-color var(--hb-dur) var(--hb-ease),
+    border-color var(--hb-dur) var(--hb-ease),
+    transform var(--hb-dur) var(--hb-ease),
+    box-shadow var(--hb-dur) var(--hb-ease);
+}
+
+.hb-pillar:hover {
+  background: var(--hb-pane-2);
+  border-color: var(--hb-accent-border);
+  transform: translateY(-2px);
+  box-shadow: var(--hb-card-glow);
+}
+
+.hb-pillar:active {
+  transform: translateY(0) scale(0.99);
 }
 
 .hb-pillar:focus-visible {
   outline: 2px solid var(--hb-accent);
-  outline-offset: 6px;
+  outline-offset: 3px;
 }
 
 .hb-pillar-icon {
@@ -1102,6 +1414,16 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   place-items: center;
   background: var(--hb-accent-soft);
   color: var(--hb-accent);
+  transition:
+    background-color var(--hb-dur) var(--hb-ease),
+    color var(--hb-dur) var(--hb-ease),
+    transform var(--hb-dur) var(--hb-ease);
+}
+
+.hb-pillar:hover .hb-pillar-icon {
+  background: var(--hb-accent);
+  color: #ffffff;
+  transform: scale(1.04);
 }
 
 .hb-pillar-icon svg {
@@ -1111,15 +1433,28 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
 
 .hb-pillar h3 {
   margin-top: 0.35rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
   font-size: 1rem;
   font-weight: 650;
   letter-spacing: -0.02em;
   color: var(--hb-ink);
-  transition: color 0.14s ease;
+  transition: color var(--hb-dur) var(--hb-ease);
+}
+
+.hb-pillar h3 .hb-link-arrow {
+  opacity: 0.45;
+  transform: translateX(0);
 }
 
 .hb-pillar:hover h3 {
   color: var(--hb-accent);
+}
+
+.hb-pillar:hover h3 .hb-link-arrow {
+  opacity: 1;
+  transform: translateX(3px);
 }
 
 .hb-pillar p {
@@ -1146,6 +1481,16 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   border-radius: 12px;
   border: 1px solid var(--hb-line);
   background: var(--hb-pane-2);
+  transition:
+    border-color var(--hb-dur) var(--hb-ease),
+    transform var(--hb-dur) var(--hb-ease),
+    box-shadow var(--hb-dur) var(--hb-ease);
+}
+
+.hb-step:hover {
+  border-color: var(--hb-line-strong);
+  transform: translateY(-2px);
+  box-shadow: var(--hb-card-glow);
 }
 
 .hb-step-top {
@@ -1204,8 +1549,15 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   grid-template-columns: minmax(200px, 0.9fr) auto minmax(0, 1.6fr);
   align-items: baseline;
   gap: 0.5rem 1.25rem;
-  padding: 0.95rem 0;
+  padding: 0.95rem 0.55rem;
+  margin-inline: -0.55rem;
+  border-radius: 10px;
   border-bottom: 1px solid var(--hb-line);
+  transition: background-color var(--hb-dur) var(--hb-ease);
+}
+
+.hb-status-row:hover {
+  background: var(--hb-soft);
 }
 
 .hb-status-name {
@@ -1277,6 +1629,21 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   font-size: 0.92rem;
   font-weight: 600;
   color: var(--hb-ink);
+  transition: color var(--hb-dur) var(--hb-ease), opacity var(--hb-dur) var(--hb-ease);
+}
+
+.hb-faq-stack summary:hover {
+  color: var(--hb-accent);
+}
+
+.hb-faq-stack summary:active {
+  opacity: 0.8;
+}
+
+.hb-faq-stack summary:focus-visible {
+  outline: 2px solid var(--hb-accent);
+  outline-offset: 4px;
+  border-radius: 6px;
 }
 
 .hb-faq-stack summary::-webkit-details-marker {
@@ -1288,7 +1655,13 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
   height: 18px;
   flex: none;
   color: var(--hb-muted);
-  transition: transform 0.18s ease;
+  transition:
+    transform var(--hb-dur) var(--hb-ease),
+    color var(--hb-dur) var(--hb-ease);
+}
+
+.hb-faq-stack summary:hover .hb-faq-plus {
+  color: var(--hb-accent);
 }
 
 .hb-faq-stack details[open] .hb-faq-plus {
@@ -1339,15 +1712,21 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
 .hb-cta-card .hb-pill--primary {
   background: #fdfcfb;
   color: #1c120d;
+  box-shadow: 0 8px 22px -10px rgba(0, 0, 0, 0.45);
 }
 
 .hb-cta-card .hb-pill--primary:hover {
   background: #ffffff;
   color: #1c120d;
+  box-shadow: 0 14px 28px -10px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.45);
 }
 
 .hb-cta-card .hb-pill--primary .hb-pill-disc {
   background: rgba(28, 18, 13, 0.12);
+}
+
+.hb-cta-card .hb-pill--primary:hover .hb-pill-disc {
+  background: rgba(28, 18, 13, 0.2);
 }
 
 /* ==========================================================================
@@ -1415,6 +1794,12 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
     --hb-radius: 14px;
   }
 
+  .hb-announce {
+    font-size: 0.72rem;
+    padding: 0.3rem 0.7rem;
+    white-space: nowrap;
+  }
+
   .hb-title {
     font-size: 2rem;
   }
@@ -1441,9 +1826,32 @@ html .bp-doc.vp-doc .hb-page .hb-install code {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .hb-pill,
-  .hb-tab-pill,
-  .hb-faq-plus {
-    transition: none;
+  html:has(.hb-page) .BPNav *,
+  html:has(.hb-page) .BPNav *::after,
+  html:has(.hb-page) .BPFooter *,
+  html:has(.hb-page) .BPFooter *::after,
+  .hb-page *,
+  .hb-page *::before,
+  .hb-page *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+
+  .hb-pill:hover,
+  .hb-pill:active,
+  .hb-announce:hover,
+  .hb-announce:active,
+  .hb-tab-pill:hover,
+  .hb-tab-pill:active,
+  .hb-win-tab:active,
+  .hb-pillar:hover,
+  .hb-pillar:active,
+  .hb-pillar:hover .hb-pillar-icon,
+  .hb-step:hover,
+  .hb-tel-row:hover,
+  .hb-link-arrow,
+  .hb-pill--primary:hover .hb-pill-disc,
+  .hb-pill--primary:hover .hb-pill-disc svg {
+    transform: none !important;
   }
 }
