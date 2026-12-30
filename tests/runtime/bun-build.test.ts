@@ -50,6 +50,25 @@ describe('Bun.build()', () => {
     }
   })
 
+  test('exports every name bound by a destructuring declaration', async () => {
+    const dir = makeTempDir('home-bun-build-destructure-')
+    try {
+      fs.writeFileSync(
+        path.join(dir, 'index.ts'),
+        'const key = "k";\nexport const { a, b: renamed, c = 3, [key]: computed, d: { e }, ...rest } = { a: 1, b: 2, k: 4, d: { e: 5 }, f: 6 } as any;\nexport const [first, , [third = 7], ...tail]: any[] = [8, 0, [], 9];\n',
+      )
+      const res = await Bun.build({ entrypoints: [path.join(dir, 'index.ts')], outdir: path.join(dir, 'dist'), target: 'bun', format: 'esm' })
+      expect(res.success).toBe(true)
+      const { a, renamed, c, computed, e, rest, first, third, tail, ...others } = await import(res.outputs[0].path)
+      expect([a, renamed, c, computed, e, first, third]).toEqual([1, 2, 3, 4, 5, 8, 7])
+      expect(rest).toEqual({ f: 6 })
+      expect(tail).toEqual([9])
+      expect(Object.keys(others)).toEqual([])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test('supports CJS format, custom naming template, and external builtins', async () => {
     const dir = makeTempDir('home-bun-build-cjs-')
     try {
