@@ -17396,6 +17396,34 @@ test "Program: for await finds an iterator that another global file declares" {
     try T.expectEqual(@as(u32, 2322), diagnostics[0].code);
 }
 
+test "Program: a global constructor creates what every library file declares" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/es5.d.ts",
+        \\interface ArrayBuffer { readonly byteLength: number; slice(begin?: number): ArrayBuffer }
+        \\interface ArrayBufferConstructor { readonly prototype: ArrayBuffer; new (length: number): ArrayBuffer }
+        \\declare var ArrayBuffer: ArrayBufferConstructor;
+    );
+    _ = try program.add("/es2015.d.ts",
+        \\interface ArrayBuffer { readonly kind: "ArrayBuffer" }
+    );
+    const main = try program.add("/main.ts",
+        \\const made: ArrayBuffer = new ArrayBuffer(1);
+        \\export const part: ArrayBuffer = new ArrayBuffer(1).slice(0);
+        \\declare function read(buffer: ArrayBuffer): void;
+        \\read(new ArrayBuffer(1)); read(made.slice(0));
+        \\export const wrong: { byteLength: string } = made;
+    );
+    try program.compileAll(.{ .strict = true, .no_emit = true });
+    const diagnostics = program.fileById(main).compilation.?.diagnostics.items;
+    try T.expectEqual(@as(usize, 1), diagnostics.len);
+    try T.expectEqual(@as(u32, 2322), diagnostics[0].code);
+}
+
 test "Program: mistakes in the default libraries are not the project's" {
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();

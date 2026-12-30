@@ -526,6 +526,12 @@ pub const Engine = struct {
         context: *anyopaque,
         resolve: *const fn (*anyopaque, TypeId) anyerror!?TypeId,
     } = null,
+    /// Whether two types are the same global interface, one of them as a
+    /// single library file declares it.
+    same_global_interface: ?struct {
+        context: *anyopaque,
+        matches: *const fn (*anyopaque, TypeId, TypeId) bool,
+    } = null,
     /// The global `Function` interface, supplied by the checker. A function has
     /// its members, and assigns to it whatever the parameters are.
     function_interface: ?struct {
@@ -1416,6 +1422,9 @@ pub const Engine = struct {
                 return true; // cycle: optimistic
             },
             .miss => {},
+        }
+        if (self.same_global_interface) |hook| {
+            if (sf_fast.is_object_type and tf_fast.is_object_type and hook.matches(hook.context, source, target)) return true;
         }
         // Overflow guard for recursive generic aliases whose
         // per-level instantiations intern to fresh ids (so the

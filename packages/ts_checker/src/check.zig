@@ -8822,6 +8822,7 @@ pub const Checker = struct {
         self.engine.indexed_access_constraint = .{ .context = self, .resolve = indexedAccessConstraintForEngine };
         self.engine.indexed_access_write_constraint = .{ .context = self, .resolve = indexedAccessWriteConstraintForEngine };
         self.engine.enum_member_union = .{ .context = self, .resolve = enumMemberUnionForEngine };
+        self.engine.same_global_interface = .{ .context = self, .matches = sameGlobalInterfaceForEngine };
         self.engine.primitive_apparent_type = .{ .context = self, .resolve = primitiveApparentTypeForEngine };
         self.engine.function_interface = .{ .context = self, .matches = isGlobalFunctionForEngine, .resolve = globalFunctionForEngine };
         self.engine.setThisTypeMarkers(&self.this_type_markers);
@@ -130507,6 +130508,21 @@ pub const Checker = struct {
         }
         if (members.items.len < 2) return null;
         return try self.interner.internUnion(members.items);
+    }
+
+    /// Library files extend each other's interfaces, and `new ArrayBuffer(1)`
+    /// can hold the part of one file where `ArrayBuffer` is the whole.
+    fn sameGlobalInterfaceForEngine(context: *anyopaque, source: TypeId, target: TypeId) bool {
+        const self: *Checker = @ptrCast(@alignCast(context));
+        const name = self.builtin_object_names.get(source) orelse return false;
+        const other = self.builtin_object_names.get(target) orelse return false;
+        if (!std.mem.eql(u8, name, other)) return false;
+        const id = self.string_interner.lookup(name) orelse return false;
+        for (self.program_global_types) |binding| {
+            // `Uint8Array<A>` and `Uint8Array<B>` share a name.
+            if (binding.name == id) return binding.generic_declarations.len == 0;
+        }
+        return false;
     }
 
     fn isGlobalFunctionForEngine(context: *anyopaque, t: TypeId) bool {
