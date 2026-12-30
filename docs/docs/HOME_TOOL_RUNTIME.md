@@ -605,6 +605,27 @@ the same target/optimization options for checking another platform's linkage;
 cross-compilation does not execute the tests. The normal smoke gate still
 runs every filesystem test on its actual host.
 
+## Packaged apps
+
+A copy of the `home` binary runs an app when it finds the app's script:
+
+- `Contents/Resources/launcher.bundle.js` (or `.js.zst`) in a macOS `.app`
+- `resources/launcher.bundle.js` (or `.js.zst`) beside the executable
+- a script appended to the executable with a `HOMEAPP1`, `HOMEAPP2` or `HOMEAPP3` trailer
+
+Packaged apps have the host APIs of `home run`, sockets included, without its
+Node and Bun compatibility layer. They run on the garbage-collected engine
+without a JIT, because an app stays open for days and hardened macOS apps cannot
+allocate JIT pages. The pinned engine (zig-js 0.2.7) frees objects, but not yet
+the contents of strings and typed arrays, so an app that keeps making large ones
+still grows.
+
+When the script is missing, the binary prints where it looked and exits with
+code 1. It does not become the `home` command, whose REPL exits 0 on an empty
+stdin and would let a launch check pass. This applies inside a `.app`, beside a
+`resources` folder, and to a renamed binary started without arguments. Set
+`HOME_BE_TOOL=1` to use such a binary as the `home` command.
+
 ## Representative consumer regression
 
 The zig-js representative benchmark is also an end-to-end checker and runtime
