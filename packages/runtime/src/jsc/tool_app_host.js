@@ -126,11 +126,12 @@
     emit(e, ...a) { const l = (this._l[e] || []).slice(); for (let i = 0; i < l.length; i++) l[i].apply(this, a); return l.length > 0; }
   };
   const BufferCtor = globalThis.Buffer || (builtins['node:buffer'] && builtins['node:buffer'].Buffer) || Uint8Array;
-  const encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
-  const decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
+  let encoder = null;
+  let decoder = null;
 
   function encodeUtf8(str) {
     if (typeof bufFromStringNative === 'function') return bufFromStringNative(String(str), 0);
+    if (!encoder && typeof TextEncoder === 'function') encoder = new TextEncoder();
     if (encoder) return encoder.encode(str);
     return BufferCtor.from(str, 'utf8');
   }
@@ -140,6 +141,7 @@
       const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       return bufToStringNative(view, 0, view.byteLength, 0);
     }
+    if (!decoder && typeof TextDecoder === 'function') decoder = new TextDecoder('utf-8');
     if (decoder) return decoder.decode(bytes);
     return BufferCtor.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
   }

@@ -759,12 +759,31 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       this.socket = socket;
       this.connection = socket;
-      if (socket) socket._httpMessage = this;
+      if (socket) {
+        socket._httpMessage = this;
+        if (typeof socket.once === 'function') {
+          const onSockClose = () => {
+            this._assignedSockOnClose = null;
+            if (!this._closeEmitted) {
+              this._closeEmitted = true;
+              this.closed = true;
+              this.emit('close');
+            }
+          };
+          this._assignedSockOnClose = onSockClose;
+          socket.once('close', onSockClose);
+        }
+      }
       this._flushOutput(socket);
+      this.emit('socket', socket);
     }
 
     detachSocket(socket) {
       if (socket && socket._httpMessage === this) socket._httpMessage = null;
+      if (socket && this._assignedSockOnClose && typeof socket.removeListener === 'function') {
+        socket.removeListener('close', this._assignedSockOnClose);
+        this._assignedSockOnClose = null;
+      }
       if (this.socket === socket) {
         this.socket = null;
         this.connection = null;
@@ -3266,7 +3285,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (opts.timeout !== undefined && typeof opts.timeout !== 'number') {
         throw makeErr('ERR_INVALID_ARG_TYPE', `The "timeout" argument must be of type number.${fmtHttpReceived(opts.timeout)}`, TypeError);
       }
-      this._createConnection = opts.createConnection || (this._agent ? this._agent.createConnection.bind(this._agent) : net.createConnection);
+      this._createConnection = opts.createConnection || (this._agent && typeof this._agent.createConnection === 'function' ? this._agent.createConnection.bind(this._agent) : net.createConnection);
       this._maxHeaderSize = typeof opts.maxHeaderSize === 'number' ? opts.maxHeaderSize : httpMod.maxHeaderSize;
       this._uniqueHeaders = Array.isArray(opts.uniqueHeaders)
         ? new Set(opts.uniqueHeaders.map((h) => String(h).toLowerCase()))
@@ -3470,7 +3489,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       const agentNameOpts = (activeProxy && !tunnels)
         ? Object.assign({}, connOpts, { host: this.host, port: this._port })
         : connOpts;
-      this._agentKey = this._agent ? this._agent.getName(agentNameOpts) : null;
+      this._agentKey = (this._agent && typeof this._agent.getName === 'function') ? this._agent.getName(agentNameOpts) : null;
       if (this._agentKey) connOpts._agentKey = this._agentKey;
       this._res = null;
       this.res = null;
@@ -3551,10 +3570,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (this._pendingKeepAlive && typeof s.setKeepAlive === 'function') {
           s.setKeepAlive(this._pendingKeepAlive[0], this._pendingKeepAlive[1]);
         }
-        if (this._agent && this._agentKey) {
+        if (this._agent && this._agentKey && this._agent.sockets) {
           if (!this._agent.sockets[this._agentKey]) this._agent.sockets[this._agentKey] = [];
           if (!this._agent.sockets[this._agentKey].includes(s)) this._agent.sockets[this._agentKey].push(s);
-          attachAgentRemoveListener(this._agent, s, this._connOpts);
+          if (typeof this._agent.removeSocket === 'function') attachAgentRemoveListener(this._agent, s, this._connOpts);
           if (this._fromDrainQueue) {
             this._fromDrainQueue = false;
             this._agent.emit('free', s, this._connOpts);
@@ -3587,7 +3606,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             this._errorEmitted = true;
             this.emit('error', makeErr('ECONNRESET', 'socket hang up'));
           }
-          if (this._agent && this._agentKey) this._agent.removeSocket(s, this._connOpts);
+          if (this._agent && this._agentKey && typeof this._agent.removeSocket === 'function') this._agent.removeSocket(s, this._connOpts);
           this._emitCloseOnce();
         };
         this._sockOnErr = onErr;
@@ -3610,6 +3629,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         });
       };
       this._attachQueuedSocket = attachSocket;
+      this._attachSocket = attachSocket;
       this._openNewSocket = () => {
         if (this.destroyed || this.socket) return;
         if (this._activeProxy && tunnels) {
@@ -3923,11 +3943,27 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             this._sockFreeEmitted = true;
             sock.emit('free');
           }
-          this._agent.emit('free', sock, this._connOpts);
-          this._agent.removeSocket(sock, this._connOpts);
+          if (typeof this._agent.emit === 'function') this._agent.emit('free', sock, this._connOpts);
+          if (typeof this._agent.removeSocket === 'function') this._agent.removeSocket(sock, this._connOpts);
         }
         if (!sock.destroyed) sock.destroy();
         this._emitCloseOnce();
+      }
+    }
+
+    onSocket(socket, err) {
+      if (err) {
+        if (socket && !socket.destroyed && typeof socket.destroy === 'function') socket.destroy();
+        this.destroy(err);
+        return;
+      }
+      if (!socket) return;
+      if (this.destroyed) {
+        if (!socket.destroyed && typeof socket.destroy === 'function') socket.destroy();
+        return;
+      }
+      if (typeof this._attachSocket === 'function' && !this.socket) {
+        this._attachSocket(socket);
       }
     }
 
@@ -4027,7 +4063,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             if (this._sockOnEnd) { sock.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
             if (this._sockOnErr) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
             if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
-            if (this._agent && this._agentKey) this._agent.removeSocket(sock, this._connOpts);
+            if (this._agent && this._agentKey && typeof this._agent.removeSocket === 'function') this._agent.removeSocket(sock, this._connOpts);
             const res = new IncomingMessage(sock);
             res.httpVersionMajor = major; res.httpVersionMinor = minor; res.httpVersion = `${major}.${minor}`;
             res.statusCode = statusCode; res.statusMessage = statusMessage;
@@ -4050,7 +4086,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             if (this._sockOnEnd) { sock.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
             if (this._sockOnErr) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
             if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
-            if (this._agent && this._agentKey) this._agent.removeSocket(sock, this._connOpts);
+            if (this._agent && this._agentKey && typeof this._agent.removeSocket === 'function') this._agent.removeSocket(sock, this._connOpts);
             if (this.listenerCount('upgrade') > 0) {
               const res = new IncomingMessage(sock);
               res.httpVersionMajor = major; res.httpVersionMinor = minor; res.httpVersion = `${major}.${minor}`;

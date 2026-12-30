@@ -95,10 +95,11 @@
     return addr;
   }
 
-  const utf8Decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
+  let utf8Decoder = null;
 
   function decodeBytes(u8) {
     if (!u8 || u8.byteLength === 0) return '';
+    if (!utf8Decoder && typeof TextDecoder === 'function') utf8Decoder = new TextDecoder('utf-8');
     if (utf8Decoder) return utf8Decoder.decode(u8);
     return Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength).toString('utf8');
   }
