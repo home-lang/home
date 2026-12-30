@@ -54,6 +54,7 @@ pub fn DMP(comptime Unit: type) type {
         const DiffMatchPatch = @This();
 
         const std = @import("std");
+        const builtin = @import("builtin");
         const testing = std.testing;
         const Allocator = std.mem.Allocator;
 
@@ -226,6 +227,7 @@ pub fn DMP(comptime Unit: type) type {
         }
 
         fn milliTimestamp() i64 {
+            if (comptime builtin.os.tag == .windows) return std.Io.Clock.real.now(std.Options.debug_io).toMilliseconds();
             var tv: std.c.timeval = undefined;
             if (std.c.gettimeofday(&tv, null) != 0) return 0;
             return @as(i64, @intCast(tv.sec)) * std.time.ms_per_s + @divTrunc(@as(i64, @intCast(tv.usec)), std.time.us_per_ms);
