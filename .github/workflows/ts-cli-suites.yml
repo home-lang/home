@@ -35,7 +35,8 @@ jobs:
             bun install --frozen-lockfile
           fi
       - name: Build the production TypeScript CLI
-        run: perl scripts/run-bounded.pl 1800 zig build home-tsc -Doptimize=ReleaseFast -Dhome-tsc-strip=true -Denable_jsc=false -j1 --summary all
+        # The suites run on other machines, whose CPUs may lack this one's features.
+        run: perl scripts/run-bounded.pl 1800 zig build home-tsc -Dcpu=baseline -Doptimize=ReleaseFast -Dhome-tsc-strip=true -Denable_jsc=false -j1 --summary all
       - uses: actions/upload-artifact@v4
         with:
           name: home-tsc-${{ inputs.os }}
