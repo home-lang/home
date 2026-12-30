@@ -1432,176 +1432,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
   }
 
-  // ---- 10. Web Streams: pipeTo, pipeThrough, tee, blob/bytes/text/json/arrayBuffer ----
+  // ---- 10. Web Streams: pipeTo, pipeThrough, tee, blob/bytes/text/json/arrayBuffer (lazy-loaded) ----
   if (typeof globalThis.ReadableStream === 'function') {
     const RSProto = globalThis.ReadableStream.prototype;
-    if (typeof RSProto.pipeTo !== 'function') {
-      RSProto.pipeTo = async function pipeTo(dest, options = {}) {
-        if (!dest || typeof dest.getWriter !== 'function') {
-          throw new TypeError('pipeTo requires a WritableStream destination');
+    let ws10Done = false;
+    const ensureWs10 = () => {
+      if (!ws10Done) {
+        ws10Done = true;
+        for (const m of ['pipeTo', 'pipeThrough', 'tee', 'bytes', 'arrayBuffer', 'text', 'json', 'blob']) {
+          if (RSProto[m] && RSProto[m].__home_lazy) delete RSProto[m];
         }
-        const reader = this.getReader();
-        if (reader && reader.closed && typeof reader.closed.catch === 'function') reader.closed.catch(() => {});
-        const writer = dest.getWriter();
-        const { preventClose = false, preventAbort = false, preventCancel = false, signal } = options || {};
-        if (signal && signal.aborted) {
-          const reason = signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError');
-          if (!preventCancel) try { await reader.cancel(reason); } catch {}
-          if (!preventAbort) try { await writer.abort(reason); } catch {}
-          reader.releaseLock();
-          writer.releaseLock();
-          throw reason;
-        }
-        let aborted = false;
-        let abortReason;
-        const onAbort = () => {
-          aborted = true;
-          abortReason = signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError');
-        };
-        if (signal && typeof signal.addEventListener === 'function') {
-          signal.addEventListener('abort', onAbort, { once: true });
-        }
-        try {
-          while (true) {
-            if (aborted) throw abortReason;
-            const { done, value } = await reader.read();
-            if (aborted) throw abortReason;
-            if (done) break;
-            await writer.write(value);
-          }
-          if (!preventClose) await writer.close();
-        } catch (err) {
-          if (!preventCancel) try { await reader.cancel(err); } catch {}
-          if (!preventAbort) try { await writer.abort(err); } catch {}
-          throw err;
-        } finally {
-          if (signal && typeof signal.removeEventListener === 'function') {
-            signal.removeEventListener('abort', onAbort);
-          }
-          try { reader.releaseLock(); } catch {}
-          try { writer.releaseLock(); } catch {}
-        }
-      };
-    }
-    if (typeof RSProto.pipeThrough !== 'function') {
-      RSProto.pipeThrough = function pipeThrough(transform, options) {
-        if (!transform || !transform.writable || !transform.readable) {
-          throw new TypeError('pipeThrough requires a TransformStream with readable and writable');
-        }
-        this.pipeTo(transform.writable, options).catch(() => {});
-        return transform.readable;
-      };
-    }
-    if (typeof RSProto.values !== 'function') {
-      RSProto.values = function values(options) {
-        const preventCancel = Boolean(options && options.preventCancel);
-        const reader = this.getReader();
-        if (reader && reader.closed && typeof reader.closed.catch === 'function') reader.closed.catch(() => {});
-        let finished = false;
-        return {
-          async next() {
-            if (finished) return { value: undefined, done: true };
-            try {
-              const step = await reader.read();
-              if (step.done) {
-                finished = true;
-                try { reader.releaseLock(); } catch {}
-                return { value: undefined, done: true };
-              }
-              return { value: step.value, done: false };
-            } catch (err) {
-              finished = true;
-              try { reader.releaseLock(); } catch {}
-              throw err;
-            }
-          },
-          async return(value) {
-            if (!finished) {
-              finished = true;
-              if (!preventCancel) {
-                try { await reader.cancel(value); } catch {}
-              }
-              try { reader.releaseLock(); } catch {}
-            }
-            return { value, done: true };
-          },
-          [Symbol.asyncIterator]() { return this; },
-        };
-      };
-    }
-    if (typeof RSProto[Symbol.asyncIterator] !== 'function') {
-      RSProto[Symbol.asyncIterator] = function asyncIterator() {
-        return this.values();
-      };
-    }
-    if (typeof RSProto.tee !== 'function') {
-      RSProto.tee = function tee() {
-        const reader = this.getReader();
-        let closed = false;
-        let reading = false;
-        let c1, c2;
-        let cancel1 = false, cancel2 = false;
-        async function pull() {
-          if (reading || closed) return;
-          reading = true;
-          try {
-            const { done, value } = await reader.read();
-            if (done) {
-              closed = true;
-              if (!cancel1) try { c1.close(); } catch {}
-              if (!cancel2) try { c2.close(); } catch {}
-              return;
-            }
-            if (!cancel1) c1.enqueue(value);
-            if (!cancel2) c2.enqueue(value);
-          } catch (err) {
-            closed = true;
-            if (!cancel1) try { c1.error(err); } catch {}
-            if (!cancel2) try { c2.error(err); } catch {}
-          } finally {
-            reading = false;
-          }
-        }
-        const r1 = new globalThis.ReadableStream({
-          start(c) { c1 = c; },
-          pull,
-          cancel(reason) { cancel1 = true; if (cancel2) return reader.cancel(reason); },
-        });
-        const r2 = new globalThis.ReadableStream({
-          start(c) { c2 = c; },
-          pull,
-          cancel(reason) { cancel2 = true; if (cancel1) return reader.cancel(reason); },
-        });
-        return [r1, r2];
-      };
-    }
-    async function collectStreamBytes(rs) {
-      const reader = rs.getReader();
-      const chunks = [];
-      let total = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const u8 = value instanceof Uint8Array
-          ? value
-          : ArrayBuffer.isView(value)
-            ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-            : typeof value === 'string'
-              ? new TextEncoder().encode(value)
-              : new Uint8Array(value);
-        chunks.push(u8);
-        total += u8.byteLength;
+        ensureCompatLazy().initWebStreamExtras();
       }
-      const out = new Uint8Array(total);
-      let off = 0;
-      for (const c of chunks) { out.set(c, off); off += c.byteLength; }
-      return out;
+    };
+    for (const m of ['pipeTo', 'pipeThrough', 'tee', 'bytes', 'arrayBuffer', 'text', 'json', 'blob']) {
+      if (typeof RSProto[m] !== 'function') {
+        const fn = function() { ensureWs10(); return RSProto[m].apply(this, arguments); };
+        fn.__home_lazy = true;
+        RSProto[m] = fn;
+      }
     }
-    if (typeof RSProto.bytes !== 'function') RSProto.bytes = function bytes() { return collectStreamBytes(this); };
-    if (typeof RSProto.arrayBuffer !== 'function') RSProto.arrayBuffer = async function arrayBuffer() { const b = await collectStreamBytes(this); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); };
-    if (typeof RSProto.text !== 'function') RSProto.text = async function text() { return new TextDecoder().decode(await collectStreamBytes(this)); };
-    if (typeof RSProto.json !== 'function') RSProto.json = async function json() { return JSON.parse(await this.text()); };
-    if (typeof RSProto.blob !== 'function') RSProto.blob = async function blob() { return new Blob([await collectStreamBytes(this)]); };
   }
 
   // ---- 11. WHATWG TextDecoder extended encodings (lazy-loaded for non-UTF-8) ----
@@ -2129,27 +1979,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         return origProcessExit(finalCode & 255);
       };
-    }
-  }
-
-  // vm.createScript & vm.compileFunction & vm.measureMemory
-  if (builtins.vm) {
-    if (typeof builtins.vm.createScript !== 'function' && typeof builtins.vm.Script === 'function') {
-      builtins.vm.createScript = (code, opts) => new builtins.vm.Script(code, opts);
-    }
-    if (typeof builtins.vm.compileFunction !== 'function') {
-      builtins.vm.compileFunction = function compileFunction(code, params = [], opts = {}) {
-        if (typeof code !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "code" argument must be of type string.', TypeError);
-        const paramList = Array.isArray(params) ? params.map(String) : [];
-        if (opts && opts.parsingContext) {
-          const fn = new Function('__ctx__', ...paramList, `with (__ctx__) { ${code} }`);
-          return (...args) => fn(opts.parsingContext, ...args);
-        }
-        return new Function(...paramList, code);
-      };
-    }
-    if (typeof builtins.vm.measureMemory !== 'function') {
-      builtins.vm.measureMemory = async () => ({ total: { jsMemoryEstimate: 1024 * 1024, jsMemoryRange: [512 * 1024, 2 * 1024 * 1024] } });
     }
   }
 
@@ -3639,17 +3468,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // vm.createContext strict argument validation
-  if (builtins.vm && typeof builtins.vm.createContext === 'function') {
-    const origCreateContext = builtins.vm.createContext;
-    builtins.vm.createContext = function createContext(contextObject, options) {
-      if (contextObject !== undefined && (typeof contextObject !== 'object' || contextObject === null)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextObject" argument must be of type object.', TypeError);
-      }
-      return origCreateContext.call(this, contextObject, options);
-    };
-  }
-
   // process.config frozen object & process.abort
   if (globalThis.process) {
     if (!globalThis.process.config || typeof globalThis.process.config !== 'object') {
@@ -4752,6 +4570,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const baseVm = origVmDesc && origVmDesc.get ? origVmDesc.get() : (origVmDesc ? origVmDesc.value : {});
       Object.defineProperty(builtins, 'vm', { value: baseVm, writable: true, enumerable: true, configurable: true });
       Object.defineProperty(builtins, 'node:vm', { value: baseVm, writable: true, enumerable: true, configurable: true });
+      if (typeof baseVm.createScript !== 'function' && typeof baseVm.Script === 'function') {
+        baseVm.createScript = (code, opts) => new baseVm.Script(code, opts);
+      }
+      if (typeof baseVm.compileFunction !== 'function') {
+        baseVm.compileFunction = function compileFunction(code, params = [], opts = {}) {
+          if (typeof code !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "code" argument must be of type string.', TypeError);
+          const paramList = Array.isArray(params) ? params.map(String) : [];
+          if (opts && opts.parsingContext) {
+            const fn = new Function('__ctx__', ...paramList, `with (__ctx__) { ${code} }`);
+            return (...args) => fn(opts.parsingContext, ...args);
+          }
+          return new Function(...paramList, code);
+        };
+      }
+      if (typeof baseVm.measureMemory !== 'function') {
+        baseVm.measureMemory = async () => ({ total: { jsMemoryEstimate: 1024 * 1024, jsMemoryRange: [512 * 1024, 2 * 1024 * 1024] } });
+      }
+      if (typeof baseVm.createContext === 'function') {
+        const origCreateContext = baseVm.createContext;
+        baseVm.createContext = function createContext(contextObject, options) {
+          if (contextObject !== undefined && (typeof contextObject !== 'object' || contextObject === null)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextObject" argument must be of type object.', TypeError);
+          }
+          return origCreateContext.call(this, contextObject, options);
+        };
+      }
       if (typeof globalThis.__home_tool_eval_lazy === 'function') globalThis.__home_tool_eval_lazy('node_vm');
       const initFn = globalThis.__home_tool_init_vm;
       delete globalThis.__home_tool_init_vm;
@@ -4775,13 +4619,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
   // 23e. Lazy-loaded node:dns, node:dns/promises, & Bun.dns
-  if (builtins.dns) {
-    const baseDns = builtins.dns;
+  if (Object.prototype.hasOwnProperty.call(builtins, 'dns')) {
+    const origDnsDesc = Object.getOwnPropertyDescriptor(builtins, 'dns');
     let dnsLoaded = false;
     let dnsExports = null;
     function ensureDns() {
       if (!dnsLoaded) {
         dnsLoaded = true;
+        const baseDns = origDnsDesc ? (typeof origDnsDesc.get === 'function' ? origDnsDesc.get() : origDnsDesc.value) : {};
         Object.defineProperty(builtins, 'dns', { value: baseDns, writable: true, enumerable: true, configurable: true });
         Object.defineProperty(builtins, 'node:dns', { value: baseDns, writable: true, enumerable: true, configurable: true });
         if (typeof globalThis.__home_tool_eval_lazy === 'function') globalThis.__home_tool_eval_lazy('node_dns');
@@ -5607,11 +5452,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       if (/[\u180E\u206B\u04C0\u2183]/.test(hostOnly)) return true;
       const labels = hostOnly.replace(/[\u3002\uFF0E\uFF61]/g, '.').split('.');
-      const puny = builtins.punycode;
+      let puny;
       for (let i = 0; i < labels.length; i++) {
         const lbl = labels[i];
         if (/^xn--/i.test(lbl)) {
           if (/[^\0-\x7F]/.test(lbl)) return true;
+          if (puny === undefined) puny = builtins.punycode;
           if (puny && typeof puny.decode === 'function') {
             try {
               const dec = puny.decode(lbl.slice(4).toLowerCase());

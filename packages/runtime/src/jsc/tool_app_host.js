@@ -6697,8 +6697,12 @@
       default: { lookup: null, promises: osDnsPromises },
     };
     osDnsMod.default.lookup = osDnsMod.lookup;
-    builtins['node:dns'] = builtins.dns = osDnsMod;
-    builtins['node:dns/promises'] = builtins['dns/promises'] = osDnsPromises;
+    if (!Object.prototype.hasOwnProperty.call(builtins, 'dns')) {
+      builtins['node:dns'] = builtins.dns = osDnsMod;
+    }
+    if (!Object.prototype.hasOwnProperty.call(builtins, 'dns/promises')) {
+      builtins['node:dns/promises'] = builtins['dns/promises'] = osDnsPromises;
+    }
     if (typeof globalThis.Home === 'object' && globalThis.Home && typeof globalThis.Home.createRequire !== 'function') {
       globalThis.Home.createRequire = () => homeRequire;
     }
@@ -6739,8 +6743,8 @@
         };
       }
     }
-    const zlibMod = builtins.zlib || builtins['node:zlib'];
-    if (zlibMod && typeof globalThis.CompressionStream !== 'function') {
+    if (typeof globalThis.CompressionStream !== 'function' && (Object.prototype.hasOwnProperty.call(builtins, 'zlib') || Object.prototype.hasOwnProperty.call(builtins, 'node:zlib'))) {
+      const zlibMod = builtins.zlib || builtins['node:zlib'];
       function makeZlibTransform(format, compress) {
         const fmt = String(format || '').toLowerCase();
         const chunks = [];
