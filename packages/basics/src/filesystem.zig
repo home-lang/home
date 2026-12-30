@@ -75,8 +75,8 @@ pub fn appendFile(path: []const u8, data: []const u8) !void {
 pub fn appendFileWithIo(io: Io, path: []const u8, data: []const u8) !void {
     const file = try Dir.cwd().openFile(io, path, .{ .mode = .write_only });
     defer file.close(io);
-    const stat = try file.stat(io);
-    try file.writePositionalAll(io, data, stat.size);
+    // `stat` is denied on a write-only Windows handle; the length is not.
+    try file.writePositionalAll(io, data, try file.length(io));
 }
 
 /// Delete a file

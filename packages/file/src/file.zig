@@ -57,14 +57,16 @@ pub const File = struct {
                 _ = std.c.fcntl(handle.handle, std.c.F.SETFL, cur_flags | o_append);
             }
         }
-        const stat = try handle.stat(io);
+        // A handle opened only for writing may not read attributes on Windows,
+        // so `stat` would be denied. The length needs no such access.
+        const end = try handle.length(io);
         const owned_path = try allocator.dupe(u8, path);
         return File{
             .handle = handle,
             .path = owned_path,
             .allocator = allocator,
             .io = io,
-            .position = stat.size,
+            .position = end,
             .append_mode = true,
         };
     }
