@@ -1,6 +1,9 @@
 const std = @import("std");
 const net = std.Io.net;
 pub const framed_key = @import("framed_key.zig");
+pub const link_proof = @import("link_proof.zig");
+pub const OutputReceipt = link_proof.OutputReceipt;
+pub const NativeBuildProof = link_proof.NativeBuildProof;
 pub const CacheKeyBuilder = framed_key.CacheKeyBuilder;
 pub const resolveCacheRootAlloc = framed_key.resolveCacheRootAlloc;
 pub const pruneCacheDir = framed_key.pruneCacheDir;

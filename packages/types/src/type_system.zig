@@ -8437,6 +8437,9 @@ pub const witness_oracle = @import("witness_oracle.zig");
 /// Zero-cost static capability/effect resolution (`needs`/`provide`, `service`/`layer`, RFC 0003).
 pub const static_capabilities = @import("static_capabilities.zig");
 
+/// Static transitive call-graph heap-allocation auditor for `@budget` (RFC 0003 Wave 2).
+pub const budget_audit = @import("budget_audit.zig");
+
 // =============================================================================
 // Tests
 // =============================================================================

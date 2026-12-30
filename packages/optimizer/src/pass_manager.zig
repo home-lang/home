@@ -3,6 +3,9 @@ const builtin = @import("builtin");
 const native_os = builtin.os.tag;
 const ast = @import("ast");
 const ir = @import("ir");
+pub const byte_load_opt = @import("byte_load_opt.zig");
+pub const MergeWitness = byte_load_opt.MergeWitness;
+pub const matchByteLoadTree = byte_load_opt.matchByteLoadTree;
 
 /// Optimization pass manager
 ///
