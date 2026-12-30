@@ -1,0 +1,102 @@
+name: TypeScript CLI suites
+
+# Called by ts-cli-compat.yml, once per operating system.
+on:
+  workflow_call:
+    inputs:
+      os:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # The ReleaseFast compile of home-tsc peaks just above 3840 MB. The macOS
+  # runner has 7 GB, so this leaves it about 2 GB; the guard also stops a run
+  # when the host itself runs low.
+  HOME_RUN_MAX_MB: '5120'
+
+jobs:
+  compiler:
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.0-dev.2163+89ff10d56'
+      - name: Install repo dependencies
+        run: |
+          if command -v pantry >/dev/null 2>&1; then
+            pantry install
+          else
+            bun install --frozen-lockfile
+          fi
+      - name: Build the production TypeScript CLI
+        run: perl scripts/run-bounded.pl 1800 zig build home-tsc -Doptimize=ReleaseFast -Dhome-tsc-strip=true -Denable_jsc=false -j1 --summary all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: home-tsc-${{ inputs.os }}
+          path: zig-out/bin/home-tsc
+          if-no-files-found: error
+          retention-days: 1
+
+  suites:
+    needs: compiler
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+      - name: Install repo dependencies
+        run: |
+          if command -v pantry >/dev/null 2>&1; then
+            pantry install
+          else
+            bun install --frozen-lockfile
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: home-tsc-${{ inputs.os }}
+          path: zig-out/bin
+      - name: Fetch the one TypeScript corpus file the suites read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The submodules are large, so take this file at their pinned commit.
+          compiler=$(git rev-parse HEAD:_submodules/typescript-go)
+          corpus=$(gh api "repos/microsoft/typescript-go/contents/_submodules/TypeScript?ref=$compiler" --jq .sha)
+          file=tests/cases/conformance/types/typeRelationships/assignmentCompatibility/covariantCallbacks.ts
+          curl -fsSL --retry 3 --create-dirs -o "_submodules/typescript-go/_submodules/TypeScript/$file" \
+            "https://raw.githubusercontent.com/microsoft/TypeScript/$corpus/$file"
+      - name: Run the TypeScript CLI compatibility suites
+        run: |
+          chmod +x zig-out/bin/home-tsc
+          perl scripts/run-bounded.pl 3000 python3 scripts/run-ts-cli-compat.py \
+            --home zig-out/bin/home-tsc \
+            --shard ${{ matrix.shard }}/3 --jobs 2 --timeout 900 \
+            --output "$RUNNER_TEMP/home-ts-cli-contracts"
+      - name: Pack reference and Home observations
+        if: always()
+        # One archive: there are many thousands of files, and some names hold
+        # characters that the artifact service rejects.
+        run: |
+          if [ -d "$RUNNER_TEMP/home-ts-cli-contracts" ]; then
+            tar -czf "$RUNNER_TEMP/observations.tar.gz" -C "$RUNNER_TEMP" home-ts-cli-contracts
+            ls -lh "$RUNNER_TEMP/observations.tar.gz"
+          fi
+      - name: Retain reference and Home observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ts-cli-contracts-${{ inputs.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/observations.tar.gz
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 14

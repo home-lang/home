@@ -20,8 +20,10 @@ on:
       - 'pantry.lock'
       - 'scripts/run-bounded.pl'
       - 'scripts/run-ts-cli-compat.py'
+      - 'scripts/lib/**'
       - 'scripts/tests/**'
       - '.github/workflows/ts-cli-compat.yml'
+      - '.github/workflows/ts-cli-suites.yml'
   pull_request:
     branches: [main]
     paths:
@@ -41,8 +43,10 @@ on:
       - 'pantry.lock'
       - 'scripts/run-bounded.pl'
       - 'scripts/run-ts-cli-compat.py'
+      - 'scripts/lib/**'
       - 'scripts/tests/**'
       - '.github/workflows/ts-cli-compat.yml'
+      - '.github/workflows/ts-cli-suites.yml'
   workflow_dispatch:
 
 concurrency:
@@ -52,6 +56,12 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # The ReleaseFast compile of home-tsc peaks just above 3840 MB. The macOS
+  # runner has 7 GB, so this leaves it about 2 GB; the guard also stops a run
+  # when the host itself runs low.
+  HOME_RUN_MAX_MB: '5120'
+
 jobs:
   ts-cli-compat:
     strategy:
@@ -60,11 +70,6 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    env:
-      # The ReleaseFast compile of home-tsc peaks just above 3840 MB. The macOS
-      # runner has 7 GB, so this leaves it about 2 GB; the guard also stops a run
-      # when the host itself runs low.
-      HOME_RUN_MAX_MB: '5120'
     steps:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
@@ -82,6 +87,8 @@ jobs:
         run: python3 scripts/tests/test-ts-project-inventory.py
       - name: Test the run guard on this platform
         run: python3 scripts/tests/test-run-bounded-linux.py
+      - name: Test the suite runner
+        run: python3 scripts/tests/test-run-ts-cli-compat.py
       - name: Build the production TypeScript CLI
         id: build
         run: perl scripts/run-bounded.pl 1800 zig build home-tsc -Doptimize=ReleaseFast -Dhome-tsc-strip=true -Denable_jsc=false -j1 --summary all
@@ -111,30 +118,14 @@ jobs:
       - name: Test ts_checker
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: perl scripts/run-bounded.pl 900 zig build test -Dfilter=ts_checker -Denable_jsc=false -j1 --summary all
-      - name: Install isolated TypeScript 7.0.2 reference compiler
-        id: reference
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/home-ts-reference"
-          printf '{"name":"home-ts-reference","private":true,"dependencies":{"typescript":"7.0.2"}}\n' > "$RUNNER_TEMP/home-ts-reference/package.json"
-          if command -v pantry >/dev/null 2>&1; then
-            (cd "$RUNNER_TEMP/home-ts-reference" && pantry install)
-          else
-            (cd "$RUNNER_TEMP/home-ts-reference" && bun install --ignore-scripts)
-          fi
-      - name: Run all 30 TypeScript CLI compatibility suites
-        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
-        run: |
-          perl scripts/run-bounded.pl 1500 python3 scripts/run-ts-cli-compat.py \
-            --home zig-out/bin/home-tsc \
-            --native "$RUNNER_TEMP/home-ts-reference/node_modules/typescript/bin/tsc" \
-            --classic node_modules/typescript/bin/tsc \
-            --output "$RUNNER_TEMP/home-ts-cli-contracts"
-      - name: Retain reference and Home observations
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ts-cli-contracts-${{ matrix.os }}
-          path: ${{ runner.temp }}/home-ts-cli-contracts
-          if-no-files-found: ignore
-          retention-days: 14
+
+  # The suites run apart from the module tests. One call per system keeps the
+  # ubuntu suites from waiting for a macOS runner.
+  suites:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    uses: ./.github/workflows/ts-cli-suites.yml
+    with:
+      os: ${{ matrix.os }}
