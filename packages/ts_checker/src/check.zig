@@ -6662,6 +6662,7 @@ pub const Checker = struct {
     /// The argument being inferred from reads declared literal types, which
     /// do not widen the way a literal written in place does.
     inference_keeps_literals: bool = false,
+    inference_source_is_reference: bool = false,
     /// The built-in `Promise` value. Object types are not deduplicated, so
     /// it is built once and calls on the unshadowed global match its id.
     promise_global_t: TypeId = types.Primitive.none,
@@ -189688,6 +189689,12 @@ pub const Checker = struct {
         const prior_keeps_literals = self.inference_keeps_literals;
         defer self.inference_keeps_literals = prior_keeps_literals;
         self.inference_keeps_literals = try self.argumentReadsDeclaredLiterals(callback_node, callback_t);
+        const prior_is_reference = self.inference_source_is_reference;
+        defer self.inference_source_is_reference = prior_is_reference;
+        self.inference_source_is_reference = switch (self.hir.kindOf(callback_node)) {
+            .identifier, .member_access => true,
+            else => false,
+        };
         try self.inferFromPair(param_t, callback_t, subs);
     }
 
@@ -190460,7 +190467,9 @@ pub const Checker = struct {
             }
             if (actual_param >= pool.typeCount()) continue;
             const af = pool.flagsOf(actual_param);
-            if (af.is_type_parameter) {
+            // The `T` of a callback that a function of `T` passes on by name is
+            // the function's own, so it is evidence like any other type.
+            if (af.is_type_parameter and !(self.inference_source_is_reference and source_binders == null)) {
                 if (!source_subs.contains(actual_param)) {
                     try source_subs.put(self.gpa, actual_param, expected_param);
                 }
@@ -336447,5 +336456,19 @@ test "checker: generic code cannot pass a plain string for a key of its type par
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a callback passed by name gives a generic call its type" {
+    const b = try newBoundSetup(
+        \\declare function on<U>(f: (e: U) => void): U; declare const g: (x: string | null) => void; const v: string | null = on(g); function a<T>(h: (x: T | null) => void): T | null { return on(h); } function b<T>(h: (x: T[]) => void): T[] { return on(h); }
+        \\function c<T>(h: (x: { v: T }) => void): T { return on(h).v; } class Q<T> { h: (x: T | undefined) => void = () => {}; m(): T | undefined { return on(this.h); } }
+        \\function d<T>(h: (x: T | null) => void): T { return on(h); }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
 }
