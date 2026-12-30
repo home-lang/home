@@ -2561,27 +2561,31 @@ pub const Arm64SsaBackend = struct {
             .is_tail = false,
         });
         try self.asm_buf.bl(0);
-        // Record a precise per-safepoint `.home_stackmaps` entry using live GC intervals at `cur_inst_pos`.
-        if (self.active_plan) |plan| {
-            var live_regs: u32 = 0;
-            var live_slots: u64 = 0;
-            const cur_pos = self.cur_inst_pos;
-            for (plan.gc_intervals) |iv| {
-                if (iv.start < cur_pos and iv.end >= cur_pos) {
-                    if (iv.is_reg) {
-                        live_regs |= (@as(u32, 1) << @intCast(iv.bit_idx));
-                    } else {
-                        live_slots |= (@as(u64, 1) << @intCast(iv.bit_idx));
-                    }
+        try self.recordStackMap();
+    }
+
+    /// Record a `.home_stackmaps` entry for the call just emitted, naming only the GC values live
+    /// across it (at `cur_inst_pos`). A dead value's register or slot may hold a stale pointer.
+    fn recordStackMap(self: *Arm64SsaBackend) !void {
+        const plan = self.active_plan orelse return;
+        var live_regs: u32 = 0;
+        var live_slots: u64 = 0;
+        const cur_pos = self.cur_inst_pos;
+        for (plan.gc_intervals) |iv| {
+            if (iv.start < cur_pos and iv.end >= cur_pos) {
+                if (iv.is_reg) {
+                    live_regs |= (@as(u32, 1) << @intCast(iv.bit_idx));
+                } else {
+                    live_slots |= (@as(u64, 1) << @intCast(iv.bit_idx));
                 }
             }
-            try self.stackmaps.append(self.allocator, .{
-                .return_pc = @intCast(self.asm_buf.getPosition()),
-                .frame_size = plan.total_frame_bytes,
-                .reg_bitmap = live_regs,
-                .stack_slot_bitmap = live_slots,
-            });
         }
+        try self.stackmaps.append(self.allocator, .{
+            .return_pc = @intCast(self.asm_buf.getPosition()),
+            .frame_size = plan.total_frame_bytes,
+            .reg_bitmap = live_regs,
+            .stack_slot_bitmap = live_slots,
+        });
     }
 
     fn emitTailCallSymbol(self: *Arm64SsaBackend, sym: []const u8) !void {
@@ -4601,12 +4605,7 @@ pub const Arm64SsaBackend = struct {
                 try self.asm_buf.ldrRegMem(.x17, clo_r, 0); // SimpleClosure.fn_ptr at +0
                 try self.asm_buf.ldrRegMem(.x15, clo_r, 8); // SimpleClosure.env_ptr at +8 (passed in hidden reg x15)
                 try self.emitRaw32(0xD63F0220); // blr x17
-                try self.stackmaps.append(self.allocator, .{
-                    .return_pc = @intCast(self.asm_buf.getPosition()),
-                    .frame_size = plan.total_frame_bytes,
-                    .reg_bitmap = plan.gc_reg_bitmap,
-                    .stack_slot_bitmap = plan.gc_slot_bitmap,
-                });
+                try self.recordStackMap();
                 if (inst.ty != .void_t) {
                     if (inst.ty == .f64_t) {
                         try self.storeFpRegToVal(plan, inst.id, 0);
@@ -6560,5 +6559,68 @@ test "Arm64SsaBackend reuses GC spill slots without overlapping live values" {
         var be = Arm64SsaBackend.init(testing.allocator, .macho);
         defer be.deinit();
         try testing.expectError(error.TooManyGcSpillSlots, be.buildRegPlan(&mod.functions.items[0]));
+    }
+}
+
+test "Arm64SsaBackend closure call stack maps leave out dead GC values" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var mod = ir.ModuleIr.init(alloc);
+    defer mod.deinit();
+    // Enough strings live at once to fill the callee-saved registers and spill the rest.
+    var dead: [16]ir.ValueId = undefined;
+    var live: [16]ir.ValueId = undefined;
+    {
+        var f = try ir.FunctionIr.init(alloc, "closureSafepoint", .void_t);
+        try f.param_types.appendSlice(alloc, &.{ .i64_t, .js_closure_t });
+        const b0 = try f.addBlock();
+        const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const callee = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_closure_t, .imm_i64 = 1 });
+        for (&dead, &live) |*d, *l| {
+            d.* = try f.emit(b0, .{ .id = 0, .op = .i64_to_str, .ty = .js_string_t, .a = x });
+            l.* = try f.emit(b0, .{ .id = 0, .op = .i64_to_str, .ty = .js_string_t, .a = x });
+        }
+        for (dead) |d| _ = try f.emit(b0, .{ .id = 0, .op = .print_str, .ty = .void_t, .a = d });
+        _ = try f.emit(b0, .{ .id = 0, .op = .call_closure, .ty = .void_t, .a = callee });
+        for (live) |l| _ = try f.emit(b0, .{ .id = 0, .op = .print_str, .ty = .void_t, .a = l });
+        _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t });
+        try mod.functions.append(alloc, f);
+    }
+    try mod.verify();
+    const f = &mod.functions.items[0];
+
+    var be = Arm64SsaBackend.init(alloc, .macho);
+    defer be.deinit();
+    var plan = try be.buildRegPlan(f);
+    defer plan.deinit(alloc);
+    try be.emitFunction(f, &mod);
+
+    // The closure call is the only indirect call, so its return address identifies its stack map.
+    const blr_x17 = [_]u8{ 0x20, 0x02, 0x3F, 0xD6 };
+    const return_pc = std.mem.indexOf(u8, be.asm_buf.code.items, &blr_x17).? + blr_x17.len;
+    const map = for (be.stackmaps.items) |sm| {
+        if (sm.return_pc == return_pc) break sm;
+    } else return error.MissingStackMap;
+
+    for ([_][]const ir.ValueId{ &dead, &live }, [_]bool{ false, true }) |vals, expect_live| {
+        var in_regs: usize = 0;
+        var in_slots: usize = 0;
+        for (vals) |v| {
+            const marked = switch (plan.locs[v]) {
+                .reg => |r| blk: {
+                    in_regs += 1;
+                    const bit = std.mem.indexOfScalar(arm64.Assembler.Register, &Arm64SsaBackend.CALLEE_REGS, r).?;
+                    break :blk map.reg_bitmap >> @intCast(bit) & 1 != 0;
+                },
+                .spill => |off| blk: {
+                    in_slots += 1;
+                    const bit = @divExact(off, 8);
+                    break :blk map.stack_slot_bitmap >> @intCast(bit) & 1 != 0;
+                },
+                else => return error.UnexpectedLocation,
+            };
+            try testing.expectEqual(expect_live, marked);
+        }
+        try testing.expect(in_regs > 0 and in_slots > 0);
     }
 }
