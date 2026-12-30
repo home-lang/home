@@ -1102,6 +1102,7 @@ pub fn build(b: *std.Build) void {
             "packages/runtime/src/jsc/tool_node_url_ext.js",
             "packages/runtime/src/jsc/tool_node_cp_ext.js",
             "packages/runtime/src/jsc/tool_node_misc_ext.js",
+            "packages/runtime/src/jsc/tool_node_compat_lazy.js",
             "packages/runtime/src/jsc/tool_modules.js",
             "packages/runtime/src/jsc/tool_transpiler.js",
             "packages/runtime/src/jsc/tool_node_compat_ext.js",

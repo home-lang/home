@@ -87,6 +87,8 @@ fn evalLazyBuiltin(
         minified_js.tool_node_cp_ext
     else if (std.mem.eql(u8, name, "node_misc_ext"))
         minified_js.tool_node_misc_ext
+    else if (std.mem.eql(u8, name, "node_compat_lazy"))
+        minified_js.tool_node_compat_lazy
     else
         null;
     if (src) |s| {
