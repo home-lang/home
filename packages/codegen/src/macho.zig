@@ -728,8 +728,12 @@ test "MachOWriter Wave 12A: MH_SUBSECTIONS_VIA_SYMBOLS and deduplicated O(1) rel
     defer threaded.deinit();
     const io = threaded.io();
 
-    const out_path = "/tmp/home_test_macho_w12a.o";
-    defer Io.Dir.cwd().deleteFile(io, out_path) catch {};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(directory);
+    const out_path = try std.fs.path.join(testing.allocator, &.{ directory, "home_test_macho_w12a.o" });
+    defer testing.allocator.free(out_path);
 
     const code = [_]u8{ 0xC0, 0x03, 0x5F, 0xD6, 0xC0, 0x03, 0x5F, 0xD6 };
     const syms = [_]dwarf.FuncSymbol{

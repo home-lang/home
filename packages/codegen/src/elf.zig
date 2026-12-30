@@ -586,10 +586,14 @@ test "ElfWriter Wave 12A: W^X PT_LOAD, non-exec PT_GNU_STACK, .note.GNU-stack, a
     defer threaded.deinit();
     const io = threaded.io();
 
-    const exe_path = "/tmp/home_test_elf_w12a_exe";
-    const obj_path = "/tmp/home_test_elf_w12a_obj.o";
-    defer Io.Dir.cwd().deleteFile(io, exe_path) catch {};
-    defer Io.Dir.cwd().deleteFile(io, obj_path) catch {};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(directory);
+    const exe_path = try std.fs.path.join(testing.allocator, &.{ directory, "home_test_elf_w12a_exe" });
+    defer testing.allocator.free(exe_path);
+    const obj_path = try std.fs.path.join(testing.allocator, &.{ directory, "home_test_elf_w12a_obj.o" });
+    defer testing.allocator.free(obj_path);
 
     const code = [_]u8{ 0xC3, 0x90, 0x90, 0x90, 0xC3, 0x90, 0x90, 0x90 };
     const data = [_]u8{ 1, 2, 3, 4 };

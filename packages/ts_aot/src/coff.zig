@@ -199,8 +199,12 @@ test "COFF writer emits valid AMD64 and ARM64 relocatable .obj files and patches
     defer threaded.deinit();
     const io = threaded.io();
 
-    const obj_path = "/tmp/home_aot_test_1088.obj";
-    defer Io.Dir.cwd().deleteFile(io, obj_path) catch {};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(directory);
+    const obj_path = try std.fs.path.join(testing.allocator, &.{ directory, "home_aot_test_1088.obj" });
+    defer testing.allocator.free(obj_path);
 
     const code = [_]u8{ 0x48, 0x31, 0xC0, 0xC3 }; // xor rax, rax; ret
     try writeCoffObject(
@@ -237,8 +241,12 @@ test "COFF Wave 12A: odd-length 4B alignment, symbol dedup, and IMAGE_SCN_LNK_NR
     defer threaded.deinit();
     const io = threaded.io();
 
-    const obj_path = "/tmp/home_aot_test_w12a_ovfl.obj";
-    defer Io.Dir.cwd().deleteFile(io, obj_path) catch {};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(directory);
+    const obj_path = try std.fs.path.join(testing.allocator, &.{ directory, "home_aot_test_w12a_ovfl.obj" });
+    defer testing.allocator.free(obj_path);
 
     // Odd 3-byte code should pad to 4 bytes, and 65540 relocs must emit IMAGE_SCN_LNK_NRELOC_OVFL.
     const code = [_]u8{ 0x31, 0xC0, 0xC3 };
