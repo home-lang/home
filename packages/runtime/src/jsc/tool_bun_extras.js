@@ -70,11 +70,196 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     return last === 0 ? s : out + s.slice(last);
   };
 
-  // ANSI-aware Unicode display width
-  const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+  // Shared ANSI escape scanner + Unicode grapheme/width engine
+  function scanAnsiSequence(str, index) {
+    const len = str.length;
+    if (index >= len) return null;
+    const c0 = str.charCodeAt(index);
+
+    // C1 8-bit control introducers
+    if (c0 === 0x9b) {
+      // C1 CSI
+      return scanCsi(str, index, index + 1, '\x9b');
+    }
+    if (c0 === 0x9d) {
+      // C1 OSC
+      return scanOsc(str, index, index + 1, '\x9d');
+    }
+    if (c0 === 0x90 || c0 === 0x98 || c0 === 0x9e || c0 === 0x9f) {
+      // C1 DCS / SOS / PM / APC
+      return scanControlString(str, index, index + 1);
+    }
+    if (c0 === 0x9c) {
+      // Standalone C1 ST
+      return { kind: 'control', end: index + 1, seq: str.slice(index, index + 1) };
+    }
+    if (c0 !== 0x1b) return null;
+    if (index + 1 >= len) return { kind: 'control', end: len, seq: str.slice(index, len) };
+
+    const c1 = str.charCodeAt(index + 1);
+    if (c1 === 0x5b) {
+      // ESC [ (CSI)
+      return scanCsi(str, index, index + 2, '\x1b[');
+    }
+    if (c1 === 0x5d) {
+      // ESC ] (OSC)
+      return scanOsc(str, index, index + 2, '\x1b]');
+    }
+    if (c1 === 0x50 || c1 === 0x58 || c1 === 0x5e || c1 === 0x5f) {
+      // ESC P (DCS), ESC X (SOS), ESC ^ (PM), ESC _ (APC)
+      return scanControlString(str, index, index + 2);
+    }
+    if (c1 === 0x5c) {
+      // Standalone ESC \ (ST)
+      return { kind: 'control', end: index + 2, seq: str.slice(index, index + 2) };
+    }
+    if (c1 >= 0x20 && c1 <= 0x7e) {
+      return { kind: 'control', end: index + 2, seq: str.slice(index, index + 2) };
+    }
+    return { kind: 'control', end: index + 1, seq: str.slice(index, index + 1) };
+  }
+
+  function scanCsi(str, start, j, prefix) {
+    const len = str.length;
+    const paramStart = j;
+    let hasNonSgrParam = false;
+    while (j < len) {
+      const ch = str.charCodeAt(j);
+      if (ch >= 0x30 && ch <= 0x3f) {
+        if (ch >= 0x3c) hasNonSgrParam = true; // < = > ?
+        j++;
+      } else {
+        break;
+      }
+    }
+    const paramEnd = j;
+    let hasIntermediate = false;
+    while (j < len) {
+      const ch = str.charCodeAt(j);
+      if (ch >= 0x20 && ch <= 0x2f) {
+        hasIntermediate = true;
+        j++;
+      } else {
+        break;
+      }
+    }
+    if (j < len) {
+      const finalByte = str.charCodeAt(j);
+      if (finalByte >= 0x40 && finalByte <= 0x7e) {
+        const end = j + 1;
+        const seq = str.slice(start, end);
+        if (finalByte === 0x6d && !hasNonSgrParam && !hasIntermediate) {
+          return { kind: 'sgr', end, seq, prefix, params: str.slice(paramStart, paramEnd) };
+        }
+        return { kind: 'control', end, seq };
+      }
+      // Malformed non-CSI byte: stop right before it so visible text is not swallowed
+      return { kind: 'control', end: j, seq: str.slice(start, j) };
+    }
+    // Truncated CSI tail at end of string
+    return { kind: 'control', end: len, seq: str.slice(start, len) };
+  }
+
+  function scanOsc(str, start, payloadStart, prefix) {
+    const len = str.length;
+    let j = payloadStart;
+    let terminator = null;
+    let payloadEnd = len;
+    while (j < len) {
+      const ch = str.charCodeAt(j);
+      if (ch === 0x07) {
+        payloadEnd = j;
+        terminator = '\x07';
+        j += 1;
+        break;
+      }
+      if (ch === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) {
+        payloadEnd = j;
+        terminator = '\x1b\\';
+        j += 2;
+        break;
+      }
+      if (ch === 0x9c) {
+        payloadEnd = j;
+        terminator = '\x9c';
+        j += 1;
+        break;
+      }
+      j++;
+    }
+    const seq = str.slice(start, j);
+    if (terminator !== null) {
+      const payload = str.slice(payloadStart, payloadEnd);
+      if (payload.startsWith('8;')) {
+        const secondSemi = payload.indexOf(';', 2);
+        if (secondSemi !== -1) {
+          const url = payload.slice(secondSemi + 1);
+          if (url.length > 0) {
+            return { kind: 'osc8_open', end: j, seq, prefix, terminator, url };
+          }
+          return { kind: 'osc8_close', end: j, seq, prefix, terminator };
+        }
+      }
+    }
+    return { kind: 'control', end: j, seq };
+  }
+
+  function scanControlString(str, start, j) {
+    const len = str.length;
+    while (j < len) {
+      const ch = str.charCodeAt(j);
+      if (ch === 0x07 || ch === 0x9c) {
+        j += 1;
+        break;
+      }
+      if (ch === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) {
+        j += 2;
+        break;
+      }
+      j++;
+    }
+    return { kind: 'control', end: j, seq: str.slice(start, j) };
+  }
+
+  function isZeroWidthCodePoint(cp) {
+    return cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) || cp === 0xad ||
+      (cp >= 0x300 && cp <= 0x36f) ||
+      (cp >= 0x483 && cp <= 0x489) ||
+      (cp >= 0x591 && cp <= 0x5bd) || cp === 0x5bf ||
+      cp === 0x5c1 || cp === 0x5c2 || cp === 0x5c4 || cp === 0x5c5 || cp === 0x5c7 ||
+      (cp >= 0x610 && cp <= 0x61a) || (cp >= 0x64b && cp <= 0x65f) || cp === 0x670 ||
+      (cp >= 0x6d6 && cp <= 0x6dc) || (cp >= 0x6df && cp <= 0x6e4) ||
+      cp === 0x6e7 || cp === 0x6e8 || (cp >= 0x6ea && cp <= 0x6ed) ||
+      (cp >= 0x1ab0 && cp <= 0x1aff) ||
+      (cp >= 0x1dc0 && cp <= 0x1dff) ||
+      (cp >= 0x200b && cp <= 0x200f) ||
+      (cp >= 0x202a && cp <= 0x202e) ||
+      (cp >= 0x2060 && cp <= 0x206f) ||
+      (cp >= 0x20d0 && cp <= 0x20ff) ||
+      (cp >= 0xfe00 && cp <= 0xfe0f) ||
+      (cp >= 0xfe20 && cp <= 0xfe2f) ||
+      cp === 0xfeff ||
+      (cp >= 0x1f3fb && cp <= 0x1f3ff) ||
+      (cp >= 0xe0020 && cp <= 0xe007f) ||
+      (cp >= 0xe0100 && cp <= 0xe01ef);
+  }
+
   function isWideCodePoint(cp) {
-    return cp >= 0x1100 && (
-      cp <= 0x115f || cp === 0x2329 || cp === 0x232a ||
+    if (cp < 0x1100) return false;
+    return (
+      cp <= 0x115f ||
+      cp === 0x231a || cp === 0x231b || cp === 0x2329 || cp === 0x232a ||
+      (cp >= 0x23e9 && cp <= 0x23ec) || cp === 0x23f0 || cp === 0x23f3 ||
+      cp === 0x25fd || cp === 0x25fe ||
+      cp === 0x2614 || cp === 0x2615 || (cp >= 0x2648 && cp <= 0x2653) ||
+      cp === 0x267f || cp === 0x2693 || cp === 0x26a1 || cp === 0x26aa || cp === 0x26ab ||
+      cp === 0x26bd || cp === 0x26be || cp === 0x26c4 || cp === 0x26c5 ||
+      cp === 0x26ce || cp === 0x26d4 || cp === 0x26ea || cp === 0x26f2 || cp === 0x26f3 ||
+      cp === 0x26f5 || cp === 0x26fa || cp === 0x26fd ||
+      cp === 0x2705 || cp === 0x270a || cp === 0x270b || cp === 0x2728 ||
+      cp === 0x274c || cp === 0x274e || (cp >= 0x2753 && cp <= 0x2755) || cp === 0x2757 ||
+      (cp >= 0x2795 && cp <= 0x2797) || cp === 0x27b0 || cp === 0x27bf ||
+      cp === 0x2b1b || cp === 0x2b1c || cp === 0x2b50 || cp === 0x2b55 ||
       (cp >= 0x2e80 && cp <= 0x3247 && cp !== 0x303f) ||
       (cp >= 0x3250 && cp <= 0x4dbf) ||
       (cp >= 0x4e00 && cp <= 0xa4c6) ||
@@ -85,43 +270,180 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       (cp >= 0xfe30 && cp <= 0xfe6b) ||
       (cp >= 0xff01 && cp <= 0xff60) ||
       (cp >= 0xffe0 && cp <= 0xffe6) ||
-      (cp >= 0x1b000 && cp <= 0x1b001) ||
+      (cp >= 0x16fe0 && cp <= 0x16fe4) || cp === 0x16ff0 || cp === 0x16ff1 ||
+      (cp >= 0x17000 && cp <= 0x187f7) || (cp >= 0x18800 && cp <= 0x18cd5) ||
+      (cp >= 0x18d00 && cp <= 0x18d08) || (cp >= 0x1aff0 && cp <= 0x1b167) ||
+      (cp >= 0x1b170 && cp <= 0x1b2fb) ||
+      cp === 0x1f004 || cp === 0x1f0cf || cp === 0x1f18e || (cp >= 0x1f191 && cp <= 0x1f19a) ||
       (cp >= 0x1f200 && cp <= 0x1f251) ||
-      (cp >= 0x1f300 && cp <= 0x1f9ff) ||
+      (cp >= 0x1f300 && cp <= 0x1f64f) ||
+      (cp >= 0x1f680 && cp <= 0x1f6ff) ||
+      (cp >= 0x1f900 && cp <= 0x1f9ff) ||
+      (cp >= 0x1fa70 && cp <= 0x1faff) ||
       (cp >= 0x20000 && cp <= 0x3fffd)
     );
   }
-  function isZeroWidthCodePoint(cp) {
-    return cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) ||
-      (cp >= 0x300 && cp <= 0x36f) ||
-      (cp >= 0x1ab0 && cp <= 0x1aff) ||
-      (cp >= 0x1dc0 && cp <= 0x1dff) ||
-      (cp >= 0x200b && cp <= 0x200f) ||
-      (cp >= 0x20d0 && cp <= 0x20ff) ||
-      (cp >= 0xfe20 && cp <= 0xfe2f) ||
-      (cp >= 0x1f3fb && cp <= 0x1f3ff) ||
-      (cp >= 0xe0100 && cp <= 0xe01ef) ||
-      cp === 0xfeff || (cp >= 0xfe00 && cp <= 0xfe0f);
+
+  function isAmbiguousCodePoint(cp) {
+    if (cp < 0xa1) return false;
+    return (
+      cp === 0xa1 || cp === 0xa4 || cp === 0xa7 || cp === 0xa8 || cp === 0xaa || cp === 0xad || cp === 0xae ||
+      (cp >= 0xb0 && cp <= 0xb4) || (cp >= 0xb6 && cp <= 0xba) || (cp >= 0xbc && cp <= 0xbf) ||
+      cp === 0xc6 || cp === 0xd0 || cp === 0xd7 || cp === 0xd8 || (cp >= 0xde && cp <= 0xe1) ||
+      cp === 0xe6 || (cp >= 0xe8 && cp <= 0xea) || cp === 0xec || cp === 0xed || cp === 0xf0 ||
+      cp === 0xf2 || cp === 0xf3 || (cp >= 0xf7 && cp <= 0xfa) || cp === 0xfc || cp === 0xfe ||
+      (cp >= 0x391 && cp <= 0x3a9 && cp !== 0x3a2) ||
+      (cp >= 0x3b1 && cp <= 0x3c9 && cp !== 0x3c2) ||
+      cp === 0x401 || (cp >= 0x410 && cp <= 0x44f) || cp === 0x451 ||
+      cp === 0x2010 || (cp >= 0x2013 && cp <= 0x2016) || cp === 0x2018 || cp === 0x2019 ||
+      cp === 0x201c || cp === 0x201d || (cp >= 0x2020 && cp <= 0x2022) || (cp >= 0x2024 && cp <= 0x2027) ||
+      cp === 0x2030 || cp === 0x2032 || cp === 0x2033 || cp === 0x2035 || cp === 0x203b || cp === 0x203e ||
+      cp === 0x20ac || (cp >= 0x2153 && cp <= 0x2189) || (cp >= 0x2190 && cp <= 0x2199) ||
+      (cp >= 0x2200 && cp <= 0x22bf) ||
+      (cp >= 0x2460 && cp <= 0x254b) || (cp >= 0x2550 && cp <= 0x2573) ||
+      (cp >= 0x2580 && cp <= 0x258f) || (cp >= 0x2592 && cp <= 0x2595) ||
+      (cp >= 0x25a0 && cp <= 0x25ef) ||
+      (cp >= 0x2605 && cp <= 0x26ff) || cp === 0x273d || (cp >= 0x2776 && cp <= 0x277f) ||
+      (cp >= 0x2b56 && cp <= 0x2b59) || (cp >= 0x3248 && cp <= 0x324f) ||
+      (cp >= 0xe000 && cp <= 0xf8ff) || cp === 0xfffd ||
+      (cp >= 0x1f100 && cp <= 0x1f10a) || (cp >= 0x1f110 && cp <= 0x1f12d) ||
+      (cp >= 0x1f130 && cp <= 0x1f169) || (cp >= 0x1f170 && cp <= 0x1f18d) ||
+      cp === 0x1f18f || cp === 0x1f190 || (cp >= 0x1f19b && cp <= 0x1f1ac)
+    );
   }
-  bunApi.stringWidth = function stringWidth(str, opts) {
-    if (typeof str !== 'string') return 0;
-    const countAnsi = opts && opts.countAnsiEscapeCodes === true;
-    const clean = countAnsi ? str : str.replace(ANSI_RE, '');
-    let width = 0;
-    let prevZwj = false;
-    for (const ch of clean) {
-      const cp = ch.codePointAt(0);
-      if (cp === 0x200d) {
-        prevZwj = true;
-        continue;
-      }
-      if (isZeroWidthCodePoint(cp)) continue;
-      if (prevZwj) {
-        prevZwj = false;
-        continue;
-      }
-      width += isWideCodePoint(cp) ? 2 : 1;
+
+  function isRegionalIndicator(cp) { return cp >= 0x1f1e6 && cp <= 0x1f1ff; }
+  function isSkinToneModifier(cp) { return cp >= 0x1f3fb && cp <= 0x1f3ff; }
+  function isEmojiBase(cp) {
+    if (cp < 0x203c) return false;
+    if (cp >= 0x2c00 && cp < 0x1f000) return false;
+    if (cp === 0xfe0e || cp === 0xfe0f || cp === 0x200d) return false;
+    if (cp >= 0x1f000 && cp <= 0x1faff) return true;
+    return cp === 0x203c || cp === 0x2049 || cp === 0x2122 || cp === 0x2139 ||
+      (cp >= 0x2194 && cp <= 0x21aa) || (cp >= 0x231a && cp <= 0x23fa) ||
+      cp === 0x24c2 || (cp >= 0x25aa && cp <= 0x27bf) ||
+      cp === 0x2934 || cp === 0x2935 || (cp >= 0x2b05 && cp <= 0x2b55) ||
+      cp === 0x3030 || cp === 0x303d || cp === 0x3297 || cp === 0x3299;
+  }
+  function isGraphemeExtend(cp) {
+    if (cp === 0x200d || cp === 0x20e3) return true;
+    if (cp >= 0x1f3fb && cp <= 0x1f3ff) return true;
+    if (cp >= 0xfe00 && cp <= 0xfe0f) return true;
+    if (cp >= 0xe0020 && cp <= 0xe007f) return true;
+    if (cp >= 0xe0100 && cp <= 0xe01ef) return true;
+    return (cp >= 0x300 && cp <= 0x36f) || (cp >= 0x483 && cp <= 0x489) ||
+      (cp >= 0x591 && cp <= 0x5bd) || cp === 0x5bf ||
+      cp === 0x5c1 || cp === 0x5c2 || cp === 0x5c4 || cp === 0x5c5 || cp === 0x5c7 ||
+      (cp >= 0x610 && cp <= 0x61a) || (cp >= 0x64b && cp <= 0x65f) || cp === 0x670 ||
+      (cp >= 0x1ab0 && cp <= 0x1aff) || (cp >= 0x1dc0 && cp <= 0x1dff) ||
+      (cp >= 0x20d0 && cp <= 0x20ff) || (cp >= 0xfe20 && cp <= 0xfe2f);
+  }
+  function hangulClass(cp) {
+    if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0xa960 && cp <= 0xa97c)) return 1; // L
+    if ((cp >= 0x1160 && cp <= 0x11a7) || (cp >= 0xd7b0 && cp <= 0xd7c6)) return 2; // V
+    if ((cp >= 0x11a8 && cp <= 0x11ff) || (cp >= 0xd7cb && cp <= 0xd7fb)) return 3; // T
+    if (cp >= 0xac00 && cp <= 0xd7a3) return ((cp - 0xac00) % 28 === 0) ? 4 : 5; // LV : LVT
+    return 0;
+  }
+  function shouldJoinGrapheme(prevCp, cp, riCount) {
+    if (prevCp === 0x0d && cp === 0x0a) return true; // GB3 CRLF
+    if (prevCp === 0x0d || prevCp === 0x0a || cp === 0x0d || cp === 0x0a) return false; // GB4/GB5
+    if (isGraphemeExtend(cp)) return true; // GB9 (Extend / ZWJ)
+    if (prevCp === 0x200d && (isEmojiBase(cp) || isRegionalIndicator(cp))) return true; // GB11
+    if (isRegionalIndicator(cp) && (riCount & 1) === 1) return true; // GB12/GB13
+    const pH = hangulClass(prevCp);
+    if (pH !== 0) {
+      const cH = hangulClass(cp);
+      if (pH === 1 && (cH === 1 || cH === 2 || cH === 4 || cH === 5)) return true;
+      if ((pH === 2 || pH === 4) && (cH === 2 || cH === 3)) return true;
+      if ((pH === 3 || pH === 5) && cH === 3) return true;
     }
+    return false;
+  }
+
+  function codePointDisplayWidth(cp, ambiguousIsNarrow) {
+    if (cp < 0x80) return (cp >= 0x20 && cp < 0x7f) ? 1 : 0;
+    if (isZeroWidthCodePoint(cp)) return 0;
+    if (isWideCodePoint(cp)) return 2;
+    if (!ambiguousIsNarrow && isAmbiguousCodePoint(cp)) return 2;
+    return 1;
+  }
+
+  function createGraphemeState(cp, ambiguousIsNarrow) {
+    const w = codePointDisplayWidth(cp, ambiguousIsNarrow);
+    const ri = isRegionalIndicator(cp);
+    return {
+      firstCp: cp,
+      lastCp: cp,
+      baseWidth: w,
+      nonEmojiWidth: w,
+      count: 1,
+      riCount: ri ? 1 : 0,
+      emojiBase: isEmojiBase(cp),
+      keycap: cp === 0x20e3,
+      regionalIndicator: ri,
+      skinTone: isSkinToneModifier(cp),
+      zwj: cp === 0x200d,
+      vs15: cp === 0xfe0e,
+      vs16: cp === 0xfe0f,
+    };
+  }
+
+  function addToGraphemeState(st, cp, ambiguousIsNarrow) {
+    st.lastCp = cp;
+    st.count++;
+    if (cp === 0x20e3) st.keycap = true;
+    if (isRegionalIndicator(cp)) { st.regionalIndicator = true; st.riCount++; }
+    if (isSkinToneModifier(cp)) st.skinTone = true;
+    if (cp === 0x200d) st.zwj = true;
+    if (cp === 0xfe0e) st.vs15 = true;
+    if (cp === 0xfe0f) st.vs16 = true;
+    const w = codePointDisplayWidth(cp, ambiguousIsNarrow);
+    if (w > 0) st.nonEmojiWidth += w;
+  }
+
+  function graphemeStateWidth(st) {
+    if (st.count === 0) return 0;
+    if (st.regionalIndicator && st.riCount >= 2) return 2;
+    if (st.keycap) return 2;
+    if (st.regionalIndicator) return 1;
+    if (st.emojiBase && (st.skinTone || st.zwj)) return 2;
+    if (st.vs15 || st.vs16) {
+      if (st.baseWidth === 2) return 2;
+      if (st.vs16) {
+        if (st.firstCp < 0x80) return 1;
+        return 2;
+      }
+      return 1;
+    }
+    return st.nonEmojiWidth;
+  }
+
+  bunApi.stringWidth = function stringWidth(str, opts) {
+    if (typeof str !== 'string' || str.length === 0) return 0;
+    const countAnsi = Boolean(opts && opts.countAnsiEscapeCodes === true);
+    const ambiguousIsNarrow = opts && opts.ambiguousIsNarrow !== undefined ? Boolean(opts.ambiguousIsNarrow) : true;
+    let width = 0;
+    let st = null;
+    const len = str.length;
+    for (let i = 0; i < len;) {
+      if (!countAnsi) {
+        const ansi = scanAnsiSequence(str, i);
+        if (ansi) { i = ansi.end; continue; }
+      }
+      const cp = str.codePointAt(i);
+      const step = cp > 0xffff ? 2 : 1;
+      if (st === null) {
+        st = createGraphemeState(cp, ambiguousIsNarrow);
+      } else if (shouldJoinGrapheme(st.lastCp, cp, st.riCount)) {
+        addToGraphemeState(st, cp, ambiguousIsNarrow);
+      } else {
+        width += graphemeStateWidth(st);
+        st = createGraphemeState(cp, ambiguousIsNarrow);
+      }
+      i += step;
+    }
+    if (st !== null) width += graphemeStateWidth(st);
     return width;
   };
 
@@ -1030,23 +1352,57 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
 
   // ---- Bun.stripANSI ----
   bunApi.stripANSI = function stripANSI(str) {
-    return String(str).replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+    const s = String(str);
+    let out = '';
+    let last = 0;
+    const len = s.length;
+    for (let i = 0; i < len;) {
+      const ansi = scanAnsiSequence(s, i);
+      if (ansi) {
+        if (i > last) out += s.slice(last, i);
+        i = ansi.end;
+        last = i;
+      } else {
+        i++;
+      }
+    }
+    return last === 0 ? s : out + s.slice(last);
   };
 
   // ---- Bun.randomUUIDv7 ----
+  let uuid7LastMs = -1;
+  let uuid7Seq = 0;
   bunApi.randomUUIDv7 = function randomUUIDv7(encoding, timestamp) {
-    if (typeof encoding === 'number') { timestamp = encoding; encoding = 'hex'; }
-    const enc = encoding || 'hex';
-    const ms = timestamp !== undefined ? Number(timestamp) : Date.now();
+    if (typeof encoding === 'number' || encoding instanceof Date) {
+      timestamp = encoding;
+      encoding = 'hex';
+    }
+    const enc = encoding === undefined ? 'hex' : encoding;
+    let ms;
+    if (timestamp === undefined) {
+      ms = Date.now();
+    } else if (timestamp instanceof Date) {
+      ms = timestamp.getTime();
+    } else {
+      ms = Number(timestamp);
+    }
+    const msInt = Math.max(0, Math.floor(ms));
     const bytes = cryptoApi.randomBytes(16);
-    const msBig = BigInt(Math.max(0, Math.floor(ms)));
+    if (msInt === uuid7LastMs) {
+      uuid7Seq = (uuid7Seq + 1) & 0x0fff;
+    } else {
+      uuid7LastMs = msInt;
+      uuid7Seq = ((bytes[6] & 0x0f) << 8) | bytes[7];
+    }
+    const msBig = BigInt(msInt);
     bytes[0] = Number((msBig >> 40n) & 0xffn);
     bytes[1] = Number((msBig >> 32n) & 0xffn);
     bytes[2] = Number((msBig >> 24n) & 0xffn);
     bytes[3] = Number((msBig >> 16n) & 0xffn);
     bytes[4] = Number((msBig >> 8n) & 0xffn);
     bytes[5] = Number(msBig & 0xffn);
-    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[6] = 0x70 | ((uuid7Seq >> 8) & 0x0f);
+    bytes[7] = uuid7Seq & 0xff;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     if (enc === 'buffer') return Buffer.from(bytes);
     if (enc === 'base64') return Buffer.from(bytes).toString('base64');
@@ -3845,157 +4201,629 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   };
 
   // Bun.sliceAnsi & Bun.wrapAnsi
-  const ANSI_SGR_RE = /^\x1b\[([0-9;]*)m/;
-  function sgrCloseFor(openCode) {
-    const m = /^\x1b\[(\d+)/.exec(openCode);
-    if (!m) return '\x1b[0m';
-    const n = parseInt(m[1], 10);
-    if ((n >= 30 && n <= 38) || (n >= 90 && n <= 97)) return '\x1b[39m';
-    if ((n >= 40 && n <= 48) || (n >= 100 && n <= 107)) return '\x1b[49m';
-    if (n === 1 || n === 2) return '\x1b[22m';
-    if (n === 3) return '\x1b[23m';
-    if (n === 4) return '\x1b[24m';
-    return '\x1b[0m';
-  }
-  function updateActiveSgr(active, seq) {
-    if (seq === '\x1b[0m' || seq === '\x1b[m') { active.length = 0; return; }
-    if (seq === '\x1b[39m') {
-      for (let i = active.length - 1; i >= 0; i--) if (sgrCloseFor(active[i]) === '\x1b[39m') active.splice(i, 1);
-      return;
+  function parseSgrOps(params, prefix) {
+    if (params === '') return [{ type: 'reset', seq: `${prefix}m` }];
+    const rawParts = params.split(';');
+    const ops = [];
+    for (let i = 0; i < rawParts.length; i++) {
+      const part = rawParts[i];
+      if (part === '') {
+        ops.push({ type: 'reset', seq: `${prefix}0m` });
+        continue;
+      }
+      // Colon-delimited subparameters (e.g. 38:2:255:0:0 or 4:3)
+      const colonIdx = part.indexOf(':');
+      const head = colonIdx === -1 ? parseInt(part, 10) : parseInt(part.slice(0, colonIdx), 10);
+      if (Number.isNaN(head)) continue;
+      if (head === 0) {
+        ops.push({ type: 'reset', seq: `${prefix}0m` });
+        continue;
+      }
+      // Extended colors with semicolon parameters: 38;5;n / 38;2;r;g;b (and 48 / 58)
+      if ((head === 38 || head === 48 || head === 58) && colonIdx === -1) {
+        const mode = i + 1 < rawParts.length ? parseInt(rawParts[i + 1], 10) : NaN;
+        let full = part;
+        if (mode === 5 && i + 2 < rawParts.length) {
+          full = `${part};${rawParts[i + 1]};${rawParts[i + 2]}`;
+          i += 2;
+        } else if (mode === 2 && i + 4 < rawParts.length) {
+          full = `${part};${rawParts[i + 1]};${rawParts[i + 2]};${rawParts[i + 3]};${rawParts[i + 4]}`;
+          i += 4;
+        }
+        const cat = head === 38 ? 'fg' : (head === 48 ? 'bg' : 'ulColor');
+        const close = head === 38 ? '\x1b[39m' : (head === 48 ? '\x1b[49m' : '\x1b[59m');
+        ops.push({ type: 'open', cat, open: `${prefix}${full}m`, close });
+        continue;
+      }
+      if (head === 38 || head === 48 || head === 58) {
+        const cat = head === 38 ? 'fg' : (head === 48 ? 'bg' : 'ulColor');
+        const close = head === 38 ? '\x1b[39m' : (head === 48 ? '\x1b[49m' : '\x1b[59m');
+        ops.push({ type: 'open', cat, open: `${prefix}${part}m`, close });
+        continue;
+      }
+      // Foreground / Background standard & bright
+      if ((head >= 30 && head <= 37) || (head >= 90 && head <= 97)) {
+        ops.push({ type: 'open', cat: 'fg', open: `${prefix}${part}m`, close: '\x1b[39m' });
+        continue;
+      }
+      if ((head >= 40 && head <= 47) || (head >= 100 && head <= 107)) {
+        ops.push({ type: 'open', cat: 'bg', open: `${prefix}${part}m`, close: '\x1b[49m' });
+        continue;
+      }
+      // Standard SGR modifiers
+      if (head === 1 || head === 2) { ops.push({ type: 'open', cat: 'intensity', open: `${prefix}${part}m`, close: '\x1b[22m' }); continue; }
+      if (head === 3) { ops.push({ type: 'open', cat: 'italic', open: `${prefix}${part}m`, close: '\x1b[23m' }); continue; }
+      if (head === 4) { ops.push({ type: 'open', cat: 'underline', open: `${prefix}${part}m`, close: '\x1b[24m' }); continue; }
+      if (head === 5 || head === 6) { ops.push({ type: 'open', cat: 'blink', open: `${prefix}${part}m`, close: '\x1b[25m' }); continue; }
+      if (head === 7) { ops.push({ type: 'open', cat: 'inverse', open: `${prefix}${part}m`, close: '\x1b[27m' }); continue; }
+      if (head === 8) { ops.push({ type: 'open', cat: 'hidden', open: `${prefix}${part}m`, close: '\x1b[28m' }); continue; }
+      if (head === 9) { ops.push({ type: 'open', cat: 'strike', open: `${prefix}${part}m`, close: '\x1b[29m' }); continue; }
+      if (head === 53) { ops.push({ type: 'open', cat: 'overline', open: `${prefix}${part}m`, close: '\x1b[55m' }); continue; }
+      // Close codes
+      if (head === 22) { ops.push({ type: 'close', cat: 'intensity', seq: `${prefix}22m` }); continue; }
+      if (head === 23) { ops.push({ type: 'close', cat: 'italic', seq: `${prefix}23m` }); continue; }
+      if (head === 24) { ops.push({ type: 'close', cat: 'underline', seq: `${prefix}24m` }); continue; }
+      if (head === 25) { ops.push({ type: 'close', cat: 'blink', seq: `${prefix}25m` }); continue; }
+      if (head === 27) { ops.push({ type: 'close', cat: 'inverse', seq: `${prefix}27m` }); continue; }
+      if (head === 28) { ops.push({ type: 'close', cat: 'hidden', seq: `${prefix}28m` }); continue; }
+      if (head === 29) { ops.push({ type: 'close', cat: 'strike', seq: `${prefix}29m` }); continue; }
+      if (head === 39) { ops.push({ type: 'close', cat: 'fg', seq: `${prefix}39m` }); continue; }
+      if (head === 49) { ops.push({ type: 'close', cat: 'bg', seq: `${prefix}49m` }); continue; }
+      if (head === 55) { ops.push({ type: 'close', cat: 'overline', seq: `${prefix}55m` }); continue; }
+      if (head === 59) { ops.push({ type: 'close', cat: 'ulColor', seq: `${prefix}59m` }); continue; }
+      // Unknown SGR code closes with full reset (\x1b[0m)
+      ops.push({ type: 'open', cat: `unknown:${head}`, open: `${prefix}${part}m`, close: '\x1b[0m' });
     }
-    if (seq === '\x1b[49m') {
-      for (let i = active.length - 1; i >= 0; i--) if (sgrCloseFor(active[i]) === '\x1b[49m') active.splice(i, 1);
-      return;
-    }
-    active.push(seq);
+    return ops;
   }
-  bunApi.sliceAnsi = function sliceAnsi(str, start = 0, end = Infinity) {
+
+  function applySgrOp(stack, op) {
+    if (op.type === 'reset') {
+      const had = stack.length > 0;
+      stack.length = 0;
+      return had;
+    }
+    if (op.type === 'close') {
+      let removed = false;
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].cat === op.cat) {
+          stack.splice(i, 1);
+          removed = true;
+        }
+      }
+      return removed;
+    }
+    // Replace existing style of same category and move to top of stack
+    for (let i = stack.length - 1; i >= 0; i--) {
+      if (stack[i].cat === op.cat) stack.splice(i, 1);
+    }
+    stack.push(op);
+    return true;
+  }
+
+  function isPurePrintableAscii(str) {
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      if (c < 0x20 || c > 0x7e) return false;
+    }
+    return true;
+  }
+
+  bunApi.sliceAnsi = function sliceAnsi(str, start, end, optionsOrEllipsis, ambiguousArg) {
     const text = String(str);
-    const plain = text.replace(/\x1b\[[0-9;]*m/g, '');
-    const total = plain.length;
-    let s = start < 0 ? Math.max(0, total + start) : start;
-    let e = end === undefined ? total : (end < 0 ? Math.max(0, total + end) : end);
-    if (s >= e || s >= total) return '';
-    let vis = 0;
-    let out = '';
-    const active = [];
-    let opened = false;
-    for (let i = 0; i < text.length;) {
-      if (text[i] === '\x1b') {
-        const m = ANSI_SGR_RE.exec(text.slice(i));
-        if (m) {
-          const seq = m[0];
-          updateActiveSgr(active, seq);
-          if (opened && vis <= e) out += seq;
-          i += seq.length;
-          continue;
-        }
-      }
-      if (vis >= s && vis < e) {
-        if (!opened) {
-          for (let a = 0; a < active.length; a++) out += active[a];
-          opened = true;
-        }
-        out += text[i];
-      }
-      vis++;
-      i++;
-      if (vis >= e) break;
+    let ellipsis = '';
+    let ambiguousIsNarrow = true;
+    if (typeof optionsOrEllipsis === 'string') {
+      ellipsis = optionsOrEllipsis;
+      if (ambiguousArg !== undefined) ambiguousIsNarrow = Boolean(ambiguousArg);
+    } else if (typeof optionsOrEllipsis === 'boolean') {
+      ambiguousIsNarrow = optionsOrEllipsis;
+    } else if (optionsOrEllipsis && typeof optionsOrEllipsis === 'object') {
+      if (typeof optionsOrEllipsis.ellipsis === 'string') ellipsis = optionsOrEllipsis.ellipsis;
+      if (optionsOrEllipsis.ambiguousIsNarrow !== undefined) ambiguousIsNarrow = Boolean(optionsOrEllipsis.ambiguousIsNarrow);
+    } else if (ambiguousArg !== undefined) {
+      ambiguousIsNarrow = Boolean(ambiguousArg);
     }
-    if (opened && active.length > 0) {
-      for (let a = active.length - 1; a >= 0; a--) out += sgrCloseFor(active[a]);
+
+    const startNum = (start === undefined || start === null) ? 0 : Math.trunc(Number(start));
+    const endIsUndef = (end === undefined || end === null);
+    const endNum = endIsUndef ? undefined : (end === Infinity ? Infinity : (end === -Infinity ? -Infinity : Math.trunc(Number(end))));
+
+    if (text.length === 0) return '';
+
+    // Zero-copy & pure printable ASCII fast path
+    if (isPurePrintableAscii(text)) {
+      const total = text.length;
+      if (startNum === 0 && endIsUndef && ellipsis.length === 0) return text;
+      const s = startNum < 0 ? Math.max(0, total + startNum) : Math.max(0, startNum);
+      const e = endIsUndef ? total : (endNum < 0 ? Math.max(0, total + endNum) : Math.max(0, endNum));
+      if (s >= e || s >= total) return '';
+      const clampedEnd = Math.min(e, total);
+      const cutStart = s > 0;
+      const cutEnd = clampedEnd < total;
+      if (ellipsis.length === 0 || (!cutStart && !cutEnd)) {
+        if (s === 0 && clampedEnd === total) return text;
+        return text.slice(s, clampedEnd);
+      }
+      const ew = bunApi.stringWidth(ellipsis, { ambiguousIsNarrow });
+      if (ew <= 0) return text.slice(s, clampedEnd);
+      const cs = cutStart ? s + ew : s;
+      const ce = cutEnd ? clampedEnd - ew : clampedEnd;
+      if (cs >= ce) {
+        return cutEnd ? ellipsis : (cutStart ? ellipsis : '');
+      }
+      return (cutStart ? ellipsis : '') + text.slice(cs, ce) + (cutEnd ? ellipsis : '');
+    }
+
+    // Tokenize into ANSI tokens and grapheme clusters (preserving ANSI inside grapheme clusters)
+    const items = [];
+    let curCluster = null;
+    let totalWidth = 0;
+    const len = text.length;
+    for (let i = 0; i < len;) {
+      const ansi = scanAnsiSequence(text, i);
+      if (ansi) {
+        if (curCluster !== null) {
+          // Hold ANSI tokens after a cluster tentatively; if next scalar joins the cluster,
+          // they belong inside the cluster; otherwise they are standalone tokens between clusters.
+          if (!curCluster.pendingAnsi) curCluster.pendingAnsi = [];
+          curCluster.pendingAnsi.push(ansi);
+        } else {
+          items.push({ type: 'ansi', token: ansi });
+        }
+        i = ansi.end;
+        continue;
+      }
+      const cp = text.codePointAt(i);
+      const step = cp > 0xffff ? 2 : 1;
+      const ch = text.slice(i, i + step);
+      if (curCluster !== null && shouldJoinGrapheme(curCluster.state.lastCp, cp, curCluster.state.riCount)) {
+        if (curCluster.pendingAnsi) {
+          for (let k = 0; k < curCluster.pendingAnsi.length; k++) {
+            curCluster.parts.push({ type: 'ansi', token: curCluster.pendingAnsi[k] });
+          }
+          curCluster.pendingAnsi = null;
+        }
+        addToGraphemeState(curCluster.state, cp, ambiguousIsNarrow);
+        curCluster.parts.push({ type: 'text', text: ch });
+      } else {
+        if (curCluster !== null) {
+          const w = graphemeStateWidth(curCluster.state);
+          curCluster.colStart = totalWidth;
+          curCluster.width = w;
+          totalWidth += w;
+          const trailing = curCluster.pendingAnsi;
+          curCluster.pendingAnsi = null;
+          items.push(curCluster);
+          if (trailing) {
+            for (let k = 0; k < trailing.length; k++) items.push({ type: 'ansi', token: trailing[k] });
+          }
+        }
+        curCluster = {
+          type: 'cluster',
+          state: createGraphemeState(cp, ambiguousIsNarrow),
+          parts: [{ type: 'text', text: ch }],
+          pendingAnsi: null,
+          colStart: 0,
+          width: 0,
+        };
+      }
+      i += step;
+    }
+    if (curCluster !== null) {
+      const w = graphemeStateWidth(curCluster.state);
+      curCluster.colStart = totalWidth;
+      curCluster.width = w;
+      totalWidth += w;
+      const trailing = curCluster.pendingAnsi;
+      curCluster.pendingAnsi = null;
+      items.push(curCluster);
+      if (trailing) {
+        for (let k = 0; k < trailing.length; k++) items.push({ type: 'ansi', token: trailing[k] });
+      }
+    }
+
+    const s = startNum < 0 ? Math.max(0, totalWidth + startNum) : Math.max(0, startNum);
+    const e = endIsUndef ? totalWidth : (endNum < 0 ? Math.max(0, totalWidth + endNum) : Math.max(0, endNum));
+    if (s >= e || s >= totalWidth) return '';
+
+    const clampedEnd = Math.min(e, totalWidth);
+    const cutStart = s > 0;
+    const cutEnd = clampedEnd < totalWidth;
+    const ew = ellipsis.length > 0 ? bunApi.stringWidth(ellipsis, { ambiguousIsNarrow }) : 0;
+    const showStartEllipsis = ew > 0 && cutStart;
+    const showEndEllipsis = ew > 0 && cutEnd;
+    const contentStart = showStartEllipsis ? s + ew : s;
+    const contentEnd = showEndEllipsis ? clampedEnd - ew : clampedEnd;
+
+    // Determine which clusters fall inside the content window
+    const sgrStack = [];
+    let activeLink = null;
+    let out = '';
+    let started = false;
+    let emittedAny = false;
+    let lastIncludedItemIdx = -1;
+
+    const openState = () => {
+      if (started) return;
+      started = true;
+      for (let k = 0; k < sgrStack.length; k++) out += sgrStack[k].open;
+      if (showStartEllipsis) out += ellipsis;
+      if (activeLink) out += activeLink.seq;
+    };
+
+    const processAnsiToken = (tok, emitNow) => {
+      if (tok.kind === 'sgr') {
+        const ops = parseSgrOps(tok.params, tok.prefix);
+        for (let k = 0; k < ops.length; k++) {
+          const op = ops[k];
+          const changed = applySgrOp(sgrStack, op);
+          if (emitNow) {
+            if (op.type === 'open') out += op.open;
+            else if (changed) out += op.seq;
+          }
+        }
+      } else if (tok.kind === 'osc8_open') {
+        activeLink = tok;
+        if (emitNow) out += tok.seq;
+      } else if (tok.kind === 'osc8_close') {
+        const hadLink = activeLink !== null;
+        activeLink = null;
+        if (emitNow && hadLink) out += tok.seq;
+      } else if (tok.kind === 'control') {
+        if (emitNow) out += tok.seq;
+      }
+    };
+
+    // Degenerate ellipsis case: budget <= ellipsis width
+    if ((showStartEllipsis || showEndEllipsis) && contentStart >= contentEnd) {
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        if (item.type === 'ansi') {
+          processAnsiToken(item.token, false);
+        } else {
+          if (item.colStart >= s) break;
+          for (let p = 0; p < item.parts.length; p++) {
+            if (item.parts[p].type === 'ansi') processAnsiToken(item.parts[p].token, false);
+          }
+        }
+      }
+      for (let k = 0; k < sgrStack.length; k++) out += sgrStack[k].open;
+      out += ellipsis;
+      for (let k = sgrStack.length - 1; k >= 0; k--) out += sgrStack[k].close;
+      return out;
+    }
+
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx];
+      if (item.type === 'ansi') {
+        if (!started) {
+          processAnsiToken(item.token, false);
+        } else {
+          // Defer emitting ANSI tokens until we know whether another cluster is included
+          // (handled below via pendingBetween)
+          break;
+        }
+        continue;
+      }
+      const inRange = showEndEllipsis
+        ? (item.width === 0 ? (item.colStart >= contentStart && item.colStart < contentEnd)
+                            : (item.colStart >= contentStart && item.colStart + item.width <= contentEnd))
+        : (item.colStart >= contentStart && item.colStart < contentEnd);
+      if (inRange) {
+        openState();
+        for (let p = 0; p < item.parts.length; p++) {
+          const part = item.parts[p];
+          if (part.type === 'text') out += part.text;
+          else processAnsiToken(part.token, true);
+        }
+        emittedAny = true;
+        lastIncludedItemIdx = idx;
+        // Now continue scanning subsequent items with pendingBetween buffering
+        let pendingBetween = [];
+        for (let j = idx + 1; j < items.length; j++) {
+          const next = items[j];
+          if (next.type === 'ansi') {
+            pendingBetween.push(next.token);
+            continue;
+          }
+          const nextInRange = showEndEllipsis
+            ? (next.width === 0 ? (next.colStart >= contentStart && next.colStart < contentEnd)
+                                : (next.colStart >= contentStart && next.colStart + next.width <= contentEnd))
+            : (next.colStart >= contentStart && next.colStart < contentEnd);
+          if (nextInRange) {
+            for (let b = 0; b < pendingBetween.length; b++) {
+              processAnsiToken(pendingBetween[b], true);
+            }
+            pendingBetween = [];
+            for (let p = 0; p < next.parts.length; p++) {
+              const part = next.parts[p];
+              if (part.type === 'text') out += part.text;
+              else processAnsiToken(part.token, true);
+            }
+            lastIncludedItemIdx = j;
+          } else {
+            break;
+          }
+        }
+        // Check trailing close tokens immediately after the last included cluster
+        for (let j = lastIncludedItemIdx + 1; j < items.length; j++) {
+          const next = items[j];
+          if (next.type !== 'ansi') break;
+          const tok = next.token;
+          if (tok.kind === 'osc8_close' && activeLink !== null && !showEndEllipsis) {
+            activeLink = null;
+            out += tok.seq;
+          } else if (tok.kind === 'sgr' && !showEndEllipsis) {
+            const ops = parseSgrOps(tok.params, tok.prefix);
+            let hasOpen = false;
+            for (let k = 0; k < ops.length; k++) if (ops[k].type === 'open') { hasOpen = true; break; }
+            if (!hasOpen) {
+              for (let k = 0; k < ops.length; k++) {
+                const op = ops[k];
+                if (applySgrOp(sgrStack, op)) out += op.seq;
+              }
+            } else {
+              break;
+            }
+          } else if (tok.kind === 'osc8_open' || tok.kind === 'sgr') {
+            break;
+          }
+        }
+        break;
+      } else {
+        // Cluster before start: still apply any ANSI embedded inside it to keep state accurate
+        for (let p = 0; p < item.parts.length; p++) {
+          if (item.parts[p].type === 'ansi') processAnsiToken(item.parts[p].token, false);
+        }
+        if (item.colStart >= contentEnd) break;
+      }
+    }
+
+    if (!emittedAny) {
+      if (showStartEllipsis || showEndEllipsis) {
+        for (let k = 0; k < sgrStack.length; k++) out += sgrStack[k].open;
+        out += ellipsis;
+        for (let k = sgrStack.length - 1; k >= 0; k--) out += sgrStack[k].close;
+        return out;
+      }
+      return '';
+    }
+
+    if (activeLink !== null) {
+      out += `${activeLink.prefix}8;;${activeLink.terminator}`;
+      activeLink = null;
+    }
+    if (showEndEllipsis) out += ellipsis;
+    if (sgrStack.length > 0) {
+      for (let k = sgrStack.length - 1; k >= 0; k--) out += sgrStack[k].close;
     }
     return out;
   };
-  bunApi.wrapAnsi = function wrapAnsi(str, columns, options) {
-    const width = Math.max(1, Number(columns) || 80);
-    const hard = Boolean(options && options.hard);
-    const lines = String(str).split('\n');
-    const outLines = [];
-    const active = [];
-    for (const rawLine of lines) {
-      // Tokenize into words preserving ANSI codes
-      let curLine = '';
-      let curLen = 0;
-      let curOpen = false;
-      const emitOpen = () => {
-        if (!curOpen && active.length > 0) {
-          for (let a = 0; a < active.length; a++) curLine += active[a];
-          curOpen = true;
-        }
-      };
-      const flushLine = () => {
-        if (curOpen && active.length > 0) {
-          for (let a = active.length - 1; a >= 0; a--) curLine += sgrCloseFor(active[a]);
-        }
-        outLines.push(curLine);
-        curLine = '';
-        curLen = 0;
-        curOpen = false;
-      };
-      const tokens = [];
-      let tok = '';
-      let tokVis = 0;
-      let isSpace = false;
-      for (let i = 0; i < rawLine.length;) {
-        if (rawLine[i] === '\x1b') {
-          const m = ANSI_SGR_RE.exec(rawLine.slice(i));
-          if (m) { tok += m[0]; i += m[0].length; continue; }
-        }
-        const ch = rawLine[i];
-        const sp = ch === ' ';
-        if (tok.length > 0 && sp !== isSpace) {
-          tokens.push({ text: tok, vis: tokVis, isSpace });
-          tok = '';
-          tokVis = 0;
-        }
-        isSpace = sp;
-        tok += ch;
-        tokVis++;
+
+  // Bun.wrapAnsi (port of chalk/wrap-ansi + Bun semantics)
+  function wrapAnsiSgrClose(code) {
+    if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) return 39;
+    if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) return 49;
+    return 0;
+  }
+
+  function trimRowSpacesPreservingAnsi(row, trimStart, trimEnd) {
+    // Split row into ANSI tokens and single characters
+    const parts = [];
+    for (let i = 0; i < row.length;) {
+      const ansi = scanAnsiSequence(row, i);
+      if (ansi) {
+        parts.push({ ansi: true, text: ansi.seq });
+        i = ansi.end;
+      } else {
+        parts.push({ ansi: false, text: row[i] });
         i++;
       }
-      if (tok.length > 0) tokens.push({ text: tok, vis: tokVis, isSpace });
-      for (const t of tokens) {
-        if (t.isSpace && curLen === 0) {
-          // Process any ANSI codes embedded in leading spaces without printing spaces
-          for (let i = 0; i < t.text.length;) {
-            if (t.text[i] === '\x1b') {
-              const m = ANSI_SGR_RE.exec(t.text.slice(i));
-              if (m) { updateActiveSgr(active, m[0]); i += m[0].length; continue; }
-            }
-            i++;
-          }
-          continue;
+    }
+    if (trimStart) {
+      for (let i = 0; i < parts.length; i++) {
+        if (parts[i].ansi) continue;
+        if (parts[i].text === ' ') { parts[i].text = ''; continue; }
+        break;
+      }
+    }
+    if (trimEnd) {
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (parts[i].ansi) continue;
+        if (parts[i].text === ' ') { parts[i].text = ''; continue; }
+        break;
+      }
+    }
+    let res = '';
+    for (let i = 0; i < parts.length; i++) res += parts[i].text;
+    return res;
+  }
+
+  function splitIntoWrapClusters(str, ambiguousIsNarrow) {
+    const out = [];
+    let cur = null;
+    for (let i = 0; i < str.length;) {
+      const ansi = scanAnsiSequence(str, i);
+      if (ansi) {
+        if (cur !== null) {
+          out.push({ text: cur.text, width: graphemeStateWidth(cur.state), isAnsi: false });
+          cur = null;
         }
-        if (curLen > 0 && curLen + t.vis > width) {
-          flushLine();
-          if (t.isSpace) continue;
+        out.push({ text: ansi.seq, width: 0, isAnsi: true });
+        i = ansi.end;
+        continue;
+      }
+      const cp = str.codePointAt(i);
+      const step = cp > 0xffff ? 2 : 1;
+      const ch = str.slice(i, i + step);
+      if (cur !== null && shouldJoinGrapheme(cur.state.lastCp, cp, cur.state.riCount)) {
+        addToGraphemeState(cur.state, cp, ambiguousIsNarrow);
+        cur.text += ch;
+      } else {
+        if (cur !== null) {
+          out.push({ text: cur.text, width: graphemeStateWidth(cur.state), isAnsi: false });
         }
-        emitOpen();
-        for (let i = 0; i < t.text.length;) {
-          if (t.text[i] === '\x1b') {
-            const m = ANSI_SGR_RE.exec(t.text.slice(i));
-            if (m) {
-              updateActiveSgr(active, m[0]);
-              curLine += m[0];
-              if (active.length === 0) curOpen = false;
-              else curOpen = true;
-              i += m[0].length;
-              continue;
-            }
-          }
-          if (hard && curLen >= width) {
-            flushLine();
-            emitOpen();
-          }
-          curLine += t.text[i];
-          curLen++;
-          i++;
+        cur = { text: ch, state: createGraphemeState(cp, ambiguousIsNarrow) };
+      }
+      i += step;
+    }
+    if (cur !== null) {
+      out.push({ text: cur.text, width: graphemeStateWidth(cur.state), isAnsi: false });
+    }
+    return out;
+  }
+
+  function wrapWordIntoRows(rows, word, columns, ambiguousIsNarrow) {
+    const clusters = splitIntoWrapClusters(word, ambiguousIsNarrow);
+    let visible = bunApi.stringWidth(rows[rows.length - 1], { ambiguousIsNarrow });
+    for (let i = 0; i < clusters.length; i++) {
+      const cl = clusters[i];
+      if (cl.isAnsi) {
+        rows[rows.length - 1] += cl.text;
+        continue;
+      }
+      if (visible + cl.width > columns && visible > 0) {
+        rows.push('');
+        visible = 0;
+      }
+      rows[rows.length - 1] += cl.text;
+      visible += cl.width;
+      if (visible === columns && i < clusters.length - 1) {
+        // Check if any non-ANSI clusters remain in this word before opening a new row
+        let hasMoreVisible = false;
+        for (let k = i + 1; k < clusters.length; k++) {
+          if (!clusters[k].isAnsi) { hasMoreVisible = true; break; }
+        }
+        if (hasMoreVisible) {
+          rows.push('');
+          visible = 0;
         }
       }
-      flushLine();
     }
-    return outLines.join('\n');
+  }
+
+  function wrapAnsiSingleLine(line, columns, hard, wordWrap, trim, ambiguousIsNarrow) {
+    if (trim && line.trim() === '') return '';
+    const words = line.split(' ');
+    const wordLengths = new Array(words.length);
+    for (let i = 0; i < words.length; i++) {
+      wordLengths[i] = bunApi.stringWidth(words[i], { ambiguousIsNarrow });
+    }
+    const rows = [''];
+
+    for (let i = 0; i < words.length; i++) {
+      const word = words[i];
+      const wordLength = wordLengths[i];
+      if (trim) {
+        rows[rows.length - 1] = trimRowSpacesPreservingAnsi(rows[rows.length - 1], true, false);
+      }
+      let rowLength = bunApi.stringWidth(rows[rows.length - 1], { ambiguousIsNarrow });
+
+      if (i !== 0) {
+        if (rowLength >= columns && (!wordWrap || !trim)) {
+          rows.push('');
+          rowLength = 0;
+        }
+        if (rowLength > 0 || !trim) {
+          rows[rows.length - 1] += ' ';
+          rowLength++;
+        }
+      }
+
+      if (hard && wordLength > columns) {
+        const remainingColumns = columns - rowLength;
+        const breaksStartingThisLine = 1 + Math.floor((wordLength - remainingColumns - 1) / columns);
+        const breaksStartingNextLine = Math.floor((wordLength - 1) / columns);
+        if (breaksStartingNextLine < breaksStartingThisLine) {
+          rows.push('');
+        }
+        wrapWordIntoRows(rows, word, columns, ambiguousIsNarrow);
+        continue;
+      }
+
+      if (rowLength + wordLength > columns && rowLength > 0 && wordLength > 0) {
+        if (!wordWrap && rowLength < columns) {
+          wrapWordIntoRows(rows, word, columns, ambiguousIsNarrow);
+          continue;
+        }
+        rows.push('');
+      }
+
+      if (rowLength + wordLength > columns && !wordWrap) {
+        wrapWordIntoRows(rows, word, columns, ambiguousIsNarrow);
+        continue;
+      }
+
+      rows[rows.length - 1] += word;
+    }
+
+    if (trim) {
+      for (let i = 0; i < rows.length; i++) {
+        rows[i] = trimRowSpacesPreservingAnsi(rows[i], false, true);
+      }
+    }
+
+    const pre = rows.join('\n');
+    // Pass 2: close and reopen active single fg/bg SGR color and OSC 8 hyperlink across line breaks
+    let out = '';
+    let escapeCode = 0;
+    let escapeUrl = '';
+    for (let i = 0; i < pre.length;) {
+      const ch = pre[i];
+      if (ch === '\n') {
+        if (escapeUrl) out += '\x1b]8;;\x07';
+        if (escapeCode) out += `\x1b[${wrapAnsiSgrClose(escapeCode)}m`;
+        out += '\n';
+        if (escapeCode) out += `\x1b[${escapeCode}m`;
+        if (escapeUrl) out += `\x1b]8;;${escapeUrl}\x07`;
+        i++;
+        continue;
+      }
+      const ansi = scanAnsiSequence(pre, i);
+      if (ansi) {
+        out += ansi.seq;
+        if (ansi.kind === 'sgr' && ansi.params.indexOf(';') === -1 && ansi.params.indexOf(':') === -1) {
+          const code = ansi.params === '' ? 0 : parseInt(ansi.params, 10);
+          if (code === 0) {
+            escapeCode = 0;
+          } else if (wrapAnsiSgrClose(code) !== 0) {
+            escapeCode = code;
+          } else if (escapeCode && code === wrapAnsiSgrClose(escapeCode)) {
+            escapeCode = 0;
+          }
+        } else if (ansi.kind === 'osc8_open') {
+          escapeUrl = ansi.url;
+        } else if (ansi.kind === 'osc8_close') {
+          escapeUrl = '';
+        }
+        i = ansi.end;
+        continue;
+      }
+      out += ch;
+      i++;
+    }
+    return out;
+  }
+
+  bunApi.wrapAnsi = function wrapAnsi(str, columns, options) {
+    const text = String(str);
+    const cols = Number(columns);
+    if (!Number.isFinite(cols) || cols <= 0) return text;
+    const width = Math.floor(cols);
+    if (width <= 0) return text;
+    const hard = Boolean(options && options.hard);
+    const wordWrap = options && options.wordWrap !== undefined ? Boolean(options.wordWrap) : true;
+    const trim = options && options.trim !== undefined ? Boolean(options.trim) : true;
+    const ambiguousIsNarrow = options && options.ambiguousIsNarrow !== undefined ? Boolean(options.ambiguousIsNarrow) : true;
+
+    const normalized = text.replace(/\r\n/g, '\n');
+    const lines = normalized.split('\n');
+    const out = new Array(lines.length);
+    for (let i = 0; i < lines.length; i++) {
+      out[i] = wrapAnsiSingleLine(lines[i], width, hard, wordWrap, trim, ambiguousIsNarrow);
+    }
+    return out.join('\n');
   };
 
   // Bun.shrink()
