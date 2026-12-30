@@ -1875,9 +1875,35 @@
   Object.defineProperty(osApi, 'EOL', { value: osProcess.platform === 'win32' ? '\r\n' : '\n', enumerable: true, configurable: true });
   const eventsApi = globalThis.__home_tool_events;
   delete globalThis.__home_tool_events;
-  const streamsFactory = globalThis.__home_tool_streams_factory;
-  delete globalThis.__home_tool_streams_factory;
-  const streamsApi = streamsFactory(eventsApi, bufferApi.Buffer);
+  let _lazyStreamsApi = null;
+  const _streamHooks = [];
+  let _streamHooksFired = false;
+  function ensureStreams() {
+    if (!_lazyStreamsApi) {
+      if (typeof globalThis.__home_tool_streams_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('streams_base');
+      }
+      const f = globalThis.__home_tool_streams_factory;
+      delete globalThis.__home_tool_streams_factory;
+      _lazyStreamsApi = typeof f === 'function' ? f(eventsApi, bufferApi.Buffer, isTestMode) : {};
+      const setConc = (k, v) => Object.defineProperty(builtins, k, { value: v, writable: true, enumerable: true, configurable: true });
+      setConc('stream', _lazyStreamsApi);
+      setConc('node:stream', _lazyStreamsApi);
+      setConc('stream/promises', _lazyStreamsApi.promises);
+      setConc('node:stream/promises', _lazyStreamsApi.promises);
+      setConc('_stream_readable', _lazyStreamsApi.Readable); setConc('node:_stream_readable', _lazyStreamsApi.Readable);
+      setConc('_stream_writable', _lazyStreamsApi.Writable); setConc('node:_stream_writable', _lazyStreamsApi.Writable);
+      setConc('_stream_duplex', _lazyStreamsApi.Duplex); setConc('node:_stream_duplex', _lazyStreamsApi.Duplex);
+      setConc('_stream_transform', _lazyStreamsApi.Transform); setConc('node:_stream_transform', _lazyStreamsApi.Transform);
+      setConc('_stream_passthrough', _lazyStreamsApi.PassThrough); setConc('node:_stream_passthrough', _lazyStreamsApi.PassThrough);
+      setConc('_stream_wrap', _lazyStreamsApi.Duplex); setConc('node:_stream_wrap', _lazyStreamsApi.Duplex);
+      _streamHooksFired = true;
+      if (typeof lazyHooks !== 'undefined') lazyHooks.streamLoaded = true;
+      for (let i = 0; i < _streamHooks.length; i++) _streamHooks[i](builtins);
+      _streamHooks.length = 0;
+    }
+    return _lazyStreamsApi;
+  }
 
   const nativeGzip = globalThis.__home_tool_gzip;
   delete globalThis.__home_tool_gzip;
@@ -1954,8 +1980,29 @@
   delete globalThis.__home_tool_timer_schedule;
   delete globalThis.__home_tool_timer_control;
   delete globalThis.__home_tool_immediate_schedule;
-  const asyncHooksFactory = globalThis.__home_tool_async_hooks_factory;
-  delete globalThis.__home_tool_async_hooks_factory;
+  let _lazyAsyncHooks = null;
+  const _ahHooks = [];
+  let _ahHooksFired = false;
+  function ensureAsyncHooks() {
+    if (!_lazyAsyncHooks) {
+      if (typeof globalThis.__home_tool_async_hooks_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('async_hooks_base');
+      }
+      const f = globalThis.__home_tool_async_hooks_factory;
+      delete globalThis.__home_tool_async_hooks_factory;
+      _lazyAsyncHooks = typeof f === 'function' ? f(getAsyncContext, swapAsyncContext) : {};
+      Object.defineProperty(builtins, 'async_hooks', { value: _lazyAsyncHooks, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(builtins, 'node:async_hooks', { value: _lazyAsyncHooks, writable: true, enumerable: true, configurable: true });
+      if (_lazyAsyncHooks.AsyncContextFrame) {
+        Object.defineProperty(builtins, 'internal/async_context_frame', { value: _lazyAsyncHooks.AsyncContextFrame, writable: true, enumerable: true, configurable: true });
+      }
+      _ahHooksFired = true;
+      if (typeof lazyHooks !== 'undefined') lazyHooks.asyncHooksLoaded = true;
+      for (let i = 0; i < _ahHooks.length; i++) _ahHooks[i](builtins);
+      _ahHooks.length = 0;
+    }
+    return _lazyAsyncHooks;
+  }
   const getAsyncContext = globalThis.__home_tool_get_async_context;
   const swapAsyncContext = globalThis.__home_tool_swap_async_context;
   delete globalThis.__home_tool_get_async_context;
@@ -1969,7 +2016,7 @@
       }
       const f = globalThis.__home_tool_zlib_factory;
       delete globalThis.__home_tool_zlib_factory;
-      _lazyZlibApi = typeof f === 'function' ? f(nativeGzip, bufferApi.Buffer, streamsApi.Transform, timers.setImmediate) : {};
+      _lazyZlibApi = typeof f === 'function' ? f(nativeGzip, bufferApi.Buffer, ensureStreams().Transform, timers.setImmediate) : {};
       Object.defineProperty(builtins, 'zlib', { value: _lazyZlibApi, writable: true, enumerable: true, configurable: true });
       Object.defineProperty(builtins, 'node:zlib', { value: _lazyZlibApi, writable: true, enumerable: true, configurable: true });
     }
@@ -1987,17 +2034,37 @@
   builtins['timers/promises'] = timers.promises;
   builtins['node:timers/promises'] = timers.promises;
   if (typeof getAsyncContext === 'function' && typeof swapAsyncContext === 'function') {
-    const asyncHooks = asyncHooksFactory(getAsyncContext, swapAsyncContext);
-    builtins.async_hooks = asyncHooks;
-    builtins['node:async_hooks'] = asyncHooks;
-    if (asyncHooks.AsyncContextFrame) {
-      builtins['internal/async_context_frame'] = asyncHooks.AsyncContextFrame;
+    for (const ahk of ['async_hooks', 'node:async_hooks']) {
+      Object.defineProperty(builtins, ahk, {
+        configurable: true, enumerable: true,
+        get() { return ensureAsyncHooks(); },
+        set(v) { _lazyAsyncHooks = v; Object.defineProperty(builtins, ahk, { value: v, writable: true, enumerable: true, configurable: true }); },
+      });
     }
+    Object.defineProperty(builtins, 'internal/async_context_frame', {
+      configurable: true, enumerable: true,
+      get() { return ensureAsyncHooks().AsyncContextFrame; },
+      set(v) { Object.defineProperty(builtins, 'internal/async_context_frame', { value: v, writable: true, enumerable: true, configurable: true }); },
+    });
   }
-  builtins.stream = streamsApi;
-  builtins['node:stream'] = streamsApi;
-  builtins['stream/promises'] = streamsApi.promises;
-  builtins['node:stream/promises'] = streamsApi.promises;
+  const streamAliasMap = {
+    stream: s => s, 'node:stream': s => s,
+    'stream/promises': s => s.promises, 'node:stream/promises': s => s.promises,
+    _stream_readable: s => s.Readable, 'node:_stream_readable': s => s.Readable,
+    _stream_writable: s => s.Writable, 'node:_stream_writable': s => s.Writable,
+    _stream_duplex: s => s.Duplex, 'node:_stream_duplex': s => s.Duplex,
+    _stream_transform: s => s.Transform, 'node:_stream_transform': s => s.Transform,
+    _stream_passthrough: s => s.PassThrough, 'node:_stream_passthrough': s => s.PassThrough,
+    _stream_wrap: s => s.Duplex, 'node:_stream_wrap': s => s.Duplex,
+  };
+  for (const sk of Object.keys(streamAliasMap)) {
+    const getter = streamAliasMap[sk];
+    Object.defineProperty(builtins, sk, {
+      configurable: true, enumerable: true,
+      get() { return getter(ensureStreams()); },
+      set(v) { Object.defineProperty(builtins, sk, { value: v, writable: true, enumerable: true, configurable: true }); },
+    });
+  }
   // The Node 26 recognizer covers CSI and terminated OSC sequences, including
   // colon-delimited SGR and Unicode/newline OSC payloads. Keep it private.
   const vtControls = /(?:\x1b\][\s\S]*?(?:\x07|\x1b\\|\x9c))|[\x1b\x9b][[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]/g;
@@ -2396,13 +2463,32 @@
   }
   builtins.crypto = cryptoApi;
   builtins['node:crypto'] = cryptoApi;
-  const ttyFactory = globalThis.__home_tool_tty_factory;
-  const ttyColorsFactory = globalThis.__home_tool_tty_colors_factory;
   const nativeTtySize = globalThis.__home_tool_tty_size;
-  delete globalThis.__home_tool_tty_factory;
-  delete globalThis.__home_tool_tty_colors_factory;
   delete globalThis.__home_tool_tty_size;
-  ttyFactory(ttyApi, nativeTtySize, fs, fdOperation, streamsApi.Writable, readlineApi, ttyColorsFactory());
+  let _ttyBaseLoaded = false;
+  function ensureTtyBase() {
+    if (!_ttyBaseLoaded) {
+      _ttyBaseLoaded = true;
+      if (typeof globalThis.__home_tool_tty_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('tty_base');
+      }
+      const tf = globalThis.__home_tool_tty_factory;
+      const tcf = globalThis.__home_tool_tty_colors_factory;
+      delete globalThis.__home_tool_tty_factory;
+      delete globalThis.__home_tool_tty_colors_factory;
+      if (typeof tf === 'function') {
+        delete ttyApi.WriteStream;
+        tf(ttyApi, nativeTtySize, fs, fdOperation, ensureStreams().Writable, readlineApi, typeof tcf === 'function' ? tcf() : {});
+      }
+    }
+    return ttyApi;
+  }
+  builtins._ensureTtyBase = ensureTtyBase;
+  Object.defineProperty(ttyApi, 'WriteStream', {
+    configurable: true, enumerable: true,
+    get() { return ensureTtyBase().WriteStream; },
+    set(v) { Object.defineProperty(ttyApi, 'WriteStream', { value: v, writable: true, enumerable: true, configurable: true }); },
+  });
   builtins.tty = ttyApi;
   builtins['node:tty'] = ttyApi;
   builtins.events = eventsApi;
@@ -2978,6 +3064,16 @@
     onV8(fn) {
       if (this.v8Loaded) fn(builtins);
       else this.v8.push(fn);
+    },
+    streamLoaded: _streamHooksFired,
+    onStream(fn) {
+      if (_streamHooksFired) fn(builtins);
+      else _streamHooks.push(fn);
+    },
+    asyncHooksLoaded: _ahHooksFired,
+    onAsyncHooks(fn) {
+      if (_ahHooksFired) fn(builtins);
+      else _ahHooks.push(fn);
     },
   };
   Object.defineProperty(builtins, Symbol.for('home.blobBytes'), { value: blobBytes });

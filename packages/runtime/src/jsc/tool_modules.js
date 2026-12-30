@@ -42,8 +42,14 @@
     if (result && result.error) throw moduleError(result.code, `Cannot resolve ${specifier} from ${parent}: ${result.error}`);
     return result;
   }
-  const AsyncLocalStorageCtor = builtins['node:async_hooks'] && builtins['node:async_hooks'].AsyncLocalStorage;
-  const evalAncestry = typeof AsyncLocalStorageCtor === 'function' ? new AsyncLocalStorageCtor() : null;
+  let _evalAncestry = null;
+  function getEvalAncestry() {
+    if (_evalAncestry === null) {
+      const AsyncLocalStorageCtor = builtins['node:async_hooks'] && builtins['node:async_hooks'].AsyncLocalStorage;
+      _evalAncestry = typeof AsyncLocalStorageCtor === 'function' ? new AsyncLocalStorageCtor() : false;
+    }
+    return _evalAncestry || null;
+  }
   function isBuiltin(request) {
     return Object.prototype.hasOwnProperty.call(builtins, request);
   }
@@ -934,7 +940,7 @@
     function dynamicImport(specifier, options) {
       let request;
       let urlSuffix = '';
-      const callerAncestry = evalAncestry ? evalAncestry.getStore() : null;
+      const callerAncestry = _evalAncestry ? _evalAncestry.getStore() : null;
       const compatMode = isCompatMode();
       try {
         // EvaluateImportCall performs ToString now (string hint, rejecting
@@ -1367,6 +1373,7 @@
     try {
       module.executingBody = true;
       let result;
+      const evalAncestry = getEvalAncestry();
       if (evalAncestry) {
         const prev = evalAncestry.getStore();
         const next = new Set(prev ? Array.from(prev) : []);
@@ -1507,6 +1514,7 @@
     function runBody() {
       if (record.payload.topLevelAwait) {
         record.executingBody = true;
+        const evalAncestry = getEvalAncestry();
         if (evalAncestry) {
           const prev = evalAncestry.getStore();
           const next = new Set(prev ? Array.from(prev) : []);

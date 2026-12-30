@@ -11,8 +11,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   };
   const Buffer = globalThis.Buffer;
   const { EventEmitter } = builtins.events;
-  const stream = builtins.stream;
-  const { Readable, Writable, Duplex, Transform, PassThrough } = stream;
+  const getStreamDeps = () => {
+    const s = builtins.stream;
+    return { stream: s, Readable: s.Readable, Writable: s.Writable, Duplex: s.Duplex, Transform: s.Transform, PassThrough: s.PassThrough };
+  };
+  const onStreamReady = (fn) => { if (lazyHooks && typeof lazyHooks.onStream === 'function') lazyHooks.onStream(fn); else fn(builtins); };
+  const onAsyncHooksReady = (fn) => { if (lazyHooks && typeof lazyHooks.onAsyncHooks === 'function') lazyHooks.onAsyncHooks(fn); else fn(builtins); };
 
   const nodeErrProtos = new WeakMap();
   function getNodeErrProto(Ctor) {
@@ -129,7 +133,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const effDelay = Number.isFinite(d) && d > 0 && d <= 2147483647 ? Math.trunc(d) : 1;
       const numericId = nextTimerNumericId++;
-      const alsCtor = builtins.async_hooks && builtins.async_hooks.AsyncLocalStorage;
+      const alsCtor = (lazyHooks && lazyHooks.asyncHooksLoaded && builtins.async_hooks) ? builtins.async_hooks.AsyncLocalStorage : null;
       const alsRun = (alsCtor && typeof alsCtor.snapshot === 'function') ? alsCtor.snapshot() : null;
       const invokeCb = (cbArgs) => (alsRun ? alsRun(() => Reflect.apply(fn, wrapper, cbArgs)) : Reflect.apply(fn, wrapper, cbArgs));
       let refreshGen = 0;
@@ -556,7 +560,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const initFn = globalThis.__home_tool_init_zlib_ext;
         delete globalThis.__home_tool_init_zlib_ext;
         if (typeof initFn === 'function') {
-          initFn({ builtins, Buffer, Transform, nodeErr, nativeBrotli: savedNativeBrotli });
+          initFn({ builtins, Buffer, Transform: builtins.stream.Transform, nodeErr, nativeBrotli: savedNativeBrotli });
         }
       }
       return baseZlib;
@@ -579,7 +583,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // ---- 5. Web CompressionStream/DecompressionStream, stream/web, _stream_*, stream/iter ----
-  if (typeof globalThis.TransformStream === 'function') {
+  if ((() => { const d = Object.getOwnPropertyDescriptor(globalThis, 'TransformStream'); return Boolean(d && (typeof d.get === 'function' || typeof d.value === 'function')); })()) {
     let csLoaded = false;
     const ensureCS = () => {
       if (!csLoaded) {
@@ -601,8 +605,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   const streamWeb = {
     ReadableStream: globalThis.ReadableStream,
-    WritableStream: globalThis.WritableStream,
-    TransformStream: globalThis.TransformStream,
+    get WritableStream() { return globalThis.WritableStream; },
+    set WritableStream(v) { Object.defineProperty(this, 'WritableStream', { value: v, writable: true, enumerable: true, configurable: true }); },
+    get TransformStream() { return globalThis.TransformStream; },
+    set TransformStream(v) { Object.defineProperty(this, 'TransformStream', { value: v, writable: true, enumerable: true, configurable: true }); },
     ByteLengthQueuingStrategy: globalThis.ByteLengthQueuingStrategy || class ByteLengthQueuingStrategy { constructor(i) { this.highWaterMark = i.highWaterMark; } size(c) { return c.byteLength; } },
     CountQueuingStrategy: globalThis.CountQueuingStrategy || class CountQueuingStrategy { constructor(i) { this.highWaterMark = i.highWaterMark; } size() { return 1; } },
     get TextEncoderStream() { return globalThis.TextEncoderStream; },
@@ -616,12 +622,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   };
   builtins['stream/web'] = streamWeb;
   builtins['node:stream/web'] = streamWeb;
-  builtins._stream_readable = builtins['node:_stream_readable'] = Readable;
-  builtins._stream_writable = builtins['node:_stream_writable'] = Writable;
-  builtins._stream_duplex = builtins['node:_stream_duplex'] = Duplex;
-  builtins._stream_transform = builtins['node:_stream_transform'] = Transform;
-  builtins._stream_passthrough = builtins['node:_stream_passthrough'] = PassThrough;
-
+  onStreamReady((b) => {
+    const stream = b.stream;
   if (typeof stream.addAbortSignal !== 'function') {
     stream.addAbortSignal = function addAbortSignal(signal, s) {
       if (!signal || typeof signal !== 'object' || !('aborted' in signal) || typeof signal.addEventListener !== 'function') {
@@ -669,6 +671,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
   if (typeof stream.isDestroyed !== 'function') stream.isDestroyed = (s) => Boolean(s && s.destroyed);
   if (typeof stream.isDisturbed !== 'function') stream.isDisturbed = (s) => Boolean(s && s.readableDidRead);
+  });
 
   // Node 24/25 `node:stream/iter` async-iterable batch stream module (lazy-loaded)
   if (!builtins['stream/iter']) {
@@ -1082,7 +1085,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const initFn = globalThis.__home_tool_init_fs_ext;
         delete globalThis.__home_tool_init_fs_ext;
         if (typeof initFn === 'function') {
-          initFn({ builtins, Buffer, EventEmitter, stream, Readable, Writable, nodeErr, kFileHandleBrand, normalizeFsWriteBufferArgs });
+          initFn({ builtins, Buffer, EventEmitter, ...getStreamDeps(), nodeErr, kFileHandleBrand, normalizeFsWriteBufferArgs });
         }
         for (let i = 0; i < lazyHooks.fsExt.length; i++) {
           lazyHooks.fsExt[i](builtins);
@@ -1545,6 +1548,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // ---- 16. Stream.prototype.pipe, Readable operators, url.Url/domainToASCII, process/vm/assert helpers ----
+  onStreamReady((b) => {
+    const { Readable } = b.stream;
   if (builtins.stream) {
     const S = builtins.stream.Stream || builtins.stream;
     if (S && S.prototype && typeof S.prototype.pipe !== 'function') {
@@ -1637,6 +1642,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // url.Url constructor & domainToASCII / domainToUnicode
+  });
   if (builtins.url) {
     const urlMod = builtins.url;
     if (typeof urlMod.Url !== 'function') {
@@ -1844,7 +1850,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const initFn = globalThis.__home_tool_init_readline;
         delete globalThis.__home_tool_init_readline;
         rlExports = typeof initFn === 'function'
-          ? initFn({ builtins, Buffer, EventEmitter, stream, Readable, Writable, Duplex, Transform, PassThrough, nodeErr })
+          ? initFn({ builtins, Buffer, EventEmitter, ...getStreamDeps(), nodeErr })
           : { readline: baseRl, 'node:readline': baseRl };
         const rlKeys = Object.keys(rlExports);
         for (let i = 0; i < rlKeys.length; i++) {
@@ -2600,6 +2606,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // ---- 19. Batch 19: node:console Console class, Writable.cork/uncork, vm.createContext validation, process.config/abort ----
+  onStreamReady(() => {
   if (builtins.stream && builtins.stream.Writable && builtins.stream.Writable.prototype) {
     const WP = builtins.stream.Writable.prototype;
     if (typeof WP.cork !== 'function') {
@@ -2619,6 +2626,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
     }
   }
+  });
 
   if (builtins.console && builtins.util) {
     const utilMod = builtins.util;
@@ -2698,7 +2706,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // ---- 20. Batch 20: node:stream/consumers, Readable async iterator & functional helpers, duplexPair, Duplex.from, compose, toWeb/fromWeb, enhanced finished/pipeline ----
-  if (stream && Readable && Writable && Duplex) {
+  {
+    let _streamExtEnsure = null;
+    onStreamReady((b) => {
+      const stream = b.stream;
+      const { Readable, Writable, Duplex, Transform, PassThrough } = stream;
+      if (stream && Readable && Writable && Duplex) {
     // 20a. Readable.prototype[Symbol.asyncIterator], .iterator(), [Symbol.asyncDispose] (lazy-loaded)
     function makeReadableAsyncIterator(readable, options) {
       return ensureCompatLazy().makeReadableAsyncIterator(readable, options);
@@ -2833,15 +2846,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         set(v) { Object.defineProperty(stream, 'consumers', { value: v, writable: true, enumerable: true, configurable: true }); },
         enumerable: true, configurable: true,
       });
-      const scNames = ['stream/consumers', 'node:stream/consumers'];
-      for (let i = 0; i < scNames.length; i++) {
-        const sc = scNames[i];
-        Object.defineProperty(builtins, sc, {
-          get() { ensureStreamExt(); return builtins[sc]; },
-          set(v) { Object.defineProperty(builtins, sc, { value: v, writable: true, enumerable: true, configurable: true }); },
-          enumerable: true, configurable: true,
-        });
+        _streamExtEnsure = ensureStreamExt;
+    }
       }
+    });
+    for (const sc of ['stream/consumers', 'node:stream/consumers']) {
+      Object.defineProperty(builtins, sc, {
+        get() { const _s = builtins.stream; if (_streamExtEnsure) _streamExtEnsure(); return builtins[sc]; },
+        set(v) { Object.defineProperty(builtins, sc, { value: v, writable: true, enumerable: true, configurable: true }); },
+        enumerable: true, configurable: true,
+      });
     }
   }
 
@@ -3367,6 +3381,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       builtins['node:util/types'] = utilMod.types;
     }
 
+    onStreamReady(() => {
     if (builtins.stream) {
       const sp = builtins['stream/promises'] || (builtins.stream && builtins.stream.promises);
       if (typeof builtins.stream.finished === 'function' && sp && typeof sp.finished === 'function') {
@@ -3376,6 +3391,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         builtins.stream.pipeline[kCustomPromisified] = sp.pipeline;
       }
     }
+    });
 
     // util.aborted(signal, resource) with resource validation & leak-free WeakRef/FinalizationRegistry cleanup
     const abortedFinalizer = typeof FinalizationRegistry === 'function'
@@ -3786,7 +3802,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof globalThis.__home_tool_eval_lazy === 'function') globalThis.__home_tool_eval_lazy('node_binding');
         const initFn = globalThis.__home_tool_init_binding;
         delete globalThis.__home_tool_init_binding;
-        if (typeof initFn === 'function') initFn({ builtins, Buffer, stream, nodeErr, lazyHooks });
+        if (typeof initFn === 'function') initFn({ builtins, Buffer, stream: builtins.stream, nodeErr, lazyHooks });
       }
     };
     globalThis.process.binding = function lazyBinding(name) {
@@ -4201,7 +4217,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof globalThis.__home_tool_eval_lazy === 'function') globalThis.__home_tool_eval_lazy('node_v8_ext');
     const initFn = globalThis.__home_tool_init_v8_ext;
     delete globalThis.__home_tool_init_v8_ext;
-    if (typeof initFn === 'function') initFn({ builtins: b, Buffer, Readable, nodeErr });
+    if (typeof initFn === 'function') initFn({ builtins: b, Buffer, Readable: b.stream.Readable, nodeErr });
   });
 
   // 25d. Timers [Symbol.dispose] is already installed in section 1 (preserve single wrapper identity)
@@ -4233,7 +4249,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // 26. WHATWG-exact TextEncoderStream & TextDecoderStream (surrogate pair buffering, maximal-subpart UTF-8, detached/subview handling)
-  if (typeof globalThis.TransformStream === 'function') {
+  if ((() => { const d = Object.getOwnPropertyDescriptor(globalThis, 'TransformStream'); return Boolean(d && (typeof d.get === 'function' || typeof d.value === 'function')); })()) {
     {
       let tsLoaded = false;
       const ensureTextStreams = () => {
@@ -5013,15 +5029,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // Ensure internal _stream_* / _http_* / _tls_* aliases exist in builtins
-  if (builtins.stream) {
-    if (!builtins._stream_readable) builtins._stream_readable = builtins['node:_stream_readable'] = builtins.stream.Readable;
-    if (!builtins._stream_writable) builtins._stream_writable = builtins['node:_stream_writable'] = builtins.stream.Writable;
-    if (!builtins._stream_duplex) builtins._stream_duplex = builtins['node:_stream_duplex'] = builtins.stream.Duplex;
-    if (!builtins._stream_transform) builtins._stream_transform = builtins['node:_stream_transform'] = builtins.stream.Transform;
-    if (!builtins._stream_passthrough) builtins._stream_passthrough = builtins['node:_stream_passthrough'] = builtins.stream.PassThrough;
-    if (!builtins._stream_wrap) builtins._stream_wrap = builtins['node:_stream_wrap'] = builtins.stream.Duplex;
-  }
+  // _stream_* aliases are registered lazily in tool_builtins.js
   lazyHooks.onHttpWire((b) => {
     if (b.http) {
       if (!b._http_agent) b._http_agent = b['node:_http_agent'] = { Agent: b.http.Agent, globalAgent: b.http.globalAgent };
@@ -5047,7 +5055,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const initFn = globalThis.__home_tool_init_tls;
         delete globalThis.__home_tool_init_tls;
         tlsExports = typeof initFn === 'function'
-          ? initFn({ builtins, Buffer, EventEmitter, stream, Readable, Writable, Duplex, Transform, PassThrough, nodeErr })
+          ? initFn({ builtins, Buffer, EventEmitter, ...getStreamDeps(), nodeErr })
           : {};
         const tlsExportKeys = Object.keys(tlsExports);
         for (let i = 0; i < tlsExportKeys.length; i++) {
@@ -5077,7 +5085,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const initFn = globalThis.__home_tool_init_http2;
     delete globalThis.__home_tool_init_http2;
     return typeof initFn === 'function'
-      ? initFn({ builtins, Buffer, EventEmitter, stream, Readable, Writable, Duplex, Transform, PassThrough, nodeErr })
+      ? initFn({ builtins, Buffer, EventEmitter, ...getStreamDeps(), nodeErr })
       : {};
   });
   // Lazy-loaded node:inspector, node:inspector/promises, node:repl, and node:trace_events
@@ -5578,9 +5586,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // Expose node:tty ReadStream and compat WriteStream (lazy-loaded)
-  if (builtins.tty && builtins.stream) {
-    const origTtyWriteStream = builtins.tty.WriteStream;
-    const ensureTty = () => ensureCompatLazy().initTtyStreams(origTtyWriteStream);
+  if (builtins.tty) {
+    const ensureTty = () => {
+      const origTtyWriteStream = typeof builtins._ensureTtyBase === 'function' ? builtins._ensureTtyBase().WriteStream : builtins.tty.WriteStream;
+      return ensureCompatLazy().initTtyStreams(origTtyWriteStream);
+    };
     for (const k of ['ReadStream', 'WriteStream']) {
       const def = (target) => {
         Object.defineProperty(target, k, {
@@ -5680,6 +5690,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const baseDomain = Object.prototype.hasOwnProperty.call(builtins, 'domain') ? builtins.domain : {};
     defineLazyBuiltin(['domain', 'node:domain'], () => ensureCompatLazy().initDomain(baseDomain, EventEmitter));
   }
+  onAsyncHooksReady(() => {
   if (builtins.async_hooks && !builtins.async_hooks.asyncWrapProviders) {
     const getAwp = () => {
       const v = ensureCompatLazy().getAsyncWrapProviders();
@@ -5698,6 +5709,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
     }
   }
+  });
 
 
   // Ensure stream/web exposes all standard WHATWG controller/writer/tee exports
@@ -5895,7 +5907,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const initFn = globalThis.__home_tool_init_stream_iter;
       delete globalThis.__home_tool_init_stream_iter;
       siMods = typeof initFn === 'function'
-        ? initFn({ builtins, Buffer, EventEmitter, stream, Readable, Writable, Duplex, Transform, PassThrough, nodeErr })
+        ? initFn({ builtins, Buffer, EventEmitter, ...getStreamDeps(), nodeErr })
         : { streamIterMod: {}, zlibIterMod: null };
       return siMods;
     }
@@ -5904,6 +5916,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       configurable: true,
     });
     const toAsyncStreamableSym = Symbol.for('Stream.toAsyncStreamable');
+    onStreamReady(() => {
     if (builtins.stream && builtins.stream.Readable && builtins.stream.Readable.prototype && typeof builtins.stream.Readable.prototype[toAsyncStreamableSym] !== 'function') {
       const lazyToAsync = function readableToAsyncStreamableLazy() {
         ensureStreamIterMods();
@@ -5914,6 +5927,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       lazyToAsync.__home_lazy = true;
       builtins.stream.Readable.prototype[toAsyncStreamableSym] = lazyToAsync;
     }
+    });
     if (hasStreamIterFlag2) {
       let streamIterWarned = false;
       const getStreamIterWithWarn = () => {

@@ -103,6 +103,12 @@ fn evalLazyBuiltin(
         minified_js.tool_net
     else if (std.mem.eql(u8, name, "path_win32_base"))
         minified_js.tool_path_win32
+    else if (std.mem.eql(u8, name, "streams_base"))
+        minified_js.tool_streams
+    else if (std.mem.eql(u8, name, "tty_base"))
+        minified_js.tool_tty
+    else if (std.mem.eql(u8, name, "async_hooks_base"))
+        minified_js.tool_async_hooks
     else if (std.mem.eql(u8, name, "dns_base"))
         minified_js.tool_dns
     else if (std.mem.eql(u8, name, "string_decoder_base"))
@@ -211,10 +217,6 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
     // of 29 separate JSEvaluateScript roundtrips per process startup.
     const core_prefix = minified_js.tool_events ++ "\n;\n" ++
         minified_js.tool_buffer ++ "\n;\n" ++
-        minified_js.tool_tty ++ "\n;\n" ++
-        minified_js.tool_streams ++ "\n;\n" ++
-    
-        minified_js.tool_async_hooks ++ "\n;\n" ++
         minified_js.tool_performance ++ "\n;\n" ++
         minified_js.tool_timers ++ "\n;\n" ++
 

@@ -1228,200 +1228,28 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     Buffer.prototype.writeBigUint64LE = Buffer.prototype.writeBigUInt64LE;
   }
 
-  // ---- Web Streams (WritableStream, TransformStream, TextEncoderStream, TextDecoderStream) ----
-  if (typeof globalThis.WritableStream !== 'function') {
-    const wsState = new WeakMap();
-    function getWsState(ws) {
-      const s = wsState.get(ws);
-      if (!s) throw new TypeError('Invalid WritableStream receiver');
-      return s;
-    }
-    function errorWs(s, e) {
-      if (s.errored || s.closed) return;
-      s.errored = true;
-      s.storedError = e;
-      if (s.rejectClosed) {
-        const rej = s.rejectClosed;
-        s.rejectClosed = null;
-        rej(e);
+  // ---- Web Streams (WritableStream, TransformStream, TextEncoderStream, TextDecoderStream, lazy-loaded) ----
+  {
+    let _webStreamsBaseDone = false;
+    const _missingWS = ['WritableStream', 'TransformStream', 'TextEncoderStream', 'TextDecoderStream'].filter((n) => typeof globalThis[n] !== 'function');
+    function ensureWebStreamsBase() {
+      if (_webStreamsBaseDone) return;
+      _webStreamsBaseDone = true;
+      for (const n of _missingWS) { const d = Object.getOwnPropertyDescriptor(globalThis, n); if (d && typeof d.get === 'function') delete globalThis[n]; }
+      if (typeof globalThis.__home_tool_init_web_streams_base !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('node_compat_lazy');
+      }
+      if (typeof globalThis.__home_tool_init_web_streams_base === 'function') {
+        globalThis.__home_tool_init_web_streams_base();
       }
     }
-    class WritableStream {
-      constructor(underlyingSink = {}) {
-        const s = {
-          sink: underlyingSink,
-          locked: false,
-          closed: false,
-          aborted: false,
-          errored: false,
-          storedError: undefined,
-          resolveClosed: null,
-          rejectClosed: null,
-          controller: null,
-        };
-        s.controller = { error: (e) => errorWs(s, e) };
-        wsState.set(this, s);
-        if (typeof underlyingSink.start === 'function') underlyingSink.start(s.controller);
-      }
-      get locked() { return getWsState(this).locked; }
-      getWriter() {
-        const s = getWsState(this);
-        if (s.locked) throw new TypeError('WritableStream is locked');
-        s.locked = true;
-        const closedPromise = new Promise((resolve, reject) => {
-          if (s.closed) { resolve(undefined); return; }
-          if (s.errored) { reject(s.storedError); return; }
-          s.resolveClosed = resolve;
-          s.rejectClosed = reject;
-        });
-        closedPromise.catch(() => {});
-        const writer = {
-          get ready() { return s.errored ? Promise.reject(s.storedError) : Promise.resolve(undefined); },
-          closed: closedPromise,
-          write(chunk) {
-            if (s.errored) return Promise.reject(s.storedError);
-            if (s.closed) return Promise.reject(new TypeError('Stream is closed'));
-            if (typeof s.sink.write === 'function') {
-              try {
-                const p = s.sink.write(chunk, s.controller);
-                if (p && typeof p.then === 'function') {
-                  return p.catch((e) => {
-                    errorWs(s, e);
-                    throw e;
-                  });
-                }
-                return Promise.resolve();
-              } catch (e) {
-                errorWs(s, e);
-                return Promise.reject(e);
-              }
-            }
-            return Promise.resolve();
-          },
-          async close() {
-            if (s.errored) throw s.storedError;
-            if (s.closed) return;
-            s.closed = true;
-            if (typeof s.sink.close === 'function') {
-              try {
-                await s.sink.close();
-              } catch (e) {
-                s.closed = false;
-                errorWs(s, e);
-                throw e;
-              }
-            }
-            if (s.resolveClosed) s.resolveClosed(undefined);
-          },
-          async abort(reason) {
-            s.aborted = true;
-            if (typeof s.sink.abort === 'function') await s.sink.abort(reason);
-            errorWs(s, reason);
-          },
-          releaseLock() { s.locked = false; },
-        };
-        return writer;
-      }
-      async close() { const w = this.getWriter(); await w.close(); w.releaseLock(); }
-      async abort(reason) { const w = this.getWriter(); await w.abort(reason); w.releaseLock(); }
+    for (const n of _missingWS) {
+      Object.defineProperty(globalThis, n, {
+        configurable: true, enumerable: false,
+        get() { ensureWebStreamsBase(); return globalThis[n]; },
+        set(v) { Object.defineProperty(globalThis, n, { value: v, writable: true, enumerable: false, configurable: true }); },
+      });
     }
-    globalThis.WritableStream = WritableStream;
-  }
-  if (typeof globalThis.TransformStream !== 'function' && typeof globalThis.ReadableStream === 'function') {
-    const tsState = new WeakMap();
-    function getTsState(ts) {
-      const s = tsState.get(ts);
-      if (!s) throw new TypeError('Invalid TransformStream receiver');
-      return s;
-    }
-    class TransformStream {
-      constructor(transformer = {}) {
-        let ctrl;
-        const readable = new globalThis.ReadableStream({
-          start(controller) { ctrl = controller; },
-        });
-        const deferCtrlError = (e) => {
-          const sched = typeof globalThis.setImmediate === 'function'
-            ? globalThis.setImmediate
-            : (fn) => Promise.resolve().then(() => Promise.resolve()).then(fn);
-          sched(() => { try { ctrl.error(e); } catch {} });
-        };
-        const writable = new globalThis.WritableStream({
-          write(chunk) {
-            try {
-              const res = typeof transformer.transform === 'function'
-                ? transformer.transform(chunk, ctrl)
-                : (ctrl.enqueue(chunk), undefined);
-              if (res && typeof res.then === 'function') {
-                return res.catch((e) => {
-                  deferCtrlError(e);
-                  throw e;
-                });
-              }
-              return Promise.resolve();
-            } catch (e) {
-              deferCtrlError(e);
-              return Promise.reject(e);
-            }
-          },
-          async close() {
-            try {
-              if (typeof transformer.flush === 'function') await transformer.flush(ctrl);
-              ctrl.close();
-            } catch (e) {
-              deferCtrlError(e);
-              throw e;
-            }
-          },
-          abort(reason) {
-            ctrl.error(reason);
-          },
-        });
-        tsState.set(this, { readable, writable });
-        if (typeof transformer.start === 'function') transformer.start(ctrl);
-      }
-      get readable() { return getTsState(this).readable; }
-      get writable() { return getTsState(this).writable; }
-    }
-    globalThis.TransformStream = TransformStream;
-  }
-  if (typeof globalThis.TextEncoderStream !== 'function' && typeof globalThis.TransformStream === 'function' && typeof globalThis.TextEncoder === 'function') {
-    class TextEncoderStream extends globalThis.TransformStream {
-      constructor() {
-        const encoder = new globalThis.TextEncoder();
-        super({
-          transform(chunk, controller) {
-            const bytes = encoder.encode(String(chunk));
-            if (bytes.byteLength > 0) controller.enqueue(bytes);
-          },
-        });
-      }
-      get encoding() { return 'utf-8'; }
-    }
-    globalThis.TextEncoderStream = TextEncoderStream;
-  }
-  if (typeof globalThis.TextDecoderStream !== 'function' && typeof globalThis.TransformStream === 'function' && typeof globalThis.TextDecoder === 'function') {
-    const tdsState = new WeakMap();
-    class TextDecoderStream extends globalThis.TransformStream {
-      constructor(label = 'utf-8', options = {}) {
-        const decoder = new globalThis.TextDecoder(label, options);
-        super({
-          transform(chunk, controller) {
-            const text = decoder.decode(chunk, { stream: true });
-            if (text.length > 0) controller.enqueue(text);
-          },
-          flush(controller) {
-            const tail = decoder.decode();
-            if (tail.length > 0) controller.enqueue(tail);
-          },
-        });
-        tdsState.set(this, decoder);
-      }
-      get encoding() { return tdsState.get(this).encoding; }
-      get fatal() { return tdsState.get(this).fatal; }
-      get ignoreBOM() { return tdsState.get(this).ignoreBOM; }
-    }
-    globalThis.TextDecoderStream = TextDecoderStream;
   }
 
   // ---- Async callback fs.* wrappers (backed by native fs.*Sync) ----
@@ -2060,7 +1888,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
   }
 
-  // ---- stream.eos / _isArrayBufferView / _isUint8Array / _uint8ArrayToBuffer ----
+  // ---- stream.eos / _isArrayBufferView / _isUint8Array / _uint8ArrayToBuffer (lazy on stream load) ----
+  {
+    const _lh = builtins[Symbol.for('home.lazyHooks')];
+    const _patchStreamExtras = () => {
   const streamMod = builtins.stream || builtins['node:stream'];
   if (streamMod) {
     if (!Object.getOwnPropertyDescriptor(streamMod, 'eos') && typeof streamMod.finished === 'function') {
@@ -2084,6 +1915,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         return Buffer.from(chunk);
       };
     }
+  }
+    };
+    if (_lh && typeof _lh.onStream === 'function') _lh.onStream(_patchStreamExtras);
+    else _patchStreamExtras();
   }
 
   // ---- perf_hooks.PerformanceNodeTiming ----

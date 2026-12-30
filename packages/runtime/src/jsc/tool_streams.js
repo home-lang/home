@@ -1,8 +1,8 @@
 // Managed Node stream data flow for repository tools. Native file/terminal
 // adapters are separate capabilities, not emulated by successful empty writes.
-globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
+globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer, testModeOverride) {
   'use strict';
-  const isTestMode = globalThis.__home_tool_test_mode === true;
+  const isTestMode = testModeOverride !== undefined ? Boolean(testModeOverride) : (globalThis.__home_tool_test_mode === true);
   const kReader = Symbol('home.stream.reader');
   const kWriter = Symbol('home.stream.writer');
   const kLife = Symbol('home.stream.life');
