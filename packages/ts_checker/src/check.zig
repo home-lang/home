@@ -190385,11 +190385,25 @@ pub const Checker = struct {
             {
                 const members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(arg_t));
                 defer self.gpa.free(members);
+                // The members give one candidate together, as an index
+                // signature would: `T` of `{ [k: string]: T }` is their union.
+                var values: std.ArrayListUnmanaged(TypeId) = .empty;
+                defer values.deinit(self.gpa);
                 for (members) |member| {
                     if (self.syntheticSignatureMemberName(member.name)) continue;
                     const name = self.string_interner.get(member.name);
                     if (std.mem.startsWith(u8, name, "Symbol.") or std.mem.startsWith(u8, name, "[computed:")) continue;
-                    try self.inferFromCovariantPair(p_str, member.type, subs);
+                    const value_t = if (member.is_optional)
+                        self.subtractType(member.type, types.Primitive.undefined_t) catch member.type
+                    else
+                        member.type;
+                    try self.appendUniqueTypeId(&values, value_t);
+                }
+                if (values.items.len == 1) {
+                    try self.inferFromCovariantPair(p_str, values.items[0], subs);
+                } else if (values.items.len > 1) {
+                    const value_t = self.interner.internUnion(values.items) catch return error.OutOfMemory;
+                    try self.inferFromCovariantPair(p_str, value_t, subs);
                 }
             }
             if (p_num != types.Primitive.none and a_num == types.Primitive.none and a_str != types.Primitive.none) {
@@ -336629,5 +336643,19 @@ test "checker: a value under satisfies keeps its literals only where the target 
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: the values of an object give an index signature one type together" {
+    const b = try newBoundSetup(
+        \\declare function vals<T>(o: { [s: string]: T }): T; const a = { x: { p: 1 }, y: { q: "x" } }; const v = vals(a); if ("p" in v) v.p.toFixed(); const o: string | number = vals({ x: 1, y: "s" });
+        \\const routes = { home: { path: "/", auth: false }, user: { path: "/u", auth: true } } as const; Object.entries(routes).map(([k, r]) => k.length + r.path.length); const p: "/" | "/u" = Object.values(routes)[0].path;
+        \\Object.values(routes)[0].path.zip;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
 }
