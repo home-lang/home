@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-30 13:02 UTC",
-  "git_sha": "892511daf",
+  "generated_at": "2026-12-30 18:58 UTC",
+  "git_sha": "1510415f2",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 54,
       "pass_rate_pct": 78.31,
       "coverage_pct": 73.58,
-      "elapsed_sec": 154.5,
+      "elapsed_sec": 142.9,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1337,12 +1337,12 @@
           "coverage_pct": 100.0
         },
         "dns": {
-          "passed": 3,
+          "passed": 2,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "events": {
           "passed": 1,
@@ -1489,12 +1489,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 15,
+          "passed": 16,
           "skipped": 3,
-          "failed": 4,
+          "failed": 3,
           "total": 22,
-          "pass_rate_pct": 78.9,
-          "coverage_pct": 68.2
+          "pass_rate_pct": 84.2,
+          "coverage_pct": 72.7
         },
         "url": {
           "passed": 9,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 15
+          "count": 13
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -1579,6 +1579,10 @@
           "count": 1
         },
         {
+          "error": "Error: Expected { address: '2a00:<line>:c25::66', family: 6 } to equal { address: '2a00:<line>:c25::8b', family: 6 }",
+          "count": 1
+        },
+        {
           "error": "Error: Expected \"Error: ENOENT: no such file or directory, open '/nonexistent-path/does-not-exist.txt'\\n\" +",
           "count": 1
         },
@@ -1595,11 +1599,11 @@
           "count": 1
         },
         {
-          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
+          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
+          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
         },
         {
@@ -1629,10 +1633,6 @@
         {
           "error": "SyntaxError: JSON Parse error: Unexpected EOF",
           "count": 1
-        },
-        {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: boom\\n' +",
-          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2691,
+      "passed": 2692,
       "skipped": 98,
-      "failed": 29,
-      "pass_rate_pct": 98.93,
-      "coverage_pct": 95.49,
-      "elapsed_sec": 583.6,
+      "failed": 28,
+      "pass_rate_pct": 98.97,
+      "coverage_pct": 95.53,
+      "elapsed_sec": 556.2,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2545,12 +2545,12 @@
           "coverage_pct": 100.0
         },
         "vm": {
-          "passed": 93,
+          "passed": 94,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 97,
-          "pass_rate_pct": 95.9,
-          "coverage_pct": 95.9
+          "pass_rate_pct": 96.9,
+          "coverage_pct": 96.9
         },
         "warn": {
           "passed": 1,
@@ -2624,7 +2624,7 @@
         },
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 9
+          "count": 8
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2678,7 +2678,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 36.2,
+      "elapsed_sec": 35.1,
       "categories": {
         "buffer": {
           "passed": 0,
