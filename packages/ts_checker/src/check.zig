@@ -202196,10 +202196,11 @@ pub const Checker = struct {
     fn formatCallArgumentNotAssignable(
         self: *Checker,
         arg_node: NodeId,
-        arg_t: TypeId,
+        checked_arg_t: TypeId,
         param_t: TypeId,
         position: usize,
     ) CheckError![]const u8 {
+        const arg_t = try self.unionContextLiteralSource(arg_node, checked_arg_t, param_t);
         // `readonly` belongs to the argument's name here. The general
         // diagnostic namer prefers a bare alias or class name, which drops
         // the modifier and would print the two sides identically.
@@ -220013,11 +220014,12 @@ pub const Checker = struct {
     fn reportTypeNotAssignable(
         self: *Checker,
         node: NodeId,
-        source: TypeId,
+        checked_source: TypeId,
         target: TypeId,
         fallback: []const u8,
     ) !void {
         if (self.assignmentNodeIsMatchingEnumReturn(node)) return;
+        const source = try self.unionContextLiteralSource(node, checked_source, target);
         // Never-intersection target (TS18031 / TS18032). When the target
         // is an intersection tsc reduces to `never`, the header reads
         // `Type '<source>' is not assignable to type 'never'.` and the
@@ -223898,13 +223900,9 @@ pub const Checker = struct {
         return true;
     }
 
-    fn tryReportPrimitiveWeakTypeNoOverlap(self: *Checker, node: NodeId, source: TypeId, raw_target: TypeId) CheckError!bool {
-        const target = self.singleNonNullishUnionDiagnosticTarget(source, raw_target) orelse raw_target;
-        const base = self.widenLiteralType(source);
-        const is_primitive = base == types.Primitive.string_t or base == types.Primitive.number_t or
-            base == types.Primitive.boolean_t or base == types.Primitive.bigint_t or base == types.Primitive.symbol_t;
-        if (!is_primitive or !self.engine.primitiveSharesNoWeakProperty(source, target)) return false;
-        const value = switch (self.hir.kindOf(node)) {
+    /// The value an assignment mismatch reported at `node` is about.
+    fn mismatchedValueNode(self: *Checker, node: NodeId) NodeId {
+        return switch (self.hir.kindOf(node)) {
             .var_decl, .let_decl, .const_decl => hir_mod.varDeclOf(self.hir, node).init,
             .assignment => hir_mod.assignmentOf(self.hir, node).value,
             .return_stmt => hir_mod.returnOf(self.hir, node).value,
@@ -223916,11 +223914,61 @@ pub const Checker = struct {
                         const v = hir_mod.varDeclOf(self.hir, parent);
                         if (v.name == node) break :blk v.init;
                     },
+                    .parameter => {
+                        const p = hir_mod.parameterOf(self.hir, parent);
+                        if (p.name == node and p.default_value != hir_mod.none_node_id) break :blk p.default_value;
+                    },
                     else => {},
                 }
                 break :blk node;
             },
         };
+    }
+
+    /// `{ type: "add" }` against a union keeps the literals its members ask
+    /// for in the message, where the literal's own type says `string`.
+    fn unionContextLiteralSource(self: *Checker, node: NodeId, source: TypeId, target: TypeId) CheckError!TypeId {
+        if (target >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(target).is_union) return source;
+        const value = self.mismatchedValueNode(node);
+        if (value == hir_mod.none_node_id or self.hir.kindOf(value) != .object_literal) return source;
+        if (source >= self.interner.pool.typeCount()) return source;
+        const flags = self.interner.pool.flagsOf(source);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection or flags.is_signature) return source;
+        const targets = try self.gpa.dupe(TypeId, self.interner.unionMembers(target));
+        defer self.gpa.free(targets);
+        const members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(source));
+        defer self.gpa.free(members);
+        var changed = false;
+        for (members) |*member| {
+            const property = self.findObjectLiteralPropValue(value, member.name) orelse continue;
+            switch (self.hir.kindOf(property)) {
+                .literal_string, .literal_number, .literal_bool, .literal_bigint => {},
+                else => continue,
+            }
+            const literal_t = self.literalizeForAsConst(property, member.type) catch continue;
+            const shown_t = for (targets) |candidate| {
+                const property_t = (try self.contextualObjectLiteralMemberTarget(candidate, member.name)) orelse continue;
+                if (self.typeAsksForLiteralsLike(property_t, literal_t)) break literal_t;
+            } else self.widenLiteralType(literal_t);
+            if (shown_t == member.type) continue;
+            member.type = shown_t;
+            changed = true;
+        }
+        if (!changed) return source;
+        return self.interner.internObjectTypeWithIndex(
+            members,
+            self.interner.objectStringIndex(source),
+            self.interner.objectNumberIndex(source),
+        ) catch return error.OutOfMemory;
+    }
+
+    fn tryReportPrimitiveWeakTypeNoOverlap(self: *Checker, node: NodeId, source: TypeId, raw_target: TypeId) CheckError!bool {
+        const target = self.singleNonNullishUnionDiagnosticTarget(source, raw_target) orelse raw_target;
+        const base = self.widenLiteralType(source);
+        const is_primitive = base == types.Primitive.string_t or base == types.Primitive.number_t or
+            base == types.Primitive.boolean_t or base == types.Primitive.bigint_t or base == types.Primitive.symbol_t;
+        if (!is_primitive or !self.engine.primitiveSharesNoWeakProperty(source, target)) return false;
+        const value = self.mismatchedValueNode(node);
         var display = source;
         if (value != hir_mod.none_node_id) {
             const literal_t = try self.expressionLiteralType(value, source);
@@ -336816,4 +336864,18 @@ test "checker: a rejected callback names the whole union parameter" {
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
     try T.expectEqualStrings("Argument of type '(p: number) => string' is not assignable to parameter of type 'number | ((p: number) => number)'.", b.base.checker.diagnostics.items[0].message);
+}
+
+test "checker: a rejected object names the discriminant it was written with" {
+    const b = try newBoundSetup(
+        \\type Action = { type: "add"; n: number } | { type: "del" }; declare function dispatch(a: Action): void; dispatch({ type: "add", n: 1 }); dispatch({ type: "del" });
+        \\dispatch({ type: "add" });
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+    try T.expectEqualStrings("Argument of type '{ type: \"add\"; }' is not assignable to parameter of type 'Action'.", b.base.checker.diagnostics.items[0].message);
 }
