@@ -443,6 +443,9 @@ pub const FunctionIr = struct {
                     new_call_args.appendAssumeCapacity(if (oa != NONE_VAL and oa < n) id_map[oa] else oa);
                 }
                 inst.args_start = new_start;
+            } else {
+                // The old start may lie past the end of the compacted list.
+                inst.args_start = 0;
             }
         }
 
@@ -848,4 +851,21 @@ test "SSA AOT IR constructs, verifies, catches invalid IR fail-closed, and dumps
     try testing.expectEqualStrings("kept_live_string", mod.strings.items[0]);
     try testing.expectEqual(@as(i64, 0), mod.functions.items[0].insts.items[0].imm_i64);
     try mod.verify();
+}
+
+test "compacting call arguments keeps calls without arguments in bounds" {
+    const testing = std.testing;
+    var f = try FunctionIr.init(testing.allocator, "caller", .i64_t);
+    defer f.deinit();
+    const b0 = try f.addBlock();
+    const one = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+    const unused_args = try f.emitCallArgs(&.{ one, one });
+    const unused = try f.emit(b0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("g"), .args_start = unused_args.start, .args_len = unused_args.len });
+    const no_args = try f.emitCallArgs(&.{});
+    const call = try f.emit(b0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("h"), .args_start = no_args.start, .args_len = no_args.len });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = call });
+    f.insts.items[unused].dead = true;
+
+    try testing.expect(try f.compactDeadInsts(testing.allocator) > 0);
+    for (f.insts.items) |inst| try testing.expectEqual(@as(usize, 0), f.argSlice(inst).len);
 }
