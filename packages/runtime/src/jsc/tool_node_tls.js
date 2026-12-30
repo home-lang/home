@@ -2086,15 +2086,16 @@ globalThis.__home_tool_init_tls = function(deps) {
     const HttpAgent = http.Agent;
 
     function Agent(options) {
-      const agent = Reflect.construct(HttpAgent, [options], new.target || Agent);
-      const cached = options?.maxCachedSessions;
+      const opts = { __proto__: null, defaultPort: 443, protocol: 'https:', ...options };
+      const agent = Reflect.construct(HttpAgent, [opts], new.target || Agent);
+      const cached = opts.maxCachedSessions;
       if (cached !== undefined) {
         if (typeof cached !== 'number') throw wrongType('options.maxCachedSessions', 'number', cached);
         if (Number.isNaN(cached) || cached < 0) throw outOfRange('options.maxCachedSessions', '>= 0', cached);
       }
-      agent.options = { ...options };
-      agent.defaultPort = 443;
-      agent.protocol = 'https:';
+      agent.options = opts;
+      agent.defaultPort = opts.defaultPort;
+      agent.protocol = opts.protocol;
       agent.maxCachedSessions = cached ?? 100;
       agent._sessionCache = { map: {}, list: [] };
       return agent;

@@ -738,6 +738,21 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       return this.outputSize + (this._pendingWriteBytes || 0) + (this.socket && typeof this.socket.writableLength === 'number' ? this.socket.writableLength : 0);
     }
 
+    _flushOutput(socket) {
+      if (!socket || typeof socket.write !== 'function') return false;
+      if (this.outputData.length === 0) return true;
+      let ret = true;
+      for (const item of this.outputData.splice(0)) {
+        this.outputSize = Math.max(0, this.outputSize - (item.len || 0));
+        if (item.data !== undefined && item.data !== null) {
+          ret = socket.write(item.data, item.encoding, item.callback || undefined) && ret;
+        } else if (typeof item.callback === 'function') {
+          queueMicrotask(() => item.callback(null));
+        }
+      }
+      return ret;
+    }
+
     assignSocket(socket) {
       if (this.socket) {
         throw makeErr('ERR_HTTP_SOCKET_ASSIGNED', 'ServerResponse has already been assigned a socket');
@@ -745,12 +760,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.socket = socket;
       this.connection = socket;
       if (socket) socket._httpMessage = this;
-      if (this.outputData.length > 0 && socket && typeof socket.write === 'function') {
-        for (const item of this.outputData.splice(0)) {
-          this.outputSize = Math.max(0, this.outputSize - item.len);
-          socket.write(item.data, item.encoding, item.callback);
-        }
-      }
+      this._flushOutput(socket);
     }
 
     detachSocket(socket) {
@@ -1110,7 +1120,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
   // ---- ServerResponse ----
   class ServerResponse extends OutgoingMessage {
-    constructor(req) {
+    constructor(req, options) {
       super();
       this.req = req;
       this.socket = req ? req.socket : null;
@@ -1120,6 +1130,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._method = (req && req.method) || 'GET';
       this._httpVersionMinor = (req && typeof req.httpVersionMinor === 'number') ? req.httpVersionMinor : 1;
       this.strictContentLength = false;
+      if (options && typeof options === 'object' && options.rejectNonStandardBodyWrites !== undefined) {
+        this._rejectNonStandardBodyWrites = Boolean(options.rejectNonStandardBodyWrites);
+      }
       if (req) {
         const rawConn = req.headers && req.headers.connection;
         const reqConn = rawConn ? String(rawConn).toLowerCase() : '';
@@ -1128,8 +1141,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
 
     writeContinue(cb) {
+      this._sent100 = true;
       if (this.socket && !this.socket.destroyed) {
         this.socket.write('HTTP/1.1 100 Continue\r\n\r\n', cb);
+      } else if (!this.socket) {
+        this._enqueueOutput('HTTP/1.1 100 Continue\r\n\r\n', cb);
       } else if (typeof cb === 'function') {
         queueMicrotask(cb);
       }
@@ -1461,9 +1477,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this._headSentToSocket) return;
       const head = this._buildHead(knownLength);
       const wireHead = /^[\x00-\x7f]*$/.test(head) ? head : toBuf(head, 'latin1');
-      if (this._queued) {
+      if (this._queued || !this.socket) {
         this._enqueueOutput(wireHead);
-      } else if (this.socket && !this.socket.destroyed) {
+      } else if (!this.socket.destroyed) {
         this.socket.write(wireHead);
       }
     }
@@ -1523,7 +1539,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         return true;
       }
       this._bytesWritten += buf.byteLength;
-      if (this._queued) {
+      if (this._queued || !this.socket) {
         if (this.chunkedEncoding) {
           this._enqueueOutput(`${buf.byteLength.toString(16)}\r\n`);
           this._enqueueOutput(buf);
@@ -1616,6 +1632,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         const total = this._bytesWritten + chunkByteLen;
         if (Number.isFinite(expected) && total !== expected) {
           throw makeErr('ERR_HTTP_CONTENT_LENGTH_MISMATCH', `Response body's content-length of ${total} byte(s) does not match the content-length of ${expected} byte(s) set in header`);
+        }
+      }
+      if (!this._headSentToSocket) {
+        const sm = this._lockedStatusCode !== undefined ? this._lockedStatusMessage : this.statusMessage;
+        if (typeof sm === 'string' && hasInvalidHeaderChar(sm)) {
+          throw makeErr('ERR_INVALID_CHAR', 'Invalid character in statusMessage', TypeError);
         }
       }
       let directEndCb = null;
@@ -1738,6 +1760,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (typeof done === 'function') done(this.req, this);
       queueMicrotask(() => {
         if (!sockAlreadyClosed && !this._closeEmitted && !this.destroyed) {
+          if (this.listenerCount('prefinish') > 0) this.emit('prefinish');
           if (this.listenerCount('finish') > 0) this.emit('finish');
           if (directEndCb) directEndCb.call(this);
         }
@@ -2560,6 +2583,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             rawOff = 0;
             socket.removeListener('data', onData);
             this.emit('upgrade', req, socket, head);
+            return;
+          }
+          if (this.requireHostHeader && major === 1 && minor >= 1 && parsed.headers.host === undefined && method !== 'CONNECT') {
+            refused = true;
+            socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
             return;
           }
 
@@ -3670,6 +3698,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             const stMsg = (m && m[2]) ? m[2] : '';
             if (stCode !== 200) {
               const err = makeErr('ERR_PROXY_TUNNEL', `Failed to establish tunnel: ${stCode} ${stMsg}`.trim());
+              err.statusCode = stCode;
               try { pxSock.destroy(); } catch {}
               if (!this._errorEmitted && !this.destroyed) {
                 this._errorEmitted = true;
