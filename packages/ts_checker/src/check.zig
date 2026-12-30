@@ -202366,6 +202366,18 @@ pub const Checker = struct {
                 );
             }
         }
+        // A promise reads as `Promise<string>`, not as its members.
+        if (self.promiseAssignablePayload(display_arg_t) != null) {
+            if (try self.allocAssignmentDiagnosticTypeName(display_arg_t)) |arg_name| {
+                const param_name = (try self.allocAssignmentDiagnosticTypeName(param_t)) orelse
+                    (try self.simpleDiagnosticTypeName(param_t)) orelse try self.allocObjectTypeShape(param_t);
+                if (param_name) |name| return try std.fmt.allocPrint(
+                    self.diag_arena.allocator(),
+                    "Argument of type '{s}' is not assignable to parameter of type '{s}'.",
+                    .{ arg_name, name },
+                );
+            }
+        }
         // A distributed `keyof (A & B)` contains symbolic index types and
         // may also contain concrete property names from a fixed member.
         // Those constituents have precise names even though the general
@@ -209178,6 +209190,7 @@ pub const Checker = struct {
         if (try self.literalExpressionAssignableToTarget(arg_node, param_t)) return true;
         if (!self.containsFreeTypeParameter(param_t) and
             try self.contextualArgumentsResult(arg_node, arg_t, param_t) != null) return true;
+        if (try self.promiseCallFitsParam(arg_node, param_t)) return true;
         if (try self.templateExpressionAssignableToType(arg_node, param_t)) return true;
         if (try self.restTupleCallbackAssignableToParam(arg_node, param_t)) return true;
         if (try self.identityObjectSpreadFunctionAssignableToParam(arg_node, param_t)) return true;
@@ -210474,19 +210487,21 @@ pub const Checker = struct {
         var target_members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
         defer target_members.deinit(self.gpa);
         try target_members.appendSlice(self.gpa, self.interner.objectMembers(param_t));
-        var saw_symbol_requirement = false;
+        // Matching symbols alone say nothing about the rest: every promise has
+        // the same `Symbol.toStringTag`. Unless a symbol method needs its own
+        // comparison, the ordinary relation decides.
+        var needs_signature_comparison = false;
         for (target_members.items) |tm| {
-            if (!self.isSymbolNamedMember(tm.name)) continue;
-            saw_symbol_requirement = true;
             const sm_t = self.interner.objectMember(arg_t, tm.name) orelse {
                 if (tm.is_optional) continue;
                 return false;
             };
             if (self.engine.isAssignableTo(sm_t, tm.type) catch false) continue;
-            if (try self.symbolMemberSignatureAssignable(sm_t, tm.type)) continue;
-            return false;
+            if (!self.isSymbolNamedMember(tm.name) or
+                !try self.symbolMemberSignatureAssignable(sm_t, tm.type)) return false;
+            needs_signature_comparison = true;
         }
-        return saw_symbol_requirement;
+        return needs_signature_comparison;
     }
 
     fn symbolMemberSignatureAssignable(self: *Checker, source_t: TypeId, target_t: TypeId) CheckError!bool {
@@ -212356,6 +212371,19 @@ pub const Checker = struct {
             return true;
         }
         return false;
+    }
+
+    /// `save(Promise.resolve("a"))` for a `Promise<"a" | "b">` parameter: the
+    /// value is read as what the promise is expected to hold.
+    fn promiseCallFitsParam(self: *Checker, arg_node: NodeId, param_t: TypeId) CheckError!bool {
+        if (self.hir.kindOf(arg_node) != .call_expr or hir_mod.callTypeArgs(self.hir, arg_node).len > 0) return false;
+        const expected_t = try self.nonNullishAccessType(param_t);
+        const payload_t = self.promiseAssignablePayload(expected_t) orelse return false;
+        if (self.containsFreeTypeParameter(payload_t)) return false;
+        const value = self.promiseResolveCallArgument(arg_node) orelse
+            return try self.contextualPromiseInstanceCallResult(arg_node, expected_t) != null;
+        if (self.hir.kindOf(value) == .spread) return false;
+        return try self.argumentFitsParam(value, try self.checkedTypeOf(value), payload_t);
     }
 
     fn promisePayloadArgumentAssignable(self: *Checker, arg_t: TypeId, param_t: TypeId) CheckError!bool {
@@ -336548,5 +336576,19 @@ test "checker: a curried call types its callback from the parameter it fills" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: an argument has to hold what the parameter expects under a symbol" {
+    const b = try newBoundSetup(
+        \\interface Tag { readonly [Symbol.toStringTag]: string; n: number; s?: string } declare function f(t: Tag): void; declare const ok: { [Symbol.toStringTag]: string; n: number; extra: 1 }; f(ok); declare function g(p: Promise<"a" | "b">): void; g(Promise.resolve("a"));
+        \\declare function h(p: Promise<{ k: "x" }>, q?: Promise<number>): void; h(Promise.resolve({ k: "x" }), Promise.resolve(1)); declare const it: { [Symbol.iterator](): Iterator<number>; n: number }; declare function i(x: Iterable<number>): void; i(it);
+        \\declare const wrong: { [Symbol.toStringTag]: string; n: string }; f(wrong);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
 }
