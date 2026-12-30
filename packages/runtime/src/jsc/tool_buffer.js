@@ -327,6 +327,11 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     return wrap(allocBytes(length));
   }
   Buffer.allocUnsafe = function(size, alignment) {
+    if (alignment === undefined && typeof size === 'number' && size >= 0 && size <= maxLength && (size | 0) === size) {
+      const bytes = new Bytes(size);
+      Object.setPrototypeOf(bytes, Buffer.prototype);
+      return bytes;
+    }
     return unsafeAllocation(size, alignment);
   };
   Buffer.allocUnsafeSlow = function(size, alignment) {
