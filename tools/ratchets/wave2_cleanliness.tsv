@@ -1,0 +1,12 @@
+# metric_name	max_count	target_path	regex_pattern
+wave2_todo_markers	0	packages/diagnostics/src/perf_alarms.zig	\bTODO\b
+wave2_terminal_todo_markers	0	packages/diagnostics/src/terminal_render.zig	\bTODO\b
+wave2_lockdep_todo_markers	0	packages/threading/src/lockdep.zig	\bTODO\b
+wave2_clotmon_todo_markers	0	packages/async/src/clotmon.zig	\bTODO\b
+wave2_byte_load_todo_markers	0	packages/optimizer/src/byte_load_opt.zig	\bTODO\b
+wave2_link_proof_todo_markers	0	packages/cache/src/link_proof.zig	\bTODO\b
+wave2_budget_audit_todo_markers	0	packages/types/src/budget_audit.zig	\bTODO\b
+wave2_worklist_todo_markers	0	packages/collections/src/worklist.zig	\bTODO\b
+wave2_framer_todo_markers	0	packages/json/src/framer.zig	\bTODO\b
+wave2_redacted_todo_markers	0	packages/config/src/redacted_config.zig	\bTODO\b
+wave2_cst_edit_todo_markers	0	packages/toml/src/cst_edit.zig	\bTODO\b
