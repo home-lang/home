@@ -107,6 +107,7 @@ pub const Loop = struct {
         callback.registerCallback(self.ctx, global, "__home_tool_timer_control", control);
         callback.registerCallback(self.ctx, global, "__home_tool_immediate_schedule", scheduleImmediate);
         callback.registerCallback(self.ctx, global, "__home_tool_mark_next_tick_dirty", markNextTickDirty);
+        callback.registerCallback(self.ctx, global, "__home_tool_sleep_sync", sleepSync);
     }
 
     fn release(self: *Loop, task: Task) void {
@@ -425,6 +426,41 @@ fn markNextTickDirty(ctx: ?*types.JSContextRef, function: ?*types.JSObject, this
     const c = ctx orelse return null;
     if (owner(c)) |loop| {
         loop.post_microtask_dirty = true;
+    }
+    return api.JSValueMakeUndefined(c);
+}
+
+fn sleepSync(ctx: ?*types.JSContextRef, function: ?*types.JSObject, this: ?*types.JSObject, count: usize, args: [*c]const ?*types.JSValue, exception: api.ExceptionRef) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    if (count >= 1) {
+        if (args[0]) |v| {
+            const ms = api.JSValueToNumber(c, v, exception);
+            if (std.math.isFinite(ms) and ms > 0) {
+                const clamped_ms = @min(ms, 2_147_483_647.0);
+                if (comptime builtin.os.tag == .windows) {
+                    const whole_ms: u32 = @intFromFloat(@ceil(clamped_ms));
+                    std.os.windows.kernel32.Sleep(whole_ms);
+                } else {
+                    const total_ns: u64 = @intFromFloat(clamped_ms * @as(f64, std.time.ns_per_ms));
+                    var req: std.c.timespec = .{
+                        .sec = @intCast(total_ns / std.time.ns_per_s),
+                        .nsec = @intCast(total_ns % std.time.ns_per_s),
+                    };
+                    var rem: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+                    while (true) {
+                        const rc = std.c.nanosleep(&req, &rem);
+                        if (rc == 0) break;
+                        if (std.posix.errno(rc) == .INTR) {
+                            req = rem;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
     }
     return api.JSValueMakeUndefined(c);
 }

@@ -607,7 +607,27 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     return new Promise(resolve => timers.setTimeout(resolve, delay));
   };
   bunApi.sleepSync = function sleepSync(ms) {
-    const end = performance.now() + Math.max(0, Number(ms) || 0);
+    if (arguments.length < 1) {
+      const err = new TypeError("Not enough arguments to 'sleepSync'. Expected 1, got 0.");
+      err.code = 'ERR_MISSING_ARGS';
+      throw err;
+    }
+    if (typeof ms !== 'number') {
+      const err = new TypeError("Expected milliseconds to be a number for 'sleepSync'.");
+      err.code = 'ERR_INVALID_ARG_TYPE';
+      throw err;
+    }
+    if (Number.isNaN(ms) || ms === 0) return;
+    if (ms < 0) {
+      const err = new TypeError(`argument to sleepSync must not be negative, got ${ms}`);
+      err.code = 'ERR_INVALID_ARG_TYPE';
+      throw err;
+    }
+    if (typeof globalThis.__home_tool_sleep_sync === 'function') {
+      globalThis.__home_tool_sleep_sync(ms);
+      return;
+    }
+    const end = performance.now() + ms;
     while (performance.now() < end) {}
   };
   bunApi.nanoseconds = function nanoseconds() {

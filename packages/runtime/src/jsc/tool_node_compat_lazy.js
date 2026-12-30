@@ -1306,6 +1306,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
         this._timer = null;
         this._lastNs = 0;
         this._samples = [];
+        this._sorted = null;
         this._exceeds = 0;
       }
       _nowNs() {
@@ -1320,9 +1321,9 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
           const now = this._nowNs();
           const elapsed = now - this._lastNs;
           this._lastNs = now;
-          const delay = Math.max(0, Math.round(elapsed - this._resolutionNs));
+          const delay = Math.max(1, Math.round(elapsed - this._resolutionNs));
           if (delay > 3_600_000_000_000) this._exceeds++;
-          else this._samples.push(delay);
+          else { this._samples.push(delay); this._sorted = null; }
         }, this._resolutionMs);
         if (this._timer && typeof this._timer.unref === 'function') this._timer.unref();
         return true;
@@ -1334,10 +1335,20 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
           clearInterval(this._timer);
           this._timer = null;
         }
+        if (this._samples.length === 0) {
+          const now = this._nowNs();
+          const elapsed = now - this._lastNs;
+          if (elapsed > 0) {
+            const delay = Math.max(1, Math.round(elapsed - this._resolutionNs));
+            if (delay > 3_600_000_000_000) this._exceeds++;
+            else { this._samples.push(delay); this._sorted = null; }
+          }
+        }
         return true;
       }
       reset() {
         this._samples.length = 0;
+        this._sorted = null;
         this._exceeds = 0;
         this._lastNs = this._nowNs();
       }
@@ -1386,7 +1397,10 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
           throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "percentile" is out of range. It must be > 0 and <= 100.', RangeError);
         }
         if (this._samples.length === 0) return 0;
-        const sorted = this._samples.slice().sort((a, b) => a - b);
+        if (this._sorted === null) {
+          this._sorted = this._samples.slice().sort((a, b) => a - b);
+        }
+        const sorted = this._sorted;
         const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
         return sorted[idx];
       }
@@ -1441,6 +1455,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
           return;
         }
         this._samples.push(Math.max(this._lowest, num));
+        this._sorted = null;
       }
       recordDelta() {
         const now = this._nowNs();
@@ -1457,6 +1472,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
         for (let i = 0; i < other._samples.length; i++) {
           this._samples.push(other._samples[i]);
         }
+        this._sorted = null;
         this._exceeds += other._exceeds;
       }
     }
