@@ -2271,7 +2271,11 @@ test "Interner: large aggregate normalization retains caller storage across allo
             try T.expectEqualSlices(TypeId, &original, &members);
         }
     };
-    try T.checkAllAllocationFailures(T.allocator, Check.run, .{});
+    // Whether a buffer can grow in place depends on what the system mapped next
+    // to it, so on Linux the number of allocations varied between runs. Refuse
+    // it: every growth is then an allocation that can fail.
+    var moving = T.FailingAllocator.init(T.allocator, .{ .resize_fail_index = 0 });
+    try T.checkAllAllocationFailures(moving.allocator(), Check.run, .{});
 }
 
 test "Interner: union sort-and-dedup canonicalization" {
