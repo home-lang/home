@@ -21,6 +21,56 @@ fn milliTimestamp(io: std.Io) i64 {
     return std.Io.Clock.real.now(io).toMilliseconds();
 }
 
+const test_compiler: parallel_build.Compiler = .{ .compileFn = compileForTest };
+
+fn compileForTest(_: ?*anyopaque, allocator: std.mem.Allocator, module: parallel_build.Compiler.Module) !parallel_build.Compiler.Output {
+    const ir = try std.fmt.allocPrint(allocator, "ir of {s}: {s}", .{ module.name, module.source });
+    errdefer allocator.free(ir);
+    return .{ .ir = ir, .object = try std.fmt.allocPrint(allocator, "object of {s}: {s}", .{ module.name, module.source }) };
+}
+
+fn failToCompile(_: ?*anyopaque, _: std.mem.Allocator, _: parallel_build.Compiler.Module) !parallel_build.Compiler.Output {
+    return error.SyntaxError;
+}
+
+test "a module that was not compiled fails the build and is not cached" {
+    const test_dir = "test-not-compiled";
+    std.Io.Dir.cwd().createDir(testIo(), test_dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(testIo(), test_dir) catch {};
+    try createTestFile(test_dir, "main.home", "fn main() {}");
+
+    for ([_]?parallel_build.Compiler{ null, .{ .compileFn = failToCompile } }) |compiler| {
+        var builder = try parallel_build.ParallelBuilder.initWithIo(std.testing.allocator, 1, test_dir, "0.1.0-test", testIo());
+        defer builder.deinit();
+        builder.compiler = compiler;
+
+        try builder.addTask("main", "test-not-compiled/main.home", &.{});
+        try std.testing.expectError(error.BuildFailed, builder.build());
+        try std.testing.expectEqual(@as(usize, 1), builder.stats.failed_tasks);
+        try std.testing.expectEqual(@as(u64, 0), builder.getCacheStats().cache_stores);
+    }
+}
+
+test "the cache holds what the compiler returned" {
+    const test_dir = "test-compiled-output";
+    std.Io.Dir.cwd().createDir(testIo(), test_dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(testIo(), test_dir) catch {};
+    try createTestFile(test_dir, "main.home", "fn main() {}");
+
+    var builder = try parallel_build.ParallelBuilder.initWithIo(std.testing.allocator, 1, test_dir, "0.1.0-test", testIo());
+    defer builder.deinit();
+    builder.compiler = test_compiler;
+    try builder.addTask("main", "test-compiled-output/main.home", &.{});
+    try builder.build();
+
+    const entry = builder.ir_cache.get(builder.tasks.items[0].cache_key.?).?;
+    for ([_][]const u8{ entry.ir_path, entry.object_path }, [_][]const u8{ "ir of main: fn main() {}", "object of main: fn main() {}" }) |path, expected| {
+        const stored = try std.Io.Dir.cwd().readFileAlloc(testIo(), path, std.testing.allocator, .limited(1024));
+        defer std.testing.allocator.free(stored);
+        try std.testing.expectEqualStrings(expected, stored);
+    }
+}
+
 // Test incremental build with cache hits
 test "incremental build cache hits" {
     const allocator = std.testing.allocator;
@@ -44,6 +94,7 @@ test "incremental build cache hits" {
             testIo(),
         );
         defer builder.deinit();
+        builder.compiler = test_compiler;
 
         builder.verbose = true;
         builder.setAggressiveMode(true);
@@ -68,6 +119,7 @@ test "incremental build cache hits" {
             testIo(),
         );
         defer builder.deinit();
+        builder.compiler = test_compiler;
 
         builder.verbose = true;
 
@@ -103,6 +155,7 @@ test "cache invalidation on modification" {
             testIo(),
         );
         defer builder.deinit();
+        builder.compiler = test_compiler;
 
         try builder.addTask("module", "test-invalidation/module.home", &[_][]const u8{});
         try builder.build();
@@ -124,6 +177,7 @@ test "cache invalidation on modification" {
             testIo(),
         );
         defer builder.deinit();
+        builder.compiler = test_compiler;
 
         try builder.addTask("module", "test-invalidation/module.home", &[_][]const u8{});
         try builder.build();
@@ -163,6 +217,7 @@ test "parallel compilation with cache" {
         "0.1.0-test",
     );
     defer builder.deinit();
+    builder.compiler = test_compiler;
 
     builder.benchmark = true;
     builder.setAggressiveMode(true);
@@ -266,6 +321,7 @@ test "cache statistics" {
             testIo(),
         );
         defer builder.deinit();
+        builder.compiler = test_compiler;
 
         try builder.addTask("test", "test-stats/test.home", &[_][]const u8{});
         try builder.build();
@@ -284,6 +340,7 @@ test "cache statistics" {
             testIo(),
         );
         defer builder.deinit();
+        builder.compiler = test_compiler;
 
         try builder.addTask("test", "test-stats/test.home", &[_][]const u8{});
         try builder.build();

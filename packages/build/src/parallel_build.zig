@@ -84,6 +84,25 @@ pub const BuildTask = struct {
     }
 };
 
+/// Turns the source of one module into what the cache stores for it.
+/// Worker threads call it at the same time for different modules.
+pub const Compiler = struct {
+    context: ?*anyopaque = null,
+    /// The builder frees the returned buffers with `allocator`.
+    compileFn: *const fn (context: ?*anyopaque, allocator: std.mem.Allocator, module: Module) anyerror!Output,
+
+    pub const Module = struct {
+        name: []const u8,
+        path: []const u8,
+        source: []const u8,
+    };
+
+    pub const Output = struct {
+        ir: []u8,
+        object: []u8,
+    };
+};
+
 /// Build statistics for benchmarking
 pub const BuildStats = struct {
     total_tasks: usize,
@@ -190,6 +209,8 @@ pub const ParallelBuilder = struct {
     cache_dir: []const u8,
     compiler_version: []const u8,
     state_mutex: Mutex,
+    /// Without one, a module that is not in the cache fails to build.
+    compiler: ?Compiler = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -642,14 +663,54 @@ pub const ParallelBuilder = struct {
             return;
         }
 
-        // Cache miss - real compilation pipeline is not wired into ParallelBuilder;
-        // fail explicitly rather than poisoning the IR/object cache with ASCII path strings.
+        // Only real compiler output may enter the cache, so without a compiler
+        // a cache miss is a failure.
+        const compiler = self.compiler orelse {
+            if (self.verbose) {
+                std.debug.print("    \x1b[33m🔨 Cache miss - no compiler set\x1b[0m\n", .{});
+            }
+            return error.NoCompiler;
+        };
         if (self.verbose) {
-            std.debug.print("    \x1b[33m🔨 Cache miss - compiler backend not wired\x1b[0m\n", .{});
+            std.debug.print("    \x1b[33m🔨 Cache miss - compiling...\x1b[0m\n", .{});
         }
-        task.status = .Failed;
-        task.end_time = getMilliTimestamp();
-        return error.NotImplemented;
+        const output = compiler.compileFn(compiler.context, self.allocator, .{
+            .name = task.module_name,
+            .path = task.file_path,
+            .source = source[0..source_len],
+        }) catch |err| {
+            if (self.verbose) {
+                std.debug.print("    \x1b[31m✗ Failed to compile: {any}\x1b[0m\n", .{err});
+            }
+            return err;
+        };
+        defer {
+            self.allocator.free(output.ir);
+            self.allocator.free(output.object);
+        }
+
+        const completed_at = getMilliTimestamp();
+        {
+            self.state_mutex.lock();
+            defer self.state_mutex.unlock();
+            try self.ir_cache.put(
+                cache_key,
+                task.module_name,
+                task.file_path,
+                0, // mtime disabled - using hash-only caching
+                dep_hashes.items,
+                output.ir,
+                output.object,
+                completed_at - task.start_time,
+            );
+            self.stats.completed_tasks += 1;
+        }
+        task.status = .Completed;
+        task.end_time = completed_at;
+
+        if (self.verbose) {
+            std.debug.print("    \x1b[32m✓ Compiled in {d}ms\x1b[0m\n", .{task.duration()});
+        }
     }
 
     /// Analyze dependencies across all tasks
