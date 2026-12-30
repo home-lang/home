@@ -52,6 +52,14 @@ NATIVE_VERSION = "7.0.2"
 CLASSIC_VERSION = "5.7.3"
 FAILURE_LINES = 25
 
+# These controls were recorded below a directory with a tsconfig.json, which
+# TypeScript 7 rejects when files are named on the command line (TS5112).
+RECORDED_INSIDE_A_PROJECT = {
+    "test-ts-declaration-inference.py",
+    "test-ts-pretty-formatting.py",
+    "test-ts-syntax-maps.py",
+}
+
 
 def read_help(script: Path) -> str:
     _, help_out, help_err = run_captured([sys.executable, str(script), "--help"], timeout=60)
@@ -85,6 +93,11 @@ def run_suite(
     name = script.name if mode is None else f"{script.name} --mode {mode}"
     label = script.stem if mode is None else f"{script.stem}-{mode}"
     out_dir = out_root / label
+    if script.name in RECORDED_INSIDE_A_PROJECT:
+        project = out_root / "inside-a-project"
+        project.mkdir(exist_ok=True)
+        (project / "tsconfig.json").write_text('{"files": []}\n', encoding="utf-8")
+        out_dir = project / label
     cmd = [sys.executable, str(script)]
     if mode is not None:
         cmd += ["--mode", mode]
