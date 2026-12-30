@@ -83,18 +83,37 @@ jobs:
       - name: Test the run guard on this platform
         run: python3 scripts/tests/test-run-bounded-linux.py
       - name: Build the production TypeScript CLI
+        id: build
         run: perl scripts/run-bounded.pl 1800 zig build home-tsc -Doptimize=ReleaseFast -Dhome-tsc-strip=true -Denable_jsc=false -j1 --summary all
-      - name: Test compiler modules and CLI stream contracts
-        run: |
-          perl scripts/run-bounded.pl 1200 zig build test-tsc-streams -Doptimize=ReleaseFast -Dhome-tsc-strip=true -Denable_jsc=false -j1 --summary all
-          perl scripts/run-bounded.pl 600 zig build test -Dfilter=ts_cli -Denable_jsc=false -j1 --summary all
-          perl scripts/run-bounded.pl 600 zig build test -Dfilter=tsc_main -Denable_jsc=false -j1 --summary all
-          perl scripts/run-bounded.pl 600 zig build test -Dfilter=tsconfig -Denable_jsc=false -j1 --summary all
-          perl scripts/run-bounded.pl 600 zig build test -Dfilter=tsc_streams -Denable_jsc=false -j1 --summary all
-          perl scripts/run-bounded.pl 600 zig build test -Dfilter=ts_program -Denable_jsc=false -j1 --summary all
-          perl scripts/run-bounded.pl 600 zig build test -Dfilter=ts_parser -Denable_jsc=false -j1 --summary all
-          perl scripts/run-bounded.pl 900 zig build test -Dfilter=ts_checker -Denable_jsc=false -j1 --summary all
+      # Each check below runs whenever the build succeeded, so one failure does
+      # not hide the results of the others. Any failure still fails the job.
+      - name: Test CLI stream contracts
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: perl scripts/run-bounded.pl 1200 zig build test-tsc-streams -Doptimize=ReleaseFast -Dhome-tsc-strip=true -Denable_jsc=false -j1 --summary all
+      - name: Test ts_cli
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: perl scripts/run-bounded.pl 600 zig build test -Dfilter=ts_cli -Denable_jsc=false -j1 --summary all
+      - name: Test tsc_main
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: perl scripts/run-bounded.pl 600 zig build test -Dfilter=tsc_main -Denable_jsc=false -j1 --summary all
+      - name: Test tsconfig
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: perl scripts/run-bounded.pl 600 zig build test -Dfilter=tsconfig -Denable_jsc=false -j1 --summary all
+      - name: Test tsc_streams
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: perl scripts/run-bounded.pl 600 zig build test -Dfilter=tsc_streams -Denable_jsc=false -j1 --summary all
+      - name: Test ts_program
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: perl scripts/run-bounded.pl 600 zig build test -Dfilter=ts_program -Denable_jsc=false -j1 --summary all
+      - name: Test ts_parser
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: perl scripts/run-bounded.pl 600 zig build test -Dfilter=ts_parser -Denable_jsc=false -j1 --summary all
+      - name: Test ts_checker
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: perl scripts/run-bounded.pl 900 zig build test -Dfilter=ts_checker -Denable_jsc=false -j1 --summary all
       - name: Install isolated TypeScript 7.0.2 reference compiler
+        id: reference
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           mkdir -p "$RUNNER_TEMP/home-ts-reference"
           printf '{"name":"home-ts-reference","private":true,"dependencies":{"typescript":"7.0.2"}}\n' > "$RUNNER_TEMP/home-ts-reference/package.json"
@@ -104,6 +123,7 @@ jobs:
             (cd "$RUNNER_TEMP/home-ts-reference" && bun install --ignore-scripts)
           fi
       - name: Run all 30 TypeScript CLI compatibility suites
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
         run: |
           perl scripts/run-bounded.pl 1500 python3 scripts/run-ts-cli-compat.py \
             --home zig-out/bin/home-tsc \
