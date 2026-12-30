@@ -211576,7 +211576,9 @@ pub const Checker = struct {
         const infers_return = function.return_type == hir_mod.none_node_id;
         if (infers_return and !function.flags.is_async and self.hir.kindOf(function.body) == .array_literal) {
             const before_elements = self.diagnostics.items.len;
-            if (try self.tryReportArrayLiteralTupleReturnElementMismatch(function.body, target_return)) {
+            if (try self.tryReportArrayLiteralTupleReturnElementMismatch(function.body, target_return) or
+                try self.tryReportArrayLiteralArrayElementMismatch(function.body, target_return))
+            {
                 const start = self.removeReturnRelationDiagnostics(function.body, arg_node, before_elements);
                 for (self.diagnostics.items[start..]) |*diagnostic| diagnostic.return_relation_owner = arg_node;
                 return true;
@@ -212127,6 +212129,13 @@ pub const Checker = struct {
             try self.contextualPromiseMembersAssignable(source_ret, target_ret))
         {
             return true;
+        }
+        // The members of an array or a dictionary leave out its elements.
+        if ((self.interner.objectNumberIndex(target_ret) != types.Primitive.none or
+            self.interner.objectStringIndex(target_ret) != types.Primitive.none) and
+            !self.containsFreeTypeParameter(source_ret) and !self.containsFreeTypeParameter(target_ret))
+        {
+            return self.checkerAssignableTo(source_ret, target_ret);
         }
         return try self.presentObjectMembersAssignable(source_ret, target_ret);
     }
@@ -336698,4 +336707,18 @@ test "checker: a nullable property does not take another instance of its generic
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
     try T.expectEqualStrings("Type 'P<string>' is not assignable to type 'P<number>'.", b.base.checker.diagnostics.items[0].message);
+}
+
+test "checker: a callback that returns the wrong array is rejected" {
+    const b = try newBoundSetup(
+        \\declare function f(g: (p: string[]) => string[]): void; f(p => p); f(p => []); f(p => { return [...p, "a"]; }); f(p => { if (p.length) return []; return ["b"]; }); f(p => { return p.map(x => x + "a"); });
+        \\declare function d(g: (n: number) => Record<string, number>): void; d(n => ({ a: n })); d(n => { return { a: 1, b: n }; }); declare function u<T>(g: () => T[]): T; u(() => { return [1]; }).toFixed();
+        \\f(p => { return p.map(x => x.length); });
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
