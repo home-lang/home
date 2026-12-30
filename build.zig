@@ -43,6 +43,18 @@ fn macosSdkPath(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
         std.debug.panic("could not locate macOS SDK via xcrun; is Xcode installed?", .{});
 }
 
+/// Link the system SQLite of macOS. Zig looks through the SDK by itself only for
+/// a native target, so a cross build (Intel from Apple silicon) needs its paths,
+/// for the frameworks that are linked next to SQLite too.
+fn linkMacosSqlite(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    if (b.graph.host.result.os.tag == .macos and !target.query.isNative()) {
+        const sdk = macosSdkPath(b, target);
+        module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "lib" }) });
+        module.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System", "Library", "Frameworks" }) });
+    }
+    module.linkSystemLibrary("sqlite3", .{});
+}
+
 /// Helper function to create a package module with optional zig-test-framework
 fn createPackage(
     b: *std.Build,
@@ -750,7 +762,7 @@ pub fn build(b: *std.Build) void {
         database_pkg.addImport("c", sqlite_c.createModule());
         database_pkg.link_libc = true;
         if (target.result.os.tag == .macos) {
-            database_pkg.linkSystemLibrary("sqlite3", .{});
+            linkMacosSqlite(b, database_pkg, target);
         } else {
             database_pkg.addCSourceFile(.{
                 .file = b.path("packages/database/vendor/sqlite3.c"),
@@ -964,7 +976,7 @@ pub fn build(b: *std.Build) void {
         tool_sqlite_native_pkg.addImport("c", database_pkg.import_table.get("c").?);
         tool_sqlite_native_pkg.link_libc = true;
         if (target.result.os.tag == .macos) {
-            tool_sqlite_native_pkg.linkSystemLibrary("sqlite3", .{});
+            linkMacosSqlite(b, tool_sqlite_native_pkg, target);
         } else {
             tool_sqlite_native_pkg.addCSourceFile(.{
                 .file = b.path("packages/database/vendor/sqlite3.c"),
@@ -1112,7 +1124,7 @@ pub fn build(b: *std.Build) void {
                 exe.root_module.linkFramework("JavaScriptCore", .{});
             }
             if (target.result.os.tag == .macos) {
-                exe.root_module.linkSystemLibrary("sqlite3", .{});
+                linkMacosSqlite(b, exe.root_module, target);
             }
             if (target.result.os.tag == .windows) {
                 exe.root_module.linkSystemLibrary("ws2_32", .{});
@@ -6526,7 +6538,7 @@ pub fn build(b: *std.Build) void {
             } else if (target.result.os.tag == .macos) {
                 debug_exe.root_module.linkFramework("JavaScriptCore", .{});
             }
-            if (target.result.os.tag == .macos) debug_exe.root_module.linkSystemLibrary("sqlite3", .{});
+            if (target.result.os.tag == .macos) linkMacosSqlite(b, debug_exe.root_module, target);
         }
     }
     debug_exe.root_module.addImport("build_options", build_options_module);
@@ -6619,7 +6631,7 @@ pub fn build(b: *std.Build) void {
             } else if (target.result.os.tag == .macos) {
                 release_safe_exe.root_module.linkFramework("JavaScriptCore", .{});
             }
-            if (target.result.os.tag == .macos) release_safe_exe.root_module.linkSystemLibrary("sqlite3", .{});
+            if (target.result.os.tag == .macos) linkMacosSqlite(b, release_safe_exe.root_module, target);
         }
     }
     release_safe_exe.root_module.addImport("macros", macros_pkg);
@@ -6680,7 +6692,7 @@ pub fn build(b: *std.Build) void {
             } else if (target.result.os.tag == .macos) {
                 release_small_exe.root_module.linkFramework("JavaScriptCore", .{});
             }
-            if (target.result.os.tag == .macos) release_small_exe.root_module.linkSystemLibrary("sqlite3", .{});
+            if (target.result.os.tag == .macos) linkMacosSqlite(b, release_small_exe.root_module, target);
         }
     }
     release_small_exe.root_module.addImport("macros", macros_pkg);
@@ -6746,7 +6758,7 @@ pub fn build(b: *std.Build) void {
             } else if (target.result.os.tag == .macos) {
                 release_fast_exe.root_module.linkFramework("JavaScriptCore", .{});
             }
-            if (target.result.os.tag == .macos) release_fast_exe.root_module.linkSystemLibrary("sqlite3", .{});
+            if (target.result.os.tag == .macos) linkMacosSqlite(b, release_fast_exe.root_module, target);
         }
     }
     release_fast_exe.root_module.addImport("macros", macros_pkg);
