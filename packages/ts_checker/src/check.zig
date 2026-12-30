@@ -200543,7 +200543,14 @@ pub const Checker = struct {
                 continue;
             }
             const constraint = self.substituteType(raw_constraint, subs) catch raw_constraint;
-            if (self.containsFreeTypeParameter(constraint) and !self.interner.isSignature(constraint)) continue;
+            if (self.containsFreeTypeParameter(constraint) and !self.interner.isSignature(constraint)) {
+                if (try self.genericKeysRejectArgument(args[i], arg_types[i], constraint)) {
+                    const msg = (try self.formatUnconstrainedGenericArgument(arg_types[i], constraint)) orelse
+                        try self.formatArgumentNotAssignable(arg_types[i], constraint, i);
+                    try self.report(args[i], TsCodes.argument_type_mismatch, msg);
+                }
+                continue;
+            }
             if (self.hir.kindOf(args[i]) == .array_literal and
                 try self.arrayLiteralAssignableToTarget(args[i], constraint)) continue;
             var arg_t = arg_types[i];
@@ -200631,6 +200638,25 @@ pub const Checker = struct {
                 .message = msg,
             });
         }
+    }
+
+    /// Inside a generic class or function, a key fits `keyof T` only when it
+    /// fits the keys of what `T` extends.
+    fn genericKeysRejectArgument(self: *Checker, arg: NodeId, arg_t: TypeId, keys_t: TypeId) CheckError!bool {
+        const operand = self.directKeyofOperand(keys_t) orelse return false;
+        if (!self.interner.isDirectTypeParameter(operand) or self.thisTypeMarkerConstraint(operand) != null) return false;
+        const name = self.typeParameterName(operand) orelse return false;
+        if (!self.nameHasEnclosingTypeParameter(name, arg)) return false;
+        if (self.hir.kindOf(arg) == .spread or self.typeIsAnyLike(arg_t) or arg_t == types.Primitive.none or
+            arg_t == types.Primitive.never or self.containsFreeTypeParameter(arg_t)) return false;
+        const key_t = try self.expressionLiteralType(arg, arg_t);
+        if (self.stringLiteralValueFromType(key_t)) |key| {
+            if (try self.stringLiteralSatisfiesKnownKeyof(key, keys_t)) return false;
+        }
+        const constraint = self.typeParameterConstraint(operand) orelse return true;
+        if (constraint == types.Primitive.unknown) return true;
+        if (self.typeIsAnyLike(constraint) or self.containsFreeTypeParameter(constraint)) return false;
+        return !try self.checkerAssignableTo(key_t, try self.keyofTypeFromOperand(constraint));
     }
 
     fn strictNullishInferenceExcludedByConstraint(
@@ -336407,5 +336433,19 @@ test "checker: an object pattern inside an array pattern is checked" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: generic code cannot pass a plain string for a key of its type parameter" {
+    const b = try newBoundSetup(
+        \\class E<T extends { a: number }> { set<K extends keyof T>(k: K, v: T[K]) { } all(k: keyof T, v: T[keyof T]) { this.set(k, v); } one<J extends keyof T>(k: J, v: T[J]) { this.set(k, v); } has(k: keyof T) { } }
+        \\declare function p<O, K extends keyof O>(o: O, k: K): O[K]; function f<O extends { x: number }>(o: O) { p(o, "x"); const k = Object.keys(o) as (keyof O)[]; k.map(q => p(o, q)); } p({ x: 1 }, "x");
+        \\function g<O>(o: O) { p(o, "x"); }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
 }
