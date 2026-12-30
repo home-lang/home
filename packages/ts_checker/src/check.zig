@@ -136875,7 +136875,9 @@ pub const Checker = struct {
                                     if ((phase == 0) == is_contextual_callback) continue;
                                     const param_t = param_ts[i];
                                     if (param_t >= self.interner.pool.typeCount()) continue;
-                                    if (self.parameterInfersAsCallback(param_t, arg_types.items[i])) {
+                                    const evidence_t = try self.callbackArgumentInferenceType(args[i], arg_types.items[i], param_t, &call_subs);
+                                    arg_types.items[i] = evidence_t;
+                                    if (self.parameterInfersAsCallback(param_t, evidence_t)) {
                                         const param_pred = self.signature_param_predicates.get(.{
                                             .signature = effective_callee_t,
                                             .param_index = @intCast(i),
@@ -136883,7 +136885,7 @@ pub const Checker = struct {
                                         if (self.callbackHasQualifiedTypeofInstantiationReturn(args[i])) continue;
                                         const arg_has_own_type_params = self.isContextualFunctionExpressionLike(args[i]) and
                                             hir_mod.fnDeclOf(self.hir, args[i]).type_params_len != 0;
-                                        var inference_arg_t = arg_types.items[i];
+                                        var inference_arg_t = evidence_t;
                                         if (phase == 1 and is_contextual_callback and !arg_has_own_type_params) {
                                             // Ordinary arguments have already fixed every type parameter they can.
                                             // Recheck a context-sensitive callback against that partially
@@ -136953,7 +136955,7 @@ pub const Checker = struct {
                                         }
                                         self.object_inference_pass = if (n > 1 and argument_bit != 0) .plain else .all;
                                         self.object_inference_deferred = false;
-                                        try self.inferFromArgument(param_t, arg_types.items[i], args[i], &call_subs);
+                                        try self.inferFromArgument(param_t, evidence_t, args[i], &call_subs);
                                         if (self.object_inference_deferred) deferred_object_mask |= argument_bit;
                                     }
                                 }
@@ -194661,6 +194663,20 @@ pub const Checker = struct {
         return self.interner.pool.flagsOf(arg_t).is_signature or self.firstSignatureType(arg_t) != null;
     }
 
+    fn callbackArgumentInferenceType(
+        self: *Checker,
+        arg: NodeId,
+        arg_t: TypeId,
+        param_t: TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!TypeId {
+        if (arg == hir_mod.none_node_id or self.hir.kindOf(arg) != .call_expr) return arg_t;
+        if (!self.interner.isSignature(arg_t)) return arg_t;
+        const callback_t = self.firstSignatureType(param_t) orelse return arg_t;
+        const expected_t = self.substituteType(callback_t, subs) catch callback_t;
+        return (try self.wrapperCallTypeForCallback(arg, arg_t, expected_t)) orelse arg_t;
+    }
+
     fn inferCallSubstitutions(
         self: *Checker,
         sig: TypeId,
@@ -194700,7 +194716,7 @@ pub const Checker = struct {
                 // signature-typed params entirely, losing the higher-
                 // order rest-tuple inference.
                 const param_t = param_ts[i];
-                const arg_t = arg_types[i];
+                const arg_t = try self.callbackArgumentInferenceType(args[i], arg_types[i], param_t, subs);
                 if (param_t >= self.interner.pool.typeCount() or arg_t >= self.interner.pool.typeCount()) continue;
                 if (self.parameterInfersAsCallback(param_t, arg_t)) {
                     const predicate = self.signature_param_predicates.get(.{
@@ -194709,7 +194725,7 @@ pub const Checker = struct {
                     });
                     if (try self.inferFromPredicateSignatureArgument(param_t, predicate, args[i], arg_t, subs)) continue;
                     if (self.interner.pool.flagsOf(arg_t).is_signature) {
-                        try self.inferFromPair(param_ts[i], arg_types[i], subs);
+                        try self.inferFromPair(param_t, arg_t, subs);
                     } else if (self.signatureIsConstruct(param_t)) {
                         _ = try self.inferFromConstructSignatureArgument(param_t, arg_t, subs);
                     } else {
@@ -194765,7 +194781,7 @@ pub const Checker = struct {
                 // variadic rest type-params. See the rest-signature
                 // branch above for the rationale.
                 const param_t = param_ts[i];
-                const arg_t = arg_types[i];
+                const arg_t = try self.callbackArgumentInferenceType(args[i], arg_types[i], param_t, subs);
                 if (param_t >= self.interner.pool.typeCount() or arg_t >= self.interner.pool.typeCount()) continue;
                 if (self.parameterInfersAsCallback(param_t, arg_t)) {
                     const predicate = self.signature_param_predicates.get(.{
@@ -337038,5 +337054,18 @@ test "checker: a wrapper returning its callback type types the callback from the
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a call infers from the resolved type of a wrapped callback" {
+    const b = try newBoundSetup(
+        \\interface P<T> { then<R>(f: (v: T) => R): P<R>; } declare const p: P<number>; const tap = <T>(f: (x: T) => void) => (x: T): T => { f(x); return x; }; p.then(tap(x => { x.toFixed(); })).then(n => n + 1); const q: P<number> = p.then(tap(x => { x.toFixed(); }));
+        \\const w: P<string> = p.then(tap(x => { x.toFixed(); }));
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
