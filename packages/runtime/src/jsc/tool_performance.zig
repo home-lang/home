@@ -20,6 +20,15 @@ extern "c" fn JSC__VM__heapSize(vm_ref: ?*anyopaque) usize;
 extern "c" fn JSC__VM__blockBytesAllocated(vm_ref: ?*anyopaque) usize;
 extern "c" fn JSC__VM__externalMemorySize(vm_ref: ?*anyopaque) usize;
 
+const glibc_trim = if (builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu()) struct {
+    extern "c" fn malloc_trim(pad: usize) c_int;
+    fn trim() void {
+        _ = malloc_trim(0);
+    }
+} else struct {
+    fn trim() void {}
+};
+
 fn setProp(ctx: *types.JSContextRef, obj: *types.JSObject, name: [:0]const u8, val: ?*types.JSValue) void {
     const key = api.JSStringCreateWithUTF8CString(name.ptr) orelse return;
     defer api.JSStringRelease(key);
@@ -191,6 +200,7 @@ fn gcRunNative(ctx: ?*types.JSContextRef, _: ?*types.JSObject, _: ?*types.JSObje
     } else {
         api.JSGarbageCollect(c);
     }
+    glibc_trim.trim();
     const s = readOsMemorySample();
     const obj = api.JSObjectMake(c, null, null) orelse return api.JSValueMakeNull(c);
     setProp(c, obj, "epoch", api.JSValueMakeNumber(c, @floatFromInt(epoch)));

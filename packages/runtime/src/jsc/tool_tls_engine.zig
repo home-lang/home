@@ -27,7 +27,7 @@ pub const ContextOptions = tls.context.Options;
 const Store = tls.verify.Store;
 const Certificate = tls.x509.Certificate;
 
-const gpa = std.heap.smp_allocator;
+const gpa = if (builtin.link_libc) std.heap.c_allocator else std.heap.smp_allocator;
 
 // Roots.
 

@@ -1363,6 +1363,15 @@ fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u
 
 threadlocal var active: ?*Host = null;
 
+const glibc_trim = if (builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu()) struct {
+    extern "c" fn malloc_trim(pad: usize) c_int;
+    fn trim() void {
+        _ = malloc_trim(0);
+    }
+} else struct {
+    fn trim() void {}
+};
+
 pub const Host = struct {
     allocator: std.mem.Allocator,
     ctx: *JSContextRef,
@@ -2021,6 +2030,7 @@ pub const Host = struct {
                     if (self.had_explicit_gc) {
                         self.had_explicit_gc = false;
                         api.JSGarbageCollect(self.ctx);
+                    glibc_trim.trim();
                         if (comptime @import("build_options").use_zig_js) {
                             var fin_exc: ?*types.JSValue = null;
                             _ = api.ZJSEvaluateScriptUTF8(self.ctx, "", 0, null, null, 1, &fin_exc);
@@ -2085,6 +2095,7 @@ pub const Host = struct {
                     self.gc_work_ops = 0;
                     self.last_gc_ms = nowMs();
                     api.JSGarbageCollect(self.ctx);
+                    glibc_trim.trim();
                     if (comptime @import("build_options").use_zig_js) {
                         var fin_exc: ?*types.JSValue = null;
                         _ = api.ZJSEvaluateScriptUTF8(self.ctx, "", 0, null, null, 1, &fin_exc);
@@ -2105,6 +2116,7 @@ pub const Host = struct {
                     self.gc_work_ops = 0;
                     self.last_gc_ms = now;
                     api.JSGarbageCollect(self.ctx);
+                    glibc_trim.trim();
                     if (comptime @import("build_options").use_zig_js) {
                         var fin_exc: ?*types.JSValue = null;
                         _ = api.ZJSEvaluateScriptUTF8(self.ctx, "", 0, null, null, 1, &fin_exc);
