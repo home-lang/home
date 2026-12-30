@@ -354,6 +354,19 @@ fn rewritePaths(gpa: std.mem.Allocator, input: []const u8, repo_root: []const u8
     const needle = try std.mem.concat(gpa, u8, &.{ repo_root, "/" });
     defer gpa.free(needle);
 
+    if (comptime std.fs.path.sep == '\\') {
+        // Snapshots name files with `/`, so spell the rest of each path that way.
+        const native = try std.mem.concat(gpa, u8, &.{ repo_root, "\\" });
+        defer gpa.free(native);
+        const output = try std.mem.replaceOwned(u8, gpa, input, native, "<repo>/");
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, output, pos, "<repo>/")) |start| {
+            pos = std.mem.indexOfAnyPos(u8, output, start, " \t\r\n\"'`") orelse output.len;
+            std.mem.replaceScalar(u8, output[start..pos], '\\', '/');
+        }
+        return output;
+    }
+
     return std.mem.replaceOwned(u8, gpa, input, needle, "<repo>/");
 }
 
