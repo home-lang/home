@@ -159761,6 +159761,21 @@ pub const Checker = struct {
                 }
                 return;
             }
+            // `while ((match = pattern.exec(text)))` tests the value it assigns.
+            if (a.op == null and self.hir.kindOf(a.target) == .identifier) {
+                try self.applyTypeGuard(a.value, when_true);
+                var assigned_t = self.hir.typeOf(a.value);
+                if (assigned_t == types.Primitive.none) assigned_t = try self.checkExpression(a.value);
+                if (self.typeIsAnyLike(assigned_t)) assigned_t = self.typeOfIdentifier(a.target);
+                const narrowed = if (when_true)
+                    try self.logicalOrTruthyType(assigned_t)
+                else
+                    try self.logicalAndFalsyType(assigned_t);
+                if (narrowed != types.Primitive.none) {
+                    try self.recordNarrow(hir_mod.identifierOf(self.hir, a.target).name, narrowed);
+                }
+                return;
+            }
         }
         // Bare-identifier truthiness narrowing: `if (x)` / `!x`.
         // Both branches use the logical-expression partitioners. In
@@ -336139,4 +336154,17 @@ test "checker: a callback that can end without a value does not fit one that ret
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: an assignment in a condition narrows its target" {
+    const b = try newBoundSetup(
+        \\type M = { v: number }; declare function next(): M | null; let m: M | null; while ((m = next())) m.v.toFixed(); if ((m = next())) { m.v.toFixed(); } for (; (m = next()); ) m.v.toFixed(); let k: M | null; if ((k = next()) && k.v) k.v.toFixed(); function f() { let n: M | null; while ((n = next()) !== null) n.v.toFixed(); let o: M | undefined | null; if (!(o = next())) return 0; return o.v; } f().toFixed();
+        \\if ((m = next())) { const bad: string = m.v; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
