@@ -262,6 +262,9 @@ test "codegen: match expression fallthrough emits a non-returning panic" {
 }
 
 test "codegen: unmatched match expression executable exits instead of returning zero" {
+    // NativeTarget has no Windows executables, so there is nothing to run there.
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+
     const allocator = testing.allocator;
     const source =
         \\fn main() -> i32 {
@@ -1293,11 +1296,20 @@ test "regalloc #801: NativeCodegen adopts LinearScanAllocator for callee-saved x
     try testing.expect(codegen.NativeCodegen.calleeSavedRegForSlot(slot0) != null);
 }
 
+/// A path in `tmp` that the code generators can write to on every host. Caller frees it.
+fn temporaryPath(tmp: testing.TmpDir, name: []const u8) ![]u8 {
+    const directory = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(directory);
+    return std.fs.path.join(testing.allocator, &.{ directory, name });
+}
+
 test "format #796: ELF64 and Mach-O x86_64 emit PIE (ET_DYN / MH_PIE), symbols, and DWARF v4" {
     const allocator = testing.allocator;
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
 
     const code = [_]u8{ 0x55, 0x48, 0x89, 0xE5, 0x31, 0xC0, 0x5D, 0xC3 };
     const syms = [_]codegen.dwarf.FuncSymbol{
@@ -1309,8 +1321,8 @@ test "format #796: ELF64 and Mach-O x86_64 emit PIE (ET_DYN / MH_PIE), symbols, 
     };
 
     // 1. ELF64 x86_64 PIE executable (e_type == ET_DYN == 3) + DWARF sections
-    const elf_path = "/tmp/home_796_pie_x64.elf";
-    defer std.Io.Dir.cwd().deleteFile(io, elf_path) catch {};
+    const elf_path = try temporaryPath(tmp, "home_796_pie_x64.elf");
+    defer allocator.free(elf_path);
     var ew = codegen.elf.ElfWriter.init(allocator, &code, &.{});
     ew.io = io;
     ew.symbols = &syms;
@@ -1329,16 +1341,16 @@ test "format #796: ELF64 and Mach-O x86_64 emit PIE (ET_DYN / MH_PIE), symbols, 
     try testing.expect(std.mem.indexOf(u8, elf_bytes, "sample.home") != null);
 
     // 2. ELF64 relocatable object (e_type == ET_REL == 1)
-    const elf_obj_path = "/tmp/home_796_obj_x64.o";
-    defer std.Io.Dir.cwd().deleteFile(io, elf_obj_path) catch {};
+    const elf_obj_path = try temporaryPath(tmp, "home_796_obj_x64.o");
+    defer allocator.free(elf_obj_path);
     try ew.writeObject(elf_obj_path);
     const elf_obj_bytes = try std.Io.Dir.cwd().readFileAlloc(io, elf_obj_path, allocator, std.Io.Limit.limited(1024 * 1024));
     defer allocator.free(elf_obj_bytes);
     try testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, elf_obj_bytes[16..18], .little)); // ET_REL
 
     // 3. Mach-O x86_64 PIE executable (flags & MH_PIE != 0) + __DWARF
-    const macho_path = "/tmp/home_796_pie_x64.macho";
-    defer std.Io.Dir.cwd().deleteFile(io, macho_path) catch {};
+    const macho_path = try temporaryPath(tmp, "home_796_pie_x64.macho");
+    defer allocator.free(macho_path);
     var mw = codegen.macho.MachOWriter.init(allocator, &code, &.{});
     mw.io = io;
     mw.symbols = &syms;
@@ -1566,6 +1578,8 @@ test "cross-compile #795: --target=x86_64-linux, aarch64-linux, x86_64-macos, aa
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
 
     const source =
         \\fn compute(a: i64, b: i64): i64 {
@@ -1587,8 +1601,8 @@ test "cross-compile #795: --target=x86_64-linux, aarch64-linux, x86_64-macos, aa
     try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
 
     // 1. Cross-compile for x86_64-linux (ELF64 ET_DYN, EM_X86_64, Linux syscalls 1 & 60, ZERO macOS 0x2000001).
-    const linux_x64_path = "/tmp/home_795_x86_64_linux";
-    defer std.Io.Dir.cwd().deleteFile(io, linux_x64_path) catch {};
+    const linux_x64_path = try temporaryPath(tmp, "home_795_x86_64_linux");
+    defer allocator.free(linux_x64_path);
     {
         var tr = codegen.TypeRegistry.init(allocator);
         defer tr.deinit();
@@ -1617,8 +1631,8 @@ test "cross-compile #795: --target=x86_64-linux, aarch64-linux, x86_64-macos, aa
     } else |_| {}
 
     // 2. Cross-compile for aarch64-linux (ELF64 ET_DYN, EM_AARCH64, Linux `svc #0`, ZERO Darwin `svc #0x80`).
-    const linux_arm64_path = "/tmp/home_795_aarch64_linux";
-    defer std.Io.Dir.cwd().deleteFile(io, linux_arm64_path) catch {};
+    const linux_arm64_path = try temporaryPath(tmp, "home_795_aarch64_linux");
+    defer allocator.free(linux_arm64_path);
     {
         var cg = codegen.Aarch64NativeCodegen.init(allocator, program);
         defer cg.deinit();
@@ -1646,8 +1660,8 @@ test "cross-compile #795: --target=x86_64-linux, aarch64-linux, x86_64-macos, aa
     } else |_| {}
 
     // 3. Cross-compile for x86_64-macos (Mach-O CPU_TYPE_X86_64, MH_PIE, macOS syscalls).
-    const macos_x64_path = "/tmp/home_795_x86_64_macos";
-    defer std.Io.Dir.cwd().deleteFile(io, macos_x64_path) catch {};
+    const macos_x64_path = try temporaryPath(tmp, "home_795_x86_64_macos");
+    defer allocator.free(macos_x64_path);
     {
         var tr = codegen.TypeRegistry.init(allocator);
         defer tr.deinit();
@@ -1666,8 +1680,8 @@ test "cross-compile #795: --target=x86_64-linux, aarch64-linux, x86_64-macos, aa
     try testing.expect(std.mem.indexOf(u8, mx_bytes, &macos_exit_le) != null);
 
     // 4. Cross-compile for aarch64-macos (Mach-O CPU_TYPE_ARM64, MH_PIE, libSystem linkage).
-    const macos_arm64_path = "/tmp/home_795_aarch64_macos";
-    defer std.Io.Dir.cwd().deleteFile(io, macos_arm64_path) catch {};
+    const macos_arm64_path = try temporaryPath(tmp, "home_795_aarch64_macos");
+    defer allocator.free(macos_arm64_path);
     {
         var cg = codegen.Aarch64NativeCodegen.init(allocator, program);
         defer cg.deinit();
@@ -1703,6 +1717,8 @@ test "http server #799: natively compile Home HTTP server using std/http, serve 
     var threaded = std.Io.Threaded.init(allocator, .{ .environ = std.testing.environ });
     defer threaded.deinit();
     const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
 
     // 1. Cross-compile examples/http_server.home (which imports std/http) to x86_64-linux ELF64 PIE.
     const example_src = try std.Io.Dir.cwd().readFileAlloc(io, "examples/http_server.home", allocator, std.Io.Limit.limited(1024 * 1024));
@@ -1717,8 +1733,8 @@ test "http server #799: natively compile Home HTTP server using std/http, serve 
         const program = try parser.parse();
         try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
 
-        const linux_http_bin = "/tmp/home_799_http_server_x86_64_linux";
-        defer std.Io.Dir.cwd().deleteFile(io, linux_http_bin) catch {};
+        const linux_http_bin = try temporaryPath(tmp, "home_799_http_server_x86_64_linux");
+        defer allocator.free(linux_http_bin);
         var tr = codegen.TypeRegistry.init(allocator);
         defer tr.deinit();
         var cg = codegen.NativeCodegen.init(allocator, program, null, &tr);
