@@ -109224,6 +109224,13 @@ pub const Checker = struct {
         return source_t == types.Primitive.number_t or self.numericEnumUnionIncludesNumber(source_t);
     }
 
+    /// Whether two types of the same name have different type arguments.
+    fn typeArgumentsDiffer(self: *Checker, a: TypeId, b: TypeId) bool {
+        const a_args = self.alias_type_args.get(a) orelse return false;
+        const b_args = self.alias_type_args.get(b) orelse return false;
+        return !std.mem.eql(TypeId, a_args, b_args);
+    }
+
     fn namedObjectIsTargetUnionMember(self: *Checker, source_t: TypeId, target_t: TypeId) bool {
         if (source_t >= self.interner.pool.typeCount() or target_t >= self.interner.pool.typeCount()) return false;
         const source_flags = self.interner.pool.flagsOf(source_t);
@@ -109242,7 +109249,7 @@ pub const Checker = struct {
             if (!member_flags.is_object_type or member_flags.is_union or member_flags.is_intersection) continue;
             if (source_name) |name| {
                 if (self.namedTypeForId(member)) |member_name| {
-                    if (name == member_name) return true;
+                    if (name == member_name and !self.typeArgumentsDiffer(source_t, member)) return true;
                 }
             }
             if (source_display) |display| {
@@ -224581,9 +224588,9 @@ pub const Checker = struct {
         if (target >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(target).is_union) return null;
         const members = self.interner.unionMembers(target);
         if (members.len != 2) return null;
-        const defined = if (members[0] == types.Primitive.undefined_t)
+        const defined = if (members[0] == types.Primitive.undefined_t or members[0] == types.Primitive.null_t)
             members[1]
-        else if (members[1] == types.Primitive.undefined_t)
+        else if (members[1] == types.Primitive.undefined_t or members[1] == types.Primitive.null_t)
             members[0]
         else
             return null;
@@ -227460,6 +227467,23 @@ pub const Checker = struct {
     /// bare name in those cases. Used so the unsubstituted body type
     /// (the "self-instance" view inside a generic class) renders with
     /// its formal type-parameters in TS2339/TS2322 prose.
+    /// `Box<number>` for an instance that only has its type arguments recorded.
+    fn genericInstanceDisplayName(self: *Checker, name: hir_mod.StringId, t: TypeId) CheckError!?[]const u8 {
+        const args = self.alias_type_args.get(t) orelse return null;
+        const info = self.generic_aliases.get(name) orelse return null;
+        if (args.len == 0 or info.params.len != args.len) return null;
+        const arena = self.diag_arena.allocator();
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        try buf.appendSlice(arena, self.string_interner.get(name));
+        try buf.append(arena, '<');
+        for (args, 0..) |arg, i| {
+            if (i > 0) try buf.appendSlice(arena, ", ");
+            try buf.appendSlice(arena, (try self.allocSimpleTypeName(arg)) orelse return null);
+        }
+        try buf.append(arena, '>');
+        return buf.items;
+    }
+
     fn genericAliasFormalDisplayName(self: *Checker, alias_name: hir_mod.StringId, t: TypeId) !?[]const u8 {
         const info = self.generic_aliases.get(alias_name) orelse return null;
         if (info.params.len == 0) return null;
@@ -227906,6 +227930,7 @@ pub const Checker = struct {
                         if (self.genericAliasFormalDisplayName(type_name, t) catch null) |display| {
                             break :blk display;
                         }
+                        if (try self.genericInstanceDisplayName(type_name, t)) |display| break :blk display;
                     }
                     break :blk self.string_interner.get(type_name);
                 }
@@ -336658,4 +336683,19 @@ test "checker: the values of an object give an index signature one type together
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a nullable property does not take another instance of its generic class" {
+    const b = try newBoundSetup(
+        \\class P<T> { next: P<T> | null = null; prev?: P<T>; constructor(public v: T) {} add(v: T) { this.next = new P(v); this.next = this; } } const n = new P(1); n.next = new P(2); n.prev = n; n.next = null; n.prev = undefined;
+        \\declare const s: P<string>; interface W { p?: P<number>; r: P<number> | null } declare const w: W; w.p = n; w.r = n; w.r = null; const same: P<string> | null = s;
+        \\w.r = s;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+    try T.expectEqualStrings("Type 'P<string>' is not assignable to type 'P<number>'.", b.base.checker.diagnostics.items[0].message);
 }
