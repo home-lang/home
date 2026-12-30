@@ -1334,6 +1334,127 @@ test "AOT Wave 10 parity: mutable closure cells, try/finally, float div, 32-bit 
     try testing.expectEqualStrings(expected, aot_run.stdout);
 }
 
+test "AOT native binary matches Node.js on fractional constructor arguments and number-returning methods" {
+    const testing = std.testing;
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const dir = "/tmp/home_aot_ctor_args_test";
+    Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, dir);
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const src =
+        \\class Rect {
+        \\  w: number;
+        \\  h: number;
+        \\  constructor(w: number, h: number) { this.w = w; this.h = h; }
+        \\  get area(): number { return this.w * this.h; }
+        \\  perimeter(): number { return 2 * (this.w + this.h); }
+        \\}
+        \\class Square extends Rect {
+        \\  constructor(s: number) { super(s, s); }
+        \\}
+        \\class Plain extends Rect {}
+        \\class Untyped { v; constructor(v) { this.v = v; } }
+        \\class Base {
+        \\  k: number;
+        \\  constructor(k: number) { this.k = k; }
+        \\  score(): number { return 3; }
+        \\}
+        \\class Scaled extends Base {
+        \\  constructor(k: number) { super(k); }
+        \\  score(): number { return this.k * 2; }
+        \\}
+        \\class Uses {
+        \\  item: number;
+        \\  ch: string;
+        \\  code: number;
+        \\  rep: string;
+        \\  part: string;
+        \\  bits: number;
+        \\  sum: number;
+        \\  label: string;
+        \\  len: number;
+        \\  constructor(i: number, xs: number[], s: string) {
+        \\    this.item = xs[i];
+        \\    xs[i] = 90;
+        \\    this.ch = s[i] + s.charAt(i);
+        \\    this.code = s.charCodeAt(i);
+        \\    this.rep = "ab".repeat(i);
+        \\    this.part = s.slice(i) + "|" + s.substring(i, i + 1);
+        \\    this.bits = (i << 2) | 1;
+        \\    let t = 0;
+        \\    for (let j = 0; j < i; j++) t += j + i;
+        \\    this.sum = t;
+        \\    this.label = `i=${i}`;
+        \\    this.len = new Array(i).length;
+        \\  }
+        \\  index(): number { return this.sum - 4; }
+        \\}
+        \\function outer(b: Base): number { return scoreOf(b) + 1; }
+        \\function scoreOf(b: Base): number { return b.score(); }
+        \\function widthOf(r: Rect): number { return r.w; }
+        \\const r = new Rect(1.5, 3);
+        \\console.log(r.w, r.h, r.area, r.perimeter(), widthOf(r));
+        \\const side = 2.5;
+        \\const sq = new Square(side);
+        \\console.log(sq.w, sq.area, new Plain(0.5, 4).area, new Square(1.25).perimeter());
+        \\console.log(new Rect(3, 4).area, new Rect(-7, 2).w, new Rect(1 / 4, 8).area);
+        \\console.log(new Untyped(1.5).v, new Untyped(7).v);
+        \\console.log(scoreOf(new Base(1)), scoreOf(new Scaled(1.25)), outer(new Scaled(0.25)));
+        \\const xs = [10, 20, 30, 40];
+        \\const u = new Uses(2, xs, "hello");
+        \\console.log(u.item, xs[2], u.ch, u.code, u.rep, u.part, u.bits, u.sum, u.label, u.len);
+        \\console.log(xs[u.index()], "hello"[u.index()], xs[u.len]);
+    ;
+    const entry_path = dir ++ "/ctor_args_entry.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/ctor_args_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected =
+        \\1.5 3 4.5 9 1.5
+        \\2.5 6.25 2 5
+        \\12 -7 2
+        \\1.5 7
+        \\3 2.5 1.5
+        \\30 90 ll 108 abab llo|l 9 5 i=2 2
+        \\20 e 90
+        \\
+    ;
+    try testing.expectEqualStrings(expected, aot_run.stdout);
+}
+
 test "linker_driver Wave 12A: cache_salt invalidation, Windows /OPT:REF /SUBSYSTEM:WINDOWS, and Mach-O LC_CODE_SIGNATURE detection" {
     const testing = std.testing;
     const h1 = computeModuleHashWithSalt(.aarch64_macos, .O2, "t=0;e=0;", "console.log(1);");

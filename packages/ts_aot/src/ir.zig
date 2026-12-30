@@ -343,12 +343,38 @@ pub const FunctionIr = struct {
     }
 
     pub fn emit(self: *FunctionIr, block: BlockId, inst_in: Inst) !ValueId {
+        var inst = inst_in;
+        // JavaScript numbers may be f64, but these operands are read from integer registers.
+        switch (inst.op) {
+            .add_i64, .sub_i64 => {
+                inst.a = try self.emitAsInteger(block, inst.a);
+                inst.b = try self.emitAsInteger(block, inst.b);
+            },
+            .alloc_packed_array_sized => inst.a = try self.emitAsInteger(block, inst.a),
+            .get_packed_elem, .set_packed_elem, .str_char_code_at, .str_repeat => {
+                inst.b = try self.emitAsInteger(block, inst.b);
+            },
+            .str_slice, .str_substring => {
+                inst.b = try self.emitAsInteger(block, inst.b);
+                inst.c = try self.emitAsInteger(block, inst.c);
+            },
+            else => {},
+        }
+        return self.appendInst(block, inst);
+    }
+
+    fn appendInst(self: *FunctionIr, block: BlockId, inst_in: Inst) !ValueId {
         const id: ValueId = @intCast(self.insts.items.len);
         var inst = inst_in;
         inst.id = id;
         try self.insts.append(self.allocator, inst);
         try self.blocks.items[block].insts.append(self.allocator, id);
         return id;
+    }
+
+    fn emitAsInteger(self: *FunctionIr, block: BlockId, v: ValueId) !ValueId {
+        if (v == NONE_VAL or v >= self.insts.items.len or self.insts.items[v].ty != .f64_t) return v;
+        return self.appendInst(block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = v });
     }
 
     pub fn emitCallArgs(self: *FunctionIr, args: []const ValueId) !struct { start: u32, len: u16 } {
