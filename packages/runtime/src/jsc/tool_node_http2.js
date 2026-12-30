@@ -4320,7 +4320,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
       if (proto !== 'http:' && proto !== 'https:') {
         throw nodeErr('ERR_HTTP2_UNSUPPORTED_PROTOCOL', `protocol "${proto}" is unsupported.`, Error);
       }
-      const host = (opts.host !== undefined && opts.host !== null && opts.host !== '') ? String(opts.host) : (u.hostname || '127.0.0.1');
+      const host = ((opts.host !== undefined && opts.host !== null && opts.host !== '') ? String(opts.host) : (u.hostname || '127.0.0.1')).replace(/^\[|\]$/g, '');
       const portStr = (opts.port !== undefined && opts.port !== null && opts.port !== '')
         ? String(opts.port)
         : (u.port ? String(u.port) : (proto === 'https:' ? '443' : '80'));

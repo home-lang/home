@@ -7347,6 +7347,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
     _osPriorityDone = true;
     if (!builtins.os) return;
     try { delete builtins.os.constants.priority; } catch {}
+    try { delete builtins.os.constants.signals; } catch {}
     delete builtins.os.getPriority;
     delete builtins.os.setPriority;
     const osMod = builtins.os;
@@ -7473,30 +7474,14 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
     if (!builtins.crypto) return;
     const cr = builtins.crypto;
     if (cr.__home_f91_orig) {
-      for (const k of Object.keys(cr.__home_f91_orig)) cr[k] = cr.__home_f91_orig[k];
+      for (const k of Object.keys(cr.__home_f91_orig)) {
+        if (cr[k] && cr[k].__home_f91_lazy === true) cr[k] = cr.__home_f91_orig[k];
+      }
       delete cr.__home_f91_orig;
     }
     for (const a of ['pseudoRandomBytes', 'prng', 'rng']) { try { delete cr[a]; } catch {} }
         const promisifyCustom = (builtins.util && builtins.util.promisify && builtins.util.promisify.custom) || Symbol.for('nodejs.util.promisify.custom');
-    if (typeof cr.hash === 'function') {
-      const origHash = cr.hash.bind(cr);
-      const validHashEncs = new Set(['buffer', 'hex', 'base64', 'base64url', 'latin1', 'binary']);
-      cr.hash = function hash(algorithm, data, outputEncoding) {
-        if (typeof algorithm !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "algorithm" argument must be of type string.', TypeError);
-        }
-        if (typeof data !== 'string' && !ArrayBuffer.isView(data)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
-        }
-        if (outputEncoding !== undefined && typeof outputEncoding !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "outputEncoding" argument must be of type string.', TypeError);
-        }
-        if (typeof outputEncoding === 'string' && !validHashEncs.has(outputEncoding)) {
-          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'outputEncoding' is invalid. Received '${outputEncoding}'`, TypeError);
-        }
-        return origHash(algorithm, data, outputEncoding);
-      };
-    }
+
     const normRangeAnd = (fn) => function(...args) {
       try {
         return fn.apply(this, args);
@@ -7513,7 +7498,6 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
       }
     };
     if (typeof cr.randomBytes === 'function') cr.randomBytes = normRangeAnd(cr.randomBytes.bind(cr));
-    if (typeof cr.randomInt === 'function') cr.randomInt = normRangeAnd(cr.randomInt.bind(cr));
     for (const aliasName of ['pseudoRandomBytes', 'prng', 'rng']) {
       const fn = typeof cr[aliasName] === 'function'
         ? normRangeAnd(cr[aliasName].bind(cr))
@@ -7529,11 +7513,31 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
         } catch {}
       }
     }
-    if (typeof cr.randomFillSync === 'function') cr.randomFillSync = normRangeAnd(cr.randomFillSync.bind(cr));
 
   };
 
   out.applyWaveF91CryptoExt = function applyWaveF91CryptoExt(cApi) {
+    if (typeof cApi.hash === 'function') {
+      const origHash = cApi.hash.bind(cApi);
+      const validHashEncs = new Set(['buffer', 'hex', 'base64', 'base64url', 'latin1', 'binary']);
+      cApi.hash = function hash(algorithm, data, outputEncoding) {
+        if (typeof algorithm !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "algorithm" argument must be of type string.', TypeError);
+        }
+        if (typeof data !== 'string' && !ArrayBuffer.isView(data)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
+        }
+        if (outputEncoding !== undefined && typeof outputEncoding !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "outputEncoding" argument must be of type string.', TypeError);
+        }
+        if (typeof outputEncoding === 'string' && !validHashEncs.has(outputEncoding)) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'outputEncoding' is invalid. Received '${outputEncoding}'`, TypeError);
+        }
+        return origHash(algorithm, data, outputEncoding);
+      };
+    }
+    if (typeof cApi.randomInt === 'function') cApi.randomInt = _f91NormRangeAnd(cApi.randomInt.bind(cApi));
+    if (typeof cApi.randomFillSync === 'function') cApi.randomFillSync = _f91NormRangeAnd(cApi.randomFillSync.bind(cApi));
     const promisifyCustom = (builtins.util && builtins.util.promisify && builtins.util.promisify.custom) || Symbol.for('nodejs.util.promisify.custom');
     const normRangeAnd = _f91NormRangeAnd;
         const applyCryptoExtF91 = (cApi) => {
@@ -8175,6 +8179,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
       } catch {}
     }
 
+    try { Object.defineProperty(WrappedReadableStream, 'name', { value: 'ReadableStream', configurable: true }); } catch {}
     globalThis.ReadableStream = WrappedReadableStream;
     globalThis.ReadableStreamBYOBReader = ReadableStreamBYOBReader;
     globalThis.ReadableStreamBYOBRequest = ReadableStreamBYOBRequest;
@@ -9205,7 +9210,7 @@ globalThis.__home_tool_init_node_extras_lazy = function(deps) {
 };
 
 globalThis.__home_tool_init_assert_base = function(deps) {
-  const { Buffer, assert, strict, AssertionError, utilTypes, argError, formatInvalidTypeVal, isDeepStrictEqual, isDeepEqual, inspectValue, format } = deps;
+  const { Buffer, assert, strict, AssertionError, utilApi, utilTypes, argError, formatInvalidTypeVal, isDeepStrictEqual, isDeepEqual, inspectValue, format } = deps;
   // ---- Expanded node:assert & node:assert/strict ----
   function failAssert(actual, expected, operator, message, stackStartFn, defaultMessage) {
     if (message instanceof Error || utilTypes.isNativeError(message)) throw message;

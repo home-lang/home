@@ -2727,11 +2727,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     const LazyRS = function ReadableStream(underlyingSource, strategy) {
       if (!new.target) throw new TypeError("Class constructor ReadableStream cannot be invoked without 'new'");
-      if (underlyingSource && typeof underlyingSource === 'object' && underlyingSource.type === 'bytes') {
-        const RealRS = ensureByob();
-        return Reflect.construct(RealRS, arguments, new.target === LazyRS ? RealRS : new.target);
-      }
-      return Reflect.construct(OrigRS, arguments, new.target === LazyRS ? OrigRS : new.target);
+      const RealRS = ensureByob();
+      return Reflect.construct(RealRS, arguments, new.target === LazyRS ? RealRS : new.target);
     };
     LazyRS.prototype = OrigRS.prototype;
     Object.setPrototypeOf(LazyRS, OrigRS);
@@ -4206,14 +4203,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // 23c. node:os constants.priority + getPriority / setPriority (lazy-loaded)
   if (builtins.os) {
     const osMod = builtins.os;
-    if (osMod.constants && !Object.prototype.hasOwnProperty.call(osMod.constants, 'priority')) {
-      try {
-        Object.defineProperty(osMod.constants, 'priority', {
-          configurable: true, enumerable: true,
-          get() { ensureCompatLazy().initOsPriority(); return osMod.constants.priority; },
-          set(v) { Object.defineProperty(osMod.constants, 'priority', { value: v, writable: true, enumerable: true, configurable: true }); },
-        });
-      } catch {}
+    if (osMod.constants) {
+      for (const cKey of ['priority', 'signals']) {
+        if (!Object.prototype.hasOwnProperty.call(osMod.constants, cKey)) {
+          try {
+            Object.defineProperty(osMod.constants, cKey, {
+              configurable: true, enumerable: true,
+              get() { ensureCompatLazy().initOsPriority(); return osMod.constants[cKey]; },
+              set(v) { Object.defineProperty(osMod.constants, cKey, { value: v, writable: true, enumerable: true, configurable: true }); },
+            });
+          } catch {}
+        }
+      }
     }
     if (typeof osMod.getPriority !== 'function') {
       osMod.getPriority = function getPriority(pid) { ensureCompatLazy().initOsPriority(); return osMod.getPriority.apply(this, arguments); };
@@ -6726,10 +6727,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     };
     const origF91 = Object.create(null);
-    for (const fnName of ['hash', 'randomBytes', 'randomInt', 'randomFillSync']) {
+    for (const fnName of ['randomBytes']) {
       if (typeof cr[fnName] === 'function') {
         origF91[fnName] = cr[fnName];
-        cr[fnName] = function(...args) { ensureF91CryptoBase(); return cr[fnName].apply(this, args); };
+        const w = function(...args) { ensureF91CryptoBase(); return cr[fnName].apply(this, args); };
+        w.__home_f91_lazy = true;
+        cr[fnName] = w;
       }
     }
     cr.__home_f91_orig = origF91;

@@ -221,7 +221,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const neLazy = ensureNodeExtrasLazy();
     if (typeof globalThis.__home_tool_init_assert_base === 'function') {
       globalThis.__home_tool_init_assert_base({
-        Buffer, assert, strict, AssertionError, utilTypes, argError, formatInvalidTypeVal,
+        Buffer, assert, strict, AssertionError, utilApi, utilTypes, argError, formatInvalidTypeVal,
         isDeepStrictEqual: neLazy.isDeepStrictEqual,
         isDeepEqual: neLazy.isDeepEqual,
         inspectValue: neLazy.inspectValue,
