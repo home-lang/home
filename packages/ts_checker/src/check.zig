@@ -172329,7 +172329,8 @@ pub const Checker = struct {
             (estimated_receiver_t == null or !is_resolve)) return null;
         const arg_t = arg_types[0];
         if (is_resolve) {
-            return try self.buildStructuralPromise(self.evalAwaited(self.widenLiteralType(arg_t)));
+            const value_t = if (self.expressionReadsDeclaredLiteral(args[0], arg_t)) arg_t else self.widenLiteralType(arg_t);
+            return try self.buildStructuralPromise(self.evalAwaited(value_t));
         }
         if (arg_t == types.Primitive.any) {
             const payload_t = if (is_all)
@@ -189438,7 +189439,13 @@ pub const Checker = struct {
         if (node == hir_mod.none_node_id) return false;
         return switch (self.hir.kindOf(node)) {
             .identifier, .member_access, .element_access => !self.initializerHasWideningFreshLiteral(node, t, true),
-            .call_expr => true,
+            // `"a" as const` and `x as "a" | "b"` say what they are.
+            .call_expr, .as_expr, .type_assertion => true,
+            .conditional => blk: {
+                const conditional = hir_mod.conditionalOf(self.hir, node);
+                break :blk self.expressionReadsDeclaredLiteral(conditional.then_branch, self.hir.typeOf(conditional.then_branch)) and
+                    self.expressionReadsDeclaredLiteral(conditional.else_branch, self.hir.typeOf(conditional.else_branch));
+            },
             else => false,
         };
     }
@@ -335812,5 +335819,19 @@ test "checker: a generic method calls another generic method of its class" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: type parameters keep the literal of an as const argument" {
+    const b = try newBoundSetup(
+        \\declare function wrap<T>(x: T): { v: T }; declare function id<T>(x: T): T; declare function map<U>(f: () => U): U; const w1 = wrap("a" as const); const a: { v: "a" } = w1; const w2 = id("a" as const); const b: { v: "a" } = { v: w2 }; const w3 = map(() => "a" as const); const c: { v: "a" } = { v: w3 }; const w4 = wrap(1 as 1 | 2); const d: { v: 1 | 2 } = w4;
+        \\const w = wrap("a"); const s: { v: string } = w; w.v = "b"; const v = id("a" as string); const t: string = v; const plain = "p"; const x = wrap(plain); x.v = "z";
+        \\const q = wrap("a" as const); const bad: { v: "b" } = q;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
 }
