@@ -113,7 +113,7 @@ def main() -> None:
     profile_checks = [
         (
             "node_builtin_modules --home-profile",
-            [str(home_tool), "run", str(repo_root / "packages/runtime/test/tool_modules/node_builtin_modules.mjs"), "--home-profile"],
+            [str(home_tool), "run-profile", str(repo_root / "packages/runtime/test/tool_modules/node_builtin_modules.mjs"), "--home-profile"],
         ),
         (
             "tool_win32_path_fixture",

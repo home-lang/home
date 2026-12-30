@@ -30,7 +30,7 @@ def corpus():
 
 def main():
     binary, scripts = [str(Path(p).resolve()) for p in sys.argv[1:3]]
-    prefix = [binary] + ([] if '--reference' in sys.argv[3:] else ['run'])
+    prefix = [binary] + ([] if '--reference' in sys.argv[3:] else ['run-profile'])
     inputs = corpus()
     golden = json.loads((Path(scripts) / 'win32_path_oracle.json').read_text())
     assert len(inputs) == golden['cases'] and hashlib.sha256(canonical(inputs)).hexdigest() == golden['input_sha256']
