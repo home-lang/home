@@ -4,6 +4,105 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
   const { nodeErr, builtins, Buffer } = deps;
   const out = {};
 
+    const decodeUtf8Stream = (bytes, state, isFinal, fatal, ignoreBOM) => {
+      const parts = [];
+      const codes = [];
+      const flush = () => {
+        if (codes.length > 0) {
+          parts.push(String.fromCharCode.apply(null, codes));
+          codes.length = 0;
+        }
+      };
+      const pushCode = (c) => {
+        codes.push(c);
+        if (codes.length >= 4096) flush();
+      };
+      let i = 0;
+      const n = bytes.length;
+      while (i < n) {
+        const b = bytes[i++];
+        if (state.needed === 0) {
+          if (b <= 0x7f) {
+            if (!state.bomSeen) state.bomSeen = true;
+            pushCode(b);
+          } else if (b >= 0xc2 && b <= 0xdf) {
+            state.needed = 1;
+            state.cp = b & 0x1f;
+            state.lower = 0x80;
+            state.upper = 0xbf;
+          } else if (b >= 0xe0 && b <= 0xef) {
+            state.needed = 2;
+            state.cp = b & 0x0f;
+            state.lower = b === 0xe0 ? 0xa0 : 0x80;
+            state.upper = b === 0xed ? 0x9f : 0xbf;
+          } else if (b >= 0xf0 && b <= 0xf4) {
+            state.needed = 3;
+            state.cp = b & 0x07;
+            state.lower = b === 0xf0 ? 0x90 : 0x80;
+            state.upper = b === 0xf4 ? 0x8f : 0xbf;
+          } else {
+            if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+            if (!state.bomSeen) state.bomSeen = true;
+            pushCode(0xfffd);
+          }
+        } else {
+          if (b < state.lower || b > state.upper) {
+            state.needed = 0;
+            state.cp = 0;
+            state.lower = 0x80;
+            state.upper = 0xbf;
+            i--; // reprocess byte
+            if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+            if (!state.bomSeen) state.bomSeen = true;
+            pushCode(0xfffd);
+          } else {
+            state.lower = 0x80;
+            state.upper = 0xbf;
+            state.cp = (state.cp << 6) | (b & 0x3f);
+            state.needed--;
+            if (state.needed === 0) {
+              const cp = state.cp;
+              state.cp = 0;
+              if (!state.bomSeen) {
+                state.bomSeen = true;
+                if (!ignoreBOM && cp === 0xfeff) continue;
+              }
+              if (cp <= 0xffff) pushCode(cp);
+              else {
+                const u = cp - 0x10000;
+                pushCode(0xd800 | (u >> 10));
+                pushCode(0xdc00 | (u & 0x3ff));
+              }
+            }
+          }
+        }
+      }
+      if (isFinal && state.needed > 0) {
+        state.needed = 0;
+        state.cp = 0;
+        state.lower = 0x80;
+        state.upper = 0xbf;
+        if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+        pushCode(0xfffd);
+      }
+      flush();
+      return parts.join('');
+    };
+
+    const chunkToBytes = (chunk) => {
+      if (chunk instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && chunk instanceof SharedArrayBuffer)) {
+        if (chunk.detached || chunk._homeDetached || chunk.byteLength === 0) return new Uint8Array(0);
+        return new Uint8Array(chunk);
+      }
+      if (ArrayBuffer.isView(chunk)) {
+        if ((chunk.buffer && (chunk.buffer.detached || chunk.buffer._homeDetached)) || chunk.byteLength === 0) return new Uint8Array(0);
+        return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      }
+      throw new TypeError('The "chunk" argument must be an ArrayBuffer or ArrayBufferView.');
+    };
+
+  out.decodeUtf8Stream = decodeUtf8Stream;
+
   out.initTimersPromises = function initTimersPromises(timerFns) {
     const {
       wrappedSetTimeout, wrappedSetInterval, wrappedSetImmediate,
@@ -2006,7 +2105,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
     }
 
 
-    const extNames = ['findPackageJSON', 'SourceMap', 'findSourceMap', 'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes', 'registerHooks', 'register'];
+    const extNames = ['findPackageJSON', 'SourceMap', 'findSourceMap', 'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes', 'registerHooks', '_registeredHooks', 'runMain', '_defaultRunMain', '_debug', '_findPath', '_load', '_preloadModules', 'register'];
     for (let i = 0; i < extNames.length; i++) {
       const k = extNames[i];
       const v = modMod[k];
@@ -3343,102 +3442,6 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
     globalThis.TextEncoderStream = SpecTextEncoderStream;
     if (builtins.util) builtins.util.TextEncoderStream = SpecTextEncoderStream;
 
-    const decodeUtf8Stream = (bytes, state, isFinal, fatal, ignoreBOM) => {
-      const parts = [];
-      const codes = [];
-      const flush = () => {
-        if (codes.length > 0) {
-          parts.push(String.fromCharCode.apply(null, codes));
-          codes.length = 0;
-        }
-      };
-      const pushCode = (c) => {
-        codes.push(c);
-        if (codes.length >= 4096) flush();
-      };
-      let i = 0;
-      const n = bytes.length;
-      while (i < n) {
-        const b = bytes[i++];
-        if (state.needed === 0) {
-          if (b <= 0x7f) {
-            if (!state.bomSeen) state.bomSeen = true;
-            pushCode(b);
-          } else if (b >= 0xc2 && b <= 0xdf) {
-            state.needed = 1;
-            state.cp = b & 0x1f;
-            state.lower = 0x80;
-            state.upper = 0xbf;
-          } else if (b >= 0xe0 && b <= 0xef) {
-            state.needed = 2;
-            state.cp = b & 0x0f;
-            state.lower = b === 0xe0 ? 0xa0 : 0x80;
-            state.upper = b === 0xed ? 0x9f : 0xbf;
-          } else if (b >= 0xf0 && b <= 0xf4) {
-            state.needed = 3;
-            state.cp = b & 0x07;
-            state.lower = b === 0xf0 ? 0x90 : 0x80;
-            state.upper = b === 0xf4 ? 0x8f : 0xbf;
-          } else {
-            if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
-            if (!state.bomSeen) state.bomSeen = true;
-            pushCode(0xfffd);
-          }
-        } else {
-          if (b < state.lower || b > state.upper) {
-            state.needed = 0;
-            state.cp = 0;
-            state.lower = 0x80;
-            state.upper = 0xbf;
-            i--; // reprocess byte
-            if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
-            if (!state.bomSeen) state.bomSeen = true;
-            pushCode(0xfffd);
-          } else {
-            state.lower = 0x80;
-            state.upper = 0xbf;
-            state.cp = (state.cp << 6) | (b & 0x3f);
-            state.needed--;
-            if (state.needed === 0) {
-              const cp = state.cp;
-              state.cp = 0;
-              if (!state.bomSeen) {
-                state.bomSeen = true;
-                if (!ignoreBOM && cp === 0xfeff) continue;
-              }
-              if (cp <= 0xffff) pushCode(cp);
-              else {
-                const u = cp - 0x10000;
-                pushCode(0xd800 | (u >> 10));
-                pushCode(0xdc00 | (u & 0x3ff));
-              }
-            }
-          }
-        }
-      }
-      if (isFinal && state.needed > 0) {
-        state.needed = 0;
-        state.cp = 0;
-        state.lower = 0x80;
-        state.upper = 0xbf;
-        if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
-        pushCode(0xfffd);
-      }
-      flush();
-      return parts.join('');
-    };
-
-    const chunkToBytes = (chunk) => {
-      if (chunk instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && chunk instanceof SharedArrayBuffer)) {
-        if (chunk.detached || chunk._homeDetached || chunk.byteLength === 0) return new Uint8Array(0);
-        return new Uint8Array(chunk);
-      }
-      if (ArrayBuffer.isView(chunk)) {
-        if ((chunk.buffer && (chunk.buffer.detached || chunk.buffer._homeDetached)) || chunk.byteLength === 0) return new Uint8Array(0);
-        return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-      }
-      throw new TypeError('The "chunk" argument must be an ArrayBuffer or ArrayBufferView.');
-    };
 
     class SpecTextDecoderStream {
       constructor(label = 'utf-8', options = {}) {

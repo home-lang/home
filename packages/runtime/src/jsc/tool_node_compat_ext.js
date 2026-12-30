@@ -7349,14 +7349,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const ensureModExt = () => {
         if (!modExtLoaded) {
           modExtLoaded = true;
-          for (const k of ['findPackageJSON', 'SourceMap', 'findSourceMap', 'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes', 'registerHooks', 'register']) {
+          for (const k of ['findPackageJSON', 'SourceMap', 'findSourceMap', 'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes', 'registerHooks', '_registeredHooks', 'runMain', '_defaultRunMain', '_debug', '_findPath', '_load', '_preloadModules', 'register']) {
             delete modMod[k];
           }
           ensureCompatLazy().initModuleExt(modMod);
         }
         return modMod;
       };
-      for (const k of ['findPackageJSON', 'SourceMap', 'findSourceMap', 'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes', 'registerHooks', 'register']) {
+      for (const k of ['findPackageJSON', 'SourceMap', 'findSourceMap', 'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes', 'registerHooks', '_registeredHooks', 'runMain', '_defaultRunMain', '_debug', '_findPath', '_load', '_preloadModules', 'register']) {
         if (!Object.prototype.hasOwnProperty.call(modMod, k)) {
           Object.defineProperty(modMod, k, {
             get() { return ensureModExt()[k]; },
@@ -7373,13 +7373,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const syncModProps = [
       'builtinModules', 'isBuiltin', '_nodeModulePaths', '_initPaths', 'globalPaths',
       'constants', 'enableCompileCache', 'getCompileCacheDir', 'flushCompileCache',
-      'syncBuiltinESMExports', 'runMain', '_debug', '_findPath', '_load', '_preloadModules',
+      'syncBuiltinESMExports',
     ];
-    const lazyModProps = [
-      'findPackageJSON', 'SourceMap', 'findSourceMap',
-      'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes',
-      'registerHooks', 'register',
-    ];
+    const lazyModProps = ['findPackageJSON', 'SourceMap', 'findSourceMap', 'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes', 'registerHooks', '_registeredHooks', 'runMain', '_defaultRunMain', '_debug', '_findPath', '_load', '_preloadModules', 'register'];
     if (modMod.Module && modMod.Module !== modMod) {
       for (const p of syncModProps) modMod.Module[p] = modMod[p];
       for (const lp of lazyModProps) {
@@ -7588,7 +7584,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const sub = this.subarray(s, e);
             if (isUtf8Fn && isUtf8Fn(sub)) return res;
             const st = { needed: 0, cp: 0, lower: 0x80, upper: 0xbf, bomSeen: true };
-            return decodeUtf8Stream(sub, st, true, false, true);
+            return ensureCompatLazy().decodeUtf8Stream(sub, st, true, false, true);
           }
         }
         return res;
