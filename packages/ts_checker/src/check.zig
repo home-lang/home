@@ -12680,7 +12680,14 @@ pub const Checker = struct {
                     raw_ret_t;
                 if (self.current_function_return_t) |declared| {
                     if (r.value != hir_mod.none_node_id and self.current_generator_info == null) {
-                        if (try self.contextualArgumentsResult(r.value, ret_t, declared)) |contextual_t| ret_t = contextual_t;
+                        if (try self.contextualArgumentsResult(r.value, ret_t, declared)) |contextual_t| {
+                            ret_t = contextual_t;
+                        } else if (self.firstSignatureType(declared)) |callback_t| {
+                            if (try self.wrapperCallTypeForCallback(r.value, ret_t, callback_t)) |resolved_t| {
+                                try self.checkContextualGenericCallFunctionArgs(r.value, ret_t, callback_t);
+                                ret_t = resolved_t;
+                            }
+                        }
                     }
                 }
                 if (self.current_generator_info) |gen| {
@@ -182287,7 +182294,10 @@ pub const Checker = struct {
         if (target_t == types.Primitive.none or target_t == types.Primitive.any or target_t == types.Primitive.unknown) return null;
         if (try self.contextualPromiseInstanceCallResult(node, target_t)) |contextual_t| return contextual_t;
         if (try self.arrayStaticContextualResult(node, target_t)) |contextual_t| return contextual_t;
-        if (!self.typeIsOrContainsUnknown(source_t) and !try self.containsInferableTypeParameter(source_t, null)) return null;
+        if (!self.typeIsOrContainsUnknown(source_t) and !try self.containsInferableTypeParameter(source_t, null)) {
+            const callback_t = self.firstSignatureType(target_t) orelse return null;
+            return self.wrapperCallTypeForCallback(node, source_t, callback_t);
+        }
         const c = hir_mod.callOf(self.hir, node);
         var callee_t = self.hir.typeOf(c.callee);
         if (callee_t == types.Primitive.none) callee_t = try self.checkExpression(c.callee);
@@ -336996,6 +337006,32 @@ test "checker: a callback passed through a rest wrapper is typed by the expected
     const b = try newBoundSetup(
         \\declare function sort(xs: number[], f: (a: number, b: number) => number): number[]; declare function memo<A extends unknown[], R>(f: (...a: A) => R): (...a: A) => R; sort([1], memo((a, b) => a - b)); declare function onEvt(f: (e: { x: number }) => void): void; onEvt(memo(e => { e.x.toFixed(); }));
         \\sort([1], memo((a, b) => a.zip));
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a wrapped callback is typed by a declared variable property or return type" {
+    const b = try newBoundSetup(
+        \\declare function memo<A extends unknown[], R>(f: (...a: A) => R): (...a: A) => R; type E = { x: number }; const f: (e: E) => number = memo(e => e.x); const o: { h: (e: E) => number } = { h: memo(e => e.x) }; function mk(): (e: E) => number { return memo(e => e.x); }
+        \\const g: (e: E) => number = memo(e => e.zip);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a wrapper returning its callback type types the callback from the expected one" {
+    const b = try newBoundSetup(
+        \\function deb<F extends (...a: any[]) => void>(f: F, ms: number): F { return f; } declare function onEvt(f: (e: { x: number }) => void): void; onEvt(deb(e => { e.x.toFixed(); }, 1)); const once = <T extends (...a: never[]) => unknown>(f: T): T => f; const g: (s: { n: 1 }) => number = once(s => s.n);
+        \\onEvt(deb(e => { e.zz; }, 1));
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
