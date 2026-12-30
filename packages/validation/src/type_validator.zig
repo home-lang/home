@@ -952,8 +952,8 @@ test "type_validator #789: lowers validate<T> and assertValid<T> across full fix
     const lowered = try GuardGenerator.lowerValidateCalls(allocator, ts_source);
     defer allocator.free(lowered);
 
-    // Discriminated union ApiEvent must emit O(1) switch dispatch on own property `"kind"`.
-    try testing.expect(std.mem.indexOf(u8, lowered, "switch (Object.prototype.hasOwnProperty.call(_v, \"kind\") ? _v[\"kind\"] : undefined)") != null);
+    // Discriminated union ApiEvent must read its own property `"kind"` once and emit O(1) switch dispatch on it.
+    try testing.expect(std.mem.indexOf(u8, lowered, " = Object.prototype.hasOwnProperty.call(_v, \"kind\") ? _v[\"kind\"] : undefined; switch (") != null);
     // Recursive TreeNode must emit helper function `__home_is_TreeNode`.
     try testing.expect(std.mem.indexOf(u8, lowered, "function __home_is_TreeNode(v)") != null);
     // No raw `validate<` or `assertValid<` calls remain.
@@ -965,13 +965,19 @@ test "type_validator #789: lowers validate<T> and assertValid<T> across full fix
     defer threaded.deinit();
     const io = threaded.io();
 
-    const tmp_ts = "/tmp/home_789_validate_matrix.ts";
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_ts, .data = lowered });
-    defer std.Io.Dir.cwd().deleteFile(io, tmp_ts) catch {};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "validate_matrix.ts", .data = lowered });
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const tmp_ts = try std.fs.path.join(allocator, &.{ directory, "validate_matrix.ts" });
+    defer allocator.free(tmp_ts);
 
-    const run = try std.process.run(allocator, io, .{
-        .argv = &.{ "bun", tmp_ts },
-    });
+    // Not every machine has Bun; Node runs the same file.
+    const run = std.process.run(allocator, io, .{ .argv = &.{ "bun", tmp_ts } }) catch |err| switch (err) {
+        error.FileNotFound => try std.process.run(allocator, io, .{ .argv = &.{ "node", tmp_ts } }),
+        else => return err,
+    };
     defer allocator.free(run.stdout);
     defer allocator.free(run.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
