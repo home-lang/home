@@ -1340,7 +1340,10 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     return circular;
   }
 
+  let lastCompactHeight = 0;
+
   function utilInspectInternal(val, opts, depth, seen, circSet, circIds) {
+    lastCompactHeight = 0;
     if (depth > 600) {
       return utilStylize('[Object: Inspection interrupted prematurely. Maximum call stack size exceeded.]', 'special', opts);
     }
@@ -1499,11 +1502,46 @@ globalThis.__home_tool_inspect_factory = function(deps) {
 
     const boxed = getBoxedPrimitive(val);
     if (boxed) {
-      if (boxed.kind === 'Number') return utilStylize(`[Number: ${formatNumberPlain(boxed.value, numericSeparator)}]`, 'number', opts);
-      if (boxed.kind === 'Boolean') return utilStylize(`[Boolean: ${boxed.value ? 'true' : 'false'}]`, 'boolean', opts);
-      if (boxed.kind === 'String') return utilStylize(`[String: ${formatUtilString(boxed.value, maxStringLength)}]`, 'string', opts);
-      if (boxed.kind === 'BigInt') return utilStylize(`[BigInt: ${formatBigIntPlain(boxed.value, numericSeparator)}]`, 'bigint', opts);
-      if (boxed.kind === 'Symbol') return utilStylize(`[Symbol: ${SymbolPrototypeToString.call(boxed.value)}]`, 'symbol', opts);
+      let baseTag;
+      if (boxed.kind === 'Number') baseTag = utilStylize(`[Number: ${formatNumberPlain(boxed.value, numericSeparator)}]`, 'number', opts);
+      else if (boxed.kind === 'Boolean') baseTag = utilStylize(`[Boolean: ${boxed.value ? 'true' : 'false'}]`, 'boolean', opts);
+      else if (boxed.kind === 'String') baseTag = utilStylize(`[String: ${formatUtilString(boxed.value, maxStringLength)}]`, 'string', opts);
+      else if (boxed.kind === 'BigInt') baseTag = utilStylize(`[BigInt: ${formatBigIntPlain(boxed.value, numericSeparator)}]`, 'bigint', opts);
+      else baseTag = utilStylize(`[Symbol: ${SymbolPrototypeToString.call(boxed.value)}]`, 'symbol', opts);
+      const rawBoxNames = showHidden ? ObjectGetOwnPropertyNames(val) : ObjectKeys(val);
+      const strLen = boxed.kind === 'String' ? boxed.value.length : 0;
+      const boxNames = boxed.kind === 'String'
+        ? rawBoxNames.filter(k => {
+            if (k === 'length') return showHidden;
+            const n = NumberCtor(k);
+            return !(NumberCtor.isInteger(n) && n >= 0 && n < strLen && String(n) === k);
+          })
+        : rawBoxNames;
+      const boxSyms = ObjectGetOwnPropertySymbols(val).filter(sym => {
+        if (showHidden) return true;
+        const d = ObjectGetOwnPropertyDescriptor(val, sym);
+        return Boolean(d && d.enumerable);
+      });
+      if (boxNames.length === 0 && boxSyms.length === 0) return baseTag;
+      const bPairs = [];
+      const sortedBoxNames = sortKeys(boxNames, sorted);
+      for (let i = 0; i < sortedBoxNames.length; i++) {
+        const k = sortedBoxNames[i];
+        const desc = ObjectGetOwnPropertyDescriptor(val, k);
+        const keyBase = isValidIdentifierKey(k) ? k : formatUtilString(k, maxStringLength);
+        const keyStr = desc && !desc.enumerable ? `[${keyBase}]` : keyBase;
+        bPairs.push(`${keyStr}: ${formatUtilDescriptorValue(val, desc, opts, depth + 1, seen, circSet, circIds)}`);
+      }
+      for (let i = 0; i < boxSyms.length; i++) {
+        const sym = boxSyms[i];
+        const desc = ObjectGetOwnPropertyDescriptor(val, sym);
+        const symStr = utilStylize(SymbolPrototypeToString.call(sym), 'symbol', opts);
+        const keyStr = desc && !desc.enumerable ? `[${symStr}]` : symStr;
+        bPairs.push(`${keyStr}: ${formatUtilDescriptorValue(val, desc, opts, depth + 1, seen, circSet, circIds)}`);
+      }
+      const bSingle = `${baseTag} { ${bPairs.join(', ')} }`;
+      if (!bSingle.includes('\n') && compact !== false && stripAnsi(bSingle).length <= breakLength) return bSingle;
+      return `${baseTag} {\n${bPairs.map(bp => nextIndent + bp).join(',\n')}\n${indentStr}}`;
     }
 
     if (isPromiseValue(val)) {
@@ -1723,6 +1761,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       });
 
       const pairs = [];
+      let maxChildHeight = 0;
       const seenKeyNames = new Set(ownNames);
       for (let i = 0; i < ownNames.length; i++) {
         if (activeInspectBudget !== null &&
@@ -1734,7 +1773,9 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         const desc = ObjectGetOwnPropertyDescriptor(val, k);
         const keyBase = isValidIdentifierKey(k) ? k : formatUtilString(k, maxStringLength);
         const keyStr = desc && !desc.enumerable ? `[${keyBase}]` : keyBase;
-        const entryStr = `${keyStr}: ${formatUtilDescriptorValue(val, desc, opts, depth + 1, seen, circSet, circIds)}`;
+        const formattedVal = formatUtilDescriptorValue(val, desc, opts, depth + 1, seen, circSet, circIds);
+        if (lastCompactHeight > maxChildHeight) maxChildHeight = lastCompactHeight;
+        const entryStr = `${keyStr}: ${formattedVal}`;
         if (activeInspectBudget !== null) activeInspectBudget.chars += entryStr.length + nextIndent.length + 2;
         pairs.push(entryStr);
       }
@@ -1761,7 +1802,9 @@ globalThis.__home_tool_inspect_factory = function(deps) {
           const [pk, pdesc] = protoAccessors[i];
           const keyBase = isValidIdentifierKey(pk) ? pk : formatUtilString(pk, maxStringLength);
           const keyStr = pdesc.enumerable ? keyBase : `[${keyBase}]`;
-          pairs.push(`${keyStr}: ${formatUtilDescriptorValue(val, pdesc, opts, depth + 1, seen, circSet, circIds)}`);
+          const formattedVal = formatUtilDescriptorValue(val, pdesc, opts, depth + 1, seen, circSet, circIds);
+          if (lastCompactHeight > maxChildHeight) maxChildHeight = lastCompactHeight;
+          pairs.push(`${keyStr}: ${formattedVal}`);
         }
       }
       for (let i = 0; i < ownSyms.length; i++) {
@@ -1769,13 +1812,17 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         const desc = ObjectGetOwnPropertyDescriptor(val, sym);
         const symStr = utilStylize(SymbolPrototypeToString.call(sym), 'symbol', opts);
         const keyStr = desc && !desc.enumerable ? `[${symStr}]` : symStr;
-        pairs.push(`${keyStr}: ${formatUtilDescriptorValue(val, desc, opts, depth + 1, seen, circSet, circIds)}`);
+        const formattedVal = formatUtilDescriptorValue(val, desc, opts, depth + 1, seen, circSet, circIds);
+        if (lastCompactHeight > maxChildHeight) maxChildHeight = lastCompactHeight;
+        pairs.push(`${keyStr}: ${formattedVal}`);
       }
 
-      if (pairs.length === 0) return `${refPrefix}${prefix}{}`;
+      if (pairs.length === 0) { lastCompactHeight = 0; return `${refPrefix}${prefix}{}`; }
+      const objHeight = maxChildHeight + 1;
+      lastCompactHeight = objHeight;
       const hasMulti = pairs.some(p => p.includes('\n'));
       const compactLimit = typeof compact === 'number' ? compact : (compact === true ? Infinity : 0);
-      if (!hasMulti && compact !== false && pairs.length <= compactLimit) {
+      if (!hasMulti && compact !== false && objHeight <= compactLimit) {
         const single = `${refPrefix}${prefix}{ ${pairs.join(', ')} }`;
         if (stripAnsi(single).length <= breakLength) {
           return single;
@@ -1789,6 +1836,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   }
 
   function formatUtilDescriptorValue(obj, desc, opts, depth, seen, circSet, circIds) {
+    lastCompactHeight = 0;
     if (!desc) return utilStylize('undefined', 'undefined', opts);
     if (desc.get || desc.set) {
       const wantGet = opts.getters === true || (opts.getters === 'get' && !desc.set) || (opts.getters === 'set' && Boolean(desc.set));
@@ -1803,6 +1851,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
           return `[${tag}: ${formatted}]`;
         } catch {}
       }
+      lastCompactHeight = 0;
       if (desc.get && desc.set) return utilStylize('[Getter/Setter]', 'special', opts);
       return utilStylize(desc.get ? '[Getter]' : '[Setter]', 'special', opts);
     }
@@ -1812,9 +1861,10 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   function formatUtilArray(arr, opts, depth, seen, circSet, circIds, indentStr, nextIndent, breakLength, compact, maxArrayLength) {
     const len = arr.length;
     const extraKeys = ObjectKeys(arr).filter(k => !isArrayIndex(k));
-    if (len === 0 && extraKeys.length === 0) return '[]';
+    if (len === 0 && extraKeys.length === 0) { lastCompactHeight = 0; return '[]'; }
 
     const items = [];
+    let maxChildHeight = 0;
     let allSimplePrimitives = extraKeys.length === 0;
     let hasMultiline = false;
     let i = 0;
@@ -1833,6 +1883,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         const el = arr[i];
         if (el !== null && (typeof el === 'object' || typeof el === 'function')) allSimplePrimitives = false;
         const formatted = utilInspectInternal(el, opts, depth + 1, seen, circSet, circIds);
+        if (lastCompactHeight > maxChildHeight) maxChildHeight = lastCompactHeight;
         if (formatted.includes('\n')) hasMultiline = true;
         items.push(formatted);
         i++;
@@ -1847,17 +1898,22 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     for (let j = 0; j < extraKeys.length; j++) {
       const k = extraKeys[j];
       const keyStr = isValidIdentifierKey(k) ? k : formatUtilString(k, 10000);
-      items.push(`${keyStr}: ${utilInspectInternal(arr[k], opts, depth + 1, seen, circSet, circIds)}`);
+      const formattedVal = utilInspectInternal(arr[k], opts, depth + 1, seen, circSet, circIds);
+      if (lastCompactHeight > maxChildHeight) maxChildHeight = lastCompactHeight;
+      items.push(`${keyStr}: ${formattedVal}`);
     }
     if (opts.showHidden) {
       allSimplePrimitives = false;
       items.push(`[length]: ${utilStylize(formatNumberPlain(len, Boolean(opts.numericSeparator)), 'number', opts)}`);
     }
 
+    const arrHeight = maxChildHeight + 1;
+    lastCompactHeight = arrHeight;
+    const compactLimit = typeof compact === 'number' ? compact : (compact === true ? Infinity : 0);
     const single = `[ ${items.join(', ')} ]`;
     const singleLen = stripAnsi(single).length;
     const shouldGroup = allSimplePrimitives && compact !== false && items.length > 6 && (singleLen > breakLength || singleLen > 60);
-    if (!hasMultiline && compact !== false && !shouldGroup && singleLen <= breakLength) {
+    if (!hasMultiline && compact !== false && arrHeight <= compactLimit && !shouldGroup && singleLen <= breakLength) {
       return single;
     }
 

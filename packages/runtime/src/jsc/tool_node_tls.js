@@ -450,16 +450,23 @@ globalThis.__home_tool_init_tls = function(deps) {
     const said = JSON.parse(text);
     const names = (pairs, single) => {
       if (pairs.length === 0) return undefined;
-      const all = grouped(pairs, { __proto__: null }, single);
-      return { all, lists: Object.keys(all).filter(name => Array.isArray(all[name])) };
+      const all = grouped(pairs, Object.create(null), single);
+      const lists = Object.keys(all).filter(name => Array.isArray(all[name]));
+      return { all, lists, hasLists: lists.length > 0 };
     };
     return { der, key: native.certificateKey(der), said, subject: names(said.subject, true), issuer: names(said.issuer, true), infoAccess: names(said.infoAccess, false) };
   }
   const copyBytes = bytes => Object.setPrototypeOf(bytes.slice(), Buffer.prototype);
   function copyNames(names) {
     if (names === undefined) return undefined;
-    const copy = { __proto__: null, ...names.all };
-    for (const name of names.lists) copy[name] = copy[name].slice();
+    const copy = Object.assign(Object.create(null), names.all);
+    if (names.hasLists) {
+      const lists = names.lists;
+      for (let i = 0; i < lists.length; i++) {
+        const name = lists[i];
+        copy[name] = copy[name].slice();
+      }
+    }
     return copy;
   }
 

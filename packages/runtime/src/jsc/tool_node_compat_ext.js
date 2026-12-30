@@ -1064,112 +1064,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // ---- 5. Web CompressionStream/DecompressionStream, stream/web, _stream_*, stream/iter ----
   if (typeof globalThis.TransformStream === 'function') {
-    const FORMATS = {
-      gzip: [() => builtins.zlib.gzipSync, () => builtins.zlib.gunzipSync],
-      deflate: [() => builtins.zlib.deflateSync, () => builtins.zlib.inflateSync],
-      'deflate-raw': [() => builtins.zlib.deflateRawSync, () => builtins.zlib.inflateRawSync],
-      brotli: [() => builtins.zlib.brotliCompressSync, () => builtins.zlib.brotliDecompressSync],
-      zstd: [() => builtins.zlib.zstdCompressSync, () => builtins.zlib.zstdDecompressSync],
-    };
-    const compState = new WeakMap();
-    const decompState = new WeakMap();
-    const toStreamChunkBuf = (chunk) => {
-      if (chunk === null) {
-        throw nodeErr('ERR_STREAM_NULL_VALUES', 'May not write null values to stream', TypeError);
-      }
-      if (typeof chunk === 'string') return Buffer.from(chunk, 'utf8');
-      if (Buffer.isBuffer(chunk)) {
-        if (typeof SharedArrayBuffer === 'function' && chunk.buffer instanceof SharedArrayBuffer) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be an instance of ArrayBuffer or ArrayBufferView.', TypeError);
-        }
-        return chunk;
-      }
-      if (ArrayBuffer.isView(chunk)) {
-        if (typeof SharedArrayBuffer === 'function' && chunk.buffer instanceof SharedArrayBuffer) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be an instance of ArrayBuffer or ArrayBufferView.', TypeError);
-        }
-        return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-      }
-      if (chunk instanceof ArrayBuffer) return Buffer.from(chunk);
-      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be an instance of ArrayBuffer or ArrayBufferView.', TypeError);
-    };
-    globalThis.CompressionStream = class CompressionStream {
-      constructor(format) {
-        const key = String(format);
-        const entry = Object.prototype.hasOwnProperty.call(FORMATS, key) ? FORMATS[key] : null;
-        if (!entry) {
-          throw nodeErr('ERR_INVALID_ARG_VALUE', `Failed to construct 'CompressionStream': 1st argument '${key}' is not a valid enum value of type CompressionFormat.`, TypeError);
-        }
-        const chunks = [];
-        const ts = new globalThis.TransformStream({
-          transform(chunk) {
-            chunks.push(toStreamChunkBuf(chunk));
-          },
-          flush(controller) {
-            const out = entry[0]()(Buffer.concat(chunks));
-            controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
-          },
-        });
-        compState.set(this, ts);
-      }
-      get readable() {
-        const ts = compState.get(this);
-        if (!ts) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type CompressionStream', TypeError);
-        return ts.readable;
-      }
-      get writable() {
-        const ts = compState.get(this);
-        if (!ts) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type CompressionStream', TypeError);
-        return ts.writable;
+    let csLoaded = false;
+    const ensureCS = () => {
+      if (!csLoaded) {
+        csLoaded = true;
+        delete globalThis.CompressionStream;
+        delete globalThis.DecompressionStream;
+        ensureCompatLazy().initCompressionStreams();
       }
     };
-    Object.defineProperty(globalThis.CompressionStream.prototype, Symbol.toStringTag, {
-      value: 'CompressionStream', configurable: true,
-    });
-    globalThis.DecompressionStream = class DecompressionStream {
-      constructor(format) {
-        const key = String(format);
-        const entry = Object.prototype.hasOwnProperty.call(FORMATS, key) ? FORMATS[key] : null;
-        if (!entry) {
-          throw nodeErr('ERR_INVALID_ARG_VALUE', `Failed to construct 'DecompressionStream': 1st argument '${key}' is not a valid enum value of type CompressionFormat.`, TypeError);
-        }
-        const chunks = [];
-        const ts = new globalThis.TransformStream({
-          transform(chunk) {
-            chunks.push(toStreamChunkBuf(chunk));
-          },
-          flush(controller) {
-            let out;
-            try {
-              out = entry[1]()(Buffer.concat(chunks));
-            } catch (err) {
-              if (key === 'brotli' && err && typeof err === 'object' && (!err.code || String(err.code).startsWith('ERR_BROTLI_'))) {
-                err.code = 'ERR__ERROR_FORMAT_PADDING_2';
-              }
-              const te = new TypeError(err && err.message ? err.message : 'Decompression failed');
-              if (err && err.code) te.code = err.code;
-              if (err !== undefined) te.cause = err;
-              throw te;
-            }
-            controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
-          },
-        });
-        decompState.set(this, ts);
-      }
-      get readable() {
-        const ts = decompState.get(this);
-        if (!ts) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type DecompressionStream', TypeError);
-        return ts.readable;
-      }
-      get writable() {
-        const ts = decompState.get(this);
-        if (!ts) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type DecompressionStream', TypeError);
-        return ts.writable;
-      }
-    };
-    Object.defineProperty(globalThis.DecompressionStream.prototype, Symbol.toStringTag, {
-      value: 'DecompressionStream', configurable: true,
-    });
+    for (const cname of ['CompressionStream', 'DecompressionStream']) {
+      Object.defineProperty(globalThis, cname, {
+        get() { ensureCS(); return globalThis[cname]; },
+        set(v) { Object.defineProperty(globalThis, cname, { value: v, writable: true, enumerable: false, configurable: true }); },
+        enumerable: false,
+        configurable: true,
+      });
+    }
   }
 
   const streamWeb = {
@@ -1178,10 +1089,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     TransformStream: globalThis.TransformStream,
     ByteLengthQueuingStrategy: globalThis.ByteLengthQueuingStrategy || class ByteLengthQueuingStrategy { constructor(i) { this.highWaterMark = i.highWaterMark; } size(c) { return c.byteLength; } },
     CountQueuingStrategy: globalThis.CountQueuingStrategy || class CountQueuingStrategy { constructor(i) { this.highWaterMark = i.highWaterMark; } size() { return 1; } },
-    TextEncoderStream: globalThis.TextEncoderStream,
-    TextDecoderStream: globalThis.TextDecoderStream,
-    CompressionStream: globalThis.CompressionStream,
-    DecompressionStream: globalThis.DecompressionStream,
+    get TextEncoderStream() { return globalThis.TextEncoderStream; },
+    set TextEncoderStream(v) { Object.defineProperty(this, 'TextEncoderStream', { value: v, writable: true, enumerable: true, configurable: true }); },
+    get TextDecoderStream() { return globalThis.TextDecoderStream; },
+    set TextDecoderStream(v) { Object.defineProperty(this, 'TextDecoderStream', { value: v, writable: true, enumerable: true, configurable: true }); },
+    get CompressionStream() { return globalThis.CompressionStream; },
+    set CompressionStream(v) { Object.defineProperty(this, 'CompressionStream', { value: v, writable: true, enumerable: true, configurable: true }); },
+    get DecompressionStream() { return globalThis.DecompressionStream; },
+    set DecompressionStream(v) { Object.defineProperty(this, 'DecompressionStream', { value: v, writable: true, enumerable: true, configurable: true }); },
   };
   builtins['stream/web'] = streamWeb;
   builtins['node:stream/web'] = streamWeb;
@@ -4301,301 +4216,41 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // WHATWG TextDecoder Node.js error codes (ERR_ENCODING_NOT_SUPPORTED, ERR_ENCODING_INVALID_ENCODED_DATA, ERR_INVALID_ARG_TYPE)
-  // + exact WHATWG streaming UTF-8 / UTF-16LE / UTF-16BE decoding (arbitrary chunk splits, BOM, strict surrogates/overlongs).
+  // WHATWG TextDecoder Node.js error codes + streaming UTF-8/UTF-16 (lazy-loaded)
   if (typeof globalThis.TextDecoder === 'function') {
-    const OrigTextDecoder = globalThis.TextDecoder;
-    const NON_WHATWG_WS_OR_NUL_RE = /[\u0000\u000b\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
-    const UTF_ENCODING_MAP = {
-      'unicode-1-1-utf-8': 'utf-8',
-      'unicode11utf8': 'utf-8',
-      'unicode20utf8': 'utf-8',
-      'utf-8': 'utf-8',
-      'utf8': 'utf-8',
-      'x-unicode20utf8': 'utf-8',
-      'csunicode': 'utf-16le',
-      'iso-10646-ucs-2': 'utf-16le',
-      'ucs-2': 'utf-16le',
-      'unicode': 'utf-16le',
-      'unicodefeff': 'utf-16le',
-      'utf-16': 'utf-16le',
-      'utf-16le': 'utf-16le',
-      'unicodefffe': 'utf-16be',
-      'utf-16be': 'utf-16be',
+    const BaseTD = globalThis.TextDecoder;
+    let tdCompatCtor = null;
+    const ensureTD = () => {
+      if (!tdCompatCtor) {
+        delete globalThis.TextDecoder;
+        if (builtins.util) delete builtins.util.TextDecoder;
+        if (builtins['node:util']) delete builtins['node:util'].TextDecoder;
+        tdCompatCtor = ensureCompatLazy().initTextDecoderCompat(BaseTD);
+      }
+      return tdCompatCtor;
     };
-    const tdState = new WeakMap();
-    const tdResetState = (st) => {
-      st.u8Cp = 0;
-      st.u8Seen = 0;
-      st.u8Needed = 0;
-      st.u8Lower = 0x80;
-      st.u8Upper = 0xBF;
-      st.u16LeadByte = -1;
-      st.u16LeadSurr = -1;
-      st.bomSeen = false;
-    };
-    const fastNativeUtf8 = new OrigTextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-    const tdDecodeUtf8 = (st, bytes, stream) => {
-      const fatal = st.fatal;
-      const ignoreBOM = st.ignoreBOM;
-      let cp = st.u8Cp;
-      let seen = st.u8Seen;
-      let needed = st.u8Needed;
-      let lower = st.u8Lower;
-      let upper = st.u8Upper;
-      let bomSeen = st.bomSeen;
-      let out = '';
-      let startIdx = 0;
-      if (needed === 0 && bytes.length >= 256) {
-        let fastStart = 0;
-        if (!bomSeen && !ignoreBOM && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
-          fastStart = 3;
-        }
-        let safeEnd = bytes.length;
-        if (stream && safeEnd > fastStart) {
-          // Hold back any trailing incomplete UTF-8 sequence (at most 3 bytes)
-          const minBack = Math.max(fastStart, safeEnd - 3);
-          for (let j = safeEnd - 1; j >= minBack; j--) {
-            const bj = bytes[j];
-            if (bj < 0x80) break;
-            if ((bj & 0xC0) === 0x80) continue;
-            const needLen = (bj >= 0xC2 && bj <= 0xDF) ? 2 : (bj >= 0xE0 && bj <= 0xEF) ? 3 : (bj >= 0xF0 && bj <= 0xF4) ? 4 : 1;
-            if (needLen > safeEnd - j) safeEnd = j;
-            break;
-          }
-        }
-        if (safeEnd > fastStart) {
-          try {
-            const sub = (fastStart === 0 && safeEnd === bytes.length) ? bytes : bytes.subarray(fastStart, safeEnd);
-            const fastStr = fastNativeUtf8.decode(sub);
-            if (typeof fastStr === 'string' && fastStr.indexOf('\uFFFD') === -1) {
-              out = fastStr;
-              bomSeen = true;
-              startIdx = safeEnd;
-            }
-          } catch {}
-        }
-      }
-      const fail = () => {
-        tdResetState(st);
-        throw nodeErr('ERR_ENCODING_INVALID_ENCODED_DATA', 'The encoded data was not valid for encoding utf-8', TypeError);
-      };
-      const emitCp = (codePoint) => {
-        if (!bomSeen) {
-          bomSeen = true;
-          if (!ignoreBOM && codePoint === 0xFEFF) return;
-        }
-        if (codePoint <= 0xFFFF) {
-          out += String.fromCharCode(codePoint);
-        } else {
-          const v = codePoint - 0x10000;
-          out += String.fromCharCode(0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF));
-        }
-      };
-      for (let i = startIdx; i < bytes.length; i++) {
-        const b = bytes[i];
-        if (needed === 0) {
-          if (b <= 0x7F) {
-            emitCp(b);
-          } else if (b >= 0xC2 && b <= 0xDF) {
-            needed = 1;
-            cp = b & 0x1F;
-            lower = 0x80;
-            upper = 0xBF;
-          } else if (b >= 0xE0 && b <= 0xEF) {
-            needed = 2;
-            cp = b & 0x0F;
-            lower = b === 0xE0 ? 0xA0 : 0x80;
-            upper = b === 0xED ? 0x9F : 0xBF;
-          } else if (b >= 0xF0 && b <= 0xF4) {
-            needed = 3;
-            cp = b & 0x07;
-            lower = b === 0xF0 ? 0x90 : 0x80;
-            upper = b === 0xF4 ? 0x8F : 0xBF;
-          } else {
-            if (fatal) fail();
-            emitCp(0xFFFD);
-          }
-        } else {
-          if (b < lower || b > upper) {
-            cp = 0;
-            needed = 0;
-            seen = 0;
-            lower = 0x80;
-            upper = 0xBF;
-            i--;
-            if (fatal) fail();
-            emitCp(0xFFFD);
-          } else {
-            lower = 0x80;
-            upper = 0xBF;
-            cp = (cp << 6) | (b & 0x3F);
-            seen++;
-            if (seen === needed) {
-              const decoded = cp;
-              cp = 0;
-              needed = 0;
-              seen = 0;
-              emitCp(decoded);
-            }
-          }
-        }
-      }
-      if (!stream) {
-        const incomplete = needed !== 0;
-        tdResetState(st);
-        if (incomplete) {
-          if (fatal) fail();
-          if (!bomSeen) bomSeen = true;
-          out += '\uFFFD';
-        }
-      } else {
-        st.u8Cp = cp;
-        st.u8Seen = seen;
-        st.u8Needed = needed;
-        st.u8Lower = lower;
-        st.u8Upper = upper;
-        st.bomSeen = bomSeen;
-      }
-      return out;
-    };
-    const tdDecodeUtf16 = (st, bytes, stream, isBE) => {
-      const fatal = st.fatal;
-      const ignoreBOM = st.ignoreBOM;
-      const encName = isBE ? 'utf-16be' : 'utf-16le';
-      let leadByte = st.u16LeadByte;
-      let leadSurr = st.u16LeadSurr;
-      let bomSeen = st.bomSeen;
-      let out = '';
-      const fail = () => {
-        tdResetState(st);
-        throw nodeErr('ERR_ENCODING_INVALID_ENCODED_DATA', `The encoded data was not valid for encoding ${encName}`, TypeError);
-      };
-      const emitUnit = (unit) => {
-        if (!bomSeen) {
-          bomSeen = true;
-          if (!ignoreBOM && unit === 0xFEFF) return;
-        }
-        out += String.fromCharCode(unit);
-      };
-      for (let i = 0; i < bytes.length; i++) {
-        const b = bytes[i];
-        if (leadByte === -1) {
-          leadByte = b;
-          continue;
-        }
-        const unit = isBE ? ((leadByte << 8) | b) : (leadByte | (b << 8));
-        leadByte = -1;
-        if (leadSurr !== -1) {
-          const lead = leadSurr;
-          leadSurr = -1;
-          if (unit >= 0xDC00 && unit <= 0xDFFF) {
-            bomSeen = true;
-            out += String.fromCharCode(lead, unit);
-            continue;
-          }
-          if (fatal) fail();
-          emitUnit(0xFFFD);
-        }
-        if (unit >= 0xD800 && unit <= 0xDBFF) {
-          leadSurr = unit;
-        } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
-          if (fatal) fail();
-          emitUnit(0xFFFD);
-        } else {
-          emitUnit(unit);
-        }
-      }
-      if (!stream) {
-        const pending = leadByte !== -1 || leadSurr !== -1;
-        tdResetState(st);
-        if (pending) {
-          if (fatal) fail();
-          out += '\uFFFD';
-        }
-      } else {
-        st.u16LeadByte = leadByte;
-        st.u16LeadSurr = leadSurr;
-        st.bomSeen = bomSeen;
-      }
-      if (out.length > 0) {
-        if (!globalThis.__home_utf16_strings) globalThis.__home_utf16_strings = new Set();
-        if (globalThis.__home_utf16_strings.size >= 64) globalThis.__home_utf16_strings.clear();
-        globalThis.__home_utf16_strings.add(out);
-      }
-      return out;
-    };
-    class TextDecoder extends OrigTextDecoder {
-      constructor(label = 'utf-8', options) {
-        if (options !== undefined && options !== null && typeof options !== 'object') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
-        }
-        const rawLabel = label === undefined ? 'utf-8' : String(label);
-        if (NON_WHATWG_WS_OR_NUL_RE.test(rawLabel)) {
-          throw nodeErr('ERR_ENCODING_NOT_SUPPORTED', `The "${rawLabel}" encoding is not supported`, RangeError);
-        }
-        const trimmedLabel = rawLabel.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
-        const canonicalUtf = UTF_ENCODING_MAP[trimmedLabel.toLowerCase()] || null;
-        const superLabel = canonicalUtf || trimmedLabel;
-        try {
-          super(superLabel, options === null ? undefined : options);
-        } catch (err) {
-          if (err && typeof err === 'object' && !err.code) err.code = 'ERR_ENCODING_NOT_SUPPORTED';
-          throw err;
-        }
-        const st = {
-          utfEnc: canonicalUtf,
-          fatal: Boolean(options && options.fatal),
-          ignoreBOM: Boolean(options && options.ignoreBOM),
-          u8Cp: 0,
-          u8Seen: 0,
-          u8Needed: 0,
-          u8Lower: 0x80,
-          u8Upper: 0xBF,
-          u16LeadByte: -1,
-          u16LeadSurr: -1,
-          bomSeen: false,
-        };
-        tdState.set(this, st);
-      }
-      decode(input, options) {
-        if (input !== undefined) {
-          const isValidBuf = ArrayBuffer.isView(input)
-            || input instanceof ArrayBuffer
-            || (typeof SharedArrayBuffer === 'function' && input instanceof SharedArrayBuffer);
-          if (!isValidBuf) {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "input" argument must be an instance of ArrayBuffer or ArrayBufferView.', TypeError);
-          }
-        }
-        if (options !== undefined && options !== null && typeof options !== 'object') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
-        }
-        const st = tdState.get(this);
-        const utfEnc = st ? st.utfEnc : null;
-        if (utfEnc) {
-          const stream = Boolean(options && options.stream);
-          let bytes;
-          if (input === undefined) {
-            bytes = new Uint8Array(0);
-          } else if (ArrayBuffer.isView(input)) {
-            bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-          } else {
-            bytes = new Uint8Array(input);
-          }
-          if (utfEnc === 'utf-8') return tdDecodeUtf8(st, bytes, stream);
-          return tdDecodeUtf16(st, bytes, stream, utfEnc === 'utf-16be');
-        }
-        try {
-          return super.decode(input, options === null ? undefined : options);
-        } catch (err) {
-          if (err && typeof err === 'object' && !err.code) err.code = 'ERR_ENCODING_INVALID_ENCODED_DATA';
-          throw err;
-        }
-      }
+    Object.defineProperty(globalThis, 'TextDecoder', {
+      get() { return ensureTD(); },
+      set(v) { tdCompatCtor = v; Object.defineProperty(globalThis, 'TextDecoder', { value: v, writable: true, enumerable: false, configurable: true }); },
+      enumerable: false,
+      configurable: true,
+    });
+    if (builtins.util) {
+      Object.defineProperty(builtins.util, 'TextDecoder', {
+        get() { return ensureTD(); },
+        set(v) { Object.defineProperty(builtins.util, 'TextDecoder', { value: v, writable: true, enumerable: true, configurable: true }); },
+        enumerable: true,
+        configurable: true,
+      });
     }
-    globalThis.TextDecoder = TextDecoder;
-    if (builtins.util) builtins.util.TextDecoder = TextDecoder;
-    if (builtins['node:util']) builtins['node:util'].TextDecoder = TextDecoder;
+    if (builtins['node:util'] && builtins['node:util'] !== builtins.util) {
+      Object.defineProperty(builtins['node:util'], 'TextDecoder', {
+        get() { return ensureTD(); },
+        set(v) { Object.defineProperty(builtins['node:util'], 'TextDecoder', { value: v, writable: true, enumerable: true, configurable: true }); },
+        enumerable: true,
+        configurable: true,
+      });
+    }
   }
 
   // WHATWG URL prototype toStringTag + Node-exact ERR_INVALID_THIS + Symbol setter TypeError
@@ -6072,380 +5727,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
 
-  // Full Node.js compatibility wrapper for child_process.{spawnSync, execFileSync, execSync} in test_mode:
-  // PATH resolution, URL cwd, all Buffer encodings, shell option, array/stream/ignore stdio, maxBuffer clamping,
-  // and stripping of auxiliary Node options before calling Home's bounded native tool_exec.js backend.
+  // Full Node.js compatibility wrapper for child_process.{spawnSync, execFileSync, execSync} (lazy-loaded)
   if (builtins.child_process && typeof builtins.child_process.spawnSync === 'function') {
     const cpMod = builtins.child_process;
-    const origSpawnSync = cpMod.spawnSync.bind(cpMod);
-    const origExecFileSync = typeof cpMod.execFileSync === 'function' ? cpMod.execFileSync.bind(cpMod) : null;
-    const origExecSync = typeof cpMod.execSync === 'function' ? cpMod.execSync.bind(cpMod) : null;
-
-    const resolveCommandOnPath = (cmd, envObj, cwdStr) => {
-      if (typeof cmd !== 'string' || cmd.length === 0) return cmd;
-      if (cmd.startsWith('/')) return cmd;
-      const fsMod = builtins.fs;
-      const pathMod = builtins.path;
-      if (!fsMod || !pathMod) return cmd;
-      if (cmd.includes('/')) {
-        const base = cwdStr || (globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '/');
-        const resolved = pathMod.resolve(base, cmd);
-        return resolved;
+    const syncNames = ['spawnSync', 'execFileSync', 'execSync'];
+    const origSyncFns = Object.create(null);
+    let cpSyncInit = false;
+    const ensureCpSync = () => {
+      if (!cpSyncInit) {
+        cpSyncInit = true;
+        for (let i = 0; i < syncNames.length; i++) {
+          const n = syncNames[i];
+          if (origSyncFns[n] !== undefined) cpMod[n] = origSyncFns[n];
+        }
+        ensureCompatLazy().initSyncChildProcessCompat();
       }
-      const pathEnv = (envObj && (envObj.PATH || envObj.Path)) || (globalThis.process && globalThis.process.env && globalThis.process.env.PATH) || '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
-      const dirs = String(pathEnv).split(':');
-      for (let i = 0; i < dirs.length; i++) {
-        const dir = dirs[i];
-        if (!dir) continue;
-        const full = pathMod.join(dir, cmd);
-        try {
-          const st = fsMod.statSync(full);
-          if (st && typeof st.isFile === 'function' && st.isFile() && ((st.mode & 0o111) !== 0 || st.mode === 0)) {
-            return full;
-          }
-        } catch {}
-      }
-      return cmd;
     };
-
-    const normalizeSyncOptions = (command, args, opts) => {
-      const o = opts && typeof opts === 'object' ? Object.assign({}, opts) : {};
-      let cwdStr;
-      if (o.cwd !== undefined && o.cwd !== null) {
-        if (typeof o.cwd === 'object' && o.cwd instanceof URL && builtins.url && typeof builtins.url.fileURLToPath === 'function') {
-          cwdStr = builtins.url.fileURLToPath(o.cwd);
-        } else if (typeof o.cwd === 'string') {
-          cwdStr = o.cwd;
-        } else {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.cwd" property must be of type string or an instance of URL.', TypeError);
-        }
-      }
-      const origEnc = o.encoding;
-      let targetEnc = null;
-      if (origEnc !== undefined && origEnc !== null && origEnc !== 'buffer') {
-        if (typeof origEnc !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.encoding" property must be of type string.', TypeError);
-        }
-        const lower = origEnc.toLowerCase();
-        if (lower !== 'utf8' && lower !== 'utf-8') {
-          if (!Buffer.isEncoding(origEnc)) {
-            throw nodeErr('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${origEnc}`, TypeError);
-          }
-          targetEnc = origEnc;
-        }
-      }
-      let effCmd = command;
-      let effArgs = Array.isArray(args) ? args.map((a) => String(a)) : [];
-      if (o.shell) {
-        const shellPath = typeof o.shell === 'string' ? resolveCommandOnPath(o.shell, o.env, cwdStr) : '/bin/sh';
-        const cmdLine = effArgs.length > 0 ? `${effCmd} ${effArgs.join(' ')}` : String(effCmd);
-        effCmd = shellPath;
-        effArgs = ['-c', cmdLine];
-      } else if (typeof effCmd === 'string' && !effCmd.startsWith('/')) {
-        const resolved = resolveCommandOnPath(effCmd, o.env, cwdStr);
-        if (resolved.startsWith('/')) effCmd = resolved;
-      }
-      let stdoutTarget = null;
-      let stderrTarget = null;
-      let ignoreStdout = false;
-      let ignoreStderr = false;
-      let callStdio = o.stdio;
-      if (callStdio === 'ignore') {
-        ignoreStdout = true;
-        ignoreStderr = true;
-        callStdio = 'pipe';
-      } else if (callStdio === 'inherit') {
-        stdoutTarget = globalThis.process && globalThis.process.stdout ? globalThis.process.stdout : null;
-        stderrTarget = globalThis.process && globalThis.process.stderr ? globalThis.process.stderr : null;
-        callStdio = 'pipe';
-      } else if (Array.isArray(callStdio)) {
-        if (callStdio[1] === 'ignore') ignoreStdout = true;
-        else if (callStdio[1] === 'inherit') stdoutTarget = globalThis.process && globalThis.process.stdout ? globalThis.process.stdout : null;
-        else if (callStdio[1] && typeof callStdio[1] === 'object' && typeof callStdio[1].write === 'function') stdoutTarget = callStdio[1];
-        if (callStdio[2] === 'ignore') ignoreStderr = true;
-        else if (callStdio[2] === 'inherit') stderrTarget = globalThis.process && globalThis.process.stderr ? globalThis.process.stderr : null;
-        else if (callStdio[2] && typeof callStdio[2] === 'object' && typeof callStdio[2].write === 'function') stderrTarget = callStdio[2];
-        callStdio = 'pipe';
-      }
-      const safeOpts = {};
-      if (callStdio !== undefined) safeOpts.stdio = callStdio;
-      if (cwdStr !== undefined) safeOpts.cwd = cwdStr;
-      if (o.env !== undefined) safeOpts.env = o.env;
-      if (o.input !== undefined && o.input !== null) {
-        if (typeof o.input === 'string') {
-          safeOpts.input = o.input;
-        } else if (ArrayBuffer.isView(o.input)) {
-          safeOpts.input = new Uint8Array(o.input.buffer, o.input.byteOffset, o.input.byteLength);
-        } else {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.input" property must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
-        }
-      }
-      if (o.windowsHide !== undefined && o.windowsHide !== null) {
-        if (typeof o.windowsHide !== 'boolean') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.windowsHide" property must be of type boolean.', TypeError);
-        }
-        safeOpts.windowsHide = o.windowsHide;
-      }
-      for (const bk of ['detached', 'windowsVerbatimArguments']) {
-        if (o[bk] !== undefined && o[bk] !== null && typeof o[bk] !== 'boolean') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.${bk}" property must be of type boolean.`, TypeError);
-        }
-      }
-      for (const ik of ['uid', 'gid']) {
-        if (o[ik] !== undefined && o[ik] !== null) {
-          const v = o[ik];
-          if (typeof v !== 'number' || !Number.isInteger(v) || v < -2147483648 || v > 4294967295) {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.${ik}" property must be a 32-bit integer.`, TypeError);
-          }
-        }
-      }
-      if (o.shell !== undefined && o.shell !== null && typeof o.shell !== 'boolean' && typeof o.shell !== 'string') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.shell" property must be of type boolean or string.', TypeError);
-      }
-      if (o.argv0 !== undefined && o.argv0 !== null) {
-        if (typeof o.argv0 !== 'string') {
-          const recvStr = Array.isArray(o.argv0)
-            ? ' Received an instance of Array'
-            : (typeof o.argv0 === 'object' ? ` Received an instance of ${(o.argv0.constructor && o.argv0.constructor.name) || 'Object'}` : ` Received type ${typeof o.argv0} (${String(o.argv0)})`);
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.argv0" property must be of type string.${recvStr}`, TypeError);
-        }
-        safeOpts.env = Object.assign({}, safeOpts.env || (globalThis.process ? globalThis.process.env : {}), { HOME_ARGV0: o.argv0 });
-      }
-      if (o.timeout !== undefined && o.timeout !== null) {
-        const t = o.timeout;
-        if (typeof t !== 'number' || !Number.isInteger(t) || t < 0 || t > 0xffffffff) {
-          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.timeout" is out of range. Received ${t}`, RangeError);
-        }
-        safeOpts.timeout = t;
-      }
-      if (o.killSignal !== undefined && o.killSignal !== null) {
-        const ks = o.killSignal;
-        const sigTable = (builtins.os && builtins.os.constants && builtins.os.constants.signals) || {
-          SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGBUS: 7,
-          SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14,
-          SIGTERM: 15, SIGCHLD: 17, SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22,
-          SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 29,
-          SIGPWR: 30, SIGSYS: 31,
+    for (let i = 0; i < syncNames.length; i++) {
+      const n = syncNames[i];
+      if (typeof cpMod[n] === 'function') {
+        origSyncFns[n] = cpMod[n];
+        cpMod[n] = function(...args) {
+          ensureCpSync();
+          return cpMod[n].apply(this, args);
         };
-        if (typeof ks === 'string') {
-          const up = ks.toUpperCase();
-          if (!Object.prototype.hasOwnProperty.call(sigTable, up)) {
-            throw nodeErr('ERR_UNKNOWN_SIGNAL', `Unknown signal: ${ks}`, TypeError);
-          }
-          safeOpts.killSignal = up;
-        } else if (typeof ks === 'number') {
-          let found = false;
-          if (Number.isInteger(ks) && ks > 0) {
-            for (const k of Object.keys(sigTable)) {
-              if (sigTable[k] === ks) { found = true; break; }
-            }
-          }
-          if (!found) throw nodeErr('ERR_UNKNOWN_SIGNAL', `Unknown signal: ${ks}`, TypeError);
-          safeOpts.killSignal = ks;
-        } else {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.killSignal" property must be of type string or number.', TypeError);
-        }
-      } else if (safeOpts.timeout !== undefined && safeOpts.timeout > 0) {
-        safeOpts.killSignal = 'SIGTERM';
       }
-      if (o.maxBuffer !== undefined && o.maxBuffer !== null) {
-        if (typeof o.maxBuffer !== 'number' || Number.isNaN(o.maxBuffer) || o.maxBuffer < 0) {
-          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.maxBuffer" is out of range.', RangeError);
-        }
-        safeOpts.maxBuffer = Math.min(32 * 1024 * 1024, Number.isFinite(o.maxBuffer) ? Math.trunc(o.maxBuffer) : 32 * 1024 * 1024);
-      }
-      safeOpts.encoding = targetEnc ? 'buffer' : (origEnc !== undefined ? origEnc : undefined);
-      return { effCmd, effArgs, safeOpts, targetEnc, stdoutTarget, stderrTarget, ignoreStdout, ignoreStderr, origEnc };
-    };
-
-    const decodeSyncBuf = (val, targetEnc) => {
-      if (val === null || val === undefined || !targetEnc) return val;
-      return Buffer.isBuffer(val) ? val.toString(targetEnc) : Buffer.from(val).toString(targetEnc);
-    };
-
-    const checkSyncNullBytes = (cmd, args, opts) => {
-      const checkStr = (v, name) => {
-        if (typeof v === 'string' && v.includes('\0')) {
-          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument '${name}' must be a string without null bytes.`, TypeError);
-        }
-      };
-      checkStr(cmd, 'file');
-      if (Array.isArray(args)) {
-        for (let i = 0; i < args.length; i++) checkStr(String(args[i]), `args[${i}]`);
-      }
-      if (opts && typeof opts === 'object') {
-        if (typeof opts.cwd === 'string') checkStr(opts.cwd, 'options.cwd');
-        else if (opts.cwd && typeof opts.cwd === 'object' && opts.cwd.href && /%00|\0/.test(opts.cwd.href)) {
-          throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'options.cwd' must be a string without null bytes.", TypeError);
-        }
-        if (typeof opts.shell === 'string') checkStr(opts.shell, 'options.shell');
-        if (typeof opts.argv0 === 'string') checkStr(opts.argv0, 'options.argv0');
-        if (opts.env && typeof opts.env === 'object') {
-          for (const k of Object.keys(opts.env)) {
-            checkStr(k, 'options.env');
-            if (opts.env[k] !== undefined) checkStr(String(opts.env[k]), 'options.env');
-          }
-        }
-      }
-    };
-
-    cpMod.spawnSync = function spawnSync(command, args, options) {
-      let effArgs = args;
-      let effOpts = options;
-      if (effArgs !== undefined && effArgs !== null && !Array.isArray(effArgs) && typeof effArgs === 'object') {
-        effOpts = effArgs;
-        effArgs = undefined;
-      }
-      checkSyncNullBytes(command, effArgs, effOpts);
-      if (typeof command === 'string' && command.length > 0 && effOpts && typeof effOpts === 'object') {
-        const isExecStdin = command === globalThis.process.execPath && (!effArgs || effArgs.length === 0) && typeof effOpts.input === 'string';
-        const prep = normalizeSyncOptions(command, isExecStdin ? ['-e', effOpts.input] : effArgs, effOpts);
-        if (typeof prep.effCmd === 'string' && !prep.effCmd.startsWith('/')) {
-          const enoent = new Error(`spawnSync ${command} ENOENT`);
-          enoent.errno = -2;
-          enoent.code = 'ENOENT';
-          enoent.syscall = `spawnSync ${command}`;
-          enoent.path = command;
-          enoent.spawnargs = prep.effArgs;
-          return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error: enoent };
-        }
-        if (Array.isArray(effOpts.stdio)) {
-          const fsMod = builtins.fs;
-          if (fsMod && typeof fsMod.fstatSync === 'function') {
-            for (let si = 0; si < effOpts.stdio.length; si++) {
-              const sv = effOpts.stdio[si];
-              if (typeof sv === 'number' && sv > 2) {
-                try {
-                  fsMod.fstatSync(sv);
-                } catch (fdErr) {
-                  if (fdErr && fdErr.code === 'EBADF') {
-                    const ebadf = new Error(`spawnSync ${command} EBADF`);
-                    ebadf.errno = -9;
-                    ebadf.code = 'EBADF';
-                    ebadf.syscall = `spawnSync ${command}`;
-                    ebadf.path = command;
-                    ebadf.spawnargs = prep.effArgs;
-                    return { pid: 0, output: null, stdout: null, stderr: null, status: null, signal: null, error: ebadf };
-                  }
-                }
-              }
-            }
-          }
-        }
-        const res = origSpawnSync(prep.effCmd, prep.effArgs, prep.safeOpts);
-        if (res && typeof res === 'object') {
-          if (res.error && res.error.code === 'ETIMEDOUT' && res.signal === null && typeof res.status === 'number' && res.status >= 129 && res.status <= 192) {
-            const sigNum = res.status - 128;
-            const sigTable = (builtins.os && builtins.os.constants && builtins.os.constants.signals) || {};
-            let sigName = null;
-            for (const k of Object.keys(sigTable)) {
-              if (sigTable[k] === sigNum) { sigName = k; break; }
-            }
-            res.signal = sigName || (typeof prep.safeOpts.killSignal === 'string' ? prep.safeOpts.killSignal : 'SIGTERM');
-            res.status = null;
-          }
-          if (prep.stdoutTarget && res.stdout && res.stdout.length > 0) {
-            if (typeof prep.stdoutTarget.fd === 'number' && builtins.fs && typeof builtins.fs.writeSync === 'function') {
-              builtins.fs.writeSync(prep.stdoutTarget.fd, res.stdout);
-            } else {
-              prep.stdoutTarget.write(res.stdout);
-            }
-            res.stdout = null;
-          } else if (prep.ignoreStdout) {
-            res.stdout = null;
-          } else if (prep.targetEnc) {
-            res.stdout = decodeSyncBuf(res.stdout, prep.targetEnc);
-          }
-          if (prep.stderrTarget && res.stderr && res.stderr.length > 0) {
-            if (typeof prep.stderrTarget.fd === 'number' && builtins.fs && typeof builtins.fs.writeSync === 'function') {
-              builtins.fs.writeSync(prep.stderrTarget.fd, res.stderr);
-            } else {
-              prep.stderrTarget.write(res.stderr);
-            }
-            res.stderr = null;
-          } else if (prep.ignoreStderr) {
-            res.stderr = null;
-          } else if (prep.targetEnc) {
-            res.stderr = decodeSyncBuf(res.stderr, prep.targetEnc);
-          }
-          res.output = [null, res.stdout, res.stderr];
-        }
-        return res;
-      }
-      const coercedArgs = Array.isArray(effArgs) ? effArgs.map((a) => String(a)) : [];
-      if (typeof command === 'string' && command.length > 0 && !command.startsWith('/')) {
-        const resolved = resolveCommandOnPath(command, undefined, undefined);
-        if (resolved.startsWith('/')) return origSpawnSync(resolved, coercedArgs, {});
-        const enoent = new Error(`spawnSync ${command} ENOENT`);
-        enoent.errno = -2;
-        enoent.code = 'ENOENT';
-        enoent.syscall = `spawnSync ${command}`;
-        enoent.path = command;
-        enoent.spawnargs = coercedArgs;
-        return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error: enoent };
-      }
-      if (typeof command === 'string') {
-        return origSpawnSync(command, coercedArgs, effOpts || {});
-      }
-      return origSpawnSync.apply(cpMod, arguments);
-    };
-
-    if (origExecFileSync) {
-      cpMod.execFileSync = function execFileSync(command, args, options) {
-        let effArgs = args;
-        let effOpts = options;
-        if (effArgs !== undefined && effArgs !== null && !Array.isArray(effArgs) && typeof effArgs === 'object') {
-          effOpts = effArgs;
-          effArgs = undefined;
-        }
-        checkSyncNullBytes(command, effArgs, effOpts);
-        if (typeof command === 'string' && command.length > 0) {
-          const prep = normalizeSyncOptions(command, effArgs, effOpts || {});
-          if (typeof prep.effCmd === 'string' && !prep.effCmd.startsWith('/')) {
-            const missingCmd = prep.effCmd || command;
-            const enoent = new Error(`spawnSync ${missingCmd} ENOENT`);
-            enoent.errno = -2;
-            enoent.code = 'ENOENT';
-            enoent.syscall = `spawnSync ${missingCmd}`;
-            enoent.path = missingCmd;
-            enoent.spawnargs = prep.effArgs;
-            throw enoent;
-          }
-          const out = origExecFileSync(prep.effCmd, prep.effArgs, prep.safeOpts);
-          if (prep.ignoreStdout) return null;
-          return prep.targetEnc ? decodeSyncBuf(out, prep.targetEnc) : out;
-        }
-        return origExecFileSync.apply(cpMod, arguments);
-      };
-    }
-
-    if (origExecSync) {
-      cpMod.execSync = function execSync(command, options) {
-        checkSyncNullBytes(command, [], options);
-        if (typeof command === 'string' && options && typeof options === 'object') {
-          const shellBin = typeof options.shell === 'string'
-            ? resolveCommandOnPath(options.shell, options.env, typeof options.cwd === 'string' ? options.cwd : undefined)
-            : '/bin/sh';
-          if (typeof shellBin === 'string' && !shellBin.startsWith('/')) {
-            const missingShell = typeof options.shell === 'string' ? options.shell : shellBin;
-            const enoent = new Error(`spawnSync ${missingShell} ENOENT`);
-            enoent.errno = -2;
-            enoent.code = 'ENOENT';
-            enoent.syscall = `spawnSync ${missingShell}`;
-            enoent.path = missingShell;
-            enoent.spawnargs = [missingShell, '-c', command];
-            throw enoent;
-          }
-          const noShellOpts = Object.assign({}, options);
-          delete noShellOpts.shell;
-          const prep = normalizeSyncOptions(shellBin, ['-c', command], noShellOpts);
-          const callOpts = Object.assign({}, prep.safeOpts, { shell: shellBin });
-          const out = origExecSync(command, callOpts);
-          if (prep.ignoreStdout) return null;
-          return prep.targetEnc ? decodeSyncBuf(out, prep.targetEnc) : out;
-        }
-        return origExecSync.apply(cpMod, arguments);
-      };
     }
   }
 
@@ -6538,424 +5844,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return dir === pathObject.root ? `${dir}${base}` : `${dir}${sep}${base}`;
     }
 
-    // Spec-exact Win32 path implementation
-    const win32Impl = {
-      sep: '\\',
-      delimiter: ';',
-      resolve(...args) {
-        let resolvedDevice = '';
-        let resolvedTail = '';
-        let resolvedAbsolute = false;
-        for (let i = args.length - 1; i >= -1; i--) {
-          let p;
-          if (i >= 0) {
-            p = args[i];
-            validatePathString(p, `paths[${i}]`);
-            if (p.length === 0) continue;
-          } else if (resolvedDevice.length === 0) {
-            p = globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '/';
-          } else {
-            const envKey = `=${resolvedDevice}`;
-            p = (globalThis.process && globalThis.process.env && globalThis.process.env[envKey]) ||
-                (globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '/');
-            if (p === undefined || (p.slice(0, 2).toLowerCase() !== resolvedDevice.toLowerCase() && p.charCodeAt(2) === 92)) {
-              p = `${resolvedDevice}\\`;
-            }
-          }
-          const len = p.length;
-          let rootEnd = 0;
-          let device = '';
-          let isAbsolute = false;
-          const code = p.charCodeAt(0);
-          if (len === 1) {
-            if (isWinSep(code)) { rootEnd = 1; isAbsolute = true; }
-          } else if (isWinSep(code)) {
-            isAbsolute = true;
-            if (isWinSep(p.charCodeAt(1))) {
-              let j = 2;
-              let last = j;
-              while (j < len && !isWinSep(p.charCodeAt(j))) j++;
-              if (j < len && j !== last) {
-                const firstPart = p.slice(last, j);
-                last = j;
-                while (j < len && isWinSep(p.charCodeAt(j))) j++;
-                if (j < len && j !== last) {
-                  last = j;
-                  while (j < len && !isWinSep(p.charCodeAt(j))) j++;
-                  if (j === len || j !== last) {
-                    device = `\\\\${firstPart}\\${p.slice(last, j)}`;
-                    rootEnd = j;
-                  }
-                }
-              }
-            } else {
-              rootEnd = 1;
-            }
-          } else if (isWinDeviceRoot(code) && p.charCodeAt(1) === 58) {
-            device = p.slice(0, 2);
-            rootEnd = 2;
-            if (len > 2 && isWinSep(p.charCodeAt(2))) {
-              isAbsolute = true;
-              rootEnd = 3;
-            }
-          }
-          if (device.length > 0) {
-            if (resolvedDevice.length > 0) {
-              if (device.toLowerCase() !== resolvedDevice.toLowerCase()) continue;
-            } else {
-              resolvedDevice = device;
-            }
-          }
-          if (resolvedAbsolute) {
-            if (resolvedDevice.length > 0) break;
-          } else {
-            resolvedTail = `${p.slice(rootEnd)}\\${resolvedTail}`;
-            resolvedAbsolute = isAbsolute;
-            if (isAbsolute && resolvedDevice.length > 0) break;
-          }
-        }
-        resolvedTail = normalizeString(resolvedTail, !resolvedAbsolute, '\\', isWinSep);
-        return resolvedAbsolute ? `${resolvedDevice}\\${resolvedTail}` : `${resolvedDevice}${resolvedTail}` || '.';
-      },
-      normalize(p) {
-        validatePathString(p, 'path');
-        const len = p.length;
-        if (len === 0) return '.';
-        let rootEnd = 0;
-        let device;
-        let isAbsolute = false;
-        const code = p.charCodeAt(0);
-        if (len === 1) return isPosixSep(code) ? '\\' : p;
-        if (isWinSep(code)) {
-          isAbsolute = true;
-          if (isWinSep(p.charCodeAt(1))) {
-            let j = 2;
-            let last = j;
-            while (j < len && !isWinSep(p.charCodeAt(j))) j++;
-            if (j < len && j !== last) {
-              const firstPart = p.slice(last, j);
-              last = j;
-              while (j < len && isWinSep(p.charCodeAt(j))) j++;
-              if (j < len && j !== last) {
-                last = j;
-                while (j < len && !isWinSep(p.charCodeAt(j))) j++;
-                if (j === len) return `\\\\${firstPart}\\${p.slice(last)}\\`;
-                if (j !== last) {
-                  device = `\\\\${firstPart}\\${p.slice(last, j)}`;
-                  rootEnd = j;
-                }
-              }
-            }
-          } else {
-            rootEnd = 1;
-          }
-        } else if (isWinDeviceRoot(code) && p.charCodeAt(1) === 58) {
-          device = p.slice(0, 2);
-          rootEnd = 2;
-          if (len > 2 && isWinSep(p.charCodeAt(2))) {
-            isAbsolute = true;
-            rootEnd = 3;
-          }
-        }
-        let tail = rootEnd < len ? normalizeString(p.slice(rootEnd), !isAbsolute, '\\', isWinSep) : '';
-        if (tail.length === 0 && !isAbsolute) tail = '.';
-        if (tail.length > 0 && isWinSep(p.charCodeAt(len - 1))) tail += '\\';
-        if (device === undefined) return isAbsolute ? `\\${tail}` : tail;
-        return isAbsolute ? `${device}\\${tail}` : `${device}${tail}`;
-      },
-      isAbsolute(p) {
-        validatePathString(p, 'path');
-        const len = p.length;
-        if (len === 0) return false;
-        const code = p.charCodeAt(0);
-        return isWinSep(code) || (len > 2 && isWinDeviceRoot(code) && p.charCodeAt(1) === 58 && isWinSep(p.charCodeAt(2)));
-      },
-      join(...args) {
-        if (args.length === 0) return '.';
-        const parts = [];
-        for (let i = 0; i < args.length; ++i) {
-          const arg = args[i];
-          validatePathString(arg, 'path');
-          if (arg.length > 0) parts.push(arg);
-        }
-        if (parts.length === 0) return '.';
-        const firstPart = parts[0];
-        let joined = parts.length === 1 ? firstPart : parts.join('\\');
-        let needsReplace = true;
-        let slashCount = 0;
-        if (isWinSep(firstPart.charCodeAt(0))) {
-          ++slashCount;
-          const firstLen = firstPart.length;
-          if (firstLen > 1 && isWinSep(firstPart.charCodeAt(1))) {
-            ++slashCount;
-            if (firstLen > 2) {
-              if (isWinSep(firstPart.charCodeAt(2))) ++slashCount;
-              else needsReplace = false;
-            }
-          }
-        }
-        if (needsReplace) {
-          while (slashCount < joined.length && isWinSep(joined.charCodeAt(slashCount))) slashCount++;
-          if (slashCount >= 2) joined = `\\${joined.slice(slashCount)}`;
-        }
-        return win32Impl.normalize(joined);
-      },
-      relative(from, to) {
-        validatePathString(from, 'from');
-        validatePathString(to, 'to');
-        if (from === to) return '';
-        const fromOrig = win32Impl.resolve(from);
-        const toOrig = win32Impl.resolve(to);
-        if (fromOrig === toOrig) return '';
-        from = fromOrig.toLowerCase();
-        to = toOrig.toLowerCase();
-        if (from === to) return '';
-        let fromStart = 0;
-        while (fromStart < from.length && from.charCodeAt(fromStart) === 92) fromStart++;
-        let fromEnd = from.length;
-        while (fromEnd - 1 > fromStart && from.charCodeAt(fromEnd - 1) === 92) fromEnd--;
-        const fromLen = fromEnd - fromStart;
-        let toStart = 0;
-        while (toStart < to.length && to.charCodeAt(toStart) === 92) toStart++;
-        let toEnd = to.length;
-        while (toEnd - 1 > toStart && to.charCodeAt(toEnd - 1) === 92) toEnd--;
-        const toLen = toEnd - toStart;
-        const length = fromLen < toLen ? fromLen : toLen;
-        let lastCommonSep = -1;
-        let i = 0;
-        for (; i < length; i++) {
-          const fromCode = from.charCodeAt(fromStart + i);
-          if (fromCode !== to.charCodeAt(toStart + i)) break;
-          else if (fromCode === 92) lastCommonSep = i;
-        }
-        if (i !== length) {
-          if (lastCommonSep === -1) return toOrig;
-        } else {
-          if (toLen > length) {
-            if (to.charCodeAt(toStart + i) === 92) return toOrig.slice(toStart + i + 1);
-            if (i === 2) return toOrig.slice(toStart + i);
-          }
-          if (fromLen > length) {
-            if (from.charCodeAt(fromStart + i) === 92) lastCommonSep = i;
-            else if (i === 2) lastCommonSep = 3;
-          }
-          if (lastCommonSep === -1) lastCommonSep = 0;
-        }
-        let out = '';
-        for (i = fromStart + lastCommonSep + 1; i <= fromEnd; ++i) {
-          if (i === fromEnd || from.charCodeAt(i) === 92) {
-            out += out.length === 0 ? '..' : '\\..';
-          }
-        }
-        toStart += lastCommonSep;
-        if (out.length > 0) return `${out}${toOrig.slice(toStart, toEnd)}`;
-        if (toOrig.charCodeAt(toStart) === 92) ++toStart;
-        return toOrig.slice(toStart, toEnd);
-      },
-      toNamespacedPath(p) {
-        if (typeof p !== 'string' || p.length === 0) return p;
-        const resolvedPath = win32Impl.resolve(p);
-        if (resolvedPath.length <= 2) return p;
-        if (resolvedPath.charCodeAt(0) === 92) {
-          if (resolvedPath.charCodeAt(1) === 92) {
-            const code = resolvedPath.charCodeAt(2);
-            if (code !== 63 && code !== 46) return `\\\\?\\UNC\\${resolvedPath.slice(2)}`;
-          }
-        } else if (isWinDeviceRoot(resolvedPath.charCodeAt(0)) && resolvedPath.charCodeAt(1) === 58 && resolvedPath.charCodeAt(2) === 92) {
-          return `\\\\?\\${resolvedPath}`;
-        }
-        return resolvedPath;
-      },
-      dirname(p) {
-        validatePathString(p, 'path');
-        const len = p.length;
-        if (len === 0) return '.';
-        let rootEnd = -1;
-        let offset = 0;
-        const code = p.charCodeAt(0);
-        if (len === 1) return isWinSep(code) ? p : '.';
-        if (isWinSep(code)) {
-          rootEnd = offset = 1;
-          if (isWinSep(p.charCodeAt(1))) {
-            let j = 2;
-            let last = j;
-            while (j < len && !isWinSep(p.charCodeAt(j))) j++;
-            if (j < len && j !== last) {
-              last = j;
-              while (j < len && isWinSep(p.charCodeAt(j))) j++;
-              if (j < len && j !== last) {
-                last = j;
-                while (j < len && !isWinSep(p.charCodeAt(j))) j++;
-                if (j === len) return p;
-                if (j !== last) rootEnd = offset = j + 1;
-              }
-            }
-          }
-        } else if (isWinDeviceRoot(code) && p.charCodeAt(1) === 58) {
-          rootEnd = len > 2 && isWinSep(p.charCodeAt(2)) ? 3 : 2;
-          offset = rootEnd;
-        }
-        let end = -1;
-        let matchedSlash = true;
-        for (let i = len - 1; i >= offset; --i) {
-          if (isWinSep(p.charCodeAt(i))) {
-            if (!matchedSlash) { end = i; break; }
-          } else {
-            matchedSlash = false;
-          }
-        }
-        if (end === -1) {
-          if (rootEnd === -1) return '.';
-          end = rootEnd;
-        }
-        return p.slice(0, end);
-      },
-      basename(p, suffix) {
-        if (suffix !== undefined) validatePathString(suffix, 'suffix');
-        validatePathString(p, 'path');
-        let start = 0;
-        let end = -1;
-        let matchedSlash = true;
-        if (p.length >= 2 && isWinDeviceRoot(p.charCodeAt(0)) && p.charCodeAt(1) === 58) start = 2;
-        if (suffix !== undefined && suffix.length > 0 && suffix.length <= p.length) {
-          if (suffix === p) return '';
-          let extIdx = suffix.length - 1;
-          let firstNonSlashEnd = -1;
-          for (let i = p.length - 1; i >= start; --i) {
-            const code = p.charCodeAt(i);
-            if (isWinSep(code)) {
-              if (!matchedSlash) { start = i + 1; break; }
-            } else {
-              if (firstNonSlashEnd === -1) { matchedSlash = false; firstNonSlashEnd = i + 1; }
-              if (extIdx >= 0) {
-                if (code === suffix.charCodeAt(extIdx)) {
-                  if (--extIdx === -1) end = i;
-                } else {
-                  extIdx = -1;
-                  end = firstNonSlashEnd;
-                }
-              }
-            }
-          }
-          if (start === end) end = firstNonSlashEnd;
-          else if (end === -1) end = p.length;
-          return p.slice(start, end);
-        }
-        for (let i = p.length - 1; i >= start; --i) {
-          if (isWinSep(p.charCodeAt(i))) {
-            if (!matchedSlash) { start = i + 1; break; }
-          } else if (end === -1) {
-            matchedSlash = false;
-            end = i + 1;
-          }
-        }
-        if (end === -1) return '';
-        return p.slice(start, end);
-      },
-      extname(p) {
-        validatePathString(p, 'path');
-        let start = 0;
-        let startDot = -1;
-        let startPart = 0;
-        let end = -1;
-        let matchedSlash = true;
-        let preDotState = 0;
-        if (p.length >= 2 && p.charCodeAt(1) === 58 && isWinDeviceRoot(p.charCodeAt(0))) start = startPart = 2;
-        for (let i = p.length - 1; i >= start; --i) {
-          const code = p.charCodeAt(i);
-          if (isWinSep(code)) {
-            if (!matchedSlash) { startPart = i + 1; break; }
-            continue;
-          }
-          if (end === -1) { matchedSlash = false; end = i + 1; }
-          if (code === 46) {
-            if (startDot === -1) startDot = i;
-            else if (preDotState !== 1) preDotState = 1;
-          } else if (startDot !== -1) {
-            preDotState = -1;
-          }
-        }
-        if (startDot === -1 || end === -1 || preDotState === 0 || (preDotState === 1 && startDot === end - 1 && startDot === startPart + 1)) {
-          return '';
-        }
-        return p.slice(startDot, end);
-      },
-      format(pathObject) { return formatPathObj('\\', pathObject); },
-      parse(p) {
-        validatePathString(p, 'path');
-        const ret = { root: '', dir: '', base: '', ext: '', name: '' };
-        if (p.length === 0) return ret;
-        const len = p.length;
-        let rootEnd = 0;
-        let code = p.charCodeAt(0);
-        if (len === 1) {
-          if (isWinSep(code)) { ret.root = ret.dir = p; return ret; }
-          ret.base = ret.name = p;
-          return ret;
-        }
-        if (isWinSep(code)) {
-          rootEnd = 1;
-          if (isWinSep(p.charCodeAt(1))) {
-            let j = 2;
-            let last = j;
-            while (j < len && !isWinSep(p.charCodeAt(j))) j++;
-            if (j < len && j !== last) {
-              last = j;
-              while (j < len && isWinSep(p.charCodeAt(j))) j++;
-              if (j < len && j !== last) {
-                last = j;
-                while (j < len && !isWinSep(p.charCodeAt(j))) j++;
-                if (j === len) rootEnd = j;
-                else if (j !== last) rootEnd = j + 1;
-              }
-            }
-          }
-        } else if (isWinDeviceRoot(code) && p.charCodeAt(1) === 58) {
-          if (len <= 2) { ret.root = ret.dir = p; return ret; }
-          rootEnd = 2;
-          if (isWinSep(p.charCodeAt(2))) {
-            if (len === 3) { ret.root = ret.dir = p; return ret; }
-            rootEnd = 3;
-          }
-        }
-        if (rootEnd > 0) ret.root = p.slice(0, rootEnd);
-        let startDot = -1;
-        let startPart = rootEnd;
-        let end = -1;
-        let matchedSlash = true;
-        let i = p.length - 1;
-        let preDotState = 0;
-        for (; i >= rootEnd; --i) {
-          code = p.charCodeAt(i);
-          if (isWinSep(code)) {
-            if (!matchedSlash) { startPart = i + 1; break; }
-            continue;
-          }
-          if (end === -1) { matchedSlash = false; end = i + 1; }
-          if (code === 46) {
-            if (startDot === -1) startDot = i;
-            else if (preDotState !== 1) preDotState = 1;
-          } else if (startDot !== -1) {
-            preDotState = -1;
-          }
-        }
-        if (end !== -1) {
-          if (startDot === -1 || preDotState === 0 || (preDotState === 1 && startDot === end - 1 && startDot === startPart + 1)) {
-            ret.base = ret.name = p.slice(startPart, end);
-          } else {
-            ret.name = p.slice(startPart, startDot);
-            ret.base = p.slice(startPart, end);
-            ret.ext = p.slice(startDot, end);
-          }
-        }
-        if (startPart > 0 && startPart !== rootEnd) ret.dir = p.slice(0, startPart - 1);
-        else ret.dir = ret.root;
-        return ret;
-      },
+    // Spec-exact Win32 path implementation (lazy-loaded on first path.win32 access)
+    let win32Ready = false;
+    const targetWin32 = pathMod.win32 || {};
+    const ensureWin32 = () => {
+      if (!win32Ready) {
+        win32Ready = true;
+        const win32Impl = ensureCompatLazy().initPathWin32({
+          normalizeString, validatePathString, formatPathObj, isPosixSep, isWinSep, isWinDeviceRoot, compilePathGlobRegex, matchesGlobImpl,
+        });
+        if (typeof targetWin32.normalize === 'function') win32Impl.normalize = targetWin32.normalize;
+        if (typeof targetWin32.isAbsolute === 'function') win32Impl.isAbsolute = targetWin32.isAbsolute;
+        Object.assign(targetWin32, win32Impl);
+        targetWin32.win32 = targetWin32;
+        targetWin32.posix = targetPosix;
+      }
+      return targetWin32;
     };
-    win32Impl._makeLong = win32Impl.toNamespacedPath;
 
-    // Spec-exact POSIX path implementation
     const posixImpl = {
       sep: '/',
       delimiter: ':',
@@ -7259,30 +6165,41 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const target = isWin32 ? p.replace(/\\/g, '/') : p;
       return compilePathGlobRegex(pattern, isWin32).test(target);
     }
-    win32Impl.matchesGlob = function matchesGlob(p, pattern) {
-      return matchesGlobImpl(p, pattern, true);
-    };
     posixImpl.matchesGlob = function matchesGlob(p, pattern) {
       return matchesGlobImpl(p, pattern, false);
     };
     posixImpl._makeLong = posixImpl.toNamespacedPath;
 
-    const targetWin32 = pathMod.win32 || {};
-    // Preserve tool_path_win32.js Node v26 normalize/isAbsolute (device roots, reserved names, CVE-2024-36139)
-    if (typeof targetWin32.normalize === 'function') win32Impl.normalize = targetWin32.normalize;
-    if (typeof targetWin32.isAbsolute === 'function') win32Impl.isAbsolute = targetWin32.isAbsolute;
-    Object.assign(targetWin32, win32Impl);
     const targetPosix = pathMod.posix || pathMod;
     Object.assign(targetPosix, posixImpl);
     Object.assign(pathMod, posixImpl);
-    targetWin32.win32 = targetWin32;
-    targetWin32.posix = targetPosix;
     targetPosix.posix = targetPosix;
-    targetPosix.win32 = targetWin32;
     pathMod.posix = targetPosix;
-    pathMod.win32 = targetWin32;
+    Object.defineProperty(targetPosix, 'win32', {
+      get() { return ensureWin32(); },
+      set(v) { Object.defineProperty(targetPosix, 'win32', { value: v, writable: true, enumerable: true, configurable: true }); },
+      enumerable: true, configurable: true,
+    });
+    if (pathMod !== targetPosix) {
+      Object.defineProperty(pathMod, 'win32', {
+        get() { return ensureWin32(); },
+        set(v) { Object.defineProperty(pathMod, 'win32', { value: v, writable: true, enumerable: true, configurable: true }); },
+        enumerable: true, configurable: true,
+      });
+    }
     builtins['path/posix'] = builtins['node:path/posix'] = targetPosix;
-    builtins['path/win32'] = builtins['node:path/win32'] = targetWin32;
+    for (const wname of ['path/win32', 'node:path/win32']) {
+      Object.defineProperty(builtins, wname, {
+        get() {
+          const w = ensureWin32();
+          Object.defineProperty(builtins, 'path/win32', { value: w, writable: true, enumerable: true, configurable: true });
+          Object.defineProperty(builtins, 'node:path/win32', { value: w, writable: true, enumerable: true, configurable: true });
+          return w;
+        },
+        set(v) { Object.defineProperty(builtins, wname, { value: v, writable: true, enumerable: true, configurable: true }); },
+        enumerable: true, configurable: true,
+      });
+    }
   }
 
   // util.promisify validation, util.aborted(signal, resource), util.MIMEType & util.MIMEParams
@@ -8426,437 +7343,53 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
 
-    if (typeof modMod.findPackageJSON !== 'function') {
-      modMod.findPackageJSON = function findPackageJSON(specifier, base) {
-        if (typeof specifier !== 'string' && !(specifier instanceof URL)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "specifier" argument must be of type string or an instance of URL.', TypeError);
-        }
-        if (base !== undefined && typeof base !== 'string' && !(base instanceof URL)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "base" argument must be of type string or an instance of URL.', TypeError);
-        }
-        const fsApi = builtins.fs;
-        const pathApi = builtins.path;
-        const urlApi = builtins.url;
-        if (!fsApi || !pathApi) return undefined;
-        const toFsPath = (v) => {
-          if (v instanceof URL) return urlApi && urlApi.fileURLToPath ? urlApi.fileURLToPath(v) : v.pathname;
-          if (typeof v === 'string' && v.startsWith('file://')) return urlApi && urlApi.fileURLToPath ? urlApi.fileURLToPath(v) : v.slice(7);
-          return String(v);
-        };
-        const specStr = specifier instanceof URL ? toFsPath(specifier) : specifier;
-        if (base === undefined && typeof specifier === 'string' && !specifier.startsWith('file://') && !pathApi.isAbsolute(specStr)) {
-          throw nodeErr('ERR_UNSUPPORTED_RESOLVE_REQUEST', `Failed to resolve module specifier '${specifier}' without a base URL`, TypeError);
-        }
-        const basePath = base !== undefined ? toFsPath(base) : (globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '/');
-        const baseDir = fsApi.existsSync(basePath) && fsApi.statSync(basePath).isDirectory() ? basePath : pathApi.dirname(basePath);
-        let startPath;
-        if (specStr.startsWith('file://')) {
-          startPath = toFsPath(specStr);
-        } else if (specStr.startsWith('.') || pathApi.isAbsolute(specStr)) {
-          startPath = pathApi.resolve(baseDir, specStr);
-        } else {
-          // Bare package specifier: search upward for node_modules/<specStr>/package.json
-          const parts = specStr.startsWith('@') ? specStr.split('/').slice(0, 2).join('/') : specStr.split('/')[0];
-          let dir = baseDir;
-          for (;;) {
-            const candidate = pathApi.join(dir, 'node_modules', parts, 'package.json');
-            if (fsApi.existsSync(candidate)) return candidate;
-            const parent = pathApi.dirname(dir);
-            if (parent === dir) return undefined;
-            dir = parent;
+    // Lazy-loaded module helpers (SourceMap, findPackageJSON, stripTypeScriptTypes, registerHooks, register)
+    {
+      let modExtLoaded = false;
+      const ensureModExt = () => {
+        if (!modExtLoaded) {
+          modExtLoaded = true;
+          for (const k of ['findPackageJSON', 'SourceMap', 'findSourceMap', 'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes', 'registerHooks', 'register']) {
+            delete modMod[k];
           }
+          ensureCompatLazy().initModuleExt(modMod);
         }
-        let dir = startPath;
-        if (fsApi.existsSync(dir)) {
-          try { if (!fsApi.statSync(dir).isDirectory()) dir = pathApi.dirname(dir); } catch { dir = pathApi.dirname(dir); }
-        } else {
-          dir = pathApi.dirname(dir);
-        }
-        for (;;) {
-          const candidate = pathApi.join(dir, 'package.json');
-          if (fsApi.existsSync(candidate)) return candidate;
-          const parent = pathApi.dirname(dir);
-          if (parent === dir) return undefined;
-          dir = parent;
-        }
+        return modMod;
       };
-    }
-
-    if (typeof modMod.SourceMap !== 'function') {
-      const VLQ_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-      const VLQ_LOOKUP = new Int8Array(128).fill(-1);
-      for (let i = 0; i < VLQ_CHARS.length; i++) VLQ_LOOKUP[VLQ_CHARS.charCodeAt(i)] = i;
-
-      function decodeSourceMapMappings(payload) {
-        const entries = [];
-        const mappings = typeof payload.mappings === 'string' ? payload.mappings : '';
-        const sources = Array.isArray(payload.sources) ? payload.sources : [];
-        const names = Array.isArray(payload.names) ? payload.names : [];
-        let genLine = 0;
-        let genCol = 0;
-        let srcIdx = 0;
-        let origLine = 0;
-        let origCol = 0;
-        let nameIdx = 0;
-        let hasSeenName = false;
-        let i = 0;
-        const len = mappings.length;
-        const readVLQ = () => {
-          let result = 0;
-          let shift = 0;
-          while (i < len) {
-            const code = mappings.charCodeAt(i++);
-            const digit = code < 128 ? VLQ_LOOKUP[code] : -1;
-            if (digit === -1) break;
-            result |= (digit & 31) << shift;
-            shift += 5;
-            if ((digit & 32) === 0) break;
-          }
-          const neg = (result & 1) === 1;
-          const val = result >>> 1;
-          return neg ? -val : val;
-        };
-        while (i < len) {
-          const ch = mappings.charCodeAt(i);
-          if (ch === 59) { // ';'
-            genLine++;
-            genCol = 0;
-            i++;
-            continue;
-          }
-          if (ch === 44) { // ','
-            i++;
-            continue;
-          }
-          genCol += readVLQ();
-          let originalSource;
-          let originalLine;
-          let originalColumn;
-          let name;
-          if (i < len && mappings.charCodeAt(i) !== 44 && mappings.charCodeAt(i) !== 59) {
-            srcIdx += readVLQ();
-            origLine += readVLQ();
-            origCol += readVLQ();
-            originalSource = sources[srcIdx];
-            originalLine = origLine;
-            originalColumn = origCol;
-            if (i < len && mappings.charCodeAt(i) !== 44 && mappings.charCodeAt(i) !== 59) {
-              nameIdx += readVLQ();
-              hasSeenName = true;
-              name = names[nameIdx];
-            } else if (hasSeenName) {
-              name = names[nameIdx];
-            }
-          }
-          entries.push({
-            generatedLine: genLine,
-            generatedColumn: genCol,
-            originalSource,
-            originalLine,
-            originalColumn,
-            name,
+      for (const k of ['findPackageJSON', 'SourceMap', 'findSourceMap', 'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes', 'registerHooks', 'register']) {
+        if (!Object.prototype.hasOwnProperty.call(modMod, k)) {
+          Object.defineProperty(modMod, k, {
+            get() { return ensureModExt()[k]; },
+            set(v) {
+              Object.defineProperty(modMod, k, { value: v, writable: true, enumerable: true, configurable: true });
+            },
+            enumerable: true,
+            configurable: true,
           });
         }
-        return entries;
       }
-
-      const kSmPayload = Symbol('kSmPayload');
-      const kSmEntries = Symbol('kSmEntries');
-      const kSmLineLengths = Symbol('kSmLineLengths');
-      class SourceMap {
-        constructor(payload, options) {
-          if (!payload || typeof payload !== 'object') {
-            const recv = payload === undefined ? ' Received undefined'
-              : (payload === null ? ' Received null' : ` Received type ${typeof payload} (${typeof payload === 'string' ? `'${payload}'` : String(payload)})`);
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "payload" argument must be of type object.${recv}`, TypeError);
-          }
-          if (options !== undefined && (options === null || typeof options !== 'object')) {
-            const recv = options === null ? ' Received null' : ` Received type ${typeof options} (${typeof options === 'string' ? `'${options}'` : String(options)})`;
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${recv}`, TypeError);
-          }
-          this[kSmPayload] = payload;
-          this[kSmEntries] = decodeSourceMapMappings(payload);
-          this[kSmLineLengths] = options && Array.isArray(options.lineLengths) ? options.lineLengths : undefined;
-        }
-        get payload() { return this[kSmPayload]; }
-        get lineLengths() { return this[kSmLineLengths]; }
-        findEntry(lineOffset, columnOffset) {
-          if (typeof lineOffset !== 'number' || typeof columnOffset !== 'number') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "lineOffset" and "columnOffset" arguments must be of type number.', TypeError);
-          }
-          const entries = this[kSmEntries];
-          let best = null;
-          for (let i = 0; i < entries.length; i++) {
-            const e = entries[i];
-            if (e.generatedLine > lineOffset) break;
-            if (e.generatedLine === lineOffset) {
-              if (e.generatedColumn <= columnOffset) best = e;
-              else break;
-            }
-          }
-          return best ? Object.assign({}, best) : {};
-        }
-        findOrigin(lineNumber, columnNumber) {
-          if (typeof lineNumber !== 'number' || typeof columnNumber !== 'number') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "lineNumber" and "columnNumber" arguments must be of type number.', TypeError);
-          }
-          const entry = this.findEntry(lineNumber - 1, columnNumber - 1);
-          if (!entry || entry.originalSource === undefined) return {};
-          return {
-            name: entry.name,
-            fileName: entry.originalSource,
-            lineNumber: entry.originalLine + 1,
-            columnNumber: entry.originalColumn + 1,
-          };
-        }
-      }
-      modMod.SourceMap = SourceMap;
-    }
-
-    const smSupport = { enabled: false, nodeModules: false, generatedCode: false };
-    if (typeof modMod.getSourceMapsSupport !== 'function') {
-      modMod.getSourceMapsSupport = function getSourceMapsSupport() {
-        return Object.assign(Object.create(null), smSupport);
-      };
-    }
-    if (typeof modMod.setSourceMapsSupport !== 'function') {
-      modMod.setSourceMapsSupport = function setSourceMapsSupport(enabled, options) {
-        if (typeof enabled !== 'boolean') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "enabled" argument must be of type boolean.', TypeError);
-        }
-        if (options !== undefined && (options === null || typeof options !== 'object')) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
-        }
-        if (options) {
-          if (options.nodeModules !== undefined && typeof options.nodeModules !== 'boolean') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.nodeModules" property must be of type boolean.', TypeError);
-          }
-          if (options.generatedCode !== undefined && typeof options.generatedCode !== 'boolean') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.generatedCode" property must be of type boolean.', TypeError);
-          }
-        }
-        smSupport.enabled = enabled;
-        if (options) {
-          if (typeof options.nodeModules === 'boolean') smSupport.nodeModules = options.nodeModules;
-          if (typeof options.generatedCode === 'boolean') smSupport.generatedCode = options.generatedCode;
-        }
-      };
-    }
-    if (typeof modMod.findSourceMap !== 'function') {
-      modMod.findSourceMap = function findSourceMap(filePath) {
-        if (typeof filePath !== 'string') return undefined;
-        const fsApi = builtins.fs;
-        const pathApi = builtins.path;
-        if (!fsApi || !pathApi) return undefined;
-        const clean = filePath.startsWith('file://') && builtins.url && builtins.url.fileURLToPath
-          ? builtins.url.fileURLToPath(filePath)
-          : filePath;
-        if (!fsApi.existsSync(clean)) return undefined;
-        try {
-          const src = fsApi.readFileSync(clean, 'utf8');
-          const m = /\/\/[#@]\s*sourceMappingURL=([^\s]+)\s*$/m.exec(src);
-          if (!m) return undefined;
-          const ref = m[1];
-          let payload;
-          if (ref.startsWith('data:')) {
-            const b64Idx = ref.indexOf('base64,');
-            if (b64Idx !== -1) payload = JSON.parse(Buffer.from(ref.slice(b64Idx + 7), 'base64').toString('utf8'));
-          } else {
-            const mapPath = pathApi.resolve(pathApi.dirname(clean), ref);
-            if (fsApi.existsSync(mapPath)) payload = JSON.parse(fsApi.readFileSync(mapPath, 'utf8'));
-          }
-          return payload ? new modMod.SourceMap(payload) : undefined;
-        } catch {
-          return undefined;
-        }
-      };
-    }
-    if (typeof modMod.stripTypeScriptTypes !== 'function') {
-      modMod.stripTypeScriptTypes = function stripTypeScriptTypes(code, options) {
-        if (typeof code !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "code" argument must be of type string.', TypeError);
-        }
-        if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
-        }
-        const opts = options || {};
-        const mode = opts.mode !== undefined ? opts.mode : 'strip';
-        if (mode !== 'strip' && mode !== 'transform') {
-          throw nodeErr('ERR_INVALID_ARG_VALUE', `The option "options.mode" must be 'strip' or 'transform'. Received '${mode}'`, TypeError);
-        }
-        if (opts.sourceMap !== undefined && typeof opts.sourceMap !== 'boolean') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.sourceMap" property must be of type boolean.', TypeError);
-        }
-        if (opts.sourceMap === true && mode === 'strip') {
-          throw nodeErr('ERR_INVALID_ARG_VALUE', 'The option "options.sourceMap" cannot be true when "options.mode" is "strip".', TypeError);
-        }
-        if (opts.sourceUrl !== undefined && typeof opts.sourceUrl !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.sourceUrl" property must be of type string.', TypeError);
-        }
-        let out;
-        if (globalThis.Bun && typeof globalThis.Bun.Transpiler === 'function') {
-          const transpiler = new globalThis.Bun.Transpiler({ loader: 'ts' });
-          out = transpiler.transformSync(code);
-        } else {
-          out = code
-            .replace(/^\s*import\s+type\s+[^;\n]+[;\n]/gm, '')
-            .replace(/^\s*(?:export\s+)?interface\s+\w+(?:<[^>]*>)?(?:\s+extends\s+[^{]+)?\{[^}]*\}/gm, '')
-            .replace(/^\s*(?:export\s+)?type\s+\w+(?:<[^>]*>)?\s*=\s*[^;\n]+;?/gm, '')
-            .replace(/\s+as\s+[A-Za-z_$][\w$.<>[\]|&\s]*(?=[,;)\]}\n])/g, '');
-        }
-        if (opts.sourceUrl) {
-          out = `${out}\n//# sourceURL=${opts.sourceUrl}`;
-        }
-        return out;
-      };
-    }
-
-    if (typeof modMod.registerHooks !== 'function') {
-      const registeredHooks = [];
-      modMod.registerHooks = function registerHooks(hooks) {
-        if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hooks" argument must be of type object.', TypeError);
-        }
-        if (hooks.resolve !== undefined && typeof hooks.resolve !== 'function') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hooks.resolve" property must be of type function.', TypeError);
-        }
-        if (hooks.load !== undefined && typeof hooks.load !== 'function') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hooks.load" property must be of type function.', TypeError);
-        }
-        const entry = { resolve: hooks.resolve || null, load: hooks.load || null, active: true };
-        registeredHooks.push(entry);
-        const deregister = () => {
-          if (!entry.active) return;
-          entry.active = false;
-          const idx = registeredHooks.indexOf(entry);
-          if (idx !== -1) registeredHooks.splice(idx, 1);
-        };
-        return {
-          deregister,
-          [Symbol.dispose]: deregister,
-        };
-      };
-      modMod._registeredHooks = registeredHooks;
-    }
-    if (typeof modMod.runMain !== 'function') {
-      modMod.runMain = function runMain(mainId) {
-        const target = mainId !== undefined ? String(mainId) : (globalThis.process && globalThis.process.argv && globalThis.process.argv[1]);
-        if (target && globalThis.Home && typeof globalThis.Home._loadMain === 'function') {
-          return globalThis.Home._loadMain(target);
-        }
-        if (target && typeof modMod.createRequire === 'function') {
-          const req = modMod.createRequire(target);
-          return req(target);
-        }
-      };
-      modMod._defaultRunMain = modMod.runMain;
-    }
-    if (typeof modMod._debug !== 'function') {
-      modMod._debug = (builtins.util && typeof builtins.util.debuglog === 'function')
-        ? builtins.util.debuglog('module')
-        : function _debug() {};
-    }
-    if (typeof modMod._findPath !== 'function') {
-      modMod._findPath = function _findPath(request, paths, isMain) {
-        if (typeof request !== 'string' || !request) return false;
-        if (typeof modMod.isBuiltin === 'function' && modMod.isBuiltin(request)) return false;
-        const searchPaths = Array.isArray(paths) ? paths : [];
-        if (searchPaths.length === 0 && !request.startsWith('/')) return false;
-        const dirs = request.startsWith('/') ? [''] : searchPaths;
-        const fsMod = builtins.fs;
-        const pathMod = builtins.path;
-        const exts = ['', '.js', '.json', '.node', '.mjs', '.cjs', '.ts', '.tsx'];
-        for (let i = 0; i < dirs.length; i++) {
-          const baseDir = dirs[i];
-          if (fsMod && pathMod) {
-            const candidateBase = baseDir ? pathMod.resolve(baseDir, request) : request;
-            for (let j = 0; j < exts.length; j++) {
-              const cand = candidateBase + exts[j];
-              try {
-                if (fsMod.statSync(cand).isFile()) return cand;
-              } catch {}
-            }
-            try {
-              if (fsMod.statSync(candidateBase).isDirectory()) {
-                for (let j = 1; j < exts.length; j++) {
-                  const idx = pathMod.join(candidateBase, 'index' + exts[j]);
-                  try {
-                    if (fsMod.statSync(idx).isFile()) return idx;
-                  } catch {}
-                }
-              }
-            } catch {}
-          }
-          try {
-            const syntheticFile = baseDir ? `${baseDir}/index.js` : '/index.js';
-            const resolved = modMod._resolveFilename(request, { id: syntheticFile, filename: syntheticFile, paths: searchPaths }, Boolean(isMain), { paths: searchPaths });
-            if (typeof resolved === 'string') return resolved;
-          } catch {}
-        }
-        return false;
-      };
-    }
-    if (typeof modMod._load !== 'function') {
-      modMod._load = function _load(request, parent, isMain) {
-        if (typeof request !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "request" argument must be of type string.', TypeError);
-        }
-        if (request in builtins) return builtins[request];
-        const bare = request.startsWith('node:') ? request.slice(5) : request;
-        if (bare in builtins) return builtins[bare];
-        const baseFile = (parent && typeof parent.filename === 'string' && parent.filename)
-          ? parent.filename
-          : ((globalThis.process && typeof globalThis.process.cwd === 'function') ? globalThis.process.cwd() + '/index.js' : '/index.js');
-        if (typeof modMod.createRequire === 'function') {
-          return modMod.createRequire(baseFile)(request);
-        }
-        throw nodeErr('MODULE_NOT_FOUND', `Cannot find module '${request}'`, Error);
-      };
-    }
-    if (typeof modMod._preloadModules !== 'function') {
-      modMod._preloadModules = function _preloadModules(requests) {
-        if (!Array.isArray(requests) || requests.length === 0) return;
-        for (let i = 0; i < requests.length; i++) {
-          modMod._load(requests[i], null, false);
-        }
-      };
-    }
-    if (typeof modMod.register !== 'function') {
-      modMod.register = function register(specifier, parentURL, options) {
-        const isUrl = specifier instanceof URL;
-        if (typeof specifier !== 'string' && !isUrl) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "specifier" argument must be of type string or an instance of URL.', TypeError);
-        }
-        const specStr = isUrl ? specifier.href : specifier;
-        let opts = options;
-        let parent = parentURL;
-        if (parentURL && typeof parentURL === 'object' && !(parentURL instanceof URL)) {
-          opts = parentURL;
-          parent = opts.parentURL;
-        }
-        let targetPath = specStr;
-        if (specStr.startsWith('file://') && builtins.url && typeof builtins.url.fileURLToPath === 'function') {
-          targetPath = builtins.url.fileURLToPath(specStr);
-        }
-        const base = parent ? String(parent) : undefined;
-        try {
-          const loaded = modMod._load(targetPath, base ? { filename: base.startsWith('file://') && builtins.url && builtins.url.fileURLToPath ? builtins.url.fileURLToPath(base) : base } : null, false);
-          if (loaded && (typeof loaded.resolve === 'function' || typeof loaded.load === 'function') && typeof modMod.registerHooks === 'function') {
-            modMod.registerHooks(loaded);
-          }
-        } catch {}
-      };
     }
 
     const syncModProps = [
       'builtinModules', 'isBuiltin', '_nodeModulePaths', '_initPaths', 'globalPaths',
       'constants', 'enableCompileCache', 'getCompileCacheDir', 'flushCompileCache',
-      'syncBuiltinESMExports', 'findPackageJSON', 'SourceMap', 'findSourceMap',
-      'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes',
-      'registerHooks', 'runMain', '_debug', '_findPath', '_load', '_preloadModules', 'register',
+      'syncBuiltinESMExports', 'runMain', '_debug', '_findPath', '_load', '_preloadModules',
     ];
-    if (modMod.Module) {
+    const lazyModProps = [
+      'findPackageJSON', 'SourceMap', 'findSourceMap',
+      'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes',
+      'registerHooks', 'register',
+    ];
+    if (modMod.Module && modMod.Module !== modMod) {
       for (const p of syncModProps) modMod.Module[p] = modMod[p];
+      for (const lp of lazyModProps) {
+        Object.defineProperty(modMod.Module, lp, {
+          get() { return modMod[lp]; },
+          set(v) { Object.defineProperty(modMod.Module, lp, { value: v, writable: true, enumerable: true, configurable: true }); },
+          enumerable: true,
+          configurable: true,
+        });
+      }
       for (const sharedProp of ['wrapper', 'wrap', 'runMain']) {
         Object.defineProperty(modMod.Module, sharedProp, {
           get() { return modMod[sharedProp]; },
@@ -8868,6 +7401,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     if (builtins['node:module'] && builtins['node:module'] !== modMod) {
       for (const p of syncModProps) builtins['node:module'][p] = modMod[p];
+      for (const lp of lazyModProps) {
+        Object.defineProperty(builtins['node:module'], lp, {
+          get() { return modMod[lp]; },
+          set(v) { Object.defineProperty(builtins['node:module'], lp, { value: v, writable: true, enumerable: true, configurable: true }); },
+          enumerable: true,
+          configurable: true,
+        });
+      }
       for (const sharedProp of ['wrapper', 'wrap', 'runMain']) {
         Object.defineProperty(builtins['node:module'], sharedProp, {
           get() { return modMod[sharedProp]; },
@@ -8972,217 +7513,34 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // 26. WHATWG-exact TextEncoderStream & TextDecoderStream (surrogate pair buffering, maximal-subpart UTF-8, detached/subview handling)
   if (typeof globalThis.TransformStream === 'function') {
-    const encodeUtf8Chunk = (str) => {
-      const out = [];
-      for (let i = 0; i < str.length; i++) {
-        let cp = str.charCodeAt(i);
-        if (cp >= 0xd800 && cp <= 0xdbff) {
-          if (i + 1 < str.length) {
-            const lo = str.charCodeAt(i + 1);
-            if (lo >= 0xdc00 && lo <= 0xdfff) {
-              cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
-              i++;
-            } else {
-              cp = 0xfffd;
-            }
-          } else {
-            cp = 0xfffd;
-          }
-        } else if (cp >= 0xdc00 && cp <= 0xdfff) {
-          cp = 0xfffd;
-        }
-        if (cp <= 0x7f) out.push(cp);
-        else if (cp <= 0x7ff) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
-        else if (cp <= 0xffff) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
-        else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
-      }
-      return new Uint8Array(out);
-    };
-
-    class SpecTextEncoderStream {
-      constructor() {
-        let pendingHigh = null;
-        this._ts = new globalThis.TransformStream({
-          transform(chunk, controller) {
-            try {
-              const s = `${chunk}`;
-              if (s.length === 0) return;
-              let work = s;
-              if (pendingHigh !== null) {
-                work = pendingHigh + work;
-                pendingHigh = null;
-              }
-              const lastCode = work.charCodeAt(work.length - 1);
-              if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-                pendingHigh = work[work.length - 1];
-                work = work.slice(0, -1);
-              }
-              if (work.length > 0) {
-                const bytes = encodeUtf8Chunk(work);
-                if (bytes.byteLength > 0) controller.enqueue(bytes);
-              }
-            } catch (e) {
-              controller.error(e);
-              throw e;
-            }
-          },
-          flush(controller) {
-            if (pendingHigh !== null) {
-              pendingHigh = null;
-              controller.enqueue(new Uint8Array([0xef, 0xbf, 0xbd]));
-            }
-          },
-        });
-      }
-      get encoding() { return 'utf-8'; }
-      get readable() { return this._ts.readable; }
-      get writable() { return this._ts.writable; }
-    }
-    globalThis.TextEncoderStream = SpecTextEncoderStream;
-    if (builtins.util) builtins.util.TextEncoderStream = SpecTextEncoderStream;
-
-    const decodeUtf8Stream = (bytes, state, isFinal, fatal, ignoreBOM) => {
-      const parts = [];
-      const codes = [];
-      const flush = () => {
-        if (codes.length > 0) {
-          parts.push(String.fromCharCode.apply(null, codes));
-          codes.length = 0;
+    {
+      let tsLoaded = false;
+      const ensureTextStreams = () => {
+        if (!tsLoaded) {
+          tsLoaded = true;
+          delete globalThis.TextEncoderStream;
+          delete globalThis.TextDecoderStream;
+          if (builtins.util) { delete builtins.util.TextEncoderStream; delete builtins.util.TextDecoderStream; }
+          ensureCompatLazy().initTextStreams();
         }
       };
-      const pushCode = (c) => {
-        codes.push(c);
-        if (codes.length >= 4096) flush();
-      };
-      let i = 0;
-      const n = bytes.length;
-      while (i < n) {
-        const b = bytes[i++];
-        if (state.needed === 0) {
-          if (b <= 0x7f) {
-            if (!state.bomSeen) state.bomSeen = true;
-            pushCode(b);
-          } else if (b >= 0xc2 && b <= 0xdf) {
-            state.needed = 1;
-            state.cp = b & 0x1f;
-            state.lower = 0x80;
-            state.upper = 0xbf;
-          } else if (b >= 0xe0 && b <= 0xef) {
-            state.needed = 2;
-            state.cp = b & 0x0f;
-            state.lower = b === 0xe0 ? 0xa0 : 0x80;
-            state.upper = b === 0xed ? 0x9f : 0xbf;
-          } else if (b >= 0xf0 && b <= 0xf4) {
-            state.needed = 3;
-            state.cp = b & 0x07;
-            state.lower = b === 0xf0 ? 0x90 : 0x80;
-            state.upper = b === 0xf4 ? 0x8f : 0xbf;
-          } else {
-            if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
-            if (!state.bomSeen) state.bomSeen = true;
-            pushCode(0xfffd);
-          }
-        } else {
-          if (b < state.lower || b > state.upper) {
-            state.needed = 0;
-            state.cp = 0;
-            state.lower = 0x80;
-            state.upper = 0xbf;
-            i--; // reprocess byte
-            if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
-            if (!state.bomSeen) state.bomSeen = true;
-            pushCode(0xfffd);
-          } else {
-            state.lower = 0x80;
-            state.upper = 0xbf;
-            state.cp = (state.cp << 6) | (b & 0x3f);
-            state.needed--;
-            if (state.needed === 0) {
-              const cp = state.cp;
-              state.cp = 0;
-              if (!state.bomSeen) {
-                state.bomSeen = true;
-                if (!ignoreBOM && cp === 0xfeff) continue;
-              }
-              if (cp <= 0xffff) pushCode(cp);
-              else {
-                const u = cp - 0x10000;
-                pushCode(0xd800 | (u >> 10));
-                pushCode(0xdc00 | (u & 0x3ff));
-              }
-            }
-          }
+      for (const sname of ['TextEncoderStream', 'TextDecoderStream']) {
+        Object.defineProperty(globalThis, sname, {
+          get() { ensureTextStreams(); return globalThis[sname]; },
+          set(v) { Object.defineProperty(globalThis, sname, { value: v, writable: true, enumerable: false, configurable: true }); },
+          enumerable: false,
+          configurable: true,
+        });
+        if (builtins.util) {
+          Object.defineProperty(builtins.util, sname, {
+            get() { ensureTextStreams(); return builtins.util[sname]; },
+            set(v) { Object.defineProperty(builtins.util, sname, { value: v, writable: true, enumerable: true, configurable: true }); },
+            enumerable: true,
+            configurable: true,
+          });
         }
       }
-      if (isFinal && state.needed > 0) {
-        state.needed = 0;
-        state.cp = 0;
-        state.lower = 0x80;
-        state.upper = 0xbf;
-        if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
-        pushCode(0xfffd);
-      }
-      flush();
-      return parts.join('');
-    };
-
-    const chunkToBytes = (chunk) => {
-      if (chunk instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && chunk instanceof SharedArrayBuffer)) {
-        if (chunk.detached || chunk._homeDetached || chunk.byteLength === 0) return new Uint8Array(0);
-        return new Uint8Array(chunk);
-      }
-      if (ArrayBuffer.isView(chunk)) {
-        if ((chunk.buffer && (chunk.buffer.detached || chunk.buffer._homeDetached)) || chunk.byteLength === 0) return new Uint8Array(0);
-        return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-      }
-      throw new TypeError('The "chunk" argument must be an ArrayBuffer or ArrayBufferView.');
-    };
-
-    class SpecTextDecoderStream {
-      constructor(label = 'utf-8', options = {}) {
-        const dec = new globalThis.TextDecoder(label, options);
-        this._encoding = dec.encoding || String(label || 'utf-8').toLowerCase();
-        this._fatal = Boolean(options && options.fatal);
-        this._ignoreBOM = Boolean(options && options.ignoreBOM);
-        const isUtf8 = this._encoding === 'utf-8' || this._encoding === 'utf8';
-        const state = { needed: 0, cp: 0, lower: 0x80, upper: 0xbf, bomSeen: false };
-        const fatal = this._fatal;
-        const ignoreBOM = this._ignoreBOM;
-        this._ts = new globalThis.TransformStream({
-          transform(chunk, controller) {
-            try {
-              const bytes = chunkToBytes(chunk);
-              if (bytes.byteLength === 0) return;
-              const text = isUtf8
-                ? decodeUtf8Stream(bytes, state, false, fatal, ignoreBOM)
-                : dec.decode(bytes, { stream: true });
-              if (text.length > 0) controller.enqueue(text);
-            } catch (e) {
-              controller.error(e);
-              throw e;
-            }
-          },
-          flush(controller) {
-            try {
-              const tail = isUtf8
-                ? decodeUtf8Stream(new Uint8Array(0), state, true, fatal, ignoreBOM)
-                : dec.decode();
-              if (tail.length > 0) controller.enqueue(tail);
-            } catch (e) {
-              controller.error(e);
-              throw e;
-            }
-          },
-        });
-      }
-      get encoding() { return this._encoding; }
-      get fatal() { return this._fatal; }
-      get ignoreBOM() { return this._ignoreBOM; }
-      get readable() { return this._ts.readable; }
-      get writable() { return this._ts.writable; }
     }
-    globalThis.TextDecoderStream = SpecTextDecoderStream;
-    if (builtins.util) builtins.util.TextDecoderStream = SpecTextDecoderStream;
 
     // 26b. MessagePort.prototype.postMessage transferList ArrayBuffer detachment
     if (typeof globalThis.MessagePort === 'function' && typeof globalThis.MessagePort.prototype.postMessage === 'function') {
@@ -11484,6 +9842,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     ];
     for (let i = 0; i < webStreamNames.length; i++) {
       const name = webStreamNames[i];
+      const gDesc = Object.getOwnPropertyDescriptor(globalThis, name);
+      if (gDesc && typeof gDesc.get === 'function') continue;
       let cls = typeof globalThis[name] === 'function' ? globalThis[name] : (typeof sw[name] === 'function' ? sw[name] : null);
       if (!cls) cls = makeIllegalWebStreamClass(name);
       if (typeof globalThis[name] !== 'function') globalThis[name] = cls;
@@ -11578,141 +9938,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     globalThis.process.noProcessWarnings = Boolean(globalThis.process.env && globalThis.process.env.NODE_NO_WARNINGS === '1');
   }
 
-  // process POSIX identity setters (setuid, setgid, seteuid, setegid, setgroups, initgroups)
+  // process POSIX identity setters (lazy-loaded on first invocation)
   if (typeof globalThis.process === 'object' && globalThis.process && globalThis.process.platform !== 'win32') {
     const proc = globalThis.process;
-    const fmtIdRecv = (val) => {
-      if (val === null) return ' Received null';
-      if (val === undefined) return ' Received undefined';
-      if (typeof val === 'string') return ` Received type string ('${val}')`;
-      if (typeof val === 'number') return ` Received type number (${val})`;
-      if (typeof val === 'boolean') return ` Received type boolean (${val})`;
-      if (typeof val === 'bigint') return ` Received type bigint (${val}n)`;
-      if (typeof val === 'symbol') return ` Received type symbol (${String(val)})`;
-      if (typeof val === 'function') return ` Received function ${val.name}`;
-      if (Array.isArray(val)) return ' Received an instance of Array';
-      return ` Received an instance of ${(val.constructor && val.constructor.name) || 'Object'}`;
+    const posixNames = ['setuid', 'setgid', 'seteuid', 'setegid', 'setgroups', 'initgroups'];
+    const origPosixFns = Object.create(null);
+    let posixInit = false;
+    const ensurePosixIds = () => {
+      if (!posixInit) {
+        posixInit = true;
+        for (let i = 0; i < posixNames.length; i++) {
+          const n = posixNames[i];
+          if (origPosixFns[n] !== undefined) proc[n] = origPosixFns[n];
+          else delete proc[n];
+        }
+        ensureCompatLazy().initPosixIdSetters();
+      }
     };
-    let passwdMap = null;
-    let groupMap = null;
-    const loadEtcMap = (file) => {
-      const m = new Map();
-      try {
-        const text = builtins.fs.readFileSync(file, 'utf8');
-        for (const line of text.split('\n')) {
-          if (!line || line[0] === '#') continue;
-          const parts = line.split(':');
-          if (parts.length >= 3 && parts[0]) {
-            const n = Number(parts[2]);
-            if (Number.isInteger(n) && n >= 0) m.set(parts[0], n);
-          }
-        }
-      } catch {}
-      return m;
-    };
-    const lookupUserId = (name) => {
-      if (!passwdMap) {
-        passwdMap = loadEtcMap('/etc/passwd');
-        if (passwdMap.size === 0) {
-          passwdMap.set('root', 0);
-          passwdMap.set('nobody', 65534);
-          try { const u = builtins.os.userInfo(); if (u && u.username) passwdMap.set(u.username, u.uid >= 0 ? u.uid : 1000); } catch {}
-        }
-      }
-      return passwdMap.has(name) ? passwdMap.get(name) : -1;
-    };
-    const lookupGroupId = (name) => {
-      if (!groupMap) {
-        groupMap = loadEtcMap('/etc/group');
-        if (groupMap.size === 0) {
-          groupMap.set('root', 0);
-          groupMap.set('wheel', 0);
-          groupMap.set('staff', 20);
-          groupMap.set('nobody', 65534);
-          groupMap.set('nogroup', 65534);
-        }
-      }
-      return groupMap.has(name) ? groupMap.get(name) : -1;
-    };
-    const validatePosixId = (id, name, isGroup) => {
-      if (typeof id !== 'number' && typeof id !== 'string') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number or string.${fmtIdRecv(id)}`, TypeError);
-      }
-      if (typeof id === 'number') {
-        if (!Number.isInteger(id) || id < 0 || id > 0xffffffff) {
-          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. Received ${id}`, RangeError);
-        }
-        return id === 0 ? 0 : id;
-      }
-      const numId = isGroup ? lookupGroupId(id) : lookupUserId(id);
-      if (numId < 0) {
-        throw nodeErr('ERR_UNKNOWN_CREDENTIAL', `${isGroup ? 'Group' : 'User'} identifier does not exist: ${id}`);
-      }
-      return numId;
-    };
-    const origGetUid = typeof proc.getuid === 'function' ? proc.getuid.bind(proc) : null;
-    const origGetEuid = typeof proc.geteuid === 'function' ? proc.geteuid.bind(proc) : null;
-    const origGetGid = typeof proc.getgid === 'function' ? proc.getgid.bind(proc) : null;
-    const origGetEgid = typeof proc.getegid === 'function' ? proc.getegid.bind(proc) : null;
-    const trackedIds = { uid: null, euid: null, gid: null, egid: null };
-    if (origGetUid) proc.getuid = () => (trackedIds.uid !== null ? trackedIds.uid : origGetUid());
-    if (origGetEuid) proc.geteuid = () => (trackedIds.euid !== null ? trackedIds.euid : origGetEuid());
-    if (origGetGid) proc.getgid = () => (trackedIds.gid !== null ? trackedIds.gid : origGetGid());
-    if (origGetEgid) proc.getegid = () => (trackedIds.egid !== null ? trackedIds.egid : origGetEgid());
-    const makeIdSetter = (origFn, getterName, argName, isGroup, trackKeys) => function(id) {
-      const resolvedNum = validatePosixId(id, argName, isGroup);
-      if (origFn) {
-        try {
-          return origFn.call(proc, id);
-        } catch (err) {
-          if (err && typeof err.message === 'string' && /^EPERM,\s*/.test(err.message)) {
-            err.message = err.message.replace(/^EPERM,\s*/, 'EPERM: ');
-          }
-          throw err;
-        }
-      }
-      const cur = typeof proc[getterName] === 'function' ? proc[getterName]() : undefined;
-      if (cur !== undefined && resolvedNum === cur) return;
-      const curEuid = typeof proc.geteuid === 'function' ? proc.geteuid() : undefined;
-      if (curEuid === 0) {
-        if (resolvedNum >= 0x80000000) {
-          const einval = new Error(`EINVAL: invalid argument, ${argName}`);
-          einval.code = 'EINVAL';
-          throw einval;
-        }
-        for (let i = 0; i < trackKeys.length; i++) trackedIds[trackKeys[i]] = resolvedNum;
-        return;
-      }
-      const err = new Error(`EPERM: operation not permitted, ${argName}`);
-      err.code = 'EPERM';
-      throw err;
-    };
-    proc.setuid = makeIdSetter(typeof proc.setuid === 'function' ? proc.setuid : null, 'getuid', 'id', false, ['uid', 'euid']);
-    proc.setgid = makeIdSetter(typeof proc.setgid === 'function' ? proc.setgid : null, 'getgid', 'id', true, ['gid', 'egid']);
-    proc.seteuid = makeIdSetter(typeof proc.seteuid === 'function' ? proc.seteuid : null, 'geteuid', 'id', false, ['euid']);
-    proc.setegid = makeIdSetter(typeof proc.setegid === 'function' ? proc.setegid : null, 'getegid', 'id', true, ['egid']);
-    {
-      const origSetgroups = typeof proc.setgroups === 'function' ? proc.setgroups : null;
-      proc.setgroups = function setgroups(groups) {
-        if (!Array.isArray(groups)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "groups" argument must be of type Array.${fmtIdRecv(groups)}`, TypeError);
-        }
-        for (let i = 0; i < groups.length; i++) validatePosixId(groups[i], `groups[${i}]`, true);
-        if (origSetgroups) return origSetgroups.call(proc, groups);
-        const err = new Error('EPERM: operation not permitted, setgroups');
-        err.code = 'EPERM';
-        throw err;
-      };
-    }
-    {
-      const origInitgroups = typeof proc.initgroups === 'function' ? proc.initgroups : null;
-      proc.initgroups = function initgroups(user, extraGroup) {
-        validatePosixId(user, 'user', false);
-        validatePosixId(extraGroup, 'extraGroup', true);
-        if (origInitgroups) return origInitgroups.call(proc, user, extraGroup);
-        const err = new Error('EPERM: operation not permitted, initgroups');
-        err.code = 'EPERM';
-        throw err;
+    for (let i = 0; i < posixNames.length; i++) {
+      const fnName = posixNames[i];
+      origPosixFns[fnName] = proc[fnName];
+      proc[fnName] = function(...args) {
+        ensurePosixIds();
+        return proc[fnName].apply(this, args);
       };
     }
   }

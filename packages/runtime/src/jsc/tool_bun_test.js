@@ -1829,9 +1829,10 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       afterEach(fn) { if (typeof fn === 'function') afterEachHooks.push(fn); },
       mock: ctxMock,
       async test(subName, subOptsOrFn, subMaybeFn) {
-        let subFn = typeof subOptsOrFn === 'function' ? subOptsOrFn : subMaybeFn;
-        const subOpts = typeof subOptsOrFn === 'object' && subOptsOrFn !== null ? subOptsOrFn : {};
-        if (typeof subName === 'function') { subFn = subName; subName = subFn.name || 'anonymous'; }
+        const parsedSub = normalizeNodeTestArgs(subName, subOptsOrFn, subMaybeFn);
+        subName = parsedSub.name;
+        const subOpts = parsedSub.opts;
+        const subFn = parsedSub.fn;
         actualSubtestsOrAsserts++;
         if (subOpts.skip || subOpts.todo || typeof subFn !== 'function') return;
         const subDisposers = [];
@@ -1872,19 +1873,42 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     return { ctx, finish, cleanup };
   }
 
+  function normalizeNodeTestArgs(name, optsOrFn, maybeFn) {
+    let opts = {};
+    let fn;
+    if (typeof name === 'function') {
+      fn = name;
+      name = fn.name || '<anonymous>';
+    } else if (typeof name === 'object' && name !== null) {
+      opts = name;
+      fn = typeof optsOrFn === 'function' ? optsOrFn : maybeFn;
+      name = (typeof fn === 'function' && fn.name) ? fn.name : '<anonymous>';
+    } else {
+      if (name === undefined) name = '<anonymous>';
+      if (typeof optsOrFn === 'function') {
+        fn = optsOrFn;
+      } else {
+        if (typeof optsOrFn === 'object' && optsOrFn !== null) opts = optsOrFn;
+        fn = maybeFn;
+      }
+    }
+    return { name: String(name), opts, fn };
+  }
+
   function nodeTest(name, optsOrFn, maybeFn) {
     if (typeof process !== 'undefined' && process) process._homeNodeTestUsed = true;
-    let fn = typeof optsOrFn === 'function' ? optsOrFn : maybeFn;
-    const opts = typeof optsOrFn === 'object' && optsOrFn !== null ? optsOrFn : {};
-    if (typeof name === 'function') { fn = name; name = fn.name || 'anonymous'; }
+    const parsed = normalizeNodeTestArgs(name, optsOrFn, maybeFn);
+    name = parsed.name;
+    const opts = parsed.opts;
+    const fn = parsed.fn;
     if (opts.skip || opts.todo || typeof fn !== 'function') {
-      test.skip(String(name), () => {});
+      test.skip(name, () => {});
       return undefined;
     }
     const parentFull = suiteNameStack.join(' > ');
     const runner = fn.length === 0 ? fn : async () => {
       const localDisposers = [];
-      const built = buildNodeTestContext(String(name), parentFull, localDisposers);
+      const built = buildNodeTestContext(name, parentFull, localDisposers);
       try {
         if (fn.length >= 2) {
           await new Promise((resolve, reject) => {
@@ -1902,15 +1926,16 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         built.cleanup();
       }
     };
-    if (opts.only) test.only(String(name), runner);
-    else test(String(name), runner);
+    if (opts.only) test.only(name, runner);
+    else test(name, runner);
     return Promise.resolve();
   }
   const nodeDescribe = function nodeDescribe(name, optsOrFn, maybeFn) {
     if (typeof process !== 'undefined' && process) process._homeNodeTestUsed = true;
-    let fn = typeof optsOrFn === 'function' ? optsOrFn : maybeFn;
-    const opts = typeof optsOrFn === 'object' && optsOrFn !== null ? optsOrFn : {};
-    if (typeof name === 'function') { fn = name; name = fn.name || 'anonymous'; }
+    const parsed = normalizeNodeTestArgs(name, optsOrFn, maybeFn);
+    name = parsed.name;
+    const opts = parsed.opts;
+    const fn = parsed.fn;
     if (opts.skip || opts.todo || typeof fn !== 'function') {
       return describe.skip(String(name), () => {});
     }
