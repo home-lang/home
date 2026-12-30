@@ -101,7 +101,7 @@ fn formatAstSummary(allocator: std.mem.Allocator, program: *const ast.Program) !
     return buf.toOwnedSlice();
 }
 
-fn formatParseErrors(allocator: std.mem.Allocator, errs: []const parser.ParseError) []const u8 {
+fn formatParseErrors(allocator: std.mem.Allocator, errs: []const parser.ParseErrorInfo) []const u8 {
     var buf: std.Io.Writer.Allocating = .init(allocator);
     const w = &buf.writer;
     for (errs, 0..) |e, i| {
