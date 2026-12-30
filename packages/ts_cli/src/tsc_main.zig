@@ -6365,6 +6365,12 @@ fn resolveConfigExtendsTracked(
     return resolved;
 }
 
+const debug_mode: std.builtin.OptimizeMode = if (@hasField(std.builtin.OptimizeMode, "debug")) .debug else .Debug;
+
+/// A debug compiler takes many seconds to load the browser's types, so the
+/// end-to-end checks that do not need them turn the libraries off.
+var default_libraries_enabled = true;
+
 const ResolverRealFs = struct {
     gpa: std.mem.Allocator,
     threaded: std.Io.Threaded,
@@ -6394,6 +6400,7 @@ const ResolverRealFs = struct {
             .vtable = &vt,
             .use_case_sensitive_file_names = self.case_sensitive_file_names,
             .library_directory = if (self.bundled_libraries) bundled_libraries.directory else "",
+            .default_libraries = default_libraries_enabled,
         };
     }
 
@@ -7191,6 +7198,7 @@ pub fn main(init: std.process.Init) !void {
 /// Run the compiler with `tsc`-style `args`, excluding the program name.
 /// Shared by the standalone binary and the `home tsc` subcommand.
 pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) !void {
+    if (builtin.mode == debug_mode and environ.get("HOME_TSC_TEST_NO_DEFAULT_LIBRARIES") != null) default_libraries_enabled = false;
     var watch_session: WatchSession = .{};
     defer watch_session.deinit();
     while (true) {
@@ -7255,7 +7263,6 @@ fn reportWatchCompilationStart(session: *const WatchSession, pretty: bool, prese
 // resolver, options, watch sets and arenas before the next revision starts.
 // Source-only edits continue to use Program's incremental watch path.
 fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]const u8, watch_session: *WatchSession) !void {
-    const debug_mode = comptime if (@hasField(std.builtin.OptimizeMode, "debug")) std.builtin.OptimizeMode.debug else std.builtin.OptimizeMode.Debug;
     var gpa_state: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
     defer {
         if (builtin.mode == debug_mode) _ = gpa_state.deinit();

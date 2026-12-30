@@ -3931,6 +3931,7 @@ pub fn build(b: *std.Build) void {
     // terminal, with no summary and nothing on stderr. The environment is
     // cleared so an inherited FORCE_COLOR / NO_COLOR can't change the default.
     const tsc_streams_step = b.step("test-tsc-streams", "Check compiler diagnostic and stdout/stderr contracts");
+    const bundled_libraries = b.addRunArtifact(home_tsc_exe);
     {
         // Diagnostics with skipped output use native TypeScript status 1.
         const streams_dir = b.path("packages/ts_cli/testdata/streams");
@@ -4043,7 +4044,6 @@ pub fn build(b: *std.Build) void {
         _ = bundled_libraries_project.addCopyDirectory(b.path("packages/ts_cli/testdata/bundled-libraries"), "", .{});
         // An empty nearest installation keeps this repository's own one out.
         _ = bundled_libraries_project.add("node_modules/typescript/package.json", "{}");
-        const bundled_libraries = b.addRunArtifact(home_tsc_exe);
         bundled_libraries.setCwd(bundled_libraries_project.getDirectory());
         bundled_libraries.clearEnvironment();
         bundled_libraries.addArgs(&.{ "-p", "tsconfig.json", "--pretty", "false" });
@@ -5371,7 +5371,11 @@ pub fn build(b: *std.Build) void {
     // These runs read authored fixtures through their working directories.
     // Execute them again even when the compiler artifact is unchanged.
     for (tsc_streams_step.dependencies.items) |dependency| {
-        if (dependency.cast(std.Build.Step.Run)) |run| run.has_side_effects = true;
+        const run = dependency.cast(std.Build.Step.Run) orelse continue;
+        run.has_side_effects = true;
+        // Loading the libraries takes a debug compiler many seconds. Optimized
+        // builds run every check with them.
+        if (optimize == opt_debug and run != bundled_libraries) run.setEnvironmentVariable("HOME_TSC_TEST_NO_DEFAULT_LIBRARIES", "1");
     }
     dependOnTest(test_step, tsc_streams_step, test_filter, "tsc_streams");
 

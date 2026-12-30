@@ -7730,7 +7730,7 @@ pub const Program = struct {
         self.library_inputs_complete = false;
         self.deduplicate_packages = options.deduplicate_packages;
         self.no_resolve = noResolveEnabled(options);
-        if (!noLibEnabled(options) and options.default_library_path.len == 0 and self.installed_library_path == null) {
+        if (self.resolver.fs.default_libraries and !noLibEnabled(options) and options.default_library_path.len == 0 and self.installed_library_path == null) {
             const containing_file = if (options.pub_tsconfig) |cfg|
                 compilerOptionContainingFile(cfg, self.files.items)
             else if (self.files.items.len != 0)
