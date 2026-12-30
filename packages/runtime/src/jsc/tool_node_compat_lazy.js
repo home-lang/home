@@ -9880,7 +9880,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
     activeFetches, activeHttpStreams, builtins, encodeUtf8, endFetch, fetchStart, headersToPairs,
     httpDetach, httpFinish, httpServe, httpServeUnix, httpStop, httpStreamChunk, httpStreamEnd,
     httpStreamStart, isBlobLike, isFormDataObj, mimeForPath, readFileZeroCopy, requestState,
-    responseState, toUint8,
+    responseState, toUint8, drainStreamToBytes, serializeFormDataAsync, serializeFormDataEntriesAsync,
   } = deps;
   // -------------------------------------------------------------------------
   // Native Non-blocking fetch()
@@ -12370,7 +12370,7 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
 
   return {
     HomeRequest, HomeResponse, getReqState, getRespState,
-    requestState, responseState, isFormDataObj, isBlobLike,
+    requestState, responseState, isFormDataObj, isBlobLike, drainStreamToBytes, serializeFormDataAsync, serializeFormDataEntriesAsync,
   };
 };
 

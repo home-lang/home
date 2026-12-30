@@ -1110,6 +1110,9 @@
     }
     return _appRR;
   }
+  function drainStreamToBytes(stream) {
+    return ensureAppRequestResponse().drainStreamToBytes(stream);
+  }
   for (const k of ['Request', 'Response']) {
     Object.defineProperty(globalThis, k, {
       configurable: true, enumerable: false,
@@ -1584,7 +1587,7 @@
               httpDetach, httpFinish, httpServe, httpServeUnix, httpStop, httpStreamChunk, httpStreamEnd,
               httpStreamStart, isBlobLike: rr.isBlobLike, isFormDataObj: rr.isFormDataObj,
               mimeForPath, readFileZeroCopy, requestState: rr.requestState,
-              responseState: rr.responseState, toUint8,
+              responseState: rr.responseState, toUint8, drainStreamToBytes: rr.drainStreamToBytes, serializeFormDataAsync: rr.serializeFormDataAsync, serializeFormDataEntriesAsync: rr.serializeFormDataEntriesAsync,
             });
           })()
         : {};
