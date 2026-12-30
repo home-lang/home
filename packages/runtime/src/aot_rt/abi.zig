@@ -1950,7 +1950,20 @@ pub export fn __home_rt_typeof_nanbox(val_bits: u64) callconv(.c) *const SimpleS
 
 /// Exact ECMA-262 runtime `ToBoolean` on a NaN-boxed value (returns 0 or 1).
 pub export fn __home_rt_truthy_nanbox(val_bits: u64) callconv(.c) i64 {
-    return if (Value.fromBits(val_bits).toBoolean()) 1 else 0;
+    return __home_rt_unbox_bool(val_bits);
+}
+
+/// Whether both are strings, which then may be compiled strings.
+fn areStrings(a: Value, b: Value) bool {
+    return a.tag() == .string and b.tag() == .string;
+}
+
+/// Exact ECMA-262 strict equality `===` on two NaN-boxed values (returns 0 or 1).
+pub export fn __home_rt_strict_eq_nanbox(a_bits: u64, b_bits: u64) callconv(.c) i64 {
+    const a = Value.fromBits(a_bits);
+    const b = Value.fromBits(b_bits);
+    if (areStrings(a, b)) return __home_rt_str_eq(compiledStr(a), compiledStr(b));
+    return @intFromBool(Value.strictEquals(a, b));
 }
 
 /// Exact ECMA-262 runtime `ToString` on a NaN-boxed value.
@@ -1969,6 +1982,7 @@ pub export fn __home_rt_nanbox_to_str(val_bits: u64) callconv(.c) ?*const Simple
 
 /// Exact ECMA-262 abstract equality `==` on two NaN-boxed values (returns 0 or 1).
 pub export fn __home_rt_loose_eq_nanbox(a_bits: u64, b_bits: u64) callconv(.c) i64 {
+    if (areStrings(Value.fromBits(a_bits), Value.fromBits(b_bits))) return __home_rt_strict_eq_nanbox(a_bits, b_bits);
     return if (Value.looseEquals(Value.fromBits(a_bits), Value.fromBits(b_bits))) 1 else 0;
 }
 
@@ -2148,6 +2162,8 @@ pub export fn __home_rt_packed_arr_join(arr_opt: ?*const PackedArray, sep_opt: ?
             (if (ptr[i] != 0) @as(*const SimpleStr, @ptrFromInt(@as(usize, @intCast(ptr[i])))).slice() else "")
         else if (elem_kind == 1)
             (formatF64Into(&tmp, @as(f64, @bitCast(ptr[i])), false) orelse "")
+        else if (elem_kind == 3)
+            (if (ptr[i] != 0) "true" else "false")
         else
             (std.fmt.bufPrint(&tmp, "{d}", .{@as(i64, @bitCast(ptr[i]))}) catch "");
         total = std.math.add(usize, total, piece.len) catch return null;
@@ -2166,6 +2182,8 @@ pub export fn __home_rt_packed_arr_join(arr_opt: ?*const PackedArray, sep_opt: ?
             (if (ptr[i] != 0) @as(*const SimpleStr, @ptrFromInt(@as(usize, @intCast(ptr[i])))).slice() else "")
         else if (elem_kind == 1)
             (formatF64Into(&tmp, @as(f64, @bitCast(ptr[i])), false) orelse "")
+        else if (elem_kind == 3)
+            (if (ptr[i] != 0) "true" else "false")
         else
             (std.fmt.bufPrint(&tmp, "{d}", .{@as(i64, @bitCast(ptr[i]))}) catch "");
         @memcpy(dst[off .. off + piece.len], piece);
@@ -2406,6 +2424,50 @@ pub export fn __home_rt_packed_arr_sort_cmp_f64(arr_opt: ?*PackedArray, clo_opt:
         .env_addr = if (clo.env) |e| @intFromPtr(e) else 0,
     };
     sortU64Stable(ptr[0..@intCast(arr.len)], @intFromPtr(&ctx), &ltCmpF64);
+    return arr;
+}
+
+const BoxedSortCtx = struct { fn_addr: usize, env_addr: usize, ints: bool };
+
+fn ltCmpBoxed(ctx_ptr: usize, a_bits: u64, b_bits: u64) bool {
+    const c: *const BoxedSortCtx = @ptrFromInt(ctx_ptr);
+    const a: u64 = if (c.ints) @bitCast(@as(f64, @floatFromInt(@as(i64, @bitCast(a_bits))))) else a_bits;
+    const b: u64 = if (c.ints) @bitCast(@as(f64, @floatFromInt(@as(i64, @bitCast(b_bits))))) else b_bits;
+    const order: f64 = @bitCast(callClosure2I64(@bitCast(a), @bitCast(b), c.env_addr, c.fn_addr));
+    return order < 0;
+}
+
+/// Sort with a comparator that takes and returns numbers as boxed doubles. `ints` says that the
+/// elements are integers; other elements are passed as they are.
+pub export fn __home_rt_packed_arr_sort_cmp_boxed(arr_opt: ?*PackedArray, clo_opt: ?*const SimpleClosure, ints: i64) callconv(.c) ?*PackedArray {
+    const arr = arr_opt orelse return null;
+    const clo = clo_opt orelse return __home_rt_packed_arr_sort_i64(arr, 0);
+    const ptr = arr.data orelse return arr;
+    const ctx = BoxedSortCtx{
+        .fn_addr = @intFromPtr(clo.fn_ptr),
+        .env_addr = if (clo.env) |e| @intFromPtr(e) else 0,
+        .ints = ints != 0,
+    };
+    sortU64Stable(ptr[0..@intCast(arr.len)], @intFromPtr(&ctx), &ltCmpBoxed);
+    return arr;
+}
+
+/// Turn the integer elements of an array into doubles, in place.
+pub export fn __home_rt_packed_arr_ints_to_f64(arr_opt: ?*PackedArray) callconv(.c) ?*PackedArray {
+    const arr = arr_opt orelse return null;
+    const data = arr.data orelse return arr;
+    for (data[0..@intCast(arr.len)]) |*slot| slot.* = @bitCast(@as(f64, @floatFromInt(@as(i64, @bitCast(slot.*)))));
+    return arr;
+}
+
+/// A copy of an array of doubles with its elements as integers.
+pub export fn __home_rt_packed_arr_f64_to_ints(arr_opt: ?*const PackedArray) callconv(.c) ?*PackedArray {
+    const arr = __home_rt_packed_arr_clone(arr_opt) orelse return null;
+    const data = arr.data orelse return arr;
+    for (data[0..@intCast(arr.len)]) |*slot| {
+        const v: f64 = @bitCast(slot.*);
+        slot.* = @bitCast(if (std.math.isNan(v)) @as(i64, 0) else std.math.lossyCast(i64, v));
+    }
     return arr;
 }
 
@@ -4849,6 +4911,20 @@ pub export fn __home_rt_json_stringify_str(s_opt: ?*const SimpleStr) callconv(.c
 
 const JSON_NULL_STR = SimpleStr{ .ptr = "null", .len = 4 };
 
+/// JSON of a NaN-boxed number, string, boolean, `null` or `undefined`.
+pub export fn __home_rt_json_stringify_boxed(bits: u64) callconv(.c) ?*const SimpleStr {
+    const v = Value.fromBits(bits);
+    if (v.isNumber()) {
+        // A pointer that is not boxed looks like a tiny number.
+        return if (bits != 0 and bits >> 48 == 0) &JSON_NULL_STR else __home_rt_json_stringify_f64(v.asNumber());
+    }
+    return switch (v.tag() orelse .null) {
+        .string => __home_rt_json_stringify_str(compiledStr(v)),
+        .boolean => __home_rt_nanbox_to_str(bits),
+        else => &JSON_NULL_STR,
+    };
+}
+
 pub export fn __home_rt_json_stringify_f64(v: f64) callconv(.c) ?*const SimpleStr {
     if (!std.math.isFinite(v)) return &JSON_NULL_STR;
     return __home_rt_f64_to_str(v);
@@ -5481,6 +5557,8 @@ pub export fn __home_rt_unbox_f64(bits: u64) callconv(.c) f64 {
 }
 
 pub export fn __home_rt_unbox_bool(bits: u64) callconv(.c) i64 {
+    const v = Value.fromBits(bits);
+    if (v.tag() == .string) return @intFromBool((compiledStr(v) orelse return 0).len > 0);
     return @intFromBool(Value.fromBits(bits).toBoolean());
 }
 
@@ -5553,7 +5631,7 @@ fn formatValueAllocDepth(allocator: std.mem.Allocator, v: Value, ancestors: *std
         .undefined => allocator.dupe(u8, "undefined"),
         .null => allocator.dupe(u8, "null"),
         .boolean => allocator.dupe(u8, if (v.asBool()) "true" else "false"),
-        .string => allocator.dupe(u8, v.strSlice()),
+        .string => allocator.dupe(u8, (compiledStr(v) orelse return allocator.dupe(u8, "")).slice()),
         .object => v.asPtr(AotObjectHeader).stringifyJson(allocator) catch |err| switch (err) {
             error.CircularReference => allocator.dupe(u8, "[Circular]"),
             else => return err,
