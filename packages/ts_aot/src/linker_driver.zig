@@ -350,8 +350,15 @@ pub fn linkExecutable(
     }
 }
 
+/// The end-to-end tests below build programs for `TargetTriple.host()` and run them, on both Macs.
+/// Apple Silicon can run them as x64 under Rosetta, with a runtime archive built for x64:
+///   zig build home-aot-rt -Dtarget=x86_64-macos
+///   zig build test -Dtarget=x86_64-macos -frosetta -Dfilter=ts_aot
+/// Build `home-aot-rt` again without the target afterwards: both use the same path.
+const can_run_compiled_programs = builtin.os.tag == .macos;
+
 test "linker_driver caches module .o by SHA-256 and links a real executable with libhome-aot-rt.a (#1089)" {
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
 
     const testing = std.testing;
     var threaded = std.Io.Threaded.init(testing.allocator, .{ .environ = std.testing.environ });
@@ -410,7 +417,7 @@ test "linker_driver caches module .o by SHA-256 and links a real executable with
 }
 
 test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN, scoping, classes, templates, for..of, Math, strings, closures, and multi-file init" {
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
 
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -1181,7 +1188,7 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
 }
 
 test "AOT end-to-end compile-time TypeScript enum folding (numeric, negative, and string enums)" {
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
     const testing = std.testing;
     const alloc = testing.allocator;
     const io = testing.io;
@@ -1242,7 +1249,7 @@ test "AOT end-to-end compile-time TypeScript enum folding (numeric, negative, an
 
 test "AOT Wave 10 parity: mutable closure cells, try/finally, float div, 32-bit bitwise, polymorphic dispatch, and console.log" {
     const testing = std.testing;
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
     const alloc = testing.allocator;
     const io = testing.io;
     const dir = "/tmp/home_aot_wave10_test";
@@ -1343,7 +1350,7 @@ test "AOT Wave 10 parity: mutable closure cells, try/finally, float div, 32-bit 
 
 test "AOT native binary matches Node.js on fractional constructor arguments and number-returning methods" {
     const testing = std.testing;
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
     const alloc = testing.allocator;
     const io = testing.io;
     const dir = "/tmp/home_aot_ctor_args_test";
@@ -1558,7 +1565,7 @@ test "linker_driver Wave 12A: cache_salt invalidation, Windows /OPT:REF /SUBSYST
 }
 
 test "AOT Wave 12C native parity: ECMA toFixed/toExp/toPrec, UTF-16 strings, console.error stderr, process, and crypto.randomUUID" {
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
 
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -1631,22 +1638,22 @@ test "AOT Wave 12C native parity: ECMA toFixed/toExp/toPrec, UTF-16 strings, con
     defer alloc.free(aot_run.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
 
-    const expected_stdout =
+    const expected_stdout = std.fmt.comptimePrint(
         \\1e+150 3.1400000000000001243449788
         \\1.23e+5 123.5
         \\4 8364 €
         \\4 55357 56832 3
-        \\darwin arm64 true
+        \\darwin {s} true
         \\36 45 52
         \\
-    ;
+    , .{if (builtin.cpu.arch == .aarch64) "arm64" else "x64"});
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
     try testing.expectEqualStrings("stderr-ok 42\n", aot_run.stderr);
 }
 
 test "AOT end-to-end compiles and runs BigInt, String.raw, materialized Object.entries, crypto.getRandomValues, process.argv/env/hrtime, and codegen opts" {
     const testing = std.testing;
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
     const alloc = testing.allocator;
     var threaded = Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
     defer threaded.deinit();
@@ -1754,7 +1761,7 @@ test "AOT end-to-end compiles and runs BigInt, String.raw, materialized Object.e
 
 test "AOT end-to-end compiles and runs crypto SHA-256/HMAC, DataView BigInt64, ArrayBuffer.slice, URLSearchParams keys/values, overflow-safe hypot, and UBFX/string opts" {
     const testing = std.testing;
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
     const alloc = testing.allocator;
     var threaded = Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
     defer threaded.deinit();
@@ -1860,7 +1867,7 @@ test "AOT end-to-end compiles and runs crypto SHA-256/HMAC, DataView BigInt64, A
 
 test "AOT end-to-end compiles and runs Error.isError, Set(str), BYTES_PER_ELEMENT, RegExp.toString, Date.toJSON, Array keys/values, substr, and shift-align/bijection/pow2-mul opts" {
     const testing = std.testing;
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
     const alloc = testing.allocator;
     var threaded = Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
     defer threaded.deinit();
@@ -1950,7 +1957,7 @@ test "AOT end-to-end compiles and runs Error.isError, Set(str), BYTES_PER_ELEMEN
 
 test "AOT end-to-end compiles and runs multi-alg crypto/HMAC, randomInt, timingSafeEqual, Uint8Array hex/base64, URL.canParse, Map.getOrInsert, and bitwise/math/ARM64 shifted opts" {
     const testing = std.testing;
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
     const alloc = testing.allocator;
     var threaded = Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
     defer threaded.deinit();
@@ -2056,7 +2063,7 @@ test "AOT end-to-end compiles and runs multi-alg crypto/HMAC, randomInt, timingS
 
 test "AOT end-to-end compiles and runs Buffer, URL.parse, Map.getOrInsertComputed, Date.toUTCString, VRP intervals, and Granlund-Montgomery magic div/mod" {
     const testing = std.testing;
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
     const alloc = testing.allocator;
     var threaded = Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
     defer threaded.deinit();
@@ -2148,7 +2155,7 @@ test "AOT end-to-end compiles and runs Buffer, URL.parse, Map.getOrInsertCompute
 
 test "AOT end-to-end compiles and runs path.*, Buffer binary read/write/compare, Object.isFrozen/isSealed, mod/neg-mul opts, and shifted-mul/neg-div codegen" {
     const testing = std.testing;
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
     const alloc = testing.allocator;
     var threaded = Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
     defer threaded.deinit();
@@ -2249,7 +2256,7 @@ test "AOT end-to-end compiles and runs path.*, Buffer binary read/write/compare,
 
 test "AOT native binary matches Node.js on fs sync I/O, os.*, path.resolve/relative, Buffer float/BigInt64, cmp-combining, and const-index array codegen" {
     const testing = std.testing;
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
 
     const alloc = testing.allocator;
     const io = testing.io;
@@ -2359,7 +2366,7 @@ test "AOT native binary matches Node.js on fs sync I/O, os.*, path.resolve/relat
 
 test "AOT native binary matches Node.js on fs stat/mkdtemp/rm-recursive, path.parse/format, Array.with, crypto.randomBytes, and bitwise/imul opts" {
     const testing = std.testing;
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
 
     const alloc = testing.allocator;
     const io = testing.io;
@@ -2457,7 +2464,7 @@ test "AOT native binary matches Node.js on fs stat/mkdtemp/rm-recursive, path.pa
 
 test "AOT native binary matches Node.js on Buffer swap/copy/write/indexOf, fs symlink/chmod/truncate, os/process sysinfo, and De Morgan/telescoping/VRP opts" {
     const testing = std.testing;
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
 
     const alloc = testing.allocator;
     const io = testing.io;
@@ -2554,7 +2561,7 @@ test "AOT native binary matches Node.js on Buffer swap/copy/write/indexOf, fs sy
 }
 
 test "AOT native ARM64 E2E matches Node.js on zlib gzip/deflate/crc32, crypto PBKDF2/HKDF, Buffer lastIndexOf/varInt, string/min-max opts, and zero/imm32 stores" {
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
     const testing = std.testing;
     const alloc = testing.allocator;
     var threaded = std.Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
@@ -2659,7 +2666,7 @@ test "AOT native ARM64 E2E matches Node.js on zlib gzip/deflate/crc32, crypto PB
 }
 
 test "AOT native ARM64 E2E matches Node.js on Buffer writeVarInt/byteLength/equals, crypto hash/scryptSync, fs access/utimes, os release/machine/uptime, and distributive/bounds opts" {
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
     const testing = std.testing;
     const alloc = testing.allocator;
     var threaded = std.Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
@@ -2767,7 +2774,7 @@ test "AOT native ARM64 E2E matches Node.js on Buffer writeVarInt/byteLength/equa
 }
 
 test "AOT native ARM64 E2E matches Node.js on AEAD ciphers, assert, querystring, os version/loadavg, neg-flip/shift-chain/repeat/endsWith opts, and LDP/imm push" {
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
     const testing = std.testing;
     const alloc = testing.allocator;
     var threaded = std.Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
@@ -2892,7 +2899,7 @@ test "AOT native ARM64 E2E matches Node.js on AEAD ciphers, assert, querystring,
 }
 
 test "AOT native ARM64 E2E matches Node.js on AES-CBC/CTR, Ed25519, util.format/types, neg-fp/shift-mod/range/concat-head opts, and inline NaN-boxing" {
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
     const testing = std.testing;
     const alloc = testing.allocator;
     var threaded = std.Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
@@ -3001,7 +3008,7 @@ test "AOT native ARM64 E2E matches Node.js on AES-CBC/CTR, Ed25519, util.format/
 }
 
 test "end-to-end native AOT matches Node.js on X25519 DH, stateful hash/HMAC, Buffer.write encodings, util.stripVTControlCharacters, os.freemem, and inline unbox" {
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!can_run_compiled_programs) return error.SkipZigTest;
 
     const testing = std.testing;
     const alloc = testing.allocator;
