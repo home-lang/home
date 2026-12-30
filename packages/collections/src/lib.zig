@@ -17,6 +17,9 @@ pub const slot_map = @import("slot_map.zig");
 pub const SlotMap = slot_map.SlotMap;
 pub const NonZeroU64 = slot_map.NonZeroU64;
 pub const NonMaxU32 = slot_map.NonMaxU32;
+pub const soa_and_secure_map = @import("soa_and_secure_map.zig");
+pub const SoA = soa_and_secure_map.SoA;
+pub const SecureMap = soa_and_secure_map.SecureMap;
 
 // Export traits
 pub const traits = @import("traits.zig");

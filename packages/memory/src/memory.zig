@@ -23,6 +23,9 @@ pub const SharedHeap = @import("shared_heap.zig").SharedHeap;
 pub const SharedHeapConfig = @import("shared_heap.zig").SharedHeapConfig;
 pub const MemoryRegion = @import("shared_heap.zig").MemoryRegion;
 pub const RegionType = @import("shared_heap.zig").RegionType;
+pub const hot_handles = @import("hot_handles.zig");
+pub const HotHandleTable = hot_handles.HotHandleTable;
+pub const BoxClaim = hot_handles.BoxClaim;
 pub const KernelHeap = @import("kernel_heap.zig").KernelHeap;
 pub const KernelHeapConfig = @import("kernel_heap.zig").KernelHeapConfig;
 

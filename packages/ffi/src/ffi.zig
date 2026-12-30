@@ -14,6 +14,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const bindgen = @import("bindgen.zig");
+pub const c_header_emit = @import("c_header_emit.zig");
 
 // Primitive C types cannot be exported with ordinary identifiers because the
 // names would shadow Zig primitives. Escaped declarations preserve the public
