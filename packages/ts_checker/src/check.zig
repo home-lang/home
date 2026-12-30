@@ -182404,7 +182404,34 @@ pub const Checker = struct {
     }
 
     fn checkContextualGenericCallFunctionArgs(self: *Checker, node: NodeId, source_t: TypeId, target_t: TypeId) CheckError!void {
-        return self.checkContextualGenericCallFunctionArgsMode(node, source_t, target_t, false);
+        return self.checkContextualGenericCallFunctionArgsMode(node, source_t, target_t, false, null);
+    }
+
+    /// The type of a call such as `tap(x => x.toFixed())` once the callback it
+    /// is passed for has typed `x`. Nothing it finds on the way is reported.
+    fn wrapperCallTypeForCallback(self: *Checker, node: NodeId, source_t: TypeId, target_t: TypeId) CheckError!?TypeId {
+        if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .call_expr or !self.interner.isSignature(target_t)) return null;
+        const reported = try self.gpa.dupe(Diagnostic, self.diagnostics.items);
+        defer self.gpa.free(reported);
+        var resolved: TypeId = types.Primitive.none;
+        try self.checkContextualGenericCallFunctionArgsMode(node, source_t, target_t, false, &resolved);
+        self.diagnostics.clearRetainingCapacity();
+        try self.diagnostics.appendSlice(self.gpa, reported);
+        return if (resolved == types.Primitive.none) null else resolved;
+    }
+
+    /// Whether a call hands on a callback written in place without parameter
+    /// types: `debounce(e => e.x, 1)` for `debounce<F extends Fn>(f: F): F`.
+    fn callReturnsUntypedCallback(self: *Checker, node: NodeId, return_t: TypeId) bool {
+        if (!self.interner.isSignature(return_t)) {
+            if (!self.interner.isDirectTypeParameter(return_t)) return false;
+            const constraint = self.typeParameterConstraint(return_t) orelse return false;
+            if (!self.interner.isSignature(constraint)) return false;
+        }
+        for (hir_mod.callArgs(self.hir, node)) |arg| {
+            if (arg != hir_mod.none_node_id and self.functionExpressionHasContextSensitiveParameters(arg)) return true;
+        }
+        return false;
     }
 
     /// A callback whose result decides `B` has nothing to match yet, so any
@@ -182421,12 +182448,10 @@ pub const Checker = struct {
         return self.substituteType(sig, &open) catch sig;
     }
 
-    fn checkContextualGenericCallFunctionArgsMode(self: *Checker, node: NodeId, source_t: TypeId, target_t: TypeId, recheck_resolved_context: bool) CheckError!void {
+    fn checkContextualGenericCallFunctionArgsMode(self: *Checker, node: NodeId, source_t: TypeId, target_t: TypeId, recheck_resolved_context: bool, resolved_out: ?*TypeId) CheckError!void {
         if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .call_expr) return;
         if (hir_mod.callTypeArgs(self.hir, node).len > 0) return;
         if (target_t == types.Primitive.none or target_t == types.Primitive.any or target_t == types.Primitive.unknown) return;
-        if (!self.typeIsOrContainsUnknown(source_t) and !try self.containsInferableTypeParameter(source_t, null) and
-            (!recheck_resolved_context or source_t != target_t)) return;
         const c = hir_mod.callOf(self.hir, node);
         var callee_t = self.hir.typeOf(c.callee);
         if (callee_t == types.Primitive.none) callee_t = try self.checkExpression(c.callee);
@@ -182439,6 +182464,9 @@ pub const Checker = struct {
         if (parameters.len == 0) return;
         const ret_t = self.interner.signatureReturn(sig) orelse return;
         if (!try self.containsTypeParameterMatching(ret_t, false, parameters, null)) return;
+        if (!self.typeIsOrContainsUnknown(source_t) and !try self.containsInferableTypeParameter(source_t, null) and
+            (!recheck_resolved_context or source_t != target_t) and
+            !self.callReturnsUntypedCallback(node, ret_t)) return;
         var expected_ret = if (call_is_optional_chain)
             (try self.subtractUndefined(target_t))
         else
@@ -182462,7 +182490,9 @@ pub const Checker = struct {
                 defer self.gpa.free(result_params);
                 const expected_params = try self.gpa.dupe(TypeId, self.interner.signatureParams(expected_sig));
                 defer self.gpa.free(expected_params);
-                if (!self.rest_signatures.contains(inference_ret_t) and !self.rest_signatures.contains(expected_sig)) {
+                if (self.rest_signatures.contains(inference_ret_t)) {
+                    try self.inferRestTupleFromSignatureParams(inference_ret_t, result_params, expected_sig, expected_params, &subs);
+                } else if (!self.rest_signatures.contains(expected_sig)) {
                     const shared = @min(result_params.len, expected_params.len);
                     for (result_params[0..shared], expected_params[0..shared]) |result_param, expected_param|
                         try self.inferFromPair(result_param, expected_param, &subs);
@@ -182474,6 +182504,8 @@ pub const Checker = struct {
         try self.inferFromPair(inference_ret_t, expected_ret, &from_result);
         var inferred_results = from_result.iterator();
         while (inferred_results.next()) |entry| {
+            // The outer call has yet to infer its own type parameters.
+            if (resolved_out != null and self.containsFreeTypeParameter(entry.value_ptr.*)) continue;
             const slot = try subs.getOrPut(self.gpa, entry.key_ptr.*);
             if (!slot.found_existing) slot.value_ptr.* = entry.value_ptr.*;
         }
@@ -182534,6 +182566,11 @@ pub const Checker = struct {
             if (subs.count() != before) {
                 effective_sig = self.substituteType(sig, &subs) catch effective_sig;
             }
+        }
+        if (resolved_out) |out| {
+            const resolved_t = self.interner.signatureReturn(effective_sig) orelse types.Primitive.none;
+            if (resolved_t != types.Primitive.none and
+                !try self.containsTypeParameterMatching(resolved_t, false, parameters, null)) out.* = resolved_t;
         }
         self.dedupeExactDiagnostics(false);
     }
@@ -199206,8 +199243,22 @@ pub const Checker = struct {
                 // `[1].map(tap(x => x.toFixed()))` types `x` from the callback
                 // that `map` expects.
                 const before_callbacks = self.diagnostics.items.len;
+                const resolved_t = if (ok and !self.containsFreeTypeParameter(param_t))
+                    try self.wrapperCallTypeForCallback(args[i], arg_t, param_t)
+                else
+                    null;
                 try self.checkContextualGenericCallFunctionArgs(args[i], arg_t, param_t);
                 if (!ok and self.diagnostics.items.len > before_callbacks) continue;
+                if (resolved_t) |callback_t| {
+                    if (self.diagnostics.items.len == before_callbacks and !try self.checkerAssignableTo(callback_t, param_t)) {
+                        try self.diagnostics.append(self.gpa, .{
+                            .node = args[i],
+                            .code = TsCodes.argument_type_mismatch,
+                            .message = try self.formatCallArgumentNotAssignable(args[i], callback_t, param_t, i),
+                        });
+                        continue;
+                    }
+                }
             }
             if (ok) {
                 if (self.strict_flags.exact_optional_property_types) {
@@ -234347,7 +234398,7 @@ pub const Checker = struct {
                     // A speculative relation may already have cached the same
                     // result context. The failed call still has to publish the
                     // callback body's real diagnostics in that established type.
-                    try self.checkContextualGenericCallFunctionArgsMode(el, source, target, true);
+                    try self.checkContextualGenericCallFunctionArgsMode(el, source, target, true, null);
                 }
             }
             try self.checkExcessProperties(el, target);
@@ -336939,4 +336990,17 @@ test "checker: a mapped type with more keys is assignable to one with fewer" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_missing_required, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a callback passed through a rest wrapper is typed by the expected callback" {
+    const b = try newBoundSetup(
+        \\declare function sort(xs: number[], f: (a: number, b: number) => number): number[]; declare function memo<A extends unknown[], R>(f: (...a: A) => R): (...a: A) => R; sort([1], memo((a, b) => a - b)); declare function onEvt(f: (e: { x: number }) => void): void; onEvt(memo(e => { e.x.toFixed(); }));
+        \\sort([1], memo((a, b) => a.zip));
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
