@@ -22,7 +22,6 @@
   const fetchPoll = globalThis.__home_app_fetch_poll;
   const fetchCancel = globalThis.__home_app_fetch_cancel;
   const spawnAsyncNative = globalThis.__home_app_spawn_async;
-  const spawnDetachedNative = globalThis.__home_app_spawn_detached;
   const waitpidNative = globalThis.__home_app_waitpid;
   const killNative = globalThis.__home_app_kill;
   const fdReadInto = globalThis.__home_app_fd_read_into;
@@ -3744,16 +3743,11 @@
       extraFds: extraFds.length > 0 ? extraFds : undefined,
     };
 
-    // Only double-fork orphan when detached AND no pipes/extraFds are requested; when
-    // pipes or extraFds are requested with detached:true (Node process-group / fd-inherit pattern),
-    // fork+setsid keeps pipes/fds and waitpid/kill(pid) intact.
-    const hasIpcStdio = Boolean(o.env && (o.env.HOME_IPC_SOCKET || o.env.HOME_IPC_SOCK)) || (Array.isArray(o.stdio) && o.stdio.indexOf('ipc') !== -1);
-    const wantsPipes = stdinMode === 'pipe' || stdoutMode === 'pipe' || stderrMode === 'pipe' || hasIpcStdio || extraFds.length > 0;
-    if (o.detached && !wantsPipes) {
-      const dpid = spawnDetachedNative(JSON.stringify(argv), JSON.stringify(nativeOpts));
-      return { detached: true, pid: dpid, stdinFd: -1, stdoutFd: -1, stderrFd: -1, outTargetFd: -1, errTargetFd: -1 };
-    }
-
+    // Always spawn via single-fork + setsid() (spawnAsyncNative) even when
+    // detached:true and stdio is 'ignore'/'inherit', matching Node.js (libuv)
+    // and Bun: child.pid is its own process-group leader for kill(-pid, sig),
+    // waitpid/exit/close events fire with real status, and child.unref() allows
+    // the detached child to outlive the parent.
     const started = spawnAsyncNative(JSON.stringify(argv), JSON.stringify(nativeOpts));
     if (extraPipePairs.length > 0) {
       const ipcSocks = globalThis.__home_tool_ipc_sockets;
