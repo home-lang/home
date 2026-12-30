@@ -6,43 +6,43 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   const nativeIsProxy = deps.nativeIsProxy;
   const nativeDecodeSourceMap = deps.nativeDecodeSourceMap;
 
-  // Capture intrinsics at install time so user code poisoning globals does not
-  // break console or inspect formatting.
-  const ObjectPrototype = Object.prototype;
-  const ArrayPrototype = Array.prototype;
-  const FunctionPrototypeToString = Function.prototype.toString;
-  const ObjectPrototypeToString = ObjectPrototype.toString;
-  const ObjectGetPrototypeOf = Object.getPrototypeOf;
-  const ObjectKeys = Object.keys;
-  const ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
-  const ObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols;
-  const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-  const ObjectIs = Object.is;
-  const ArrayIsArray = Array.isArray;
-  const ArrayBufferIsView = ArrayBuffer.isView;
-  const NumberIsNaN = Number.isNaN;
-  const NumberIsFinite = Number.isFinite;
-  const NumberPrototypeValueOf = Number.prototype.valueOf;
-  const BooleanPrototypeValueOf = Boolean.prototype.valueOf;
-  const StringPrototypeValueOf = String.prototype.valueOf;
-  const BigIntPrototypeValueOf = typeof BigInt === 'function' ? BigInt.prototype.valueOf : null;
-  const SymbolPrototypeValueOf = Symbol.prototype.valueOf;
-  const SymbolPrototypeToString = Symbol.prototype.toString;
-  const DatePrototypeGetTime = Date.prototype.getTime;
-  const DatePrototypeToISOString = Date.prototype.toISOString;
-  const RegExpPrototypeToString = RegExp.prototype.toString;
-  const MapPrototypeEntries = Map.prototype.entries;
-  const SetPrototypeValues = Set.prototype.values;
-  const ReflectApply = Reflect.apply;
-  const JsonStringify = JSON.stringify;
-  const StringCtor = String;
-  const NumberCtor = Number;
-  const ParseInt = parseInt;
-  const ParseFloat = parseFloat;
-  const ArraySlice = ArrayPrototype.slice;
-  const ArrayUnshift = ArrayPrototype.unshift;
+  const _p = (deps && deps.primordials) || {};
+  const ObjectPrototype = _p.ObjectPrototype || Object.prototype;
+  const ArrayPrototype = _p.ArrayPrototype || Array.prototype;
+  const FunctionPrototypeToString = _p.FunctionPrototypeToString || Function.prototype.toString;
+  const ObjectPrototypeToString = _p.ObjectPrototypeToString || ObjectPrototype.toString;
+  const ObjectGetPrototypeOf = _p.ObjectGetPrototypeOf || Object.getPrototypeOf;
+  const ObjectKeys = _p.ObjectKeys || Object.keys;
+  const ObjectGetOwnPropertyNames = _p.ObjectGetOwnPropertyNames || Object.getOwnPropertyNames;
+  const ObjectGetOwnPropertySymbols = _p.ObjectGetOwnPropertySymbols || Object.getOwnPropertySymbols;
+  const ObjectGetOwnPropertyDescriptor = _p.ObjectGetOwnPropertyDescriptor || Object.getOwnPropertyDescriptor;
+  const ObjectIs = _p.ObjectIs || Object.is;
+  const ArrayIsArray = _p.ArrayIsArray || Array.isArray;
+  const ArrayBufferIsView = _p.ArrayBufferIsView || ArrayBuffer.isView;
+  const NumberIsNaN = _p.NumberIsNaN || Number.isNaN;
+  const NumberIsFinite = _p.NumberIsFinite || Number.isFinite;
+  const NumberPrototypeValueOf = _p.NumberPrototypeValueOf || Number.prototype.valueOf;
+  const BooleanPrototypeValueOf = _p.BooleanPrototypeValueOf || Boolean.prototype.valueOf;
+  const StringPrototypeValueOf = _p.StringPrototypeValueOf || String.prototype.valueOf;
+  const BigIntPrototypeValueOf = _p.BigIntPrototypeValueOf !== undefined ? _p.BigIntPrototypeValueOf : (typeof BigInt === 'function' ? BigInt.prototype.valueOf : null);
+  const SymbolPrototypeValueOf = _p.SymbolPrototypeValueOf || Symbol.prototype.valueOf;
+  const SymbolPrototypeToString = _p.SymbolPrototypeToString || Symbol.prototype.toString;
+  const DatePrototypeGetTime = _p.DatePrototypeGetTime || Date.prototype.getTime;
+  const DatePrototypeToISOString = _p.DatePrototypeToISOString || Date.prototype.toISOString;
+  const RegExpPrototypeToString = _p.RegExpPrototypeToString || RegExp.prototype.toString;
+  const MapPrototypeEntries = _p.MapPrototypeEntries || Map.prototype.entries;
+  const SetPrototypeValues = _p.SetPrototypeValues || Set.prototype.values;
+  const ReflectApply = _p.ReflectApply || Reflect.apply;
+  const JsonStringify = _p.JsonStringify || JSON.stringify;
+  const StringCtor = _p.StringCtor || String;
+  const NumberCtor = _p.NumberCtor || Number;
+  const ParseInt = _p.ParseInt || parseInt;
+  const ParseFloat = _p.ParseFloat || parseFloat;
+  const ArraySlice = _p.ArraySlice || ArrayPrototype.slice;
+  const ArrayUnshift = _p.ArrayUnshift || ArrayPrototype.unshift;
 
   const CUSTOM_INSPECT = Symbol.for('nodejs.util.inspect.custom');
+  const getPublicUtilInspect = () => (deps && typeof deps.publicUtilInspect === 'function' ? deps.publicUtilInspect : utilInspect);
   const BUN_CUSTOM_INSPECT = Symbol.for('Bun.inspect.custom');
 
   // =========================================================================
@@ -88,6 +88,13 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   const mappedFrameLineCache = new Map();
 
   globalThis.__home_register_source_map = registerSourceMap;
+  if (deps && ArrayIsArray(deps.pendingSourceMaps) && deps.pendingSourceMaps.length > 0) {
+    for (let i = 0; i < deps.pendingSourceMaps.length; i++) {
+      const item = deps.pendingSourceMaps[i];
+      if (item) registerSourceMap(item[0], item[1]);
+    }
+    deps.pendingSourceMaps.length = 0;
+  }
 
   function lookupMappedPosition(rawFile, genLine1, genCol1) {
     const entry = sourceMapByEmittedUrl.get(rawFile);
@@ -279,9 +286,9 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   (function installErrorStackSourceMaps() {
     const desc = ObjectGetOwnPropertyDescriptor(Error.prototype, 'stack');
     if (!desc || typeof desc.get !== 'function' || !desc.configurable) return;
-    const origGet = desc.get;
-    const origSet = desc.set;
-    const customStacks = new WeakMap();
+    const origGet = (deps && typeof deps.origErrStackGet === 'function') ? deps.origErrStackGet : desc.get;
+    const origSet = (deps && typeof deps.origErrStackSet === 'function') ? deps.origErrStackSet : desc.set;
+    const customStacks = (deps && deps.customStacks) || new WeakMap();
     let inPrepare = false;
 
     if (typeof Error.prepareStackTrace !== 'function') {
@@ -291,7 +298,9 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         return `${header}\n${trace.map((cs) => `    at ${cs}`).join('\n')}`;
       };
     }
-    const defaultPrepareStackTrace = Error.prepareStackTrace;
+    const defaultPrepareStackTrace = (deps && typeof deps.defaultPrepareStackTrace === 'function')
+      ? deps.defaultPrepareStackTrace
+      : Error.prepareStackTrace;
 
     Object.defineProperty(Error.prototype, 'stack', {
       configurable: true,
@@ -340,7 +349,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     });
   })();
 
-  const utilInspectStyles = {
+  const utilInspectStyles = (deps && deps.utilInspectStyles) || {
     special: 'cyan',
     number: 'yellow',
     bigint: 'yellow',
@@ -354,7 +363,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     module: 'underline',
   };
 
-  const utilInspectColors = {
+  const utilInspectColors = (deps && deps.utilInspectColors) || {
     reset: [0, 0],
     bold: [1, 22],
     dim: [2, 22],
@@ -376,7 +385,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     grey: [90, 39],
   };
 
-  const utilDefaultOptions = {
+  const utilDefaultOptions = (deps && deps.utilDefaultOptions) || {
     showHidden: false,
     depth: 2,
     colors: false,
@@ -848,7 +857,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
           depth: maxDepth === Infinity ? null : maxDepth,
           stylize(text, styleType) { return utilStylize(StringCtor(text), styleType, { colors }); },
         });
-        const res = fn.call(val, maxDepth - depth, customOpts, utilInspect);
+        const res = fn.call(val, maxDepth - depth, customOpts, getPublicUtilInspect());
         if (typeof res === 'string') return res;
         if (res !== val) return bunInspectInternal(res, opts, depth, seen);
       }
@@ -1381,7 +1390,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
             depth: maxDepth === Infinity ? null : maxDepth,
             stylize(text, styleType) { return utilStylize(StringCtor(text), styleType, opts); },
           });
-          const res = fn.call(val, maxDepth - depth, customOpts, utilInspect);
+          const res = fn.call(val, maxDepth - depth, customOpts, getPublicUtilInspect());
           if (typeof res === 'string') return res;
           if (res !== val) return utilInspectInternal(res, opts, depth, seen, circSet, circIds);
         }
@@ -1456,7 +1465,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
           depth: maxDepth === Infinity ? null : maxDepth,
           stylize(text, styleType) { return utilStylize(StringCtor(text), styleType, opts); },
         });
-        const res = fn.call(val, maxDepth - depth, customOpts, utilInspect);
+        const res = fn.call(val, maxDepth - depth, customOpts, getPublicUtilInspect());
         if (typeof res === 'string') return depth > 0 && res.includes('\n') ? res.replace(/\n/g, '\n' + indentStr) : res;
         if (res !== val) return utilInspectInternal(res, opts, depth, seen, circSet, circIds);
       }

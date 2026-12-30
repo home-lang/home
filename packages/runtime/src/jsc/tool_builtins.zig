@@ -77,6 +77,16 @@ fn evalLazyBuiltin(
         minified_js.tool_node_qs_puny_dc
     else if (std.mem.eql(u8, name, "node_stream_ext"))
         minified_js.tool_node_stream_ext
+    else if (std.mem.eql(u8, name, "inspect"))
+        minified_js.tool_inspect
+    else if (std.mem.eql(u8, name, "text_decoder_ext"))
+        minified_js.tool_text_decoder_ext
+    else if (std.mem.eql(u8, name, "node_url_ext"))
+        minified_js.tool_node_url_ext
+    else if (std.mem.eql(u8, name, "node_cp_ext"))
+        minified_js.tool_node_cp_ext
+    else if (std.mem.eql(u8, name, "node_misc_ext"))
+        minified_js.tool_node_misc_ext
     else
         null;
     if (src) |s| {
@@ -191,7 +201,6 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
         minified_js.tool_vm ++ "\n;\n" ++
         (if (!is_app) minified_js.tool_function_mocks ++ "\n;\n" else "") ++
         minified_js.tool_parse_args ++ "\n;\n" ++
-        minified_js.tool_inspect ++ "\n;\n" ++
         minified_js.tool_node_extras ++ "\n;\n";
 
     if (api.JSContextGetGlobalObject(ctx)) |g| {

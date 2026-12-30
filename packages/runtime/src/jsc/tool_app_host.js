@@ -1625,10 +1625,11 @@
   // Zero-copy File Reading / Writing helpers
   // -------------------------------------------------------------------------
 
+  const rawStatSyncForZeroCopy = fs && typeof fs.statSync === 'function' ? fs.statSync.bind(fs) : null;
   function readFileZeroCopy(filePath) {
     let st;
     try {
-      st = fs.statSync(filePath);
+      st = rawStatSyncForZeroCopy ? rawStatSyncForZeroCopy(filePath) : fs.statSync(filePath);
     } catch (err) {
       if (err && typeof err === 'object') {
         err.syscall = err.code === 'EISDIR' ? 'read' : 'open';
@@ -3607,6 +3608,7 @@
     if (fullAppMode) {
       const origReadFileSync = fs.readFileSync;
       const origWriteFileSync = fs.writeFileSync;
+      builtins._fastReadFileUtf8 = function fastReadFileUtf8(p) { return readFileZeroCopy(String(p)).toString('utf8'); };
       fs.readFileSync = function readFileSync(targetPath, opts) {
         if (typeof targetPath === 'number') {
           const st = fs.fstatSync(targetPath);
@@ -3624,7 +3626,7 @@
         const p = String(targetPath);
         const enc = typeof opts === 'string' ? opts : (opts && opts.encoding);
         try {
-          const st = fs.statSync(p);
+          const st = rawStatSyncForZeroCopy ? rawStatSyncForZeroCopy(p) : fs.statSync(p);
           if (st.isFile()) {
             const buf = readFileZeroCopy(p);
             return enc ? buf.toString(enc) : buf;

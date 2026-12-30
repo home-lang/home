@@ -260,6 +260,7 @@
     return '.js';
   }
   function statIsFile(p) {
+    if (typeof builtins._fastStatIsFile === 'function') return builtins._fastStatIsFile(p);
     const fsApi = builtins.fs;
     if (!fsApi || typeof fsApi.statSync !== 'function') return false;
     try {
@@ -277,11 +278,12 @@
     return null;
   }
   function resolveCompatDirectory(dirPath) {
-    const fsApi = builtins.fs;
     const pkgPath = pathApi.join(dirPath, 'package.json');
-    if (fsApi && typeof fsApi.readFileSync === 'function' && statIsFile(pkgPath)) {
+    const fastRead = typeof builtins._fastReadFileUtf8 === 'function' ? builtins._fastReadFileUtf8 : null;
+    const fsApi = fastRead ? null : builtins.fs;
+    if ((fastRead || (fsApi && typeof fsApi.readFileSync === 'function')) && statIsFile(pkgPath)) {
       try {
-        const pkg = JSON.parse(fsApi.readFileSync(pkgPath, 'utf8'));
+        const pkg = JSON.parse(fastRead ? fastRead(pkgPath) : fsApi.readFileSync(pkgPath, 'utf8'));
         if (pkg && typeof pkg.main === 'string' && pkg.main.length > 0) {
           const mainBase = pathApi.resolve(dirPath, pkg.main);
           const directMain = resolveCompatFileOrExt(mainBase);

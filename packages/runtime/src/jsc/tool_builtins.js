@@ -2487,15 +2487,253 @@
   }
   Object.defineProperty(bunApi, 'env', { value: process.env, enumerable: true });
   Object.defineProperty(bunApi, 'argv', { value: process.argv, writable: true, enumerable: true, configurable: false });
-  const inspectFactory = globalThis.__home_tool_inspect_factory;
-  delete globalThis.__home_tool_inspect_factory;
-  const inspectMod = typeof inspectFactory === 'function'
-    ? inspectFactory({ Buffer: bufferApi.Buffer, nativeIsPromise, nativeIsProxy, nativeDecodeSourceMap })
-    : null;
-  if (inspectMod && globalThis.console) {
-    const rawStdout = globalThis.console.log;
-    const rawStderr = globalThis.console.error;
-    inspectMod.installGlobalConsole(globalThis.console, rawStdout, rawStderr);
+  const CUSTOM_INSPECT_SYM = Symbol.for('nodejs.util.inspect.custom');
+  const sharedInspectStyles = {
+    special: 'cyan', number: 'yellow', bigint: 'yellow', boolean: 'yellow',
+    undefined: 'grey', null: 'bold', string: 'green', symbol: 'green',
+    date: 'magenta', regexp: 'red', module: 'underline',
+  };
+  const sharedInspectColors = {
+    reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23],
+    underline: [4, 24], blink: [5, 25], inverse: [7, 27], hidden: [8, 28],
+    strikethrough: [9, 29], black: [30, 39], red: [31, 39], green: [32, 39],
+    yellow: [33, 39], blue: [34, 39], magenta: [35, 39], cyan: [36, 39],
+    white: [37, 39], gray: [90, 39], grey: [90, 39],
+  };
+  const sharedInspectDefaultOptions = {
+    showHidden: false, depth: 2, colors: false, customInspect: true,
+    showProxy: false, maxArrayLength: 100, maxStringLength: 10000,
+    breakLength: 80, compact: 3, sorted: false, getters: false,
+    numericSeparator: false,
+  };
+  const _origArrayIter = Array.prototype[Symbol.iterator];
+  const _origArrayIterProto = Object.getPrototypeOf([][Symbol.iterator]());
+  const _origArrayIterNext = _origArrayIterProto && _origArrayIterProto.next;
+  function withSafeArrayIterator(fn) {
+    const hadIter = Object.prototype.hasOwnProperty.call(Array.prototype, Symbol.iterator);
+    const curIter = Array.prototype[Symbol.iterator];
+    const hadNext = _origArrayIterProto && Object.prototype.hasOwnProperty.call(_origArrayIterProto, 'next');
+    const curNext = _origArrayIterProto && _origArrayIterProto.next;
+    const needIter = curIter !== _origArrayIter;
+    const needNext = _origArrayIterProto && curNext !== _origArrayIterNext;
+    if (needIter) { try { Array.prototype[Symbol.iterator] = _origArrayIter; } catch {} }
+    if (needNext) { try { _origArrayIterProto.next = _origArrayIterNext; } catch {} }
+    try {
+      return fn();
+    } finally {
+      if (needIter) {
+        try {
+          if (hadIter) Array.prototype[Symbol.iterator] = curIter;
+          else delete Array.prototype[Symbol.iterator];
+        } catch {}
+      }
+      if (needNext) {
+        try {
+          if (hadNext) _origArrayIterProto.next = curNext;
+          else delete _origArrayIterProto.next;
+        } catch {}
+      }
+    }
+  }
+  builtins._withSafeArrayIterator = withSafeArrayIterator;
+  const inspectPrimordials = {
+    ObjectPrototype: Object.prototype,
+    ArrayPrototype: Array.prototype,
+    FunctionPrototypeToString: Function.prototype.toString,
+    ObjectPrototypeToString: Object.prototype.toString,
+    ObjectGetPrototypeOf: Object.getPrototypeOf,
+    ObjectKeys: Object.keys,
+    ObjectGetOwnPropertyNames: Object.getOwnPropertyNames,
+    ObjectGetOwnPropertySymbols: Object.getOwnPropertySymbols,
+    ObjectGetOwnPropertyDescriptor: Object.getOwnPropertyDescriptor,
+    ObjectIs: Object.is,
+    ArrayIsArray: Array.isArray,
+    ArrayBufferIsView: ArrayBuffer.isView,
+    NumberIsNaN: Number.isNaN,
+    NumberIsFinite: Number.isFinite,
+    NumberPrototypeValueOf: Number.prototype.valueOf,
+    BooleanPrototypeValueOf: Boolean.prototype.valueOf,
+    StringPrototypeValueOf: String.prototype.valueOf,
+    BigIntPrototypeValueOf: typeof BigInt === 'function' ? BigInt.prototype.valueOf : null,
+    SymbolPrototypeValueOf: Symbol.prototype.valueOf,
+    SymbolPrototypeToString: Symbol.prototype.toString,
+    DatePrototypeGetTime: Date.prototype.getTime,
+    DatePrototypeToISOString: Date.prototype.toISOString,
+    RegExpPrototypeToString: RegExp.prototype.toString,
+    MapPrototypeEntries: Map.prototype.entries,
+    SetPrototypeValues: Set.prototype.values,
+    ReflectApply: Reflect.apply,
+    JsonStringify: JSON.stringify,
+    StringCtor: String,
+    NumberCtor: Number,
+    ParseInt: parseInt,
+    ParseFloat: parseFloat,
+    ArraySlice: Array.prototype.slice,
+    ArrayUnshift: Array.prototype.unshift,
+  };
+  const pendingSourceMaps = [];
+  if (typeof globalThis.__home_register_source_map !== 'function') {
+    globalThis.__home_register_source_map = function queueSourceMap(emittedUrl, mapJson) {
+      pendingSourceMaps.push([emittedUrl, mapJson]);
+    };
+  }
+  if (typeof Error.prepareStackTrace !== 'function') {
+    Error.prepareStackTrace = function prepareStackTrace(err, trace) {
+      const header = `${err && err.name ? err.name : 'Error'}${err && err.message ? `: ${err.message}` : ''}`;
+      if (!Array.isArray(trace) || trace.length === 0) return header;
+      return `${header}\n${trace.map((cs) => `    at ${cs}`).join('\n')}`;
+    };
+  }
+  const defaultPrepareStackTraceRef = Error.prepareStackTrace;
+  const errStackDesc = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
+  const origErrStackGet = errStackDesc && typeof errStackDesc.get === 'function' ? errStackDesc.get : null;
+  const origErrStackSet = errStackDesc && typeof errStackDesc.set === 'function' ? errStackDesc.set : null;
+  const lazyCustomStacks = new WeakMap();
+  let realInspectMod = null;
+  function loadInspectMod() {
+    if (!realInspectMod) withSafeArrayIterator(() => {
+      if (typeof globalThis.__home_tool_inspect_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('inspect');
+      }
+      const inspectFactory = globalThis.__home_tool_inspect_factory;
+      delete globalThis.__home_tool_inspect_factory;
+      realInspectMod = typeof inspectFactory === 'function'
+        ? inspectFactory({
+            Buffer: bufferApi.Buffer,
+            nativeIsPromise,
+            nativeIsProxy,
+            nativeDecodeSourceMap,
+            primordials: inspectPrimordials,
+            publicUtilInspect: lazyUtilInspect,
+            utilInspectStyles: sharedInspectStyles,
+            utilInspectColors: sharedInspectColors,
+            utilDefaultOptions: sharedInspectDefaultOptions,
+            pendingSourceMaps,
+            defaultPrepareStackTrace: defaultPrepareStackTraceRef,
+            origErrStackGet,
+            origErrStackSet,
+            customStacks: lazyCustomStacks,
+          })
+        : null;
+    });
+    return realInspectMod;
+  }
+  if (errStackDesc && origErrStackGet && errStackDesc.configurable) {
+    Object.defineProperty(Error.prototype, 'stack', {
+      configurable: true,
+      enumerable: false,
+      get() {
+        if (this && typeof this === 'object' && lazyCustomStacks.has(this)) {
+          return lazyCustomStacks.get(this);
+        }
+        const raw = origErrStackGet.call(this);
+        if (typeof raw !== 'string') return raw;
+        const hasCustomPrepare = typeof Error.prepareStackTrace === 'function' && Error.prepareStackTrace !== defaultPrepareStackTraceRef;
+        if (!hasCustomPrepare && pendingSourceMaps.length === 0 && !raw.includes('?home-emitted')) {
+          return raw;
+        }
+        loadInspectMod();
+        const newDesc = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
+        if (newDesc && typeof newDesc.get === 'function' && newDesc.get !== origErrStackGet) {
+          return newDesc.get.call(this);
+        }
+        return raw;
+      },
+      set(val) {
+        if (this && typeof this === 'object') lazyCustomStacks.set(this, val);
+        if (origErrStackSet) { try { origErrStackSet.call(this, val); } catch {} }
+      },
+    });
+  }
+  const lazyUtilInspect = function inspect(value, options) {
+    const m = loadInspectMod();
+    return m ? m.utilInspect.apply(this, arguments) : String(value);
+  };
+  lazyUtilInspect.custom = CUSTOM_INSPECT_SYM;
+  lazyUtilInspect.defaultOptions = sharedInspectDefaultOptions;
+  lazyUtilInspect.styles = sharedInspectStyles;
+  lazyUtilInspect.colors = sharedInspectColors;
+
+  const lazyBunInspect = function inspect(value, options) {
+    const m = loadInspectMod();
+    return m ? m.bunInspect.apply(this, arguments) : String(value);
+  };
+  lazyBunInspect.custom = CUSTOM_INSPECT_SYM;
+  lazyBunInspect.table = function table(tabularData, properties, options) {
+    const m = loadInspectMod();
+    return m && m.bunInspect && typeof m.bunInspect.table === 'function'
+      ? m.bunInspect.table.apply(this, arguments)
+      : '';
+  };
+
+  const inspectMod = {
+    bunInspect: lazyBunInspect,
+    utilInspect: lazyUtilInspect,
+    formatConsoleArgs(args) { const m = loadInspectMod(); return m ? m.formatConsoleArgs(args) : args.map(String).join(' '); },
+    formatUtil(...args) { const m = loadInspectMod(); return m ? m.formatUtil(...args) : args.map(String).join(' '); },
+    formatUtilWithOptions(opts, ...args) { const m = loadInspectMod(); return m ? m.formatUtilWithOptions(opts, ...args) : args.map(String).join(' '); },
+    installGlobalConsole(consoleObj, rawStdoutWrite, rawStderrWrite) {
+      const m = loadInspectMod();
+      if (m) m.installGlobalConsole(consoleObj, rawStdoutWrite, rawStderrWrite);
+    },
+  };
+  if (globalThis.console) {
+    const consoleObj = globalThis.console;
+    const rawStdout = consoleObj.log;
+    const rawStderr = consoleObj.error;
+    let consoleInstalled = false;
+    const lazyWrappers = Object.create(null);
+    const consoleMethodNames = [
+      'log', 'info', 'debug', 'warn', 'error', 'dir', 'dirxml', 'trace',
+      'group', 'groupCollapsed', 'groupEnd', 'count', 'countReset',
+      'time', 'timeLog', 'timeEnd', 'table', 'clear', 'assert',
+    ];
+    const installedMethods = Object.create(null);
+    function ensureConsoleInstalled() {
+      if (consoleInstalled) return;
+      consoleInstalled = true;
+      withSafeArrayIterator(() => {
+      const saved = Object.create(null);
+      for (let i = 0; i < consoleMethodNames.length; i++) {
+        const k = consoleMethodNames[i];
+        if (consoleObj[k] !== lazyWrappers[k]) saved[k] = consoleObj[k];
+      }
+      const m = loadInspectMod();
+      if (m) m.installGlobalConsole(consoleObj, rawStdout, rawStderr);
+      for (let i = 0; i < consoleMethodNames.length; i++) {
+        const k = consoleMethodNames[i];
+        installedMethods[k] = consoleObj[k];
+        if (saved[k] !== undefined) {
+          Object.defineProperty(consoleObj, k, {
+            value: saved[k], writable: true, enumerable: true, configurable: true,
+          });
+        }
+      }
+      });
+    }
+    for (let i = 0; i < consoleMethodNames.length; i++) {
+      const k = consoleMethodNames[i];
+      if (k === 'assert') {
+        const fn = {
+          assert(...values) {
+            if (values[0]) return;
+            ensureConsoleInstalled();
+            return installedMethods.assert.apply(this, values);
+          },
+        }.assert;
+        lazyWrappers[k] = fn;
+      } else {
+        const fn = function(...args) {
+          ensureConsoleInstalled();
+          return installedMethods[k].apply(this, args);
+        };
+        try { Object.defineProperty(fn, 'name', { value: k, configurable: true }); } catch {}
+        lazyWrappers[k] = fn;
+      }
+      Object.defineProperty(consoleObj, k, {
+        value: lazyWrappers[k], writable: true, enumerable: true, configurable: true,
+      });
+    }
   }
   const kLazyHooks = Symbol.for('home.lazyHooks');
   const lazyHooks = {

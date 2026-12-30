@@ -11,6 +11,7 @@ const evaluate = @import("evaluate.zig");
 const extern_fns = @import("extern_fns.zig");
 const opaques = @import("opaques.zig");
 const package_exports = @import("tool_package_exports.zig");
+const minified_js = @import("minified_js");
 
 const TranspileModuleOut = extern struct {
     emitted_ptr: ?[*]u8 = null,
@@ -716,7 +717,7 @@ fn scanModuleNative(
     return stringValue(c, (ptr orelse return extern_fns.JSValueMakeNull(c))[0..len]);
 }
 
-const install_glue = @embedFile("tool_modules.js");
+const install_glue = minified_js.tool_modules;
 const bundler_glue = @embedFile("tool_bundler.js");
 
 fn initBundlerNative(
@@ -744,7 +745,7 @@ pub fn installWithConditions(allocator: std.mem.Allocator, ctx: *JSContextRef, g
 pub fn installWithOptions(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlobalObject, conditions: []const []const u8, tsconfig_override: ?[]const u8) void {
     callback.registerCallback(ctx, global, "__home_tool_transform_ts", transformTypeScriptNative);
     callback.registerCallback(ctx, global, "__home_tool_scan_module", scanModuleNative);
-    const transpiler = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_transpiler.js"), "home:tool-transpiler-install", 1) catch return;
+    const transpiler = evaluate.evaluateUtf8Detailed(allocator, ctx, minified_js.tool_transpiler, "home:tool-transpiler-install", 1) catch return;
     defer transpiler.deinit(allocator);
     if (transpiler.exception != null) return;
     const json = std.json.Stringify.valueAlloc(allocator, conditions, .{}) catch return;
