@@ -194,6 +194,13 @@
     return err;
   }
 
+  // `result` is what the native positional read returned instead of a byte
+  // count: an errno name, or a negative number for bad arguments.
+  function makeReadError(result, targetPath) {
+    const code = typeof result === 'string' ? result : 'EIO';
+    return makeErrnoError(code, code === 'EISDIR' || code === 'EIO' ? 'read' : 'open', targetPath);
+  }
+
   function mimeForPath(p) {
     const idx = String(p || '').lastIndexOf('.');
     const ext = idx >= 0 ? p.slice(idx + 1).toLowerCase() : '';
@@ -889,6 +896,7 @@
   function makeFileBackingStream(filePath, deleteOnFinish) {
     let offset = 0;
     let done = false;
+    let failure = null;
     const chunkSize = 64 * 1024;
     function cleanup() {
       if (deleteOnFinish && filePath) {
@@ -902,10 +910,18 @@
         stream.locked = true;
         return {
           async read() {
+            if (failure !== null) throw failure;
             if (done) return { done: true, value: undefined };
             const buf = new Uint8Array(chunkSize);
             const n = fsReadInto(filePath, offset, buf, 0, chunkSize);
-            if (n <= 0) {
+            // The native read reports a failure as an errno name. Without this
+            // a missing file streamed empty chunks forever.
+            if (typeof n === 'string' || n < 0) {
+              failure = makeReadError(n, filePath);
+              cleanup();
+              throw failure;
+            }
+            if (n === 0) {
               done = true;
               cleanup();
               return { done: true, value: undefined };
@@ -1629,8 +1645,7 @@
     let off = 0;
     while (off < size) {
       const n = fsReadInto(filePath, off, buf, off, size - off);
-      if (typeof n === 'string') throw makeErrnoError(n, n === 'EISDIR' ? 'read' : 'open', filePath);
-      if (n < 0) throw makeErrnoError('EIO', 'read', filePath);
+      if (typeof n === 'string' || n < 0) throw makeReadError(n, filePath);
       if (n === 0) break;
       off += n;
     }
@@ -3491,7 +3506,8 @@
             const want = Number.isFinite(end) ? Math.min(hwm, end - offset + 1) : hwm;
             const buf = BufferCtor.allocUnsafe(want);
             const n = fsReadInto(p, offset, buf, 0, want);
-            if (n <= 0) { done = true; return { done: true, value: undefined }; }
+            if (typeof n === 'string' || n < 0) { done = true; throw makeReadError(n, p); }
+            if (n === 0) { done = true; return { done: true, value: undefined }; }
             offset += n;
             const slice = n === want ? buf : buf.subarray(0, n);
             return { done: false, value: enc ? slice.toString(enc) : slice };
