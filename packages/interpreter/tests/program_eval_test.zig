@@ -141,17 +141,14 @@ test "eval #805: 8-thread parallel sum via spawn/join achieves >= 4x speedup" {
         \\}
     ;
 
-    var ts0: std.c.timespec = undefined;
-    var ts1: std.c.timespec = undefined;
-    var ts2: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts0);
+    const start = std.Io.Clock.awake.now(testing.io).nanoseconds;
     try runProgram(seq_source);
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts1);
+    const between = std.Io.Clock.awake.now(testing.io).nanoseconds;
     try runProgram(par_source);
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts2);
+    const end = std.Io.Clock.awake.now(testing.io).nanoseconds;
 
-    const seq_ns = (@as(i128, ts1.sec) - @as(i128, ts0.sec)) * 1_000_000_000 + (@as(i128, ts1.nsec) - @as(i128, ts0.nsec));
-    const par_ns = (@as(i128, ts2.sec) - @as(i128, ts1.sec)) * 1_000_000_000 + (@as(i128, ts2.nsec) - @as(i128, ts1.nsec));
+    const seq_ns: i128 = between - start;
+    const par_ns: i128 = end - between;
     const speedup: f64 = @as(f64, @floatFromInt(seq_ns)) / @as(f64, @floatFromInt(@max(par_ns, 1)));
     std.debug.print("\n[interpreter #805] seq={d}ms par(8T)={d}ms speedup={d:.2}x\n", .{
         @divTrunc(seq_ns, 1_000_000),
