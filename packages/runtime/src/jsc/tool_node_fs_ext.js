@@ -1633,11 +1633,21 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
         checkVecFd(fd);
         if (!Array.isArray(buffers)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must be an instance of Array.', TypeError);
         let pos = checkVecPos(position);
-        let total = 0;
-        for (const buf of buffers) {
+        const len = buffers.length;
+        const items = new Array(len);
+        for (let i = 0; i < len; i++) {
+          const buf = buffers[i];
           if (!ArrayBuffer.isView(buf)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" elements must be ArrayBufferView.', TypeError);
-          if (buf.byteLength === 0) continue;
-          const n = fs.writeSync(fd, buf, 0, buf.byteLength, pos);
+          items[i] = buf;
+        }
+        let total = 0;
+        for (let i = 0; i < len; i++) {
+          const buf = items[i];
+          if (buf.buffer && buf.buffer.detached) continue;
+          let bl;
+          try { bl = buf.byteLength; } catch { continue; }
+          if (bl === 0) continue;
+          const n = fs.writeSync(fd, buf, 0, bl, pos);
           total += n;
           if (pos !== null) pos += n;
         }
@@ -3579,7 +3589,14 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
         if (typeof fd !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "fd" argument must be of type number.${fmtFdRecv(fd)}`, TypeError);
         }
-        return origCloseSync.call(this, fd);
+        try {
+          return origCloseSync.call(this, fd);
+        } catch (err) {
+          if (err && err.code === 'EBADF' && typeof err.message === 'string' && !err.message.includes('bad file descriptor')) {
+            err.message = 'EBADF: bad file descriptor, close';
+          }
+          throw err;
+        }
       };
       fs.close = function close(fd, cb) {
         if (typeof fd !== 'number') {
@@ -6006,11 +6023,15 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
       if (!Array.isArray(buffers)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must be an instance of Array.', TypeError);
       }
-      for (const b of buffers) {
+      const snapshot = new Array(buffers.length);
+      for (let i = 0; i < buffers.length; i++) {
+        const b = buffers[i];
         if (!ArrayBuffer.isView(b)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must contain ArrayBufferView instances.', TypeError);
         }
+        snapshot[i] = b;
       }
+      return snapshot;
     };
     const checkFd28 = (fd) => {
       if (typeof fd !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number.', TypeError);
@@ -6051,11 +6072,12 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
     };
     fs28.writevSync = function writevSync(fd, buffers, position = null) {
       checkFd28(fd);
-      checkBuffersArr(buffers);
+      const snapshot = checkBuffersArr(buffers);
       let total = 0;
       let pos = typeof position === 'number' ? position : null;
-      for (const buf of buffers) {
-        if (buf.byteLength === 0) continue;
+      for (let i = 0; i < snapshot.length; i++) {
+        const buf = snapshot[i];
+        if ((buf.buffer && buf.buffer.detached) || buf.byteLength === 0) continue;
         const n = fs28.writeSync(fd, buf, 0, buf.byteLength, pos);
         total += n;
         if (pos !== null) pos += n;

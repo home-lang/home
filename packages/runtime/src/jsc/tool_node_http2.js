@@ -994,33 +994,11 @@ globalThis.__home_tool_init_http2 = function(deps) {
         super(h2StreamDuplexOpts);
         this.session = session;
         this.id = id;
-        this._h2Closed = false;
-        this._h2Destroyed = false;
-        this.aborted = false;
-        this._asyncFrame = undefined;
-        this._asyncId = 0;
-        this._asyncTriggerId = 0;
-        this._dcClosePublished = false;
-        this._dcErrorPublished = false;
-        this._dcBodySentPublished = false;
-        this.rstCode = HTTP2_CONSTANTS.NGHTTP2_NO_ERROR;
-        this.sentHeaders = null;
-        this.headersSent = false;
-        this.endAfterHeaders = false;
         this.remoteWindowSize = session.remoteSettings.initialWindowSize;
         this.localWindowSize = session._effectiveLocalInitialWindowSize !== undefined
           ? session._effectiveLocalInitialWindowSize
           : session.localSettings.initialWindowSize;
-        this._pendingWrites = [];
-        this._bufferedBytes = 0;
-        this._flushScheduled = false;
-        this._endRequested = false;
-        this._encoding = null;
-        this._startTime = hasH2PerfObs() ? globalThis.performance.now() : 0;
-        this._firstByteTime = 0;
-        this._firstHeaderTime = 0;
-        this._bytesRead = 0;
-        this._bytesWritten = 0;
+        if (hasH2PerfObs()) this._startTime = globalThis.performance.now();
       }
       get closed() { return this._h2Closed; }
       set closed(v) { this._h2Closed = Boolean(v); }
@@ -1744,6 +1722,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
             });
           }
         }
+        if (!this._pendingWrites) this._pendingWrites = [];
         this._pendingWrites.push({ buf, cb });
         this._bufferedBytes += buf.length;
         if (!this._flushScheduled) {
@@ -1777,6 +1756,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
             if (!this._dcWriteBatch) this._dcWriteBatch = [];
             this._dcWriteBatch.push({ raw: chunk, buf, isBuf, encoding: effEnc });
           }
+          if (!this._pendingWrites) this._pendingWrites = [];
           this._pendingWrites.push({ buf, cb });
           this._bufferedBytes += buf.length;
           cb = undefined;
@@ -1789,7 +1769,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
             publishH2Dc('http2.client.stream.bodySent', { stream: this });
           }
         }
-        if (isClient && (chunk === undefined || chunk === null) && this._pendingWrites.length === 0) {
+        if (isClient && (chunk === undefined || chunk === null) && (!this._pendingWrites || this._pendingWrites.length === 0)) {
           if (this._headersSentToWire && !this._waitForTrailers) {
             this._flushData();
           } else if (!this._flushScheduled) {
@@ -1811,7 +1791,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
         }
         const maxFrame = this.session.remoteSettings.maxFrameSize || 16384;
         const streamHwm = this.writableHighWaterMark || 16384;
-        while (this._pendingWrites.length > 0) {
+        while (this._pendingWrites && this._pendingWrites.length > 0) {
           const avail = Math.min(this.remoteWindowSize, this.session.remoteWindowSize);
           if (avail <= 0) return false; // Flow-controlled! Wait for WINDOW_UPDATE (#422)
           const limit = Math.min(avail, maxFrame);
@@ -1842,7 +1822,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
           }
           const slice = parts.length === 1 ? parts[0] : Buffer.concat(parts, takeTotal);
           this._bufferedBytes = Math.max(0, this._bufferedBytes - takeTotal);
-          const isFinal = this._endRequested && this._pendingWrites.length === 0 && !this._waitForTrailers;
+          const isFinal = this._endRequested && (!this._pendingWrites || this._pendingWrites.length === 0) && !this._waitForTrailers;
           this.remoteWindowSize -= takeTotal;
           this.session.remoteWindowSize -= takeTotal;
           this._bytesWritten += takeTotal;
@@ -1860,11 +1840,11 @@ globalThis.__home_tool_init_http2 = function(deps) {
             this._maybeClose();
           }
         }
-        if (this._pendingWrites.length === 0 && this._needDrain) {
+        if ((!this._pendingWrites || this._pendingWrites.length === 0) && this._needDrain) {
           this._needDrain = false;
           setImmediate(() => setImmediate(() => { if (!this.destroyed) this.emit('drain'); }));
         }
-        if (this._endRequested && !this._sentEndData && this._pendingWrites.length === 0) {
+        if (this._endRequested && !this._sentEndData && (!this._pendingWrites || this._pendingWrites.length === 0)) {
           if (this._waitForTrailers && !this._trailersSent) {
             if (!this._trailersReady) {
               this._trailersReady = true;
@@ -1893,7 +1873,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
           }
           this._maybeClose();
         }
-        if (this._pendingWrites.length === 0 && this._closeAfterFlush && !this.closed) {
+        if ((!this._pendingWrites || this._pendingWrites.length === 0) && this._closeAfterFlush && !this.closed) {
           this._closeAfterFlush = false;
           this.close(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR);
           return true;
@@ -1991,7 +1971,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
       }
       _maybeClose() {
         if (this.closed) return;
-        if (this._endRequested && this._remoteEnded && this._pendingWrites.length === 0 && (!this._waitForTrailers || this._trailersSent)) {
+        if (this._endRequested && this._remoteEnded && (!this._pendingWrites || this._pendingWrites.length === 0) && (!this._waitForTrailers || this._trailersSent)) {
           this.closed = true;
           this._readyPending = false;
           this.session._streams.delete(this.id);
@@ -2036,9 +2016,9 @@ globalThis.__home_tool_init_http2 = function(deps) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${h2FmtReceived(cb)}`, TypeError);
         }
         if (this.closed) return;
-        if (code === HTTP2_CONSTANTS.NGHTTP2_NO_ERROR && this._pendingWrites.length > 0 && !this.destroyed) {
+        if (code === HTTP2_CONSTANTS.NGHTTP2_NO_ERROR && this._pendingWrites && this._pendingWrites.length > 0 && !this.destroyed) {
           this._flushData();
-          if (this._pendingWrites.length > 0) {
+          if (this._pendingWrites && this._pendingWrites.length > 0) {
             if (typeof cb === 'function') this.once('close', cb);
             this._closeAfterFlush = true;
             return;
@@ -2132,6 +2112,31 @@ globalThis.__home_tool_init_http2 = function(deps) {
       }
     }
 
+    Object.assign(Http2Stream.prototype, {
+      _h2Closed: false,
+      _h2Destroyed: false,
+      aborted: false,
+      _asyncFrame: undefined,
+      _asyncId: 0,
+      _asyncTriggerId: 0,
+      _dcClosePublished: false,
+      _dcErrorPublished: false,
+      _dcBodySentPublished: false,
+      rstCode: HTTP2_CONSTANTS.NGHTTP2_NO_ERROR,
+      sentHeaders: null,
+      headersSent: false,
+      endAfterHeaders: false,
+      _pendingWrites: null,
+      _bufferedBytes: 0,
+      _flushScheduled: false,
+      _endRequested: false,
+      _encoding: null,
+      _startTime: 0,
+      _firstByteTime: 0,
+      _firstHeaderTime: 0,
+      _bytesRead: 0,
+      _bytesWritten: 0,
+    });
     class ClientHttp2Stream extends Http2Stream {}
     class ServerHttp2Stream extends Http2Stream {
       additionalHeaders(headers = {}) {
@@ -2278,6 +2283,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
           this._sendFrame(FRAME_SETTINGS, 0, 0, initSettingsPayload);
         }
 
+        if (typeof socket.setNoDelay === 'function') { try { socket.setNoDelay(true); } catch {} }
         socket.on('data', (chunk) => this._onSocketData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
         socket.on('error', (err) => {
           if (!this.destroyed) {
@@ -3455,7 +3461,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
           stream._headersSentToWire = true;
           this._activeOutStreams = (this._activeOutStreams || 0) + 1;
           this._sendFrame(FRAME_HEADERS, flags, id, hdrBlock, reqPadStrategy);
-          if (stream._pendingWrites.length > 0 || (stream._endRequested && !stream._sentEndData)) {
+          if ((stream._pendingWrites && stream._pendingWrites.length > 0) || (stream._endRequested && !stream._sentEndData)) {
             if (deferDataFlush) {
               queueMicrotask(() => {
                 if (!stream.destroyed && !stream.closed) stream._flushData();

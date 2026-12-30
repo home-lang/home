@@ -811,7 +811,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof content !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "content" argument must be of type string.', TypeError);
         }
-        const out = Object.create(null);
+        const out = {};
         const text = content.replace(/\r\n?/g, '\n');
         let i = 0;
         const len = text.length;
@@ -874,7 +874,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             val = raw.trim();
             i = endLine;
           }
-          if (key) out[key] = val;
+          if (key) Object.defineProperty(out, key, { value: val, enumerable: true, writable: true, configurable: true });
         }
         return out;
       };

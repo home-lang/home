@@ -197,7 +197,20 @@ globalThis.__home_tool_init_tls = function(deps) {
     const bytes = typeof pfx === 'string' ? Buffer.from(pfx, 'latin1') : !isBytes(pfx) ? blobBytes(pfx) : pfx.byteLength > 0 ? viewOf(pfx) : undefined;
     if (!bytes || bytes.length === 0) throw new Error('PFX certificate argument is mandatory');
     const parsed = JSON.parse(native.pkcs12(bytes, passphrase == null ? '' : String(passphrase)));
-    if (parsed.error) throw new Error(pfxErrors[parsed.error] ?? 'Unable to load PFX certificate');
+    if (parsed.error) {
+      if (parsed.error === 'Parse') {
+        const b = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        // Legacy OpenSSL PKCS#12 encryption OIDs (RC2-CBC 1.2.840.113549.3.2 or PKCS#12 RC2/RC4 PBE)
+        if (b.includes(Buffer.from('06082a864886f70d0302', 'hex')) ||
+            b.includes(Buffer.from('060a2a864886f70d010c0106', 'hex')) ||
+            b.includes(Buffer.from('060a2a864886f70d010c0105', 'hex')) ||
+            b.includes(Buffer.from('060a2a864886f70d010c0102', 'hex')) ||
+            b.includes(Buffer.from('060a2a864886f70d010c0101', 'hex'))) {
+          throw codedError(Error, 'ERR_CRYPTO_UNSUPPORTED_OPERATION', 'Unsupported PKCS12 PFX data');
+        }
+      }
+      throw new Error(pfxErrors[parsed.error] ?? 'Unable to load PFX certificate');
+    }
     return parsed;
   }
   const viewOf = value => (value instanceof ArrayBuffer ? new Uint8Array(value) : new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
@@ -226,9 +239,10 @@ globalThis.__home_tool_init_tls = function(deps) {
   }
 
   /** The suites of TLS 1.3 are not chosen by `ciphers`; a list of nothing else means that version only. */
+  const isTls13CipherEntry = entry => /^[!\-+]?TLS_/.test(entry);
   function stripTls13Ciphers(ciphers) {
     if (!ciphers.includes('TLS_')) return { ciphers, onlyTls13: false };
-    const kept = ciphers.split(':').filter(name => !name.startsWith('TLS_')).join(':');
+    const kept = ciphers.split(':').filter(name => name && !isTls13CipherEntry(name)).join(':');
     return { ciphers: kept, onlyTls13: kept === '' };
   }
 
@@ -791,11 +805,11 @@ globalThis.__home_tool_init_tls = function(deps) {
   function validateCiphers(ciphers, name = 'options') {
     if (!isSet(ciphers)) return;
     validateString(ciphers, `${name}.ciphers`);
-    const legacy = ciphers.split(':').filter(entry => entry && !entry.startsWith('TLS_'));
+    const legacy = ciphers.split(':').filter(entry => entry && !isTls13CipherEntry(entry));
     if (legacy.some(entry => entry.includes('@SECLEVEL'))) throw opensslError('error:0f000076:SSL routines:OPENSSL_internal:INVALID_COMMAND', 'ERR_SSL_INVALID_COMMAND');
     const known = entry => /^[!\-+@]|\+/.test(entry) || cipherNames.has(entry);
     const all = ciphers.split(':').filter(Boolean);
-    if (legacy.length > 0 ? !legacy.some(known) : all.length > 0 && !all.some(entry => tls13Ciphers.includes(entry))) {
+    if (legacy.length > 0 ? !legacy.some(known) : all.length > 0 && !all.some(entry => tls13Ciphers.includes(entry.replace(/^[!\-+]/, '')))) {
       throw Object.assign(codedError(Error, 'ERR_SSL_NO_CIPHER_MATCH', 'No cipher match'), { reason: 'no cipher match', library: 'SSL routines' });
     }
   }
@@ -870,6 +884,22 @@ globalThis.__home_tool_init_tls = function(deps) {
   /** An option of the runtime's own: `new TLSSocket(stream, { [kServer]: server })` is one that the server accepted. */
   const kServer = Symbol('home.tls.server');
   const kAdopted = Symbol('home.tls.adopted');
+  const kConnectOptions = Symbol.for('::buntlsconnectoptions::');
+  function onCarrierData(chunk) { const c = this._tlsConn; if (c) c.feed(typeof chunk === 'string' ? Buffer.from(chunk) : chunk); }
+  function onCarrierDrain() { const c = this._tlsConn; if (c) { c.congested = false; c.socket._flushWrites(); } }
+  function onCarrierEnd() { const c = this._tlsConn; if (c) c.onCarrierEnd(); }
+  function onCarrierError(error) { const c = this._tlsConn; if (c) c.onCarrierError(error); }
+  function onCarrierClose() { const c = this._tlsConn; if (c) c.onCarrierClose(); }
+  function forwardLookup(...args) { this._tlsSocket?.emit('lookup', ...args); }
+  function forwardAttempt(...args) { this._tlsSocket?.emit('connectionAttempt', ...args); }
+  function forwardAttemptFailed(...args) { this._tlsSocket?.emit('connectionAttemptFailed', ...args); }
+  function forwardAttemptTimeout(...args) { this._tlsSocket?.emit('connectionAttemptTimeout', ...args); }
+  const passedOnFns = [
+    ['lookup', forwardLookup],
+    ['connectionAttempt', forwardAttempt],
+    ['connectionAttemptFailed', forwardAttemptFailed],
+    ['connectionAttemptTimeout', forwardAttemptTimeout],
+  ];
 
   const isStream = value => value !== null && typeof value === 'object' && typeof value.on === 'function' && typeof value.write === 'function';
   const sessionBytes = session => (session == null ? noBytes : typeof session === 'string' ? Buffer.from(session, 'latin1') : viewOf(session));
@@ -879,24 +909,6 @@ globalThis.__home_tool_init_tls = function(deps) {
 
   /** The engine of one side, between `socket`, the TLSSocket that is used, and `carrier`, the stream that its bytes go over. */
   class Connection {
-    id = 0;
-    token = {};
-    established = false;
-    ended = false;
-    closed = false;
-    /** The carrier takes no more for now. */
-    congested = false;
-    /** The carrier is gone, but what it brought is not read yet. */
-    lost = false;
-    endsLater = false;
-    examined = false;
-    verifyError = undefined;
-    asked = 0;
-    sessions = 0;
-    known = undefined;
-    early = [];
-    stepping = false;
-    again = false;
 
     /** Reads certificates once: the handshake settles them, and nothing changes them after it. */
     settled(name, read) {
@@ -927,14 +939,12 @@ globalThis.__home_tool_init_tls = function(deps) {
     constructor(socket, carrier) {
       this.socket = socket;
       this.carrier = carrier;
-      carrier.on('data', chunk => this.feed(typeof chunk === 'string' ? Buffer.from(chunk) : chunk));
-      carrier.on('drain', () => {
-        this.congested = false;
-        socket._flushWrites();
-      });
-      carrier.on('end', () => this.onCarrierEnd());
-      carrier.on('error', error => this.onCarrierError(error));
-      carrier.on('close', () => this.onCarrierClose());
+      carrier._tlsConn = this;
+      carrier.on('data', onCarrierData);
+      carrier.on('drain', onCarrierDrain);
+      carrier.on('end', onCarrierEnd);
+      carrier.on('error', onCarrierError);
+      carrier.on('close', onCarrierClose);
     }
 
     /** Begins to speak. */
@@ -955,9 +965,13 @@ globalThis.__home_tool_init_tls = function(deps) {
       }), socket.ALPNProtocols ?? noBytes, isServer ? noBytes : sessionBytes(socket[kOptions].session));
       if (typeof id !== 'number') return void socket.destroy(new Error('Failed to create a TLS session'));
       this.id = id;
-      releaseSession.register(this, id, this.token);
+      releaseSession.register(this, id, this);
       native.start(id);
-      for (const bytes of this.early.splice(0)) native.feed(id, bytes);
+      if (this.early && this.early.length > 0) {
+        const queued = this.early;
+        this.early = null;
+        for (let i = 0; i < queued.length; i++) native.feed(id, queued[i]);
+      }
       this.carrier.resume?.();
       this.step();
     }
@@ -999,8 +1013,10 @@ globalThis.__home_tool_init_tls = function(deps) {
       if (bits & WAIT_SNI) return this.askServerName();
       if (bits & WAIT_ALPN) return this.askProtocol();
       if (bits & WAIT_VERIFY) return this.judge();
+      let justEstablished = false;
       if (bits & CONNECTED && !this.established) {
         this.established = true;
+        justEstablished = true;
         if (socket.isServer) finishServer(socket, this);
         else finishClient(socket, this);
         if (!this.id) return;
@@ -1013,6 +1029,10 @@ globalThis.__home_tool_init_tls = function(deps) {
         if (session) socket.emit('session', fromDer(session));
       }
       if (!this.id) return;
+      if (justEstablished && (bits & (PLAIN | READ_CLOSED)) && !(bits & (FAILED | REJECTED))) {
+        queueMicrotask(() => { if (this.id && !this.closed) this.step(); });
+        return;
+      }
       if (bits & PLAIN && !socket._paused) {
         const bytes = native.takePlain(this.id);
         if (bytes.length > 0) socket[kDeliver](fromDer(bytes));
@@ -1037,7 +1057,7 @@ globalThis.__home_tool_init_tls = function(deps) {
 
     feed(bytes) {
       if (this.closed) return;
-      if (!this.id) return void this.early.push(bytes);
+      if (!this.id) { (this.early ??= []).push(bytes); return; }
       const { socket } = this;
       if (socket._timeoutMs > 0) socket._resetTimeout();
       native.feed(this.id, bytes);
@@ -1232,12 +1252,16 @@ globalThis.__home_tool_init_tls = function(deps) {
         if (this.established) this.known = this.info;
         const rest = this.parting ? native.takeOutput(id) : noBytes;
         if (rest.length > 0 && !carrier.destroyed && !carrier.writableEnded) carrier.write(fromDer(rest));
-        releaseSession.unregister(this.token);
+        releaseSession.unregister(this);
         native.release(id);
         this.id = 0;
       }
       this.closed = true;
-      this.early.length = 0;
+      this.early = null;
+      if (carrier) {
+        if (carrier._tlsConn === this) carrier._tlsConn = null;
+        if (carrier._tlsSocket === this.socket) carrier._tlsSocket = null;
+      }
       if (carrier.destroyed) return;
       if (this.reset && typeof carrier.resetAndDestroy === 'function') carrier.resetAndDestroy();
       else if (this.parting && !carrier.writableFinished) {
@@ -1250,6 +1274,24 @@ globalThis.__home_tool_init_tls = function(deps) {
       } else carrier.destroy();
     }
   }
+
+  Object.assign(Connection.prototype, {
+    id: 0,
+    established: false,
+    ended: false,
+    closed: false,
+    congested: false,
+    lost: false,
+    endsLater: false,
+    examined: false,
+    verifyError: undefined,
+    asked: 0,
+    sessions: 0,
+    known: undefined,
+    early: null,
+    stepping: false,
+    again: false,
+  });
 
   function closeSoon(socket) {
     setImmediate(() => { if (!socket._destroyed) socket._closeNative(false); });
@@ -1361,8 +1403,25 @@ globalThis.__home_tool_init_tls = function(deps) {
         if (options.servername) this.servername = options.servername;
         this[kAttach](socket);
       }
-      const { _handle: handle } = this;
-      if (handle) handle._parentWrap = this;
+    }
+
+    get _handle() {
+      if (this._customHandle !== undefined) return this._customHandle;
+      const conn = this[kConnection];
+      if (!conn) return null;
+      const h = new Handle(this, conn);
+      h._parentWrap = this;
+      this._customHandle = h;
+      return h;
+    }
+    set _handle(v) {
+      if (v !== null || this[kConnection]) this._customHandle = v;
+    }
+    get autoSelectFamilyAttemptedAddresses() {
+      return this._parent ? this._parent.autoSelectFamilyAttemptedAddresses : this._autoSelectFamilyAttemptedAddresses;
+    }
+    set autoSelectFamilyAttemptedAddresses(v) {
+      this._autoSelectFamilyAttemptedAddresses = v;
     }
 
     /** From here on `carrier` has the bytes. */
@@ -1373,7 +1432,6 @@ globalThis.__home_tool_init_tls = function(deps) {
       if (isSocket) carrier.allowHalfOpen = true;
       const connection = new Connection(this, carrier);
       this[kConnection] = connection;
-      this._handle = new Handle(this, connection);
       if (this.isServer && this.server?._handshakeTimeout > 0) {
         connection.patience = setTimeout(() => {
           if (connection.established || connection.closed) return;
@@ -1390,7 +1448,8 @@ globalThis.__home_tool_init_tls = function(deps) {
       };
       if (carrier.connecting) {
         this.connecting = this.pending = true;
-        for (const name of passedOn) carrier.on(name, (...args) => this.emit(name, ...args));
+        carrier._tlsSocket = this;
+        for (let i = 0; i < passedOnFns.length; i++) carrier.on(passedOnFns[i][0], passedOnFns[i][1]);
         carrier.once('connect', () => {
           if (this._destroyed) return;
           this.connecting = false;
@@ -1795,6 +1854,10 @@ globalThis.__home_tool_init_tls = function(deps) {
       path: options.path, host, port: options.port, localAddress: options.localAddress,
       session: options.session ?? own.session, hostname: asked || host || below?._host || 'localhost',
     });
+    Object.defineProperty(socket, kConnectOptions, {
+      value: { ...options, servername: socket.servername },
+      writable: true, configurable: true, enumerable: false,
+    });
     if (listener) socket.once('secureConnect', inCurrentContext(listener));
     socket._releaseControl();
     if (socket._destroyed || socket._aborted) return socket;
@@ -1806,7 +1869,6 @@ globalThis.__home_tool_init_tls = function(deps) {
       if (!carrier.connecting) carrier.connecting = true;
     }
     socket[kAttach](carrier);
-    if (!below) Object.defineProperty(socket, 'autoSelectFamilyAttemptedAddresses', { get: () => carrier.autoSelectFamilyAttemptedAddresses, configurable: true, enumerable: true });
     if (!socket._refd) carrier.unref?.();
     return socket;
   }

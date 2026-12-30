@@ -700,10 +700,26 @@
     this.mtimeMs = mtimeMs;
     this.ctimeMs = ctimeMs;
     this.birthtimeMs = birthtimeMs;
-    this.atime = new Date(typeof atimeMs === 'bigint' ? Number(atimeMs) : atimeMs);
-    this.mtime = new Date(typeof mtimeMs === 'bigint' ? Number(mtimeMs) : mtimeMs);
-    this.ctime = new Date(typeof ctimeMs === 'bigint' ? Number(ctimeMs) : ctimeMs);
-    this.birthtime = new Date(typeof birthtimeMs === 'bigint' ? Number(birthtimeMs) : birthtimeMs);
+  }
+  for (const [dateName, msName] of [
+    ['atime', 'atimeMs'],
+    ['mtime', 'mtimeMs'],
+    ['ctime', 'ctimeMs'],
+    ['birthtime', 'birthtimeMs'],
+  ]) {
+    Object.defineProperty(Stats.prototype, dateName, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        const ms = this[msName];
+        const d = new Date(typeof ms === 'bigint' ? Number(ms) : ms);
+        Object.defineProperty(this, dateName, { value: d, writable: true, enumerable: true, configurable: true });
+        return d;
+      },
+      set(val) {
+        Object.defineProperty(this, dateName, { value: val, writable: true, enumerable: true, configurable: true });
+      },
+    });
   }
   Stats.prototype._modeType = function _modeType() { return (Number(this.mode) & 0o170000); };
   Stats.prototype.isFile = function isFile() { return this._modeType() === 0o100000; };
@@ -1213,7 +1229,7 @@
     exists: async function(path) { return fs.existsSync(path); },
     fstat: async function(fd, options) { return fs.fstatSync(fd, options); },
     fsync: async function(fd) { fs.fsyncSync(fd); },
-    fdatasync: async function(fd) { fs.fsyncSync(fd); },
+    fdatasync: async function(fd) { try { fs.fsyncSync(fd); } catch (e) { if (e && typeof e === 'object' && e.fd === undefined && typeof fd === 'number') e.fd = fd; throw e; } },
     ftruncate: async function(fd, len) { fs.ftruncateSync(fd, len); },
     close: async function(fd) { fs.closeSync(fd); },
     unlink: async function(path) { unlinkFile(path); },
