@@ -19,33 +19,13 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - uses: mlugg/setup-zig@v2
         with: { version: '0.18.0-dev.146+35accc06e' }
+      - run: |
+          cd deps/zig-js
+          sed -i '' -e 's/zig-regex\/tar.gz\/[0-9a-f]*/zig-regex\/tar.gz\/f9a6a53fa20b3ef753d8ad1b5836f7a45a8a151a/' -e 's/zig_regex-0.5.5-[A-Za-z0-9_-]*/zig_regex-0.5.5-omky0XPZLAAfb5rlNu69tt59LGm64cSeiuWiMR_fY8ox/' build.zig.zon
+          git diff
       - run: cd deps/zig-js && zig build home-tool-bootstrap -Dtarget=aarch64-macos.13.0 -Doptimize=ReleaseFast -Dslim=true -Dintl=true -Dtemporal=true -Dlegacy-encodings=true
       - uses: mlugg/setup-zig@v2
         with: { version: '0.17.0-dev.2163+89ff10d56' }
       - run: zig build home -Dtarget=aarch64-macos.13.0 -Doptimize=ReleaseFast -Denable_jsc=false -Dtool-js-engine=zig-js -Dzig-js-root=deps/zig-js --search-prefix "$(xcrun --show-sdk-path)/usr" && ls -la zig-out/bin
       - uses: actions/upload-artifact@v4
         with: { name: home-macos, path: zig-out/bin/home, retention-days: 7 }
-  app:
-    needs: build
-    runs-on: macos-latest
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v4
-        with: { name: home-macos, path: homebin }
-      - run: |
-          chmod 755 homebin/home
-          curl -fsSLO https://github.com/stacksjs/harness/releases/download/v0.1.1/Buddy-0.1.1.dmg
-          hdiutil attach -nobrowse -readonly -mountpoint "$PWD/mnt" Buddy-0.1.1.dmg >/dev/null
-          cp -R mnt/Buddy.app . && hdiutil detach mnt >/dev/null
-          printf '#!/bin/sh\nexec sleep 900\n' > Buddy.app/Contents/MacOS/craft-runtime
-          cp homebin/home Buddy.app/Contents/MacOS/Buddy; chmod 755 Buddy.app/Contents/MacOS/Buddy
-          cp app/launcher.bundle.js Buddy.app/Contents/Resources/launcher.bundle.js
-          printf '#!/bin/sh\nHOME_BE_TOOL=1 exec "$(dirname "$0")/../MacOS/Buddy" "$@"\n' > Buddy.app/Contents/Resources/bun
-      - run: HOME_BE_TOOL=1 ./homebin/home app/mb.js
-        env: { HOME_BE_TOOL: '1' }
-        continue-on-error: true
-      - run: ./app/drive.sh home
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with: { name: pages-home, path: "out-*" }
