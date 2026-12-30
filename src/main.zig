@@ -41,6 +41,8 @@ const AllocationProfiler = profiler_mod.AllocationProfiler;
 const repl = @import("repl.zig");
 const lint_cmd = @import("lint_command.zig");
 const dx_cli = @import("dx_cli.zig");
+const mcp_server = @import("mcp_server.zig");
+const rewrite_engine = @import("rewrite_engine.zig");
 const package_cmd = @import("package_command.zig");
 const build_cli_options = @import("build_cli_options.zig");
 const home_test = @import("home_test");
@@ -440,6 +442,8 @@ fn printUsage() void {
         \\  map [path]         Map declarations, signatures (--sig), docs (--docs), and call deps (--deps, --json)
         \\  show <sym>...      Inspect symbol signatures, docs (--docs), and callers (--callers, --json)
         \\  guide [topic|list] Print offline Home language, ownership, contracts, effects, and traps guides
+        \\  mcp                Start built-in JSON-RPC 2.0 MCP server (home_map, home_show, home_guide, home_lint)
+        \\  rewrite [opts] <f> Apply declarative .rename/.replace/.note migration passes (--list, --pass, --apply)
         \\  fmt <file>         Format and auto-fix (alias for lint --fix)
         \\  fix [path]         Lint, auto-fix, and format Home files
         \\  dev [script|file]  Run the best local development workflow
@@ -2243,7 +2247,7 @@ fn cleanCommand() !void {
 }
 
 fn completionsCommand(shell_name: []const u8) !void {
-    const cli_commands = "init parse ast check verify tsc explain lint fmt fix map show guide cache dev lsp symbols docs completions doctor clean ci api-diff size run repl build compile watch test t profile package add install remove update outdated audit x exec create pkg publish pack help";
+    const cli_commands = "init parse ast check verify tsc explain lint fmt fix map show guide cache mcp rewrite dev lsp symbols docs completions doctor clean ci api-diff size run repl build compile watch test t profile package add install remove update outdated audit x exec create pkg publish pack help";
     const pkg_commands = "init add remove update install tools toolchain search info audit dedupe link unlink publish pack version doctor clean size tree why outdated declarations types d.hm api-diff docs run scripts login logout whoami";
 
     if (std.mem.eql(u8, shell_name, "bash")) {
@@ -7442,6 +7446,16 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, command, "cache")) {
         try dx_cli.cacheCommand(allocator, args[2..], g_io);
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "mcp")) {
+        try mcp_server.mcpCommand(allocator, args[2..], g_io);
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "rewrite")) {
+        try rewrite_engine.rewriteCommand(allocator, args[2..], g_io);
         return;
     }
 
