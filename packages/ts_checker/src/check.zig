@@ -121356,6 +121356,7 @@ pub const Checker = struct {
                 const operand_kind = self.hir.kindOf(u.operand);
                 break :blk operand_kind == .literal_number or operand_kind == .literal_bigint;
             },
+            .satisfies_expr => self.initializerHasWideningFreshLiteral(hir_mod.asExpressionOf(self.hir, init_node).expr, init_t, allow_identifier_propagation),
             .conditional => blk: {
                 const c = hir_mod.conditionalOf(self.hir, init_node);
                 const then_t = self.hir.typeOf(c.then_branch);
@@ -216048,6 +216049,34 @@ pub const Checker = struct {
         return (self.engine.isAssignableTo(expr_t, target_t) catch false) or try self.checkerAssignableTo(expr_t, target_t);
     }
 
+    /// The type of a property or an element of `expr satisfies target_t`. It
+    /// can be assigned to later, so a literal keeps its literal type only when
+    /// the target asks for literals of that kind.
+    fn satisfiesMemberResultType(self: *Checker, expr: NodeId, expr_t: TypeId, target_t: TypeId) CheckError!TypeId {
+        switch (self.hir.kindOf(expr)) {
+            .literal_string, .literal_number, .literal_bool, .literal_bigint => {
+                const literal_t = self.literalizeForAsConst(expr, expr_t) catch return expr_t;
+                return if (self.typeAsksForLiteralsLike(target_t, literal_t)) literal_t else self.widenLiteralType(expr_t);
+            },
+            else => return self.satisfiesResultType(expr, expr_t, target_t),
+        }
+    }
+
+    fn typeAsksForLiteralsLike(self: *Checker, target_t: TypeId, literal_t: TypeId) bool {
+        const base_t = self.widenLiteralType(literal_t);
+        if (target_t == types.Primitive.boolean_t) return base_t == types.Primitive.boolean_t;
+        if (target_t == types.Primitive.true_lit or target_t == types.Primitive.false_lit) return base_t == types.Primitive.boolean_t;
+        if (target_t < types.Primitive.first_dynamic or target_t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(target_t);
+        if (flags.is_union) {
+            for (self.interner.unionMembers(target_t)) |member| {
+                if (self.typeAsksForLiteralsLike(member, literal_t)) return true;
+            }
+            return false;
+        }
+        return flags.is_literal and self.widenLiteralType(target_t) == base_t;
+    }
+
     fn satisfiesResultType(self: *Checker, expr: NodeId, expr_t: TypeId, target_t: TypeId) CheckError!TypeId {
         if (self.typeIsAnyLike(target_t)) return expr_t;
         switch (self.hir.kindOf(expr)) {
@@ -216167,7 +216196,7 @@ pub const Checker = struct {
                 if (member.name != name) continue;
                 // A later spread or property of the same name decides the type.
                 if (member.type != self.hir.typeOf(op.value)) break;
-                const value_t = try self.satisfiesResultType(op.value, member.type, target_member_t);
+                const value_t = try self.satisfiesMemberResultType(op.value, member.type, target_member_t);
                 if (value_t != member.type) changed = true;
                 member.type = value_t;
                 break;
@@ -216199,7 +216228,7 @@ pub const Checker = struct {
             const el_t = if (is_literal and !self.objectTargetHasLiteralMember(target_elem_t))
                 raw_t
             else
-                try self.satisfiesResultType(el, raw_t, target_elem_t);
+                try self.satisfiesMemberResultType(el, raw_t, target_elem_t);
             if (el_t != raw_t) changed = true;
             try elem_types.append(self.gpa, el_t);
         }
@@ -216217,11 +216246,7 @@ pub const Checker = struct {
             if (el == hir_mod.none_node_id or self.hir.kindOf(el) == .spread) return fallback;
             const raw_t = if (self.hir.typeOf(el) != types.Primitive.none) self.hir.typeOf(el) else try self.checkExpression(el);
             const target_elem_t = self.tupleElementType(target_t, i);
-            if (target_elem_t != types.Primitive.none and self.satisfiesTargetPreservesScalarLiteral(target_elem_t)) {
-                try elem_types.append(self.gpa, self.literalizeForAsConst(el, raw_t) catch raw_t);
-            } else {
-                try elem_types.append(self.gpa, try self.satisfiesResultType(el, raw_t, target_elem_t));
-            }
+            try elem_types.append(self.gpa, try self.satisfiesMemberResultType(el, raw_t, target_elem_t));
         }
         return try self.internTupleFromTypes(elem_types.items, false);
     }
@@ -336590,5 +336615,19 @@ test "checker: an argument has to hold what the parameter expects under a symbol
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a value under satisfies keeps its literals only where the target asks for them" {
+    const b = try newBoundSetup(
+        \\const cfg = { port: 1, host: "a", tags: ["x"], n: { z: 1 }, pair: [1, "a"] } satisfies { port: number; host: string | number; tags: string[]; n: { z: number }; pair: [number, string] };
+        \\cfg.port = 2; cfg.host = "b"; cfg.tags.push("y"); cfg.n.z = 3; cfg.pair[0] = 2; let k = "a" satisfies "a" | "b"; k = "z"; let on = true satisfies boolean; on = false; const lit = "a" satisfies string; const same: "a" = lit;
+        \\const m = { mode: "a" } satisfies { mode: "a" | "b" }; m.mode = "b";
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
 }
