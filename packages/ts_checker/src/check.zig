@@ -13569,6 +13569,8 @@ pub const Checker = struct {
                                 elem_t,
                                 v.type_annotation != hir_mod.none_node_id,
                             );
+                        } else if (v.name != hir_mod.none_node_id and self.hir.kindOf(v.name) == .array_pattern) {
+                            try self.checkArrayPatternElements(v.name, elem_t);
                         }
                         if ((self.hir.kindOf(fr.target) == .let_decl or self.hir.kindOf(fr.target) == .const_decl) and
                             v.name != hir_mod.none_node_id and self.hir.kindOf(v.name) == .identifier)
@@ -33406,13 +33408,47 @@ pub const Checker = struct {
     /// `users.map(({ nme }) => nme)` destructures the type its call supplies.
     /// The callback may be checked more than once.
     fn checkContextualObjectPattern(self: *Checker, pattern: NodeId, parameter_t: TypeId) CheckError!void {
-        if (self.hir.kindOf(pattern) != .object_pattern or self.containsFreeTypeParameter(parameter_t)) return;
+        if (self.containsFreeTypeParameter(parameter_t)) return;
+        switch (self.hir.kindOf(pattern)) {
+            .object_pattern => {
+                if (self.bindingPatternHasMissingProperty(pattern)) return;
+                try self.checkObjectBindingPatternAgainstType(pattern, parameter_t, false);
+            },
+            .array_pattern => try self.checkArrayPatternElements(pattern, parameter_t),
+            else => {},
+        }
+    }
+
+    fn bindingPatternHasMissingProperty(self: *Checker, pattern: NodeId) bool {
         for (hir_mod.patternElements(self.hir, pattern)) |element| {
             if (self.hir.kindOf(element) != .parameter) continue;
             const name = hir_mod.parameterOf(self.hir, element).name;
-            if (name != hir_mod.none_node_id and self.diagnosticExists(name, TsCodes.property_does_not_exist)) return;
+            if (name != hir_mod.none_node_id and self.diagnosticExists(name, TsCodes.property_does_not_exist)) return true;
         }
-        try self.checkObjectBindingPatternAgainstType(pattern, parameter_t, false);
+        return false;
+    }
+
+    /// `([key, { name }]) => name` and `for (const [key, { name }] of map)` read
+    /// `name` from the second element.
+    fn checkArrayPatternElements(self: *Checker, pattern: NodeId, container_t: TypeId) CheckError!void {
+        if (container_t >= self.interner.pool.typeCount() or self.typeIsAnyLike(container_t) or
+            container_t == types.Primitive.unknown or self.interner.pool.flagsOf(container_t).is_union) return;
+        for (hir_mod.patternElements(self.hir, pattern), 0..) |element, i| {
+            if (self.hir.kindOf(element) != .parameter) continue;
+            const binding = hir_mod.parameterOf(self.hir, element);
+            if (binding.name == hir_mod.none_node_id or binding.flags.is_rest) continue;
+            const kind = self.hir.kindOf(binding.name);
+            if (kind != .object_pattern and kind != .array_pattern) continue;
+            var element_t = self.tupleElementType(container_t, i);
+            if (element_t == types.Primitive.none and !self.isActualTupleType(container_t))
+                element_t = self.interner.objectNumberIndex(container_t);
+            if (element_t == types.Primitive.none or self.containsFreeTypeParameter(element_t)) continue;
+            if (kind == .array_pattern) {
+                try self.checkArrayPatternElements(binding.name, element_t);
+            } else if (!self.bindingPatternHasMissingProperty(binding.name)) {
+                try self.checkNestedObjectBinding(binding.name, binding.default_value, element_t);
+            }
+        }
     }
 
     fn checkBindingTargetAgainstElementType(
@@ -336357,5 +336393,19 @@ test "checker: a logical assignment narrows its target wherever it stands" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: an object pattern inside an array pattern is checked" {
+    const b = try newBoundSetup(
+        \\declare const xs: [string, { n: number }][]; for (const [k, { n }] of xs) k.length + n; for (const [k, { n } = { n: 2 }] of xs) n.toFixed(); xs.map(([k, { n }]) => k.length + n); declare const ys: [number, [string, { b: number }]][]; for (const [i, [s, { b }]] of ys) i + b + s.length;
+        \\function gen<T extends { id: string }>(ts: [string, T][]) { return ts.map(([k, { id }]) => k + id); } declare const zs: { q: number }[][]; zs.map(([{ q }]) => q.toFixed()); for (const [{ q }] of zs) q.toFixed();
+        \\for (const [k, { nope }] of xs) k;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
 }
