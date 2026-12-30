@@ -1,5 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
+pub const tape = @import("tape.zig");
+pub const verify = @import("verify.zig");
 
 /// Comprehensive testing framework with coverage, benchmarking, and property testing
 pub const TestFramework = struct {
