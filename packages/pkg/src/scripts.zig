@@ -82,7 +82,7 @@ pub const ScriptRunner = struct {
             .argv = argv,
             .cwd = .{ .path = self.cwd },
         });
-        errdefer _ = child.kill(self.io) catch {};
+        errdefer child.kill(self.io);
         const term = try child.wait(self.io);
 
         if (!term.success()) {

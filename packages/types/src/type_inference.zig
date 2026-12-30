@@ -512,7 +512,6 @@ pub const TypeInferencer = struct {
                 mref_ty.* = Type{ .MutableReference = operand_ty };
                 return mref_ty;
             },
-            else => return try self.freshTypeVar(),
         }
     }
 

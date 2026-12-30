@@ -112,8 +112,8 @@ pub const QueryProgram = struct {
                 }
             },
             .@"struct" => |s| {
-                inline for (s.fields) |fld| {
-                    hashAny(hasher, @field(value, fld.name));
+                inline for (s.field_names) |name| {
+                    hashAny(hasher, @field(value, name));
                 }
             },
             .@"union" => |u| {
