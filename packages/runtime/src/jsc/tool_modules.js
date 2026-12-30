@@ -438,6 +438,9 @@
   builtins.module = builtins['node:module'] = Module;
   let mainModule = null;
   const records = Object.create(null);
+  // Set when a record is linked, until `graph` has spread `asynchronous` over
+  // its edges. An import of modules linked before has nothing to spread.
+  let linkedRecords = false;
   const builtinRecords = Object.create(null);
   const builtinEsmSnapshots = [];
   function builtinEsmNamespaceFor(record) {
@@ -683,6 +686,7 @@
       if (payload === null) throw new Error(`cannot emit data module ${specifier}`);
       const record = { payload: payload, logicalPath: vpath, cacheKey: specifier, urlSuffix: '', dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
       records[specifier] = record;
+      linkedRecords = true;
       try {
         JSON.parse(payload.staticImports || '[]').forEach(function(request) {
           record.dependencies.push({ request: request, record: link(request, payload.path, true) });
@@ -754,6 +758,7 @@
     }
     const record = { payload: payload, logicalPath: logicalPath, cacheKey: cacheKey, urlSuffix: suffix, dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
     records[cacheKey] = record;
+    linkedRecords = true;
     try {
       JSON.parse(payload.staticImports || '[]').forEach(function(request) {
         record.dependencies.push({ request: request, record: link(request, payload.path, true) });
@@ -770,7 +775,8 @@
   }
   function graph(specifier, parentPath, importMode, urlSuffix, isMainEntry) {
     const root = link(specifier, parentPath, importMode, urlSuffix, isMainEntry);
-    let changed = true;
+    let changed = linkedRecords;
+    linkedRecords = false;
     // Async evaluation propagates through static ESM edges, including cycles.
     // This fixed point never executes module bodies.
     while (changed) {
@@ -1716,6 +1722,7 @@
     if (payload === null) throw new Error(`cannot emit eval module ${vpath}`);
     const record = { payload: payload, dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
     records[vpath] = record;
+    linkedRecords = true;
     try {
       JSON.parse(payload.staticImports || '[]').forEach(function(request) {
         record.dependencies.push({ request: request, record: link(request, payload.path, true) });
