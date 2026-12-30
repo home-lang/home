@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const session = @import("../session.zig");
 const compat = @import("../compat.zig");
 
@@ -26,12 +27,12 @@ pub const FileDriver = struct {
         // Ensure directory exists with owner-only permissions (0700) so other
         // local users cannot list session IDs.
         const io = compat.io();
-        std.Io.Dir.createDirAbsolute(io, path, .fromMode(0o700)) catch |err| {
+        std.Io.Dir.createDirAbsolute(io, path, if (comptime builtin.os.tag == .windows) .default_dir else .fromMode(0o700)) catch |err| {
             if (err != error.PathAlreadyExists) return err;
         };
         if (std.Io.Dir.openDirAbsolute(io, path, .{})) |dir| {
             defer dir.close(io);
-            dir.setPermissions(io, .fromMode(0o700)) catch {};
+            if (comptime builtin.os.tag != .windows) dir.setPermissions(io, .fromMode(0o700)) catch {};
         } else |_| {}
 
         return self;
@@ -214,7 +215,7 @@ pub const FileDriver = struct {
         {
             const file = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{
                 .exclusive = true,
-                .permissions = .fromMode(0o600),
+                .permissions = if (comptime builtin.os.tag == .windows) .default_file else .fromMode(0o600),
             });
             errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
             defer file.close(io);

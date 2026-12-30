@@ -2,6 +2,7 @@
 // Command-line interface for managing encrypted environment variables
 
 const std = @import("std");
+const builtin = @import("builtin");
 const compat = @import("compat.zig");
 const secure = @import("secure.zig");
 const dotenv = @import("dotenv.zig");
@@ -323,7 +324,7 @@ fn cmdRotate(allocator: std.mem.Allocator, io: Io, options: CliOptions, writer: 
 
     const old_bytes = try Io.Dir.cwd().readFileAlloc(io, encrypted_file, allocator, .limited(10 * 1024 * 1024));
     defer allocator.free(old_bytes);
-    const backup_f = try Io.Dir.cwd().createFile(io, backup_file, .{ .permissions = Io.File.Permissions.fromMode(0o600) });
+    const backup_f = try Io.Dir.cwd().createFile(io, backup_file, .{ .permissions = if (comptime builtin.os.tag == .windows) .default_file else .fromMode(0o600) });
     defer backup_f.close(io);
     try backup_f.writeStreamingAll(io, old_bytes);
 

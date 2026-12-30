@@ -239,7 +239,7 @@ pub const DotEnv = struct {
 
         const file = try Io.Dir.cwd().createFile(io, path, .{
             .truncate = true,
-            .permissions = .fromMode(0o600),
+            .permissions = if (comptime builtin.os.tag == .windows) .default_file else .fromMode(0o600),
         });
         defer file.close(io);
         try file.writeStreamingAll(io, output.written());
