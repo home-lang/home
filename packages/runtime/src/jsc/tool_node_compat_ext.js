@@ -2549,18 +2549,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // ---- 10. Web Streams: pipeTo, pipeThrough, tee, blob/bytes/text/json/arrayBuffer ----
-  if (typeof globalThis.ReadableStreamDefaultReader === 'function' &&
-      globalThis.ReadableStreamDefaultReader.prototype &&
-      typeof globalThis.ReadableStreamDefaultReader.prototype.releaseLock === 'function') {
-    const origReleaseLock = globalThis.ReadableStreamDefaultReader.prototype.releaseLock;
-    globalThis.ReadableStreamDefaultReader.prototype.releaseLock = function releaseLock() {
-      try {
-        const closed = this && this.closed;
-        if (closed && typeof closed.catch === 'function') closed.catch(() => {});
-      } catch {}
-      return origReleaseLock.call(this);
-    };
-  }
   if (typeof globalThis.ReadableStream === 'function') {
     const RSProto = globalThis.ReadableStream.prototype;
     if (typeof RSProto.pipeTo !== 'function') {

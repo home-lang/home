@@ -2727,38 +2727,47 @@
     ensureBunExtras();
     return typeof rawBunExtrasSpawnSync === 'function' ? rawBunExtrasSpawnSync.apply(this, arguments) : undefined;
   };
+  // Releasing a reader rejects its `closed` promise, or replaces it with a
+  // rejected one when it had settled. The Streams standard marks that rejection
+  // as handled; the engine does not, so `for await` over a stream ended in an
+  // unhandled rejection.
+  const readerProto = typeof globalThis.ReadableStreamDefaultReader === 'function' ? globalThis.ReadableStreamDefaultReader.prototype : null;
+  if (readerProto && typeof readerProto.releaseLock === 'function') {
+    const engineReleaseLock = readerProto.releaseLock;
+    readerProto.releaseLock = function releaseLock() {
+      engineReleaseLock.call(this);
+      this.closed.catch(() => {});
+    };
+  }
   if (typeof globalThis.ReadableStream === 'function' && globalThis.ReadableStream.prototype) {
     const rsProto = globalThis.ReadableStream.prototype;
-    if (typeof rsProto.values !== 'function') {
-      rsProto.values = async function* values(options) {
-        const preventCancel = Boolean(options && options.preventCancel);
-        const reader = this.getReader();
-        let finished = false;
-        try {
-          while (true) {
-            const step = await reader.read();
-            if (step.done) {
-              finished = true;
-              return;
-            }
-            yield step.value;
+    // Not the engine's own iterator: it releases its reader without the shim above.
+    rsProto.values = async function* values(options) {
+      const preventCancel = Boolean(options && options.preventCancel);
+      const reader = this.getReader();
+      let finished = false;
+      try {
+        while (true) {
+          const step = await reader.read();
+          if (step.done) {
+            finished = true;
+            return;
           }
-        } finally {
-          if (!finished && !preventCancel && typeof reader.cancel === 'function') {
-            try { await reader.cancel(); } catch {}
-          }
-          if (reader.closed && typeof reader.closed.catch === 'function') {
-            reader.closed.catch(() => {});
-          }
-          if (typeof reader.releaseLock === 'function') {
-            try { reader.releaseLock(); } catch {}
-          }
+          yield step.value;
         }
-      };
-    }
-    if (typeof rsProto[Symbol.asyncIterator] !== 'function') {
-      rsProto[Symbol.asyncIterator] = rsProto.values;
-    }
+      } finally {
+        if (!finished && !preventCancel && typeof reader.cancel === 'function') {
+          try { await reader.cancel(); } catch {}
+        }
+        if (reader.closed && typeof reader.closed.catch === 'function') {
+          reader.closed.catch(() => {});
+        }
+        if (typeof reader.releaseLock === 'function') {
+          try { reader.releaseLock(); } catch {}
+        }
+      }
+    };
+    rsProto[Symbol.asyncIterator] = rsProto.values;
   }
   const bunTestFactory = globalThis.__home_tool_bun_test_factory;
   delete globalThis.__home_tool_bun_test_factory;
