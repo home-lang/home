@@ -29861,6 +29861,7 @@ test "Program: selected global imports exclude unrelated types within a required
     var program = Program.init(T.allocator, &resolver);
     defer program.deinit();
     const app = try program.add("/main.ts", "declare const box: Used; const good: number = box.value; const wrong: string = box.value;");
+    const single = try program.add("/single.ts", "declare const one: Unused7; const text: string = one.field;");
     var source: std.ArrayListUnmanaged(u8) = .empty;
     defer source.deinit(T.allocator);
     try source.appendSlice(T.allocator, "interface Used { value: number; }\n");
@@ -29874,8 +29875,26 @@ test "Program: selected global imports exclude unrelated types within a required
     const compilation = program.fileById(app).compilation.?;
     try T.expectEqual(@as(usize, 1), compilation.diagnostics.items.len);
     try T.expectEqual(@as(u32, 2322), compilation.diagnostics.items[0].code);
-    const owner_types = program.fileById(provider).compilation.?.type_interner.pool.typeCount();
-    try T.expect(compilation.type_interner.pool.typeCount() + 32 < owner_types);
+    // Look for the unrelated declarations themselves. The size of the pool also
+    // counts the built-in types that checking the file creates.
+    const unused = struct {
+        fn count(c: *ts_driver.Compilation) usize {
+            const field = c.interner.lookup("field") orelse return 0;
+            var found: usize = 0;
+            for (ts_driver.Primitive.first_dynamic..c.type_interner.pool.typeCount()) |index| {
+                const id: ts_driver.TypeId = @intCast(index);
+                const flags = c.type_interner.pool.flagsOf(id);
+                if (!flags.is_object_type or flags.is_union or flags.is_intersection or flags.is_tuple or flags.is_signature) continue;
+                for (c.type_interner.objectMembers(id)) |member| {
+                    if (member.name == field) found += 1;
+                }
+            }
+            return found;
+        }
+    }.count;
+    try T.expectEqual(@as(usize, 64), unused(program.fileById(provider).compilation.?));
+    try T.expectEqual(@as(usize, 0), unused(compilation));
+    try T.expectEqual(@as(usize, 1), unused(program.fileById(single).compilation.?));
 }
 
 test "Program: selected global values retain cross-owner constructor interface augmentations" {
