@@ -1930,16 +1930,23 @@ test "ts_aot #800: rejects type-incorrect TypeScript and cross-compiles HIR to a
     defer threaded.deinit();
     const io = threaded.io();
 
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+
     // 1. Type error fails closed before lowering.
+    const bad_path = try std.fs.path.join(allocator, &.{ directory, "home_800_bad" });
+    defer allocator.free(bad_path);
     const bad_ts = "function f(x: number): number { return \"not-a-number\"; }";
     try testing.expectError(
         error.TypeCheckFailed,
-        compileTypeScriptToExecutable(allocator, io, bad_ts, "bad.ts", "/tmp/home_800_bad", NativeTarget.parse("aarch64-linux").?),
+        compileTypeScriptToExecutable(allocator, io, bad_ts, "bad.ts", bad_path, NativeTarget.parse("aarch64-linux").?),
     );
 
     // 2. Valid TS lowers to aarch64-linux ELF64 ET_DYN PIE without JSC.
-    const elf_path = "/tmp/home_800_fib_linux";
-    defer Io.Dir.cwd().deleteFile(io, elf_path) catch {};
+    const elf_path = try std.fs.path.join(allocator, &.{ directory, "home_800_fib_linux" });
+    defer allocator.free(elf_path);
     const fib_src = try Io.Dir.cwd().readFileAlloc(io, "examples/ts_aot/fib.ts", allocator, std.Io.Limit.limited(1024 * 1024));
     defer allocator.free(fib_src);
     try compileTypeScriptToExecutable(allocator, io, fib_src, "examples/ts_aot/fib.ts", elf_path, NativeTarget.parse("aarch64-linux").?);
