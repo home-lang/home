@@ -123989,23 +123989,32 @@ pub const Checker = struct {
         member_name: hir_mod.StringId,
         is_static: bool,
     ) bool {
-        if (object_t >= self.interner.pool.typeCount()) return false;
+        return self.objectTypeMemberGetter(object_t, member_name, is_static) != null;
+    }
+
+    fn objectTypeMemberGetter(
+        self: *Checker,
+        object_t: TypeId,
+        member_name: hir_mod.StringId,
+        is_static: bool,
+    ) ?NodeId {
+        if (object_t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(object_t);
         if (flags.is_intersection) {
             for (self.interner.intersectionMembers(object_t)) |member_t| {
-                if (self.objectTypeMemberIsGetter(member_t, member_name, is_static)) return true;
+                if (self.objectTypeMemberGetter(member_t, member_name, is_static)) |getter| return getter;
             }
-            return false;
+            return null;
         }
-        if (!flags.is_object_type) return false;
+        if (!flags.is_object_type) return null;
         for (self.interner.objectMembers(object_t)) |member| {
             if (member.name != member_name or !self.nodeBelongsToCurrentHir(member.decl_node)) continue;
             const kind = self.hir.kindOf(member.decl_node);
-            if (kind != .fn_decl and kind != .fn_expr and kind != .arrow_fn) return false;
+            if (kind != .fn_decl and kind != .fn_expr and kind != .arrow_fn) return null;
             const declaration = hir_mod.fnDeclOf(self.hir, member.decl_node);
-            return declaration.flags.is_getter and declaration.flags.is_static == is_static;
+            return if (declaration.flags.is_getter and declaration.flags.is_static == is_static) member.decl_node else null;
         }
-        return false;
+        return null;
     }
 
     fn concretePairedGetterType(
@@ -124070,33 +124079,59 @@ pub const Checker = struct {
         return false;
     }
 
-    fn callExprCalleeIsZeroArgGetterSetterAccess(self: *Checker, call_node: NodeId, callee: NodeId) bool {
-        const call = hir_mod.callOf(self.hir, call_node);
-        if (self.hir.childSlice(call.args_start, call.args_len).len != 0) return false;
-        if (self.hir.kindOf(callee) != .member_access) return false;
+    /// Whether the getter read by `callee` has a written return type.
+    fn calledGetterHasReturnType(self: *Checker, callee: NodeId) bool {
         const member = hir_mod.memberOf(self.hir, callee);
         var obj_t = self.hir.typeOf(member.object);
-        if (obj_t == types.Primitive.none) return false;
         obj_t = self.typeParameterConstraint(obj_t) orelse obj_t;
-        const instance_class_name = self.classNameForInstanceType(obj_t) orelse
-            (self.genericInstanceBaseName(obj_t) catch null);
-        if (instance_class_name) |class_name| {
-            const declaring_class = self.classGetterDeclaringClass(class_name, member.name, false) orelse return false;
-            return self.class_accessor_setter_types.contains(.{
-                .class_name = declaring_class,
-                .member_name = member.name,
-                .is_static = false,
-            });
+        const getter = self.objectTypeMemberGetter(obj_t, member.name, false) orelse
+            self.objectTypeMemberGetter(obj_t, member.name, true) orelse blk: {
+            const instance_class_name = self.classNameForInstanceType(obj_t) orelse
+                (self.genericInstanceBaseName(obj_t) catch null);
+            if (instance_class_name) |name| {
+                if (self.classGetterDeclaringClass(name, member.name, false)) |declaring| {
+                    break :blk self.classGetterDeclaration(callee, declaring, member.name, false);
+                }
+            }
+            const name = self.class_name_by_static.get(obj_t) orelse break :blk null;
+            const declaring = self.classGetterDeclaringClass(name, member.name, true) orelse break :blk null;
+            break :blk self.classGetterDeclaration(callee, declaring, member.name, true);
+        } orelse return false;
+        return hir_mod.fnDeclOf(self.hir, getter).return_type != hir_mod.none_node_id;
+    }
+
+    fn classGetterDeclaration(
+        self: *Checker,
+        at_node: NodeId,
+        class_name: hir_mod.StringId,
+        member_name: hir_mod.StringId,
+        is_static: bool,
+    ) ?NodeId {
+        const class_node = self.findClassDeclByName(at_node, class_name);
+        if (class_node == hir_mod.none_node_id) return null;
+        for (hir_mod.classMembers(self.hir, class_node)) |member| {
+            const kind = self.hir.kindOf(member);
+            if (kind != .fn_decl and kind != .fn_expr and kind != .arrow_fn) continue;
+            const declaration = hir_mod.fnDeclOf(self.hir, member);
+            if (!declaration.flags.is_getter or declaration.flags.is_static != is_static) continue;
+            const name = (self.classMemberNameFromFunctionName(declaration.name) catch null) orelse continue;
+            if (name == member_name) return member;
         }
-        if (self.class_name_by_static.get(obj_t)) |class_name| {
-            const declaring_class = self.classGetterDeclaringClass(class_name, member.name, true) orelse return false;
-            return self.class_accessor_setter_types.contains(.{
-                .class_name = declaring_class,
-                .member_name = member.name,
-                .is_static = true,
-            });
-        }
-        return false;
+        return null;
+    }
+
+    /// TS2721, TS2722 or TS2723, by which nullish types `callee_t` includes.
+    fn reportCannotInvokeNullish(self: *Checker, callee: NodeId, callee_t: TypeId) CheckError!void {
+        const code: u32, const which: []const u8 = switch (self.nullishKindOf(callee_t)) {
+            .only_null => .{ TsCodes.cannot_invoke_possibly_null, "'null'" },
+            .only_undefined => .{ TsCodes.cannot_invoke_possibly_undefined, "'undefined'" },
+            .both => .{ TsCodes.cannot_invoke_possibly_nullish, "'null' or 'undefined'" },
+        };
+        try self.report(callee, code, try std.fmt.allocPrint(
+            self.diag_arena.allocator(),
+            "Cannot invoke an object which is possibly {s}.",
+            .{which},
+        ));
     }
 
     /// Construct-side sibling of `reportNotCallableWithNoCallSignatures`:
@@ -135584,6 +135619,17 @@ pub const Checker = struct {
                 }
                 var reported_possibly_undefined_call = false;
                 const call_is_instantiation_expression = self.isInstantiationExpressionCall(node);
+                if (callee_is_zero_arg_getter_access and !c.optional and
+                    !call_is_instantiation_expression and self.typeIsExactNullish(raw_callee_t))
+                {
+                    // Without strictNullChecks, `null` and `undefined` widen
+                    // to `any` in the type inferred for a getter, and `any`
+                    // can be called. A written `: null` stays what it says.
+                    if (self.strict_flags.strict_null_checks or self.calledGetterHasReturnType(c.callee)) {
+                        try self.reportCannotInvokeNullish(c.callee, raw_callee_t);
+                    }
+                    break :blk try self.optionalChainResult(types.Primitive.any, call_is_optional_chain);
+                }
                 if (!call_is_instantiation_expression and
                     !call_is_optional_chain and
                     !callee_is_zero_arg_getter_access and
@@ -135591,28 +135637,7 @@ pub const Checker = struct {
                     !self.typeIsAnyLike(raw_callee_t) and
                     self.typeIsPossiblyNullishStrict(raw_callee_t))
                 {
-                    // Select by which nullish constituents the callee has:
-                    // null only → TS2721, undefined only → TS2722, both →
-                    // TS2723. (The gate previously keyed on undefined only,
-                    // so null-only callees were missed and the both-case
-                    // mis-reported TS2722.)
-                    const kind = self.nullishKindOf(raw_callee_t);
-                    const code: u32 = switch (kind) {
-                        .only_null => TsCodes.cannot_invoke_possibly_null,
-                        .only_undefined => TsCodes.cannot_invoke_possibly_undefined,
-                        .both => TsCodes.cannot_invoke_possibly_nullish,
-                    };
-                    const suffix: []const u8 = switch (kind) {
-                        .only_null => "'null'",
-                        .only_undefined => "'undefined'",
-                        .both => "'null' or 'undefined'",
-                    };
-                    const msg = try std.fmt.allocPrint(
-                        self.diag_arena.allocator(),
-                        "Cannot invoke an object which is possibly {s}.",
-                        .{suffix},
-                    );
-                    try self.report(c.callee, code, msg);
+                    try self.reportCannotInvokeNullish(c.callee, raw_callee_t);
                     reported_possibly_undefined_call = true;
                 }
                 if (self.hir.kindOf(c.callee) == .identifier) {
@@ -137052,14 +137077,7 @@ pub const Checker = struct {
                         // tsc resolves the call via the union members'
                         // common signature.
                     } else {
-                        if (!self.strict_flags.strict_null_checks and
-                            self.typeIsExactNullish(callee_t) and
-                            self.callExprCalleeIsZeroArgGetterSetterAccess(node, c.callee))
-                        {
-                            // Historical non-strict baselines allow
-                            // zero-arg calls to get/set accessor
-                            // properties whose getter infers `null`.
-                        } else if (callee_is_zero_arg_getter_access) {
+                        if (callee_is_zero_arg_getter_access) {
                             try self.reportGetterNotCallable(c.callee, callee_t);
                         } else if (self.callExprIsArrayTemplateTemplateRecovery(node)) {
                             try self.report(c.callee, TsCodes.missing_comma_between_template_expressions, "It is likely that you are missing a comma to separate these two template expressions. They form a tagged template expression which cannot be invoked.");
@@ -312557,6 +312575,32 @@ test "checker: TS6234 ignores get/set accessor pairs" {
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.not_callable));
     try T.expectEqual(@as(u32, 0), s.checker.unmodeled_any_sites.count());
     try T.expectEqual(@as(usize, 0), checkerCountHomeCode(s, HomeRule.list_unmodeled_any.definition().code));
+}
+
+test "checker: calls of getters that return null follow the getter's return type" {
+    // Without strictNullChecks an inferred `null` or `undefined` is `any`,
+    // with or without a setter; a written one is not.
+    const source =
+        \\class A { get v() { return null; } static get s() { return null; } get u() { return undefined; } }
+        \\new A().v(); A.s(); new A().u();
+        \\class H extends A {} new H().v(); H.s();
+        \\class B { get v(): null { return null; } set v(x) {} get u(): undefined { return undefined; } }
+        \\new B().v();
+        \\new B().u();
+    ;
+    const s = try newSetup(source);
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.cannot_invoke_possibly_null));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.cannot_invoke_possibly_undefined));
+    try T.expectEqual(@as(usize, 2), s.checker.diagnostics.items.len);
+
+    const strict = try newSetup("class A { get v() { return null; } set v(x) {} } new A().v();");
+    defer destroySetup(strict);
+    strict.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try strict.checker.checkSourceFile(strict.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(strict, TsCodes.cannot_invoke_possibly_null));
+    try T.expectEqual(@as(usize, 1), strict.checker.diagnostics.items.len);
 }
 
 test "checker: TS6234 reports inherited getter calls and preserves concrete setter types" {
