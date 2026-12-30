@@ -26,6 +26,10 @@ const evaluate = @import("evaluate.zig");
 const timers_mod = @import("tool_timers.zig");
 const tool_sockets = @import("tool_sockets.zig");
 const tls_serve = @import("tool_tls_serve.zig");
+const tool_js_minify = @import("tool_js_minify.zig");
+
+const PIPE_HANDLE_BASE: c_int = 0x1000_0000;
+const PIPE_HANDLE_MAX: c_int = 0x7000_0000;
 
 const c = std.c;
 const JSValue = types.JSValue;
@@ -1380,6 +1384,10 @@ pub const Host = struct {
     buf_zero_ab: ?*JSObject = null,
     // Kernel-polled async child pipe read FDs (zero busy-wait)
     pipe_fds: [MAX_PIPE_FDS]c_int = @splat(-1),
+    // Monotonic opaque handles for async child pipes so closing an already-closed
+    // handle can never close a kernel-reused OS FD belonging to another child.
+    pipe_handles: std.AutoHashMapUnmanaged(c_int, c_int) = .empty,
+    next_pipe_handle: c_int = PIPE_HANDLE_BASE,
     // Quiescent GC bookkeeping (safe to run between turns when no JS frame is active)
     gc_work_ops: u32 = 0,
     gc_requested: bool = false,
@@ -1415,6 +1423,39 @@ pub const Host = struct {
         if (fd < 0) return;
         for (&self.pipe_fds) |*slot| {
             if (slot.* == fd) slot.* = -1;
+        }
+    }
+
+    fn allocPipeHandle(self: *Host, os_fd: c_int) c_int {
+        if (os_fd < 0) return -1;
+        var handle = self.next_pipe_handle;
+        self.next_pipe_handle = if (handle >= PIPE_HANDLE_MAX) PIPE_HANDLE_BASE else handle + 1;
+        while (self.pipe_handles.contains(handle)) {
+            handle = self.next_pipe_handle;
+            self.next_pipe_handle = if (handle >= PIPE_HANDLE_MAX) PIPE_HANDLE_BASE else handle + 1;
+        }
+        self.pipe_handles.put(self.allocator, handle, os_fd) catch return os_fd;
+        return handle;
+    }
+
+    fn resolvePipeHandle(self: *Host, handle: c_int) c_int {
+        if (handle >= PIPE_HANDLE_BASE) {
+            return self.pipe_handles.get(handle) orelse -1;
+        }
+        return handle;
+    }
+
+    fn closePipeHandle(self: *Host, handle: c_int) void {
+        if (handle >= PIPE_HANDLE_BASE) {
+            if (self.pipe_handles.fetchRemove(handle)) |entry| {
+                self.unregisterPipeFd(entry.value);
+                _ = c.close(entry.value);
+            }
+            return;
+        }
+        if (handle >= 0) {
+            self.unregisterPipeFd(handle);
+            _ = c.close(handle);
         }
     }
 
@@ -1489,6 +1530,7 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_gc", gcRequestNative);
         callback.registerCallback(self.ctx, global, "__home_app_set_event_tick", setEventTickNative);
         callback.registerCallback(self.ctx, global, "__home_app_quiesce_test_loop", quiesceTestLoopNative);
+        callback.registerCallback(self.ctx, global, "__home_app_minify_js", minifyJsNative);
 
         // Flag controlling whether Bun.file / Bun.spawn keep home-tool's
         // strict bounded contract or unlock full app-runtime mode.
@@ -1505,11 +1547,92 @@ pub const Host = struct {
         if (res.exception != null) {
             std.debug.print("home-app-host init error: {s}\n", .{res.exception_message orelse "unknown"});
         }
+
+        const minify_hook =
+            \\(function(){
+            \\  const nativeMinify = globalThis.__home_app_minify_js;
+            \\  delete globalThis.__home_app_minify_js;
+            \\  if (typeof nativeMinify !== 'function' || !globalThis.Bun) return;
+            \\  const builtins = globalThis.__home_tool_builtins || {};
+            \\  const fsMod = builtins['node:fs'] || builtins.fs;
+            \\  const cryptoMod = builtins['node:crypto'] || builtins.crypto;
+            \\  const BufferCtor = globalThis.Buffer;
+            \\  function wrapBuild(fn) {
+            \\    return async function build(options) {
+            \\      const res = await fn.apply(this, arguments);
+            \\      if (!res || !res.success || !Array.isArray(res.outputs) || !options || !options.minify) return res;
+            \\      const m = options.minify;
+            \\      const flags = m === true ? 7
+            \\        : (m && typeof m === 'object' ? ((m.whitespace ? 1 : 0) | (m.syntax ? 2 : 0) | (m.identifiers ? 4 : 0)) : 0);
+            \\      if (!flags) return res;
+            \\      for (let i = 0; i < res.outputs.length; i++) {
+            \\        const art = res.outputs[i];
+            \\        if (!art || art.kind === 'sourcemap' || art.loader === 'html') continue;
+            \\        if (typeof art.type === 'string' && !art.type.startsWith('text/javascript')) continue;
+            \\        const raw = await art.text();
+            \\        if (typeof raw !== 'string' || raw.length === 0) continue;
+            \\        const minified = nativeMinify(raw, flags);
+            \\        if (typeof minified !== 'string' || minified.length === 0 || minified === raw) continue;
+            \\        const bytes = BufferCtor.from(minified, 'utf8');
+            \\        const hash = cryptoMod ? cryptoMod.createHash('sha256').update(minified).digest('hex').slice(0, 8) : art.hash;
+            \\        if (options.outdir && fsMod && typeof art.path === 'string' && fsMod.existsSync(art.path)) {
+            \\          fsMod.writeFileSync(art.path, minified, 'utf8');
+            \\        }
+            \\        art.size = bytes.length;
+            \\        art.hash = hash;
+            \\        art.text = async function() { return minified; };
+            \\        art.arrayBuffer = async function() { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); };
+            \\        art.bytes = async function() { return new Uint8Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)); };
+            \\        art.blob = async function() { return typeof globalThis.Blob === 'function' ? new globalThis.Blob([bytes], { type: art.type }) : art; };
+            \\        art.stream = function() {
+            \\          return new globalThis.ReadableStream({
+            \\            start(controller) {
+            \\              controller.enqueue(new Uint8Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)));
+            \\              controller.close();
+            \\            },
+            \\          });
+            \\        };
+            \\      }
+            \\      return res;
+            \\    };
+            \\  }
+            \\  let current = globalThis.Bun.build;
+            \\  Object.defineProperty(globalThis.Bun, 'build', {
+            \\    configurable: true,
+            \\    enumerable: true,
+            \\    get() { return current; },
+            \\    set(v) {
+            \\      if (typeof v === 'function' && v.name === 'bunBuild') {
+            \\        const wrapped = wrapBuild(v);
+            \\        Object.defineProperty(globalThis.Bun, 'build', {
+            \\          value: wrapped,
+            \\          writable: true,
+            \\          enumerable: true,
+            \\          configurable: true,
+            \\        });
+            \\        current = wrapped;
+            \\      } else {
+            \\        current = v;
+            \\      }
+            \\    },
+            \\  });
+            \\})();
+        ;
+        const mres = evaluate.evaluateUtf8Detailed(self.allocator, self.ctx, minify_hook, null, 1) catch return;
+        defer mres.deinit(self.allocator);
     }
 
     pub fn deinit(self: *Host) void {
         tool_sockets.resetHostPoll();
         self.stopServer();
+        var pipe_it = self.pipe_handles.valueIterator();
+        while (pipe_it.next()) |fd_ptr| {
+            if (fd_ptr.* >= 0) {
+                self.unregisterPipeFd(fd_ptr.*);
+                _ = c.close(fd_ptr.*);
+            }
+        }
+        self.pipe_handles.deinit(self.allocator);
         for (&self.conns) |*conn| conn.deinit(self.allocator);
         if (self.event_tick_fn) |fn_obj| {
             api.JSValueUnprotect(self.ctx, @ptrCast(fn_obj));
@@ -3560,22 +3683,31 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     var parent_stdin: c_int = -1;
     var parent_stdout: c_int = -1;
     var parent_stderr: c_int = -1;
+    const host_opt = currentHost(cx);
     if (pipe_stdin) {
         _ = c.close(stdin_pipe[0]);
-        parent_stdin = stdin_pipe[1];
-        setNonBlocking(parent_stdin);
+        setNonBlocking(stdin_pipe[1]);
+        parent_stdin = if (host_opt) |host| host.allocPipeHandle(stdin_pipe[1]) else stdin_pipe[1];
     }
     if (pipe_stdout) {
         _ = c.close(stdout_pipe[1]);
-        parent_stdout = stdout_pipe[0];
-        setNonBlocking(parent_stdout);
-        if (currentHost(cx)) |host| host.registerPipeFd(parent_stdout);
+        setNonBlocking(stdout_pipe[0]);
+        if (host_opt) |host| {
+            host.registerPipeFd(stdout_pipe[0]);
+            parent_stdout = host.allocPipeHandle(stdout_pipe[0]);
+        } else {
+            parent_stdout = stdout_pipe[0];
+        }
     }
     if (pipe_stderr) {
         _ = c.close(stderr_pipe[1]);
-        parent_stderr = stderr_pipe[0];
-        setNonBlocking(parent_stderr);
-        if (currentHost(cx)) |host| host.registerPipeFd(parent_stderr);
+        setNonBlocking(stderr_pipe[0]);
+        if (host_opt) |host| {
+            host.registerPipeFd(stderr_pipe[0]);
+            parent_stderr = host.allocPipeHandle(stderr_pipe[0]);
+        } else {
+            parent_stderr = stderr_pipe[0];
+        }
     }
 
     const obj = api.JSObjectMake(cx, null, null) orelse return api.JSValueMakeNull(cx);
@@ -3699,7 +3831,9 @@ fn killNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, ar
 fn fdReadIntoNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
     if (argc < 4) return api.JSValueMakeNumber(cx, -2);
-    const fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    const raw_fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    const fd: c_int = if (currentHost(cx)) |host| host.resolvePipeHandle(raw_fd) else raw_fd;
+    if (fd < 0) return api.JSValueMakeNumber(cx, -2);
     const slice = getTypedArraySlice(cx, argv[1]) orelse return api.JSValueMakeNumber(cx, -2);
     const off: usize = @intFromFloat(@max(0, api.JSValueToNumber(cx, argv[2], null)));
     const len: usize = @intFromFloat(@max(0, api.JSValueToNumber(cx, argv[3], null)));
@@ -3715,7 +3849,9 @@ fn fdReadIntoNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
 fn fdWriteFromNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
     if (argc < 4) return api.JSValueMakeNumber(cx, -1);
-    const fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    const raw_fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    const fd: c_int = if (currentHost(cx)) |host| host.resolvePipeHandle(raw_fd) else raw_fd;
+    if (fd < 0) return api.JSValueMakeNumber(cx, -2);
     const slice = getTypedArraySlice(cx, argv[1]) orelse return api.JSValueMakeNumber(cx, -1);
     const off: usize = @intFromFloat(@max(0, api.JSValueToNumber(cx, argv[2], null)));
     const len: usize = @intFromFloat(@max(0, api.JSValueToNumber(cx, argv[3], null)));
@@ -3731,10 +3867,13 @@ fn fdWriteFromNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: us
 fn fdCloseNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
     if (argc < 1) return api.JSValueMakeNumber(cx, -1);
-    const fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
-    if (fd >= 0) {
-        if (currentHost(cx)) |host| host.unregisterPipeFd(fd);
-        _ = c.close(fd);
+    const raw_fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    if (raw_fd >= 0) {
+        if (currentHost(cx)) |host| {
+            host.closePipeHandle(raw_fd);
+        } else {
+            _ = c.close(raw_fd);
+        }
     }
     return api.JSValueMakeNumber(cx, 0);
 }
@@ -4648,7 +4787,8 @@ fn quiesceTestLoopNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: u
 fn registerPipeFdNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
     if (argc < 1) return api.JSValueMakeBoolean(cx, false);
-    const fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    const raw_fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    const fd: c_int = if (currentHost(cx)) |host| host.resolvePipeHandle(raw_fd) else raw_fd;
     if (fd < 0) return api.JSValueMakeBoolean(cx, false);
     setNonBlocking(fd);
     if (currentHost(cx)) |host| host.registerPipeFd(fd);
@@ -4658,10 +4798,32 @@ fn registerPipeFdNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc:
 fn unregisterPipeFdNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
     if (argc < 1) return api.JSValueMakeBoolean(cx, false);
-    const fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    const raw_fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    const fd: c_int = if (currentHost(cx)) |host| host.resolvePipeHandle(raw_fd) else raw_fd;
     if (fd < 0) return api.JSValueMakeBoolean(cx, false);
     if (currentHost(cx)) |host| host.unregisterPipeFd(fd);
     return api.JSValueMakeBoolean(cx, true);
+}
+
+fn minifyJsNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 1) return api.JSValueMakeNull(cx);
+    const allocator = std.heap.smp_allocator;
+    const src = valueToUtf8(allocator, cx, argv[0]) orelse return api.JSValueMakeNull(cx);
+    defer allocator.free(src);
+    const flags: u32 = if (argc >= 2 and argv[1] != null and api.JSValueIsNumber(cx, argv[1]))
+        @intFromFloat(@max(0, api.JSValueToNumber(cx, argv[1], null)))
+    else
+        7;
+    const opts = tool_js_minify.Options{
+        .whitespace = (flags & 1) != 0,
+        .syntax = (flags & 2) != 0,
+        .identifiers = (flags & 4) != 0,
+    };
+    const out = tool_js_minify.minifyJs(allocator, src, opts) catch return api.JSValueMakeNull(cx);
+    defer allocator.free(out);
+    if (std.mem.indexOfScalar(u8, out, 0) != null) return api.JSValueMakeNull(cx);
+    return makeJsString(cx, out);
 }
 
 fn readLinkSlice(path: [:0]const u8, buf: []u8) ?[]const u8 {
