@@ -9,7 +9,7 @@ const cs = @import("compiled_shape.zig");
 const sm = @import("stackmap.zig");
 const fm = @import("feature_mask.zig");
 const windows = @import("windows.zig");
-const path_win32 = @import("path_win32.zig");
+const node_path = if (is_windows) @import("path_win32.zig") else @import("path_posix.zig");
 
 const Value = nb.Value;
 const StrCell = nb.StrCell;
@@ -6895,15 +6895,18 @@ pub export fn __home_rt_buf_write_int(buf_opt: ?*PackedArray, val: i64, off_raw:
     return off_raw + @as(i64, @intCast(width));
 }
 
-/// `path.win32` for programs that run on Windows. The functions below it are
-/// those of every other system.
-const windows_path = struct {
+/// Node's `path` for the system the program runs on.
+const rt_path = struct {
     const Allocator = std.mem.Allocator;
 
     const Host = struct {
         pub fn cwd(_: Host, a: Allocator) ?[]const u8 {
             var buf: [4096]u8 = undefined;
-            return a.dupe(u8, windows.currentDir(&buf) orelse return null) catch null;
+            const dir = if (comptime is_windows)
+                windows.currentDir(&buf) orelse return null
+            else
+                std.mem.sliceTo(std.c.getcwd(&buf, buf.len) orelse return null, 0);
+            return a.dupe(u8, dir) catch null;
         }
 
         /// Command prompts keep the directory of each drive in a variable such
@@ -6931,7 +6934,7 @@ const windows_path = struct {
         return out;
     }
 
-    /// Calls a function of `path_win32` with memory of its own.
+    /// Calls a function of `node_path` with memory of its own.
     fn call(comptime function: anytype, args: anytype) ?*SimpleStr {
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer arena.deinit();
@@ -6939,19 +6942,19 @@ const windows_path = struct {
     }
 
     fn join(a: Allocator, arr_opt: ?*const PackedArray) Allocator.Error![]const u8 {
-        return path_win32.join(a, try list(a, arr_opt));
+        return node_path.join(a, try list(a, arr_opt));
     }
 
     fn resolve(a: Allocator, arr_opt: ?*const PackedArray) Allocator.Error![]const u8 {
-        return path_win32.resolve(a, Host{}, try list(a, arr_opt));
+        return node_path.resolve(a, Host{}, try list(a, arr_opt));
     }
 
     fn relative(a: Allocator, from: []const u8, to: []const u8) Allocator.Error![]const u8 {
-        return path_win32.relative(a, Host{}, from, to);
+        return node_path.relative(a, Host{}, from, to);
     }
 
     fn parsePart(path: []const u8, part_kind: i64) []const u8 {
-        const parsed = path_win32.parse(path);
+        const parsed = node_path.parse(path);
         return switch (part_kind) {
             0 => parsed.root,
             1 => parsed.dir,
@@ -6963,219 +6966,36 @@ const windows_path = struct {
     }
 };
 
-fn normalizePosixSlice(raw: []const u8) ?*SimpleStr {
-    if (raw.len == 0) return strCopyNursery(".");
-    const is_abs = (raw[0] == '/');
-    const trailing_slash = (raw[raw.len - 1] == '/');
-    var segs = std.ArrayList([]const u8).empty;
-    defer segs.deinit(std.heap.c_allocator);
-    var it = std.mem.splitScalar(u8, raw, '/');
-    while (it.next()) |seg| {
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
-        if (std.mem.eql(u8, seg, "..")) {
-            if (segs.items.len > 0 and !std.mem.eql(u8, segs.items[segs.items.len - 1], "..")) {
-                _ = segs.pop();
-            } else if (!is_abs) {
-                segs.append(std.heap.c_allocator, "..") catch return null;
-            }
-        } else {
-            segs.append(std.heap.c_allocator, seg) catch return null;
-        }
-    }
-    if (segs.items.len == 0) {
-        return strCopyNursery(if (is_abs) "/" else if (trailing_slash) "./" else ".");
-    }
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(std.heap.c_allocator);
-    if (is_abs) out.append(std.heap.c_allocator, '/') catch return null;
-    for (segs.items, 0..) |sg, si| {
-        if (si > 0) out.append(std.heap.c_allocator, '/') catch return null;
-        out.appendSlice(std.heap.c_allocator, sg) catch return null;
-    }
-    if (trailing_slash) out.append(std.heap.c_allocator, '/') catch return null;
-    return strCopyNursery(out.items);
-}
-
 pub export fn __home_rt_path_normalize(p_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
-    if (comptime is_windows) return windows_path.call(path_win32.normalize, .{windows_path.text(p_opt)});
-    const raw = if (p_opt) |p| p.slice() else "";
-    return normalizePosixSlice(raw);
+    return rt_path.call(node_path.normalize, .{rt_path.text(p_opt)});
 }
 
 pub export fn __home_rt_path_join(arr_opt: ?*const PackedArray) callconv(.c) ?*SimpleStr {
-    if (comptime is_windows) return windows_path.call(windows_path.join, .{arr_opt});
-    const arr = arr_opt orelse return strCopyNursery(".");
-    const n: usize = @intCast(arr.len);
-    const items = arr.data orelse return strCopyNursery(".");
-    var joined = std.ArrayList(u8).empty;
-    defer joined.deinit(std.heap.c_allocator);
-    for (0..n) |i| {
-        const pu = items[i];
-        if (pu == 0) continue;
-        const s: *const SimpleStr = @ptrFromInt(pu);
-        const sl = s.slice();
-        if (sl.len == 0) continue;
-        if (joined.items.len > 0) joined.append(std.heap.c_allocator, '/') catch return null;
-        joined.appendSlice(std.heap.c_allocator, sl) catch return null;
-    }
-    return normalizePosixSlice(joined.items);
+    return rt_path.call(rt_path.join, .{arr_opt});
 }
 
 pub export fn __home_rt_path_basename(p_opt: ?*const SimpleStr, ext_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
-    if (comptime is_windows) return strCopyNursery(path_win32.basename(windows_path.text(p_opt), windows_path.text(ext_opt)));
-    const raw = if (p_opt) |p| p.slice() else "";
-    var end = raw.len;
-    while (end > 0 and raw[end - 1] == '/') end -= 1;
-    if (end == 0) return __home_rt_str_from_lit("", 0);
-    var start = end;
-    while (start > 0 and raw[start - 1] != '/') start -= 1;
-    var base = raw[start..end];
-    if (ext_opt) |ex| {
-        const es = ex.slice();
-        if (es.len > 0 and es.len <= base.len and std.mem.endsWith(u8, base, es)) {
-            base = base[0 .. base.len - es.len];
-        }
-    }
-    return strCopyNursery(base);
+    return strCopyNursery(node_path.basename(rt_path.text(p_opt), rt_path.text(ext_opt)));
 }
 
 pub export fn __home_rt_path_dirname(p_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
-    if (comptime is_windows) return strCopyNursery(path_win32.dirname(windows_path.text(p_opt)));
-    const raw = if (p_opt) |p| p.slice() else "";
-    if (raw.len == 0) return strCopyNursery(".");
-    var end = raw.len;
-    while (end > 1 and raw[end - 1] == '/') end -= 1;
-    const is_abs = (raw[0] == '/');
-    var i = end;
-    while (i > 0 and raw[i - 1] != '/') i -= 1;
-    if (i == 0) return strCopyNursery(".");
-    while (i > 1 and raw[i - 1] == '/') i -= 1;
-    if (i == 1 and is_abs) return strCopyNursery("/");
-    return strCopyNursery(raw[0..i]);
+    return strCopyNursery(node_path.dirname(rt_path.text(p_opt)));
 }
 
 pub export fn __home_rt_path_extname(p_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
-    if (comptime is_windows) return strCopyNursery(path_win32.extname(windows_path.text(p_opt)));
-    const raw = if (p_opt) |p| p.slice() else "";
-    var end = raw.len;
-    while (end > 0 and raw[end - 1] == '/') end -= 1;
-    if (end == 0) return __home_rt_str_from_lit("", 0);
-    var start = end;
-    while (start > 0 and raw[start - 1] != '/') start -= 1;
-    const base = raw[start..end];
-    const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse return __home_rt_str_from_lit("", 0);
-    if (dot == 0) return __home_rt_str_from_lit("", 0);
-    return strCopyNursery(base[dot..]);
+    return strCopyNursery(node_path.extname(rt_path.text(p_opt)));
 }
 
 pub export fn __home_rt_path_is_absolute(p_opt: ?*const SimpleStr) callconv(.c) i64 {
-    if (comptime is_windows) return if (path_win32.isAbsolute(windows_path.text(p_opt))) 1 else 0;
-    const raw = if (p_opt) |p| p.slice() else "";
-    return if (raw.len > 0 and raw[0] == '/') 1 else 0;
-}
-
-fn stripTrailingSlashNorm(s: []const u8) ?*SimpleStr {
-    if (s.len > 1 and s[s.len - 1] == '/') return strCopyNursery(s[0 .. s.len - 1]);
-    return strCopyNursery(s);
-}
-
-fn resolveOnePath(raw: []const u8) ?*SimpleStr {
-    if (raw.len > 0 and raw[0] == '/') {
-        const norm = normalizePosixSlice(raw) orelse return null;
-        return stripTrailingSlashNorm(norm.slice());
-    }
-    var cwd_buf: [4096]u8 = undefined;
-    const cwd = if (std.c.getcwd(&cwd_buf, cwd_buf.len)) |p| std.mem.sliceTo(p[0..cwd_buf.len], 0) else "/";
-    var combined = std.ArrayList(u8).empty;
-    defer combined.deinit(std.heap.c_allocator);
-    combined.appendSlice(std.heap.c_allocator, cwd) catch return null;
-    if (raw.len > 0) {
-        combined.append(std.heap.c_allocator, '/') catch return null;
-        combined.appendSlice(std.heap.c_allocator, raw) catch return null;
-    }
-    const norm = normalizePosixSlice(combined.items) orelse return null;
-    return stripTrailingSlashNorm(norm.slice());
+    return if (node_path.isAbsolute(rt_path.text(p_opt))) 1 else 0;
 }
 
 pub export fn __home_rt_path_resolve(arr_opt: ?*const PackedArray) callconv(.c) ?*SimpleStr {
-    if (comptime is_windows) return windows_path.call(windows_path.resolve, .{arr_opt});
-    var acc = std.ArrayList(u8).empty;
-    defer acc.deinit(std.heap.c_allocator);
-    var is_abs = false;
-    if (arr_opt) |arr| {
-        const n: usize = @intCast(arr.len);
-        if (arr.data) |items| {
-            var i: usize = n;
-            while (i > 0 and !is_abs) {
-                i -= 1;
-                const pu = items[i];
-                if (pu == 0) continue;
-                const s: *const SimpleStr = @ptrFromInt(pu);
-                const sl = s.slice();
-                if (sl.len == 0) continue;
-                if (acc.items.len == 0) {
-                    acc.appendSlice(std.heap.c_allocator, sl) catch return null;
-                } else {
-                    var next = std.ArrayList(u8).empty;
-                    next.appendSlice(std.heap.c_allocator, sl) catch {
-                        next.deinit(std.heap.c_allocator);
-                        return null;
-                    };
-                    next.append(std.heap.c_allocator, '/') catch {
-                        next.deinit(std.heap.c_allocator);
-                        return null;
-                    };
-                    next.appendSlice(std.heap.c_allocator, acc.items) catch {
-                        next.deinit(std.heap.c_allocator);
-                        return null;
-                    };
-                    acc.deinit(std.heap.c_allocator);
-                    acc = next;
-                }
-                if (sl[0] == '/') is_abs = true;
-            }
-        }
-    }
-    if (!is_abs) {
-        return resolveOnePath(acc.items);
-    }
-    const norm = normalizePosixSlice(acc.items) orelse return null;
-    return stripTrailingSlashNorm(norm.slice());
+    return rt_path.call(rt_path.resolve, .{arr_opt});
 }
 
 pub export fn __home_rt_path_relative(from_opt: ?*const SimpleStr, to_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
-    if (comptime is_windows) return windows_path.call(windows_path.relative, .{ windows_path.text(from_opt), windows_path.text(to_opt) });
-    const f_raw = if (from_opt) |p| p.slice() else "";
-    const t_raw = if (to_opt) |p| p.slice() else "";
-    const f_abs = (resolveOnePath(f_raw) orelse return __home_rt_str_from_lit("", 0)).slice();
-    const t_abs = (resolveOnePath(t_raw) orelse return __home_rt_str_from_lit("", 0)).slice();
-    if (std.mem.eql(u8, f_abs, t_abs)) return __home_rt_str_from_lit("", 0);
-
-    var f_segs = std.ArrayList([]const u8).empty;
-    defer f_segs.deinit(std.heap.c_allocator);
-    var t_segs = std.ArrayList([]const u8).empty;
-    defer t_segs.deinit(std.heap.c_allocator);
-    var fit = std.mem.splitScalar(u8, f_abs, '/');
-    while (fit.next()) |s| {
-        if (s.len > 0) f_segs.append(std.heap.c_allocator, s) catch return null;
-    }
-    var tit = std.mem.splitScalar(u8, t_abs, '/');
-    while (tit.next()) |s| {
-        if (s.len > 0) t_segs.append(std.heap.c_allocator, s) catch return null;
-    }
-    var common: usize = 0;
-    while (common < f_segs.items.len and common < t_segs.items.len and std.mem.eql(u8, f_segs.items[common], t_segs.items[common])) : (common += 1) {}
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(std.heap.c_allocator);
-    for (common..f_segs.items.len) |_| {
-        if (out.items.len > 0) out.append(std.heap.c_allocator, '/') catch return null;
-        out.appendSlice(std.heap.c_allocator, "..") catch return null;
-    }
-    for (common..t_segs.items.len) |ti| {
-        if (out.items.len > 0) out.append(std.heap.c_allocator, '/') catch return null;
-        out.appendSlice(std.heap.c_allocator, t_segs.items[ti]) catch return null;
-    }
-    return strCopyNursery(out.items);
+    return rt_path.call(rt_path.relative, .{ rt_path.text(from_opt), rt_path.text(to_opt) });
 }
 
 pub export fn __home_rt_buf_read_f64(buf_opt: ?*const PackedArray, off_raw: i64, kind: i64) callconv(.c) f64 {
@@ -7279,6 +7099,11 @@ fn windowsTmpdir() ?*SimpleStr {
         return strCopyNursery(dir);
     }
     return strCopyNursery("\\temp");
+}
+
+fn stripTrailingSlashNorm(s: []const u8) ?*SimpleStr {
+    if (s.len > 1 and s[s.len - 1] == '/') return strCopyNursery(s[0 .. s.len - 1]);
+    return strCopyNursery(s);
 }
 
 pub export fn __home_rt_os_tmpdir() callconv(.c) ?*SimpleStr {
@@ -7727,31 +7552,7 @@ pub export fn __home_rt_fs_rm_recursive(p_opt: ?*const SimpleStr) callconv(.c) v
 }
 
 pub export fn __home_rt_path_parse_part(p_opt: ?*const SimpleStr, part_kind: i64) callconv(.c) ?*SimpleStr {
-    if (comptime is_windows) return strCopyNursery(windows_path.parsePart(windows_path.text(p_opt), part_kind));
-    const sl = if (p_opt) |p| p.slice() else "";
-    if (sl.len == 0) return __home_rt_str_from_lit("", 0);
-    const is_abs = sl[0] == '/';
-    if (part_kind == 0) return __home_rt_str_from_lit(if (is_abs) "/" else "", if (is_abs) 1 else 0);
-    var end = sl.len;
-    while (end > 0 and sl[end - 1] == '/') end -= 1;
-    if (end == 0) {
-        // Pure slash path like "/" or "///": root="/", dir="/", base/ext/name=""
-        return if (part_kind == 1) __home_rt_str_from_lit("/", 1) else __home_rt_str_from_lit("", 0);
-    }
-    const trimmed = sl[0..end];
-    const last_sep = std.mem.lastIndexOfScalar(u8, trimmed, '/');
-    const dir_sl: []const u8 = if (last_sep) |idx|
-        (if (idx == 0) "/" else trimmed[0..idx])
-    else
-        "";
-    const base_sl: []const u8 = if (last_sep) |idx| trimmed[idx + 1 ..] else trimmed;
-    if (part_kind == 1) return strCopyNursery(dir_sl);
-    if (part_kind == 2) return strCopyNursery(base_sl);
-    const last_dot = std.mem.lastIndexOfScalar(u8, base_sl, '.');
-    const has_ext = if (last_dot) |d| (d > 0 and !(d == 1 and base_sl[0] == '.')) else false;
-    if (part_kind == 3) return strCopyNursery(if (has_ext) base_sl[last_dot.?..] else "");
-    if (part_kind == 4) return strCopyNursery(if (has_ext) base_sl[0..last_dot.?] else base_sl);
-    return __home_rt_str_from_lit("", 0);
+    return strCopyNursery(rt_path.parsePart(rt_path.text(p_opt), part_kind));
 }
 
 pub export fn __home_rt_path_format(
@@ -7761,34 +7562,13 @@ pub export fn __home_rt_path_format(
     name_opt: ?*const SimpleStr,
     ext_opt: ?*const SimpleStr,
 ) callconv(.c) ?*SimpleStr {
-    if (comptime is_windows) return windows_path.call(path_win32.format, .{path_win32.Parsed{
-        .dir = windows_path.text(dir_opt),
-        .root = windows_path.text(root_opt),
-        .base = windows_path.text(base_opt),
-        .name = windows_path.text(name_opt),
-        .ext = windows_path.text(ext_opt),
+    return rt_path.call(node_path.format, .{node_path.Parsed{
+        .dir = rt_path.text(dir_opt),
+        .root = rt_path.text(root_opt),
+        .base = rt_path.text(base_opt),
+        .name = rt_path.text(name_opt),
+        .ext = rt_path.text(ext_opt),
     }});
-    const dir_sl = if (dir_opt) |s| s.slice() else "";
-    const root_sl = if (root_opt) |s| s.slice() else "";
-    const base_sl = if (base_opt) |s| s.slice() else "";
-    const name_sl = if (name_opt) |s| s.slice() else "";
-    const ext_sl = if (ext_opt) |s| s.slice() else "";
-    const d = if (dir_sl.len > 0) dir_sl else root_sl;
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(std.heap.c_allocator);
-    if (d.len > 0) {
-        out.appendSlice(std.heap.c_allocator, d) catch return __home_rt_str_from_lit("", 0);
-        if (d[d.len - 1] != '/') {
-            out.append(std.heap.c_allocator, '/') catch return __home_rt_str_from_lit("", 0);
-        }
-    }
-    if (base_sl.len > 0) {
-        out.appendSlice(std.heap.c_allocator, base_sl) catch return __home_rt_str_from_lit("", 0);
-    } else {
-        if (name_sl.len > 0) out.appendSlice(std.heap.c_allocator, name_sl) catch return __home_rt_str_from_lit("", 0);
-        if (ext_sl.len > 0) out.appendSlice(std.heap.c_allocator, ext_sl) catch return __home_rt_str_from_lit("", 0);
-    }
-    return strCopyNursery(out.items);
 }
 
 pub export fn __home_rt_packed_arr_with(arr_opt: ?*const PackedArray, idx: i64, val: u64) callconv(.c) ?*PackedArray {
@@ -9814,26 +9594,44 @@ test "AOT runtime path: the results of path.posix" {
             __home_rt_str_from_lit(".ts", 3),
         ).?.slice(),
     );
+    // `path_posix.zig` has the many cases. These go through the calls programs make.
+    const S = PathTest;
+    try S.expect("/a/b", __home_rt_path_join(S.arr(&.{ "/a", "", "c/../b" })));
+    try S.expect(".", __home_rt_path_join(null));
+    try S.expect("", __home_rt_path_extname(S.str("..")));
+    try S.expect("a/", __home_rt_path_basename(S.str("a/"), S.str("xa")));
+    try S.expect("//", __home_rt_path_dirname(S.str("//a")));
+    try S.expect("/a/x.ts", __home_rt_path_format(S.str("/a"), null, null, S.str("x"), S.str("ts")));
+    try S.expect("/ab", __home_rt_path_format(null, S.str("/a"), S.str("b"), null, null));
+    try S.expect("/a//b", __home_rt_path_format(S.str("/a/"), null, S.str("b"), null, null));
+    const cwd = __home_rt_process_cwd().?.slice();
+    try S.expect(cwd, __home_rt_path_resolve(null));
+    try S.expect(cwd, __home_rt_path_resolve(S.arr(&.{""})));
+    try S.expect(__home_rt_path_join(S.arr(&.{ cwd, "a" })).?.slice(), __home_rt_path_resolve(S.arr(&.{"a"})));
+    try S.expect("a", __home_rt_path_relative(S.str(cwd), S.str("a")));
 }
+
+/// Values for the tests of `path`.
+const PathTest = struct {
+    fn str(text: []const u8) ?*const SimpleStr {
+        return strCopyNursery(text);
+    }
+
+    fn arr(texts: []const []const u8) ?*const PackedArray {
+        const out = __home_rt_packed_arr_new(@intCast(@max(texts.len, 1))).?;
+        for (texts) |text| _ = __home_rt_packed_arr_push(out, @intFromPtr(str(text).?));
+        return out;
+    }
+
+    fn expect(expected: []const u8, actual: ?*const SimpleStr) !void {
+        try std.testing.expectEqualStrings(expected, actual.?.slice());
+    }
+};
 
 test "AOT runtime path: the results of path.win32" {
     if (!is_windows) return error.SkipZigTest;
     const testing = std.testing;
-    const S = struct {
-        fn str(text: []const u8) ?*const SimpleStr {
-            return strCopyNursery(text);
-        }
-
-        fn arr(texts: []const []const u8) ?*const PackedArray {
-            const out = __home_rt_packed_arr_new(@intCast(@max(texts.len, 1))).?;
-            for (texts) |text| _ = __home_rt_packed_arr_push(out, @intFromPtr(str(text).?));
-            return out;
-        }
-
-        fn expect(expected: []const u8, actual: ?*const SimpleStr) !void {
-            try std.testing.expectEqualStrings(expected, actual.?.slice());
-        }
-    };
+    const S = PathTest;
     // `path_win32.zig` has the many cases. These go through the calls programs make.
     try S.expect("C:\\a\\c\\d", __home_rt_path_normalize(S.str("C:/a/b/../c/./d")));
     try S.expect("\\\\server\\share\\a", __home_rt_path_join(S.arr(&.{ "//server/share", "b", "../a" })));
