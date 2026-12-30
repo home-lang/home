@@ -13,6 +13,10 @@ pub const Collection = @import("collection.zig").Collection;
 pub const LazyCollection = @import("lazy_collection.zig").LazyCollection;
 pub const HashMap = @import("hash_map.zig").HashMap;
 pub const Set = @import("set.zig").Set;
+pub const slot_map = @import("slot_map.zig");
+pub const SlotMap = slot_map.SlotMap;
+pub const NonZeroU64 = slot_map.NonZeroU64;
+pub const NonMaxU32 = slot_map.NonMaxU32;
 
 // Export traits
 pub const traits = @import("traits.zig");
