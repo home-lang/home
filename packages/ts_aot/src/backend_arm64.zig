@@ -1275,7 +1275,8 @@ pub const Arm64SsaBackend = struct {
         var next_leaf_fp: usize = 0;
         var next_callee_fp: usize = 0;
         // Reserve outgoing stack-argument area `[sp + 0 .. outgoing_bytes)` at the bottom of the frame.
-        var next_spill: i32 = @intCast(std.mem.alignForward(usize, max_outgoing_stack_slots * 8, 16));
+        const outgoing_bytes: i32 = @intCast(std.mem.alignForward(usize, max_outgoing_stack_slots * 8, 16));
+        var next_spill: i32 = outgoing_bytes;
 
         // Reserve frame space for non-eliminated `alloc_stack_obj` instances!
         for (f.insts.items) |inst| {
@@ -1286,6 +1287,7 @@ pub const Arm64SsaBackend = struct {
             stack_obj_offsets[inst.id] = next_spill;
             next_spill += sz;
         }
+        const stack_obj_end = next_spill;
 
         // Priority 1: `alloc_local` mutable variables with whole-function linear-scan register reuse!
         var leaf_gpr_free: [SCRATCH_REGS.len]u32 = @splat(0);
@@ -1741,6 +1743,81 @@ pub const Arm64SsaBackend = struct {
             }
         }
 
+        // Lay out the final frame: outgoing args, GC-traced spills, stack objects, other spills.
+        // Stack maps can only name the 64 lowest slots, so GC-traced spills go first and share slots
+        // when their live intervals are disjoint and `gcSlotIsShareable` allows it.
+        if (next_spill > stack_obj_end) {
+            var spills: std.ArrayListUnmanaged(GcSpill) = .empty;
+            defer spills.deinit(self.allocator);
+            const block_index = try self.allocator.alloc(u32, f.blocks.items.len);
+            defer self.allocator.free(block_index);
+            @memset(block_index, 0);
+            for (emit_order, 0..) |bid, bi| block_index[bid] = @intCast(bi);
+            const entries = try self.blockEntries(f, emit_order, block_index, block_end_pos);
+            defer self.allocator.free(entries);
+
+            for (emit_order, 0..) |bid, bi| {
+                for (f.blocks.items[bid].insts.items) |iid| {
+                    const inst = f.insts.items[iid];
+                    if (inst.dead) continue;
+                    // Each spill is recorded where its slot is first written: a local at its zero-init
+                    // or first store, everything else at its definition.
+                    const vid = if (inst.op == .store_local) inst.a else iid;
+                    if (vid == ir.NONE_VAL or vid >= n) continue;
+                    if (!f.insts.items[vid].ty.isGcTraced() or locs[vid] != .spill) continue;
+                    const is_local = f.insts.items[vid].op == .alloc_local;
+                    if (is_local and first_local_access[vid] != def_pos[iid]) continue;
+                    const start = def_pos[iid];
+                    const end = @max(start, last_use_pos[vid]);
+                    try spills.append(self.allocator, .{
+                        .id = vid,
+                        .start = start,
+                        .end = end,
+                        .shareable = inst.op != .param and gcSlotIsShareable(entries, block_start_pos, emit_order, bi, end),
+                    });
+                }
+            }
+
+            const assigned = try self.allocator.alloc(bool, n);
+            defer self.allocator.free(assigned);
+            @memset(assigned, false);
+            var gc_slot_free: std.ArrayListUnmanaged(u32) = .empty;
+            defer gc_slot_free.deinit(self.allocator);
+            // `spills` is ordered by `start`, so tracking when each slot frees up is enough.
+            for (spills.items) |sp| {
+                var slot = gc_slot_free.items.len;
+                if (sp.shareable) {
+                    for (gc_slot_free.items, 0..) |free_at, si| {
+                        if (free_at < sp.start) {
+                            slot = si;
+                            break;
+                        }
+                    }
+                }
+                if (slot == gc_slot_free.items.len) try gc_slot_free.append(self.allocator, 0);
+                gc_slot_free.items[slot] = if (sp.shareable) sp.end else std.math.maxInt(u32);
+                locs[sp.id] = .{ .spill = outgoing_bytes + @as(i32, @intCast(slot * 8)) };
+                assigned[sp.id] = true;
+            }
+            // Locals whose first access is not a write (or was widened to a loop start) get their own slot.
+            for (f.insts.items) |inst| {
+                if (inst.dead or !inst.ty.isGcTraced() or locs[inst.id] != .spill or assigned[inst.id]) continue;
+                locs[inst.id] = .{ .spill = outgoing_bytes + @as(i32, @intCast(gc_slot_free.items.len * 8)) };
+                try gc_slot_free.append(self.allocator, std.math.maxInt(u32));
+            }
+
+            const gc_bytes: i32 = @intCast(std.mem.alignForward(usize, gc_slot_free.items.len * 8, 16));
+            for (stack_obj_offsets) |*off| {
+                if (off.* >= 0) off.* += gc_bytes;
+            }
+            next_spill = stack_obj_end + gc_bytes;
+            for (f.insts.items) |inst| {
+                if (inst.dead or inst.ty.isGcTraced() or locs[inst.id] != .spill) continue;
+                locs[inst.id] = .{ .spill = next_spill };
+                next_spill += 8;
+            }
+        }
+
         // Compute per-safepoint live GC root intervals (and fail closed if GC spill slot index >= 64).
         var gc_reg_bitmap: u32 = 0;
         var gc_slot_bitmap: u64 = 0;
@@ -1826,6 +1903,59 @@ pub const Arm64SsaBackend = struct {
             .gc_init_slot_bitmap = gc_init_slot_bitmap,
             .emit_order = emit_order,
         };
+    }
+
+    const GcSpill = struct {
+        id: ir.ValueId,
+        start: u32,
+        end: u32,
+        shareable: bool,
+    };
+
+    /// How control can enter a block, in terms of emit order.
+    const BlockEntry = struct {
+        /// Emit index of the earliest predecessor (`maxInt` if there is none).
+        first_pred: u32 = std.math.maxInt(u32),
+        /// Position just past the end of the latest predecessor that jumps backwards to this block.
+        backedge_end: u32 = 0,
+    };
+
+    fn blockEntries(self: *Arm64SsaBackend, f: *const ir.FunctionIr, emit_order: []const ir.BlockId, block_index: []const u32, block_end_pos: []const u32) ![]BlockEntry {
+        const entries = try self.allocator.alloc(BlockEntry, emit_order.len);
+        @memset(entries, .{});
+        for (emit_order, 0..) |bid, bi| {
+            for (f.blocks.items[bid].insts.items) |iid| {
+                const inst = f.insts.items[iid];
+                if (inst.dead) continue;
+                const targets = [_]?ir.BlockId{
+                    inst.catch_block,
+                    if (inst.op == .br or inst.op == .br_if) inst.target_block else null,
+                    if (inst.op == .br_if) inst.else_block else null,
+                };
+                for (targets) |target| {
+                    const t = target orelse continue;
+                    if (t >= f.blocks.items.len or f.blocks.items[t].is_dead) continue;
+                    const e = &entries[block_index[t]];
+                    e.first_pred = @min(e.first_pred, @as(u32, @intCast(bi)));
+                    if (bi >= block_index[t]) e.backedge_end = @max(e.backedge_end, block_end_pos[bid]);
+                }
+            }
+        }
+        return entries;
+    }
+
+    /// A value written in the block at emit index `def_bi` and last used at `end` may share its slot
+    /// only if the slot is certain to hold that value at every safepoint in between. Otherwise a
+    /// stack map would report the previous owner's stale pointer as a live root. That holds when no
+    /// later block of the interval can be entered from before the defining block, or by a backward
+    /// jump from beyond the interval, where the slot may already have a new owner.
+    fn gcSlotIsShareable(entries: []const BlockEntry, block_start_pos: []const u32, emit_order: []const ir.BlockId, def_bi: usize, end: u32) bool {
+        for (entries[def_bi + 1 ..], emit_order[def_bi + 1 ..]) |entry, bid| {
+            if (block_start_pos[bid] > end) return true;
+            if (entry.first_pred < def_bi) return false;
+            if (entry.backedge_end > end + 1) return false;
+        }
+        return true;
     }
 
     fn countOutgoingStackArgs(f: *const ir.FunctionIr, args: []const ir.ValueId) usize {
@@ -6446,4 +6576,111 @@ test "Arm64SsaBackend emits inline fast paths for unbox_i64, unbox_bool, and unb
     try testing.expect(saw_movz_bool);
     try testing.expect(saw_asr_51);
     try testing.expect(saw_cmn_1);
+}
+
+test "Arm64SsaBackend reuses GC spill slots without overlapping live values" {
+    const testing = std.testing;
+    // Build `groups` runs of `width` strings that are all live at once, then printed.
+    const build = struct {
+        fn run(mod: *ir.ModuleIr, groups: usize, width: usize) !void {
+            const alloc = std.testing.allocator;
+            var f = try ir.FunctionIr.init(alloc, "gcSpills", .i64_t);
+            try f.param_types.appendSlice(alloc, &.{ .i64_t, .js_string_t });
+            const b0 = try f.addBlock();
+            const b1 = try f.addBlock();
+            const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+            const p = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_string_t, .imm_i64 = 1 });
+            const local = try f.emit(b0, .{ .id = 0, .op = .alloc_local, .ty = .js_string_t });
+            _ = try f.emit(b0, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = local, .b = p });
+            const obj = try f.emit(b0, .{ .id = 0, .op = .alloc_stack_obj, .ty = .aot_obj_t, .imm_i64 = 4 });
+            var strs: std.ArrayListUnmanaged(ir.ValueId) = .empty;
+            defer strs.deinit(alloc);
+            for (0..groups) |_| {
+                strs.clearRetainingCapacity();
+                for (0..width) |_| {
+                    try strs.append(alloc, try f.emit(b0, .{ .id = 0, .op = .i64_to_str, .ty = .js_string_t, .a = x }));
+                }
+                const n = try f.emit(b0, .{ .id = 0, .op = .str_len, .ty = .i64_t, .a = strs.items[0] });
+                for (strs.items) |s| _ = try f.emit(b0, .{ .id = 0, .op = .print_str, .ty = .void_t, .a = s });
+                _ = try f.emit(b0, .{ .id = 0, .op = .print_i64, .ty = .void_t, .a = n });
+            }
+            // Used in the next block, so it must keep a slot of its own.
+            const across = try f.emit(b0, .{ .id = 0, .op = .i64_to_str, .ty = .js_string_t, .a = x });
+            _ = try f.emit(b0, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = b1 });
+            const ld = try f.emit(b1, .{ .id = 0, .op = .load_local, .ty = .js_string_t, .a = local });
+            _ = try f.emit(b1, .{ .id = 0, .op = .print_str, .ty = .void_t, .a = ld });
+            _ = try f.emit(b1, .{ .id = 0, .op = .print_str, .ty = .void_t, .a = across });
+            const fld = try f.emit(b1, .{ .id = 0, .op = .load_field, .ty = .i64_t, .a = obj });
+            _ = try f.emit(b1, .{ .id = 0, .op = .ret, .ty = .void_t, .a = fld });
+            try mod.functions.append(alloc, f);
+        }
+    }.run;
+
+    {
+        // 20 * 16 strings need far more than 64 slots when none is reused.
+        var mod = ir.ModuleIr.init(testing.allocator);
+        defer mod.deinit();
+        try build(&mod, 20, 16);
+        try mod.verify();
+        const f = &mod.functions.items[0];
+        var be = Arm64SsaBackend.init(testing.allocator, .macho);
+        defer be.deinit();
+        var plan = try be.buildRegPlan(f);
+        defer plan.deinit(testing.allocator);
+
+        var spilled: usize = 0;
+        for (plan.gc_intervals, 0..) |a, i| {
+            if (a.is_reg) continue;
+            spilled += 1;
+            for (plan.gc_intervals[i + 1 ..]) |b| {
+                if (b.is_reg or a.bit_idx != b.bit_idx) continue;
+                try testing.expect(a.end < b.start or b.end < a.start);
+            }
+        }
+        try testing.expect(spilled > 64);
+
+        // GC slots, stack objects and other spills must stay in separate parts of the frame.
+        const gc_end: i32 = @intCast((64 - @clz(plan.gc_slot_bitmap)) * 8);
+        for (f.insts.items) |inst| {
+            if (inst.op == .alloc_stack_obj) try testing.expect(plan.stack_obj_offsets[inst.id] >= gc_end);
+            if (plan.locs[inst.id] == .spill and !inst.ty.isGcTraced()) try testing.expect(plan.locs[inst.id].spill >= gc_end);
+        }
+        try be.emitFunction(f, &mod);
+    }
+    {
+        // More than 64 live at the same safepoint cannot be described, so it still fails.
+        var mod = ir.ModuleIr.init(testing.allocator);
+        defer mod.deinit();
+        try build(&mod, 1, 90);
+        try mod.verify();
+        var be = Arm64SsaBackend.init(testing.allocator, .macho);
+        defer be.deinit();
+        try testing.expectError(error.TooManyGcSpillSlots, be.buildRegPlan(&mod.functions.items[0]));
+    }
+}
+
+test "Arm64SsaBackend shares a GC spill slot only when no path skips the definition" {
+    const testing = std.testing;
+    const Backend = Arm64SsaBackend;
+    const Entry = Backend.BlockEntry;
+    // Five blocks of ten positions each, emitted in id order: block i covers [1 + 10i, 11 + 10i).
+    const order = [_]ir.BlockId{ 0, 1, 2, 3, 4 };
+    const starts = [_]u32{ 1, 11, 21, 31, 41 };
+    const straight = [_]Entry{ .{}, .{ .first_pred = 0 }, .{ .first_pred = 1 }, .{ .first_pred = 2 }, .{ .first_pred = 3 } };
+    try testing.expect(Backend.gcSlotIsShareable(&straight, &starts, &order, 1, 35));
+
+    // Block 3 can also be reached from block 0, which skips a definition in block 1.
+    var skipped = straight;
+    skipped[3].first_pred = 0;
+    try testing.expect(!Backend.gcSlotIsShareable(&skipped, &starts, &order, 1, 35));
+    // It does not matter once the value is dead before block 3.
+    try testing.expect(Backend.gcSlotIsShareable(&skipped, &starts, &order, 1, 30));
+
+    // Block 4 jumps back to block 2: by then the slot may belong to a value defined after 35.
+    var looped = straight;
+    looped[2].backedge_end = 51;
+    try testing.expect(!Backend.gcSlotIsShareable(&looped, &starts, &order, 1, 35));
+    // A value kept alive for the whole loop is safe, and so is one defined inside it.
+    try testing.expect(Backend.gcSlotIsShareable(&looped, &starts, &order, 1, 51));
+    try testing.expect(Backend.gcSlotIsShareable(&looped, &starts, &order, 2, 35));
 }
