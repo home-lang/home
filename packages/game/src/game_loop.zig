@@ -16,12 +16,19 @@ pub fn getNanoTimestamp() i128 {
         return @as(i128, ts.sec) * 1_000_000_000 + @as(i128, ts.nsec);
     }
 
+    if (comptime builtin.os.tag == .windows) return std.Io.Clock.awake.now(std.Options.debug_io).nanoseconds;
+
     var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
     return @as(i128, ts.sec) * 1_000_000_000 + @as(i128, ts.nsec);
 }
 
 fn sleepNanoseconds(ns: u64) void {
+    if (comptime builtin.os.tag == .windows) {
+        std.Io.Clock.Duration.sleep(.{ .raw = .fromNanoseconds(ns), .clock = .awake }, std.Options.debug_io) catch {};
+        return;
+    }
+
     const sec: i64 = @intCast(ns / 1_000_000_000);
     const nsec: i64 = @intCast(ns % 1_000_000_000);
 

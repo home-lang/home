@@ -16,6 +16,8 @@ fn getMilliTimestamp() i64 {
         return @intCast(@as(i128, ts.sec) * 1000 + @divFloor(ts.nsec, 1_000_000));
     }
 
+    if (comptime builtin.os.tag == .windows) return std.Io.Clock.awake.now(std.Options.debug_io).toMilliseconds();
+
     var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
     return @intCast(@as(i128, ts.sec) * 1000 + @divFloor(ts.nsec, 1_000_000));
