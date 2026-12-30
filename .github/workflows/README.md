@@ -7,7 +7,7 @@
 ### Core CI / release
 
 - [`ci.yml`](./ci.yml) — lint (pickier), typecheck, unit tests and dependency checks on every push. Runs on `ubuntu-latest`.
-- [`native.yml`](./native.yml) — compiler build and test matrix, pass-count gate, PR fuzzing, filesystem + network tests. Skips changes that cannot affect the compiler.
+- [`native.yml`](./native.yml) — compiler build and test matrix, compiled TypeScript programs on x64 (Rosetta), pass-count gate, PR fuzzing, filesystem + network tests. Skips changes that cannot affect the compiler.
 - [`release.yml`](./release.yml) — builds release artifacts and runs native tests in the same `ReleaseFast` mode used by the shipped binaries.
 - [`zig-master.yml`](./zig-master.yml) — nightly compatibility gate, also run on PRs that touch the migrated packages, for qualified Zig-master migration seams while the release toolchain remains Pantry-pinned.
 - [`conformance-gate.yml`](./conformance-gate.yml) — delta gate, run when TypeScript frontend files change, against the local TypeScript conformance corpus; blocks merges that regress the ratchet.
