@@ -24629,9 +24629,18 @@ pub const Checker = struct {
         for (fn_params) |p| {
             if (self.hir.kindOf(p) != .parameter) continue;
             const pp = hir_mod.parameterOf(self.hir, p);
-            if (pp.name == hir_mod.none_node_id or pp.type_annotation == hir_mod.none_node_id) continue;
+            if (pp.name == hir_mod.none_node_id) continue;
             const name_kind = self.hir.kindOf(pp.name);
             if (name_kind != .object_pattern and name_kind != .array_pattern) continue;
+            if (pp.type_annotation == hir_mod.none_node_id) {
+                const contextual_t = self.hir.typeOf(p);
+                if (pp.default_value == hir_mod.none_node_id and contextual_t != types.Primitive.none and
+                    !self.typeIsAnyLike(contextual_t) and contextual_t != types.Primitive.unknown)
+                {
+                    try self.checkContextualObjectPattern(pp.name, contextual_t);
+                }
+                continue;
+            }
             const param_t = self.lowererLowerWithTypeParams(pp.type_annotation) catch continue;
             try self.recordDependentBindings(pp.name, param_t);
         }
@@ -33021,8 +33030,12 @@ pub const Checker = struct {
                     else
                         member.type;
                     try self.checkBindingTargetAgainstElementType(ep.name, default_value, binding_target_t);
-                } else if (default_value != hir_mod.none_node_id) {
-                    _ = try self.checkExpression(default_value);
+                } else {
+                    if (default_value != hir_mod.none_node_id) _ = try self.checkExpression(default_value);
+                    try self.checkNestedObjectBinding(ep.name, default_value, if (member.is_optional)
+                        self.unionWithUndefined(member.type) catch member.type
+                    else
+                        member.type);
                 }
                 continue;
             }
@@ -33371,6 +33384,37 @@ pub const Checker = struct {
         return text;
     }
 
+    /// `const { address: { city } } = user` reads `city` from `address`, which
+    /// must not be null or, without a default, undefined.
+    fn checkNestedObjectBinding(self: *Checker, target_node: NodeId, default_node: NodeId, target_t: TypeId) CheckError!void {
+        if (!self.strict_flags.strict_null_checks or self.typeIsAnyLike(target_t) or target_t == types.Primitive.unknown) return;
+        var target = target_node;
+        var has_default = default_node != hir_mod.none_node_id;
+        if (target != hir_mod.none_node_id and self.hir.kindOf(target) == .assignment) {
+            target = hir_mod.assignmentOf(self.hir, target).target;
+            has_default = true;
+        }
+        if (target == hir_mod.none_node_id or self.hir.kindOf(target) != .object_pattern) return;
+        const read_t = if (has_default) self.subtractType(target_t, types.Primitive.undefined_t) catch target_t else target_t;
+        if (self.typeIncludesUndefined(read_t) or self.typeIncludesNull(read_t)) {
+            const target_text = (try self.allocPropertyMissingTargetTypeName(read_t)) orelse "unknown";
+            return self.reportObjectBindingPropertiesMissingOnType(target, target_text);
+        }
+        try self.checkObjectBindingPatternAgainstType(target, read_t, false);
+    }
+
+    /// `users.map(({ nme }) => nme)` destructures the type its call supplies.
+    /// The callback may be checked more than once.
+    fn checkContextualObjectPattern(self: *Checker, pattern: NodeId, parameter_t: TypeId) CheckError!void {
+        if (self.hir.kindOf(pattern) != .object_pattern or self.containsFreeTypeParameter(parameter_t)) return;
+        for (hir_mod.patternElements(self.hir, pattern)) |element| {
+            if (self.hir.kindOf(element) != .parameter) continue;
+            const name = hir_mod.parameterOf(self.hir, element).name;
+            if (name != hir_mod.none_node_id and self.diagnosticExists(name, TsCodes.property_does_not_exist)) return;
+        }
+        try self.checkObjectBindingPatternAgainstType(pattern, parameter_t, false);
+    }
+
     fn checkBindingTargetAgainstElementType(
         self: *Checker,
         target_node: NodeId,
@@ -33395,7 +33439,7 @@ pub const Checker = struct {
         if (target == hir_mod.none_node_id) return;
         if (self.hir.kindOf(target) == .object_pattern and
             default_value == hir_mod.none_node_id and
-            self.typeIncludesUndefined(target_t))
+            (self.typeIncludesUndefined(target_t) or self.typeIncludesNull(target_t)))
         {
             const target_text = (try self.allocPropertyMissingTargetTypeName(target_t)) orelse "unknown";
             try self.reportObjectBindingPropertiesMissingOnType(target, target_text);
@@ -144978,6 +145022,7 @@ pub const Checker = struct {
                 }
                 self.hir.setType(params[i], effective_param_t);
                 self.hir.setType(pp.name, effective_param_t);
+                if (pp.type_annotation == hir_mod.none_node_id) try self.checkContextualObjectPattern(pp.name, effective_param_t);
                 try self.recordDependentBindings(pp.name, effective_param_t);
                 continue;
             }
@@ -336202,5 +336247,18 @@ test "checker: the else of a && check keeps what either side can leave" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a destructured callback parameter reads its contextual type" {
+    const b = try newBoundSetup(
+        \\type U = { id: number; o?: { q: number }; tags?: string[] }; declare function each(f: (u: U, k: string) => void): void; each(({ id, o: { q } = { q: 1 }, tags = [] }, k) => { id.toFixed(); q.toFixed(); tags.length; k.length; }); each(({ id, ...rest }) => { rest.tags; }); each(({ id: a = 2 }) => { a.toFixed(); }); declare function gen<T>(x: T, f: (t: T) => void): void; gen({ a: 1 }, ({ a }) => { a.toFixed(); }); const h: (u: U) => void = ({ id }) => { id; };
+        \\each(({ id, nme }) => { id; });
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
