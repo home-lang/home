@@ -485,6 +485,28 @@ fn createZigTls(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     return module;
 }
 
+/// Pickier's native Zig lint engine (`~/Code/Tools/pickier/packages/zig/src/native/pipeline.zig`),
+/// reused directly by `home lint` for TS/JS linting and shared reporter/directive parity (D018).
+fn createPickierNative(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) ?*std.Build.Module {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const home_dir = b.graph.environ_map.get("HOME") orelse "";
+    const root = for ([_][]const u8{
+        b.option([]const u8, "pickier-root", "Path to the pickier checkout (defaults to HOME_PICKIER_ROOT, pantry/pickier or $HOME/Code/Tools/pickier)") orelse "",
+        b.graph.environ_map.get("HOME_PICKIER_ROOT") orelse "",
+        "pantry/pickier",
+        b.pathJoin(&.{ home_dir, "Code", "Tools", "pickier" }),
+    }) |candidate| {
+        if (candidate.len == 0) continue;
+        if (std.Io.Dir.cwd().access(io, b.pathJoin(&.{ candidate, "packages", "zig", "src", "native", "pipeline.zig" }), .{})) |_| break candidate else |_| {}
+    } else return null;
+
+    return b.createModule(.{
+        .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ root, "packages", "zig", "src", "native", "pipeline.zig" }) },
+        .target = target,
+        .optimize = optimize,
+    });
+}
+
 fn linkZigJs(b: *std.Build, m: *std.Build.Module, root: []const u8) void {
     const io = std.Io.Threaded.global_single_threaded.io();
     const candidates = [_][]const u8{
@@ -2680,6 +2702,18 @@ pub fn build(b: *std.Build) void {
     linter_pkg.addImport("lexer", lexer_pkg);
     linter_pkg.addImport("parser", parser_pkg);
     linter_pkg.addImport("config", config_pkg);
+    const pickier_native_mod = createPickierNative(b, target, optimize);
+    const linter_opts = b.addOptions();
+    linter_opts.addOption(bool, "has_pickier_native", pickier_native_mod != null);
+    linter_pkg.addOptions("linter_build_options", linter_opts);
+    if (pickier_native_mod) |pm| {
+        linter_pkg.addImport("pickier_native", pm);
+    }
+
+    const linter_unit_tests = b.addTest(.{ .root_module = linter_pkg });
+    const run_linter_unit_tests = b.addRunArtifact(linter_unit_tests);
+    const test_linter_step = b.step("test-linter", "Run Home linter and Pickier bridge unit tests");
+    test_linter_step.dependOn(&run_linter_unit_tests.step);
     memory_pkg.addImport("threading", threading_pkg);
 
     // Zero-JIT Modular AOT Runtime (`libhome-aot-rt`, Epic #1070 Phase 1: #1074-#1078)

@@ -88,6 +88,13 @@ jobs:
           ref: v0.2.0
           path: pantry/zig-tls
 
+      - name: Checkout pickier for the native lint engine
+        uses: actions/checkout@v6
+        with:
+          repository: pickier/pickier
+          ref: v0.4.6
+          path: pantry/pickier
+
       - name: Setup Zig 0.18 for zig-js
         uses: mlugg/setup-zig@v2
         with:

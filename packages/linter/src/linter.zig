@@ -7,6 +7,8 @@ const Lexer = lexer_mod.Lexer;
 const Parser = @import("parser").Parser;
 
 pub const LinterConfigLoader = @import("config_loader.zig").LinterConfigLoader;
+pub const pickier_bridge = @import("pickier_bridge.zig");
+pub const home_rules = @import("home_rules.zig");
 
 pub const Severity = enum {
     error_,
@@ -173,7 +175,43 @@ pub const Linter = struct {
         try self.checkNoEmptyBlocks(program);
         try self.checkConsistentBraceStyle(program);
         try self.checkNoUnreachableCode(program);
+        try home_rules.runSemanticRules(self.allocator, source, program, &self.diagnostics);
 
+        // Filter out any diagnostics suppressed by Pickier/ESLint disable directives.
+        var write_idx: usize = 0;
+        for (self.diagnostics.items) |diag| {
+            if (pickier_bridge.isLineSuppressed(source, diag.line, diag.rule_id)) {
+                if (diag.owns_message) self.allocator.free(diag.message);
+                if (diag.fix) |fix| {
+                    for (fix.edits) |edit| {
+                        if (edit.owns_new_text) self.allocator.free(edit.new_text);
+                    }
+                    self.allocator.free(fix.edits);
+                }
+                continue;
+            }
+            self.diagnostics.items[write_idx] = diag;
+            write_idx += 1;
+        }
+        self.diagnostics.items.len = write_idx;
+
+        return self.diagnostics.items;
+    }
+
+    /// Run whole-module dead-code reachability analysis (`home lint --dead`).
+    pub fn lintDeadCode(self: *Linter, source: []const u8, entry_names: []const []const u8) ![]LintDiagnostic {
+        self.source = source;
+        var lexer = Lexer.init(self.allocator, source);
+        var tokens = try lexer.tokenize();
+        defer tokens.deinit(self.allocator);
+
+        var parser = try Parser.init(self.allocator, tokens.items);
+        defer parser.deinit();
+
+        const program = parser.parse() catch return self.diagnostics.items;
+        defer program.deinit(self.allocator);
+
+        try home_rules.runDeadCodeCheck(self.allocator, source, program, entry_names, &self.diagnostics);
         return self.diagnostics.items;
     }
 
@@ -1161,4 +1199,9 @@ pub fn createDefaultConfig(allocator: std.mem.Allocator) !LinterConfig {
     try config.setRule("no-unreachable", .{ .enabled = true, .severity = .error_, .auto_fix = false });
 
     return config;
+}
+
+test {
+    _ = pickier_bridge;
+    _ = home_rules;
 }
