@@ -22,6 +22,7 @@ const dwarf = codegen.dwarf;
 const aot_rt = @import("aot_rt");
 const ir = @import("ir.zig");
 const coff = @import("coff.zig");
+const gc_slots = @import("gc_slots.zig");
 
 pub const X64Abi = enum { sysv, win64 };
 pub const X64ObjFormat = enum { elf, macho, coff };
@@ -115,6 +116,9 @@ const ValLoc = union(enum) {
     spill: i32, // negative rbp (or rsp in red-zone) offset
     inline_const: i64,
 };
+
+/// A spilled value before its slot is chosen, once every value has a location.
+const SPILL_PENDING: ValLoc = .{ .spill = 0 };
 
 const JmpCond = enum { eq, ne, lt, le, gt, ge };
 
@@ -962,7 +966,6 @@ pub const X64SsaBackend = struct {
         var next_leaf_gpr: usize = 0;
         var next_leaf_xmm: usize = 0;
         var next_callee: usize = 0;
-        var spill_count: u32 = 0;
 
         // Priority 1: `alloc_local` mutable variables with `lstart`-sorted linear-scan reuse!
         var local_ids: std.ArrayListUnmanaged(ir.ValueId) = .empty;
@@ -1027,8 +1030,7 @@ pub const X64SsaBackend = struct {
                 }
             }
             if (!placed) {
-                locs[iid] = .{ .spill = @intCast(spill_count) };
-                spill_count += 1;
+                locs[iid] = SPILL_PENDING;
             }
         }
 
@@ -1080,8 +1082,7 @@ pub const X64SsaBackend = struct {
                 }
             }
             if (!placed) {
-                locs[inst.id] = .{ .spill = @intCast(spill_count) };
-                spill_count += 1;
+                locs[inst.id] = SPILL_PENDING;
             }
         }
 
@@ -1215,8 +1216,7 @@ pub const X64SsaBackend = struct {
                     }
                 }
                 if (!placed) {
-                    locs[iid] = .{ .spill = @intCast(spill_count) };
-                    spill_count += 1;
+                    locs[iid] = SPILL_PENDING;
                 }
             }
         }
@@ -1276,11 +1276,52 @@ pub const X64SsaBackend = struct {
                     locs[iid] = .{ .reg = CALLEE_REGS[next_callee] };
                     next_callee += 1;
                 } else {
-                    locs[iid] = .{ .spill = @intCast(spill_count) };
-                    spill_count += 1;
+                    locs[iid] = SPILL_PENDING;
                 }
             }
         }
+
+        // Lay out the final spill slots: GC-traced spills, fixed GC-rooted `.str_concat` slots, other spills.
+        // Stack maps can only name the 64 lowest slots, so GC-traced spills go first and share slots.
+        var needs_str_concat_a = false;
+        var needs_str_concat_b_gc = false;
+        var needs_str_concat_b_raw = false;
+        for (f.insts.items) |inst| {
+            if (inst.dead or inst.op != .str_concat) continue;
+            const aty = f.insts.items[inst.a].ty;
+            const bty = f.insts.items[inst.b].ty;
+            if (aty == .js_string_t and bty == .js_string_t) continue;
+            needs_str_concat_a = true;
+            if (bty.isGcTraced()) needs_str_concat_b_gc = true else needs_str_concat_b_raw = true;
+        }
+        const needs_slot = try self.allocator.alloc(bool, n);
+        defer self.allocator.free(needs_slot);
+        for (f.insts.items, needs_slot) |inst, *needed| needed.* = !inst.dead and inst.ty.isGcTraced() and locs[inst.id] == .spill;
+        var spill_slots = try gc_slots.assign(self.allocator, f, .{
+            .emit_order = emit_order,
+            .block_start_pos = block_start_pos,
+            .block_end_pos = block_end_pos,
+            .def_pos = def_pos,
+            .last_use_pos = last_use_pos,
+            .first_local_access = first_local_access,
+        }, needs_slot);
+        defer spill_slots.deinit(self.allocator);
+        var spill_count = spill_slots.count;
+        const idx_a = spill_count;
+        if (needs_str_concat_a) spill_count += 1;
+        const idx_bg = spill_count;
+        if (needs_str_concat_b_gc) spill_count += 1;
+        for (f.insts.items) |inst| {
+            if (inst.dead or locs[inst.id] != .spill) continue;
+            if (spill_slots.slot_of[inst.id] != gc_slots.NO_SLOT) {
+                locs[inst.id] = .{ .spill = @intCast(spill_slots.slot_of[inst.id]) };
+            } else {
+                locs[inst.id] = .{ .spill = @intCast(spill_count) };
+                spill_count += 1;
+            }
+        }
+        const idx_br = spill_count;
+        if (needs_str_concat_b_raw) spill_count += 1;
 
         // Convert spill slot indices into negative rbp (or rsp in SysV red-zone!) offsets
         // and record per-safepoint live GC root intervals (failing closed past 64 GC spill slots).
@@ -1327,42 +1368,25 @@ pub const X64SsaBackend = struct {
             }
         }
 
-        // Reserve fixed GC-rooted spill slots for mixed-type `.str_concat` so `rsp` never shifts mid-function.
-        var needs_str_concat_a = false;
-        var needs_str_concat_b_gc = false;
-        var needs_str_concat_b_raw = false;
-        for (f.insts.items) |inst| {
-            if (inst.dead or inst.op != .str_concat) continue;
-            const aty = f.insts.items[inst.a].ty;
-            const bty = f.insts.items[inst.b].ty;
-            if (aty == .js_string_t and bty == .js_string_t) continue;
-            needs_str_concat_a = true;
-            if (bty.isGcTraced()) needs_str_concat_b_gc = true else needs_str_concat_b_raw = true;
-        }
+        // `.str_concat` slots are fixed for the whole function so `rsp` never shifts mid-function.
         var str_concat_a_off: i32 = 0;
         var str_concat_a_slot_idx: u6 = 0;
         var str_concat_b_gc_off: i32 = 0;
         var str_concat_b_gc_slot_idx: u6 = 0;
         var str_concat_b_raw_off: i32 = 0;
         if (needs_str_concat_a) {
-            const idx_a = spill_count;
-            spill_count += 1;
             if (idx_a >= 64) return error.TooManyGcSpillSlots;
             str_concat_a_slot_idx = @intCast(idx_a);
             str_concat_a_off = -@as(i32, @intCast((next_callee + idx_a + 1) * 8));
             gc_init_slot_bitmap |= (@as(u64, 1) << str_concat_a_slot_idx);
         }
         if (needs_str_concat_b_gc) {
-            const idx_bg = spill_count;
-            spill_count += 1;
             if (idx_bg >= 64) return error.TooManyGcSpillSlots;
             str_concat_b_gc_slot_idx = @intCast(idx_bg);
             str_concat_b_gc_off = -@as(i32, @intCast((next_callee + idx_bg + 1) * 8));
             gc_init_slot_bitmap |= (@as(u64, 1) << str_concat_b_gc_slot_idx);
         }
         if (needs_str_concat_b_raw) {
-            const idx_br = spill_count;
-            spill_count += 1;
             str_concat_b_raw_off = -@as(i32, @intCast((next_callee + idx_br + 1) * 8));
         }
 
@@ -4990,4 +5014,119 @@ test "X64SsaBackend emits inline fast paths for unbox_i64, unbox_bool, and unbox
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x83, 0xFA, 0x01 }) != null); // cmp r10, 1
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0xC1, 0xFA, 51 }) != null); // sar r10, 51
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x83, 0xFA, 0xFF }) != null); // cmp r10, -1
+}
+
+test "X64SsaBackend reuses GC spill slots without overlapping live values" {
+    const testing = std.testing;
+    // Build `groups` runs of `width` strings that are all live at once, then printed.
+    const build = struct {
+        fn run(mod: *ir.ModuleIr, groups: usize, width: usize) !void {
+            const alloc = std.testing.allocator;
+            var f = try ir.FunctionIr.init(alloc, "gcSpills", .i64_t);
+            try f.param_types.appendSlice(alloc, &.{ .i64_t, .js_string_t });
+            const b0 = try f.addBlock();
+            const b1 = try f.addBlock();
+            const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+            const p = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_string_t, .imm_i64 = 1 });
+            const local = try f.emit(b0, .{ .id = 0, .op = .alloc_local, .ty = .js_string_t });
+            _ = try f.emit(b0, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = local, .b = p });
+            const obj = try f.emit(b0, .{ .id = 0, .op = .alloc_stack_obj, .ty = .aot_obj_t, .imm_i64 = 4 });
+            var strs: std.ArrayListUnmanaged(ir.ValueId) = .empty;
+            defer strs.deinit(alloc);
+            for (0..groups) |_| {
+                strs.clearRetainingCapacity();
+                for (0..width) |_| {
+                    try strs.append(alloc, try f.emit(b0, .{ .id = 0, .op = .i64_to_str, .ty = .js_string_t, .a = x }));
+                }
+                const n = try f.emit(b0, .{ .id = 0, .op = .str_len, .ty = .i64_t, .a = strs.items[0] });
+                // Mixed operand types use the fixed `.str_concat` slots.
+                const left = try f.emit(b0, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = x, .b = strs.items[0] });
+                const right = try f.emit(b0, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = strs.items[0], .b = x });
+                for (strs.items) |s| _ = try f.emit(b0, .{ .id = 0, .op = .print_str, .ty = .void_t, .a = s });
+                _ = try f.emit(b0, .{ .id = 0, .op = .print_str, .ty = .void_t, .a = left });
+                _ = try f.emit(b0, .{ .id = 0, .op = .print_str, .ty = .void_t, .a = right });
+                _ = try f.emit(b0, .{ .id = 0, .op = .print_i64, .ty = .void_t, .a = n });
+            }
+            // Used in the next block, so it must keep a slot of its own.
+            const across = try f.emit(b0, .{ .id = 0, .op = .i64_to_str, .ty = .js_string_t, .a = x });
+            _ = try f.emit(b0, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = b1 });
+            const ld = try f.emit(b1, .{ .id = 0, .op = .load_local, .ty = .js_string_t, .a = local });
+            _ = try f.emit(b1, .{ .id = 0, .op = .print_str, .ty = .void_t, .a = ld });
+            _ = try f.emit(b1, .{ .id = 0, .op = .print_str, .ty = .void_t, .a = across });
+            const fld = try f.emit(b1, .{ .id = 0, .op = .load_field, .ty = .i64_t, .a = obj });
+            _ = try f.emit(b1, .{ .id = 0, .op = .ret, .ty = .void_t, .a = fld });
+            try mod.functions.append(alloc, f);
+        }
+    }.run;
+
+    for ([_]X64Abi{ .sysv, .win64 }) |abi| {
+        const format: X64ObjFormat = if (abi == .sysv) .elf else .coff;
+        {
+            // 20 * 16 strings need far more than 64 slots when none is reused.
+            var mod = ir.ModuleIr.init(testing.allocator);
+            defer mod.deinit();
+            try build(&mod, 20, 16);
+            try mod.verify();
+            const f = &mod.functions.items[0];
+            var be = X64SsaBackend.init(testing.allocator, abi, format);
+            defer be.deinit();
+            var plan = try be.buildRegPlan(f);
+            defer plan.deinit(testing.allocator);
+
+            var spilled: usize = 0;
+            for (plan.gc_intervals, 0..) |a, i| {
+                if (a.is_reg) continue;
+                spilled += 1;
+                for (plan.gc_intervals[i + 1 ..]) |b| {
+                    if (b.is_reg or a.bit_idx != b.bit_idx) continue;
+                    try testing.expect(a.end < b.start or b.end < a.start);
+                }
+            }
+            try testing.expect(spilled > 64);
+
+            // The `.str_concat` slots are never shared, and stack maps can name both GC-traced ones.
+            const slotOff = struct {
+                fn of(pl: *const RegPlan, idx: usize) i32 {
+                    return -@as(i32, @intCast((pl.used_callee_count + idx + 1) * 8));
+                }
+            }.of;
+            const a_bit = @as(u64, 1) << plan.str_concat_a_slot_idx;
+            const b_bit = @as(u64, 1) << plan.str_concat_b_gc_slot_idx;
+            try testing.expect(a_bit != b_bit);
+            try testing.expectEqual(@as(u64, 0), plan.gc_slot_bitmap & (a_bit | b_bit));
+            try testing.expectEqual(plan.gc_slot_bitmap | a_bit | b_bit, plan.gc_init_slot_bitmap);
+            try testing.expectEqual(slotOff(&plan, plan.str_concat_a_slot_idx), plan.str_concat_a_off);
+            try testing.expectEqual(slotOff(&plan, plan.str_concat_b_gc_slot_idx), plan.str_concat_b_gc_off);
+
+            // GC slots, other spills and stack objects must stay in separate parts of the frame.
+            const gc_end = slotOff(&plan, 63 - @clz(plan.gc_init_slot_bitmap));
+            const obj_bytes: i32 = @intCast(std.mem.alignForward(usize, aot_rt.AotObjectHeader.SLOTS_OFFSET + 4 * 8, 16));
+            var raw_spills: usize = 0;
+            try testing.expect(plan.str_concat_b_raw_off < gc_end);
+            for (f.insts.items) |inst| {
+                if (inst.op != .alloc_stack_obj) continue;
+                const obj_end = plan.stack_obj_offsets[inst.id] + obj_bytes;
+                try testing.expect(obj_end <= plan.str_concat_b_raw_off);
+                for (f.insts.items) |other| {
+                    if (plan.locs[other.id] != .spill or other.ty.isGcTraced()) continue;
+                    raw_spills += 1;
+                    try testing.expect(plan.locs[other.id].spill < gc_end);
+                    try testing.expect(plan.locs[other.id].spill != plan.str_concat_b_raw_off);
+                    try testing.expect(plan.locs[other.id].spill >= obj_end);
+                }
+            }
+            try testing.expect(raw_spills > 0);
+            try be.emitFunction(f, &mod);
+        }
+        {
+            // More than 64 live at the same safepoint cannot be described, so it still fails.
+            var mod = ir.ModuleIr.init(testing.allocator);
+            defer mod.deinit();
+            try build(&mod, 1, 90);
+            try mod.verify();
+            var be = X64SsaBackend.init(testing.allocator, abi, format);
+            defer be.deinit();
+            try testing.expectError(error.TooManyGcSpillSlots, be.buildRegPlan(&mod.functions.items[0]));
+        }
+    }
 }
