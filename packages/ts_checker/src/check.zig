@@ -151518,7 +151518,8 @@ pub const Checker = struct {
             // argument relation. Array prototype members are not stored in
             // the compact element/length surface passed to the raw engine.
             const ok = (self.checkerAssignableTo(arg_t, param_t) catch false) or
-                try self.inferredGuardAssignableToParam(arg, arg_t, param_t);
+                try self.inferredGuardAssignableToParam(arg, arg_t, param_t) or
+                try self.unresolvedCallFitsCallbackParam(arg, arg_t, param_t);
             if (!ok) return false;
         }
         if (is_variadic) {
@@ -153614,6 +153615,26 @@ pub const Checker = struct {
     /// `xs.reduce((a, x) => a, start)`: the callback has no parameter types
     /// until an overload is chosen, so it says nothing about `U` yet. The
     /// other arguments infer first, as in tsgo's `SkipContextSensitive` pass.
+    /// `not(x => x > 1)` has no type for `x` before an overload is chosen, so
+    /// its result cannot be compared as it stands. It never narrows, so an
+    /// overload that expects a type predicate does not take it.
+    fn unresolvedCallFitsCallbackParam(self: *Checker, arg: NodeId, arg_t: TypeId, param_t: TypeId) CheckError!bool {
+        if (self.hir.kindOf(arg) != .call_expr or hir_mod.callTypeArgs(self.hir, arg).len > 0) return false;
+        if (!self.interner.isSignature(arg_t) or !self.interner.isSignature(param_t)) return false;
+        if (self.signature_predicates.contains(param_t)) return false;
+        for (hir_mod.callArgs(self.hir, arg)) |inner| {
+            if (inner != hir_mod.none_node_id and self.functionExpressionHasContextSensitiveParameters(inner)) break;
+        } else return false;
+        if (!self.typeIsOrContainsUnknown(arg_t) and !try self.containsInferableTypeParameter(arg_t, null)) return false;
+        const source_params = self.interner.signatureParams(arg_t);
+        if (self.signatureMinRequiredArgs(arg_t, source_params) > self.interner.signatureParams(param_t).len) return false;
+        const result_t = self.interner.signatureReturn(arg_t) orelse return false;
+        const expected_t = self.interner.signatureReturn(param_t) orelse return true;
+        return expected_t == types.Primitive.void_t or
+            try self.containsInferableTypeParameter(result_t, null) or
+            try self.checkerAssignableTo(result_t, expected_t);
+    }
+
     fn instantiateOverloadBeforeCallbacks(
         self: *Checker,
         call_node: NodeId,
@@ -198792,6 +198813,7 @@ pub const Checker = struct {
                 arg_kind_fast != .fn_expr and
                 arg_kind_fast != .fn_decl)
             {
+                if (arg_kind_fast == .call_expr) try self.checkContextualGenericCallFunctionArgs(args[i], arg_t, param_t);
                 continue;
             }
             var augmentation_contextual_callback = false;
@@ -336756,4 +336778,18 @@ test "checker: a callback under a symbol key gets its parameter type" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an overloaded method takes a curried helper" {
+    const b = try newBoundSetup(
+        \\const not = <T>(p: (x: T) => boolean) => (x: T) => !p(x); interface L<T> { filter<S extends T>(f: (x: T, i: number) => x is S): L<S>; filter(f: (x: T, i: number) => unknown): L<T>; at(i: number): T } declare const l: L<{ n: number }>;
+        \\l.filter(not(u => u.n > 1)).at(0).n.toFixed(); [1, 2].filter(not(x => x > 1)).map(x => x.toFixed()); ["a"].find(not(s => s.length > 1));
+        \\l.filter(not(u => u.nope));
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
