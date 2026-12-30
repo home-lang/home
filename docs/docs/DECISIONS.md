@@ -562,6 +562,25 @@ ion lsp          # Standalone process
 ion daemon lsp   # Via daemon (shared cache)
 ```
 
+> **2026-12-29 Addendum (RFC 0003)**: Blood (`anomalyco/blood` `#9314`) removed its compiler daemon in favor of a fast, store-backed standalone CLI plus standalone `lsp`, avoiding background daemon state drift and socket-lifecycle bugs. Home therefore prioritizes a fast standalone query/store-backed `home` CLI and standalone `home lsp --stdio` rather than building a persistent compiler daemon.
+
+---
+
+### D018: Unified Linting & Formatting via Pickier
+
+**Status**: ✅ **Decided**: Reuse `pickier` (`~/Code/Tools/pickier`, `github.com/pickier/pickier`)
+**Priority**: HIGH
+**Decided**: 2026-12-29
+
+**Context**:
+Home previously maintained a standalone `packages/linter/` for `.home` files while running `bunx --bun pickier` for TypeScript, JavaScript, Markdown, JSON, YAML, STX, and Shell files. Expanding `.home` semantic, performance, test-quality, and cache-key linting (RFC 0003) inside a separate linter would duplicate file walking, ignore matching, disable-directive parsing, config loading, and `stylish`/`compact`/`json` reporting.
+
+**Chosen**: Reuse `pickier` directly as Home's unified lint foundation:
+
+- Wire `pickier`'s zero-dependency native Zig lint engine (`packages/zig/src/native/`) into `build.zig` via `-Dpickier-root` / `HOME_PICKIER_ROOT` / `pantry/pickier` / `$HOME/Code/Tools/pickier` (matching the `zig-tls` dependency convention).
+- Route TS/JS/JSX/TSX/STX/MD/JSON/YAML/SH/CSS/lockfile linting through Pickier's native Zig engine (and Pickier's parity-verified TypeScript formatter/fixer for `--format` and TS-only plugins).
+- Implement `.home` semantic, performance, test-quality, and whole-graph (`--dead`) lint rules using Pickier's `Issue` model, disable directives, reporters, and overlay-verified `--fix`.
+
 ---
 
 ## Standard Library
