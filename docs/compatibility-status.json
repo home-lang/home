@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-30 08:24 UTC",
-  "git_sha": "25cbc8334",
+  "generated_at": "2026-12-30 10:25 UTC",
+  "git_sha": "7f567ccde",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 192,
+      "passed": 195,
       "skipped": 16,
-      "failed": 57,
-      "pass_rate_pct": 77.11,
-      "coverage_pct": 72.45,
-      "elapsed_sec": 150.0,
+      "failed": 54,
+      "pass_rate_pct": 78.31,
+      "coverage_pct": 73.58,
+      "elapsed_sec": 149.4,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1297,12 +1297,12 @@
           "coverage_pct": 100.0
         },
         "child_process": {
-          "passed": 6,
+          "passed": 7,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 8,
-          "pass_rate_pct": 75.0,
-          "coverage_pct": 75.0
+          "pass_rate_pct": 87.5,
+          "coverage_pct": 87.5
         },
         "console": {
           "passed": 2,
@@ -1361,12 +1361,12 @@
           "coverage_pct": 71.4
         },
         "http": {
-          "passed": 11,
+          "passed": 12,
           "skipped": 1,
-          "failed": 10,
+          "failed": 9,
           "total": 22,
-          "pass_rate_pct": 52.4,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 57.1,
+          "coverage_pct": 54.5
         },
         "http2": {
           "passed": 4,
@@ -1489,12 +1489,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 15,
+          "passed": 16,
           "skipped": 3,
-          "failed": 4,
+          "failed": 3,
           "total": 22,
-          "pass_rate_pct": 78.9,
-          "coverage_pct": 68.2
+          "pass_rate_pct": 84.2,
+          "coverage_pct": 72.7
         },
         "url": {
           "passed": 9,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 15
+          "count": 14
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -1571,10 +1571,6 @@
           "count": 1
         },
         {
-          "error": "Error: Inline snapshot mismatch:",
-          "count": 1
-        },
-        {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
           "count": 1
         },
@@ -1583,7 +1579,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c15::71', family: 6 } to equal { address: '2a00:<line>:c15::64', family: 6 }",
+          "error": "Error: Expected { address: '2a00:<line>:c17::64', family: 6 } to equal { address: '2a00:<line>:c17::8b', family: 6 }",
           "count": 1
         },
         {
@@ -1603,11 +1599,11 @@
           "count": 1
         },
         {
-          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
+          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
+          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
         },
         {
@@ -1631,7 +1627,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 25.51953125 < 25",
+          "error": "SyntaxError: JSON Parse error: Unexpected EOF",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 25.21484375 < 25",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2691,
+      "passed": 2690,
       "skipped": 98,
-      "failed": 29,
-      "pass_rate_pct": 98.93,
-      "coverage_pct": 95.49,
-      "elapsed_sec": 559.8,
+      "failed": 30,
+      "pass_rate_pct": 98.9,
+      "coverage_pct": 95.46,
+      "elapsed_sec": 553.2,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 100.0
         },
         "child_process": {
-          "passed": 86,
+          "passed": 85,
           "skipped": 3,
-          "failed": 0,
+          "failed": 1,
           "total": 89,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 96.6
+          "pass_rate_pct": 98.8,
+          "coverage_pct": 95.5
         },
         "cli": {
           "passed": 2,
@@ -2041,12 +2041,12 @@
           "coverage_pct": 98.9
         },
         "http2": {
-          "passed": 268,
+          "passed": 267,
           "skipped": 2,
-          "failed": 2,
+          "failed": 3,
           "total": 272,
-          "pass_rate_pct": 99.3,
-          "coverage_pct": 98.5
+          "pass_rate_pct": 98.9,
+          "coverage_pct": 98.2
         },
         "https": {
           "passed": 59,
@@ -2609,22 +2609,22 @@
           "coverage_pct": 98.2
         },
         "zlib": {
-          "passed": 56,
+          "passed": 57,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 57,
-          "pass_rate_pct": 98.2,
-          "coverage_pct": 98.2
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         }
       },
       "top_errors": [
         {
-          "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 9
+          "error": "TIMEOUT (6.0s)",
+          "count": 10
         },
         {
-          "error": "TIMEOUT (6.0s)",
-          "count": 8
+          "error": "at NodeAssertionError (<anonymous>:<line>)",
+          "count": 9
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2665,10 +2665,6 @@
         {
           "error": "Uncaught uncaughtException: CompileError: WebAssembly.Module(): WebAssembly feature threads is disabled @+11",
           "count": 1
-        },
-        {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-zlib-invalid-input-memory.js (0 pass, 0 ski",
-          "count": 1
         }
       ],
       "title": "Official Node.js (test/parallel)",
@@ -2682,7 +2678,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 34.9,
+      "elapsed_sec": 34.5,
       "categories": {
         "buffer": {
           "passed": 0,

@@ -5,9 +5,9 @@ description: Live Node.js compatibility pass rates across the official Node.js t
 
 # Node.js Compatibility
 
-_Automatically updated on 2026-12-30 08:24 UTC against commit `25cbc8334` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
+_Automatically updated on 2026-12-30 10:25 UTC against commit `7f567ccde` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
 
-> **Overall Node.js Test Parity:** **97.1%** runnable pass rate (2,919 / 3,007 runnable tests) · **93.2%** overall 100%-denominator progress (2,919 / 3,133 total, 126 skipped) `█████████░`
+> **Overall Node.js Test Parity:** **97.1%** runnable pass rate (2,921 / 3,007 runnable tests) · **93.2%** overall 100%-denominator progress (2,921 / 3,133 total, 126 skipped) `█████████░`
 >
 > **Core API Export Surface (v22.18.0):** **100.0%** (1,213 / 1,213 core exports across 53 `node:*` modules) `██████████`
 
@@ -17,9 +17,9 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 
 | Suite | Source | Passed | Skipped | Failed | Total | Runnable Pass % | Overall Progress |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,691 | 98 | 29 | 2,818 | **98.9%** | `██████████` **95.5%** |
+| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,690 | 98 | 30 | 2,818 | **98.9%** | `██████████` **95.5%** |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 36 | 12 | 2 | 50 | **94.7%** | `███████░░░` **72.0%** |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 192 | 16 | 57 | 265 | **77.1%** | `███████░░░` **72.5%** |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 195 | 16 | 54 | 265 | **78.3%** | `███████░░░` **73.6%** |
 
 ## Core Built-in Modules (48 Modules)
 
@@ -28,7 +28,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:assert` | 🟢 High | **100.0%** (21/21) | 15 / 0 / 15 | 5 / 5 | **100.0%** | `██████████` | Complete strict/deepEqual/AssertionError error-code parity |
 | `node:async_hooks` | 🟢 High | **100.0%** (7/7) | 18 / 0 / 18 | 5 / 5 | **100.0%** | `██████████` | AsyncResource lifecycle hooks & AsyncLocalStorage.disable() |
 | `node:buffer` | 🟢 High | **100.0%** (14/14) | 54 / 7 / 64 | — | **94.7%** | `█████████░` | Full Node error-code validation & edge encoding/indexOf specs |
-| `node:child_process` | 🟢 High | **100.0%** (8/8) | 86 / 3 / 89 | 6 / 8 | **97.9%** | `██████████` | IPC channels (fork send/message), detached stdio & signal races |
+| `node:child_process` | 🟢 High | **100.0%** (8/8) | 85 / 3 / 89 | 7 / 8 | **97.9%** | `██████████` | IPC channels (fork send/message), detached stdio & signal races |
 | `node:cluster` | 🟢 High | **100.0%** (13/13) | 54 / 0 / 54 | — | **100.0%** | `██████████` | Multi-worker process clustering & shared socket dispatch |
 | `node:console` | 🟢 High | **100.0%** (25/25) | 14 / 0 / 14 | 2 / 2 | **100.0%** | `██████████` | Custom Console formatting, colors, inspect options & TTY width |
 | `node:constants` | 🟢 High | **100.0%** (235/235) | — | — | — | — | POSIX errno/fs flags verified via native_constants.mjs; crypto/zlib constants partial |
@@ -40,8 +40,8 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:events` | 🟢 High | **100.0%** (15/15) | 39 / 0 / 39 | 1 / 1 | **100.0%** | `██████████` | EventEmitter errorMonitor, captureRejections, maxListeners warnings |
 | `node:fs` | 🟢 High | **100.0%** (105/105) | 316 / 11 / 328 | 15 / 21 | **98.5%** | `██████████` | ReadStream/WriteStream, fs.watch/watchFile, FileHandle, full errno parity |
 | `node:fs/promises` | 🟢 High | **100.0%** (32/32) | 316 / 11 / 328 | 15 / 21 | **98.5%** | `██████████` | FileHandle async methods, glob(), watch() async iterator (shares `fs` suite) |
-| `node:http` | 🟢 High | **100.0%** (19/19) | 353 / 1 / 357 | 11 / 22 | **96.6%** | `██████████` | Streaming keep-alive parser, chunked trailers, upgrade/CONNECT, raw sockets |
-| `node:http2` | 🟢 High | **100.0%** (11/11) | 268 / 2 / 272 | 4 / 5 | **98.9%** | `██████████` | HTTP/2 framing, multiplexing, HPACK, server/client sessions |
+| `node:http` | 🟢 High | **100.0%** (19/19) | 353 / 1 / 357 | 12 / 22 | **96.8%** | `██████████` | Streaming keep-alive parser, chunked trailers, upgrade/CONNECT, raw sockets |
+| `node:http2` | 🟢 High | **100.0%** (11/11) | 267 / 2 / 272 | 4 / 5 | **98.5%** | `██████████` | HTTP/2 framing, multiplexing, HPACK, server/client sessions |
 | `node:https` | 🟢 High | **100.0%** (6/6) | 59 / 2 / 62 | — | **98.3%** | `██████████` | TLS-wrapped HTTP server/client with custom certs & SNI (skips until TLS/OpenSSL) |
 | `node:inspector` | 🟢 High | **100.0%** (7/7) | 2 / 1 / 3 | 2 / 2 | **100.0%** | `██████████` | V8/CDT debugging protocol session & profiler |
 | `node:module` | 🟢 High | **100.0%** (19/19) | 43 / 2 / 45 | 4 / 8 | **92.2%** | `█████████░` | register(), compile cache, findPackageJSON, full ESM/CJS interop |
@@ -63,7 +63,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:test` | 🟡 Partial | — | 7 / 0 / 7 | 0 / 1 | **87.5%** | `█████████░` | Subtests, reporters, coverage, concurrency, mock timers |
 | `node:timers` | 🟢 High | **100.0%** (10/10) | 54 / 2 / 56 | 1 / 1 | **100.0%** | `██████████` | Full ref/unref/refresh/hasRef handle semantics |
 | `node:timers/promises` | 🟢 High | **100.0%** (4/4) | 54 / 2 / 56 | 1 / 1 | **100.0%** | `██████████` | setInterval async iterator & AbortSignal cancellation |
-| `node:tls` | 🟢 High | **100.0%** (18/18) | 133 / 15 / 151 | 15 / 22 | **95.5%** | `██████████` | Native TLS sockets, ALPN, SNI, mutual TLS, custom CA bundles |
+| `node:tls` | 🟢 High | **100.0%** (18/18) | 133 / 15 / 151 | 16 / 22 | **96.1%** | `██████████` | Native TLS sockets, ALPN, SNI, mutual TLS, custom CA bundles |
 | `node:trace_events` | 🔴 Planned | **100.0%** (2/2) | — | — | — | — | V8/runtime trace category recording |
 | `node:tty` | 🟢 High | **100.0%** (3/3) | 3 / 0 / 3 | — | **100.0%** | `██████████` | ReadStream raw mode, WriteStream resize events |
 | `node:url` | 🟢 High | **100.0%** (13/13) | 37 / 0 / 38 | 9 / 17 | **92.0%** | `█████████░` | Full WHATWG URL / URLPattern / legacy url edge cases |
@@ -72,14 +72,14 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:vm` | 🟢 High | **100.0%** (10/10) | 94 / 0 / 97 | 2 / 7 | **92.3%** | `█████████░` | Isolated realms/contexts, SourceTextModule, timeout interrupts |
 | `node:wasi` | 🔴 Planned | **100.0%** (1/1) | — | — | — | — | WASI preview1 syscall host bindings |
 | `node:worker_threads` | 🟢 High | **100.0%** (19/19) | 54 / 0 / 55 | 3 / 5 | **95.0%** | `██████████` | Real OS-thread JS isolates, MessageChannel transferables, SharedArrayBuffer |
-| `node:zlib` | 🟢 High | **100.0%** (47/47) | 56 / 0 / 57 | 7 / 9 | **95.5%** | `██████████` | Streaming Deflate/Inflate/Gzip/Gunzip/Brotli/Zstd classes & options |
+| `node:zlib` | 🟢 High | **100.0%** (47/47) | 57 / 0 / 57 | 7 / 9 | **97.0%** | `██████████` | Streaming Deflate/Inflate/Gzip/Gunzip/Brotli/Zstd classes & options |
 
 ## Top Remaining Node.js Failure Blockers
 
 | Count | Top Error |
 |---:|---|
+| 10 | `TIMEOUT (6.0s)` |
 | 9 | `at NodeAssertionError (<anonymous>:<line>)` |
-| 8 | `TIMEOUT (6.0s)` |
 | 2 | `AssertionError: Expected values to be strictly deep-equal:` |
 | 1 | `'RangeError: Invalid string length'` |
 | 1 | `Uncaught uncaughtException: Error: FIPS mode not supported` |
