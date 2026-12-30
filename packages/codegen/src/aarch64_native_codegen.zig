@@ -287,14 +287,7 @@ pub const Aarch64NativeCodegen = struct {
     }
 
     pub fn setSourceRoot(self: *Aarch64NativeCodegen, source_file: []const u8) !void {
-        const next_root = if (std.mem.indexOf(u8, source_file, "/src/")) |src_pos|
-            try self.allocator.dupe(u8, source_file[0..src_pos])
-        else if (std.mem.startsWith(u8, source_file, "src/"))
-            try self.allocator.dupe(u8, ".")
-        else if (std.mem.lastIndexOf(u8, source_file, "/")) |last_slash|
-            try self.allocator.dupe(u8, source_file[0..last_slash])
-        else
-            try self.allocator.dupe(u8, ".");
+        const next_root = try native_target.sourceRootOf(self.allocator, source_file);
         if (self.source_root) |root| self.allocator.free(root);
         self.source_root = next_root;
         const owned_src = try self.allocator.dupe(u8, source_file);

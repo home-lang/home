@@ -842,15 +842,7 @@ pub const NativeCodegen = struct {
         // Find the project root by looking for src/ directory
         // For absolute paths like /path/to/project/src/math/file.home -> /path/to/project
         // For relative paths like src/math/file.home -> . (current directory)
-        const root_slice = if (std.mem.indexOf(u8, source_file, "/src/")) |src_pos|
-            source_file[0..src_pos]
-        else if (std.mem.startsWith(u8, source_file, "src/"))
-            "."
-        else if (std.mem.lastIndexOf(u8, source_file, "/")) |last_slash|
-            source_file[0..last_slash]
-        else
-            ".";
-        const next_root = try self.allocator.dupe(u8, root_slice);
+        const next_root = try native_target.sourceRootOf(self.allocator, source_file);
         if (self.source_root) |root| self.allocator.free(root);
         self.source_root = next_root;
         const owned_src = try self.allocator.dupe(u8, source_file);

@@ -1,6 +1,41 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// The project root that owns `source_file`, for resolving its imports: the
+/// folder above `src/`, else the file's own folder. Caller frees the result.
+/// Windows names may use either separator; the result uses `/`.
+pub fn sourceRootOf(allocator: std.mem.Allocator, source_file: []const u8) std.mem.Allocator.Error![]u8 {
+    const name = try allocator.dupe(u8, source_file);
+    defer allocator.free(name);
+    if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, name, '\\', '/');
+    const root = if (std.mem.indexOf(u8, name, "/src/")) |src_pos|
+        name[0..src_pos]
+    else if (std.mem.startsWith(u8, name, "src/"))
+        "."
+    else if (std.mem.lastIndexOfScalar(u8, name, '/')) |last_slash|
+        name[0..last_slash]
+    else
+        ".";
+    return allocator.dupe(u8, root);
+}
+
+test "sourceRootOf finds the folder that imports start from" {
+    const cases = [_][2][]const u8{
+        .{ "/work/app/src/math/add.home", "/work/app" },
+        .{ "src/main.home", "." },
+        .{ "examples/server.home", "examples" },
+        .{ "main.home", "." },
+    };
+    for (cases) |case| {
+        const root = try sourceRootOf(std.testing.allocator, case[0]);
+        defer std.testing.allocator.free(root);
+        try std.testing.expectEqualStrings(case[1], root);
+    }
+    const native = try sourceRootOf(std.testing.allocator, "D:\\app\\main.home");
+    defer std.testing.allocator.free(native);
+    try std.testing.expectEqualStrings(if (builtin.os.tag == .windows) "D:/app" else ".", native);
+}
+
 /// Native codegen target architecture for regular (non-kernel) builds (#795).
 pub const NativeArch = enum {
     x86_64,

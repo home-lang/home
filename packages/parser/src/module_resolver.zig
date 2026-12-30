@@ -67,7 +67,12 @@ pub const ModuleResolver = struct {
     }
 
     /// Set the source root directory based on the main source file being compiled
-    pub fn setSourceRoot(self: *ModuleResolver, source_file: []const u8) !void {
+    pub fn setSourceRoot(self: *ModuleResolver, source_path: []const u8) !void {
+        // Windows names may use either separator.
+        const source_file = try self.allocator.dupe(u8, source_path);
+        defer self.allocator.free(source_file);
+        if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, source_file, '\\', '/');
+
         // Find the project root by looking for src/ directory or use file's parent
         var dir_path = std.ArrayList(u8).empty;
         defer dir_path.deinit(self.allocator);
