@@ -25,6 +25,57 @@ const string_interner = @import("string_interner");
 pub const TypeId = types.TypeId;
 pub const StringId = types.StringId;
 
+const array_proto_member_names = std.StaticStringMap(void).initComptime(.{
+    .{ "length", {} },
+    .{ "toString", {} },
+    .{ "toLocaleString", {} },
+    .{ "push", {} },
+    .{ "pop", {} },
+    .{ "map", {} },
+    .{ "flatMap", {} },
+    .{ "filter", {} },
+    .{ "forEach", {} },
+    .{ "every", {} },
+    .{ "some", {} },
+    .{ "includes", {} },
+    .{ "indexOf", {} },
+    .{ "slice", {} },
+    .{ "join", {} },
+    .{ "find", {} },
+    .{ "concat", {} },
+    .{ "reverse", {} },
+    .{ "sort", {} },
+    .{ "toSorted", {} },
+    .{ "toReversed", {} },
+    .{ "toSpliced", {} },
+    .{ "with", {} },
+    .{ "values", {} },
+    .{ "keys", {} },
+    .{ "entries", {} },
+    .{ "Symbol.iterator", {} },
+    .{ "reduce", {} },
+    .{ "reduceRight", {} },
+    .{ "findIndex", {} },
+    .{ "findLast", {} },
+    .{ "findLastIndex", {} },
+    .{ "lastIndexOf", {} },
+    .{ "at", {} },
+    .{ "flat", {} },
+    .{ "fill", {} },
+    .{ "copyWithin", {} },
+    .{ "shift", {} },
+    .{ "unshift", {} },
+    .{ "splice", {} },
+    .{ "Symbol.unscopables", {} },
+});
+
+/// True iff `name` is one of the synthetic members built by `arrayProto` / `readonlyArrayProto`.
+/// Callers checking a single property name can skip materializing the full ~40-method prototype
+/// object for non-array names (such as numeric tuple indices `"0"`, `"1"`, or user object fields).
+pub fn hasArrayProtoMemberName(name: []const u8) bool {
+    return array_proto_member_names.has(name);
+}
+
 /// The `extends` type of a built-in conditional and its `infer` placeholder.
 pub const InferencePattern = struct {
     pattern: TypeId = types.Primitive.none,
