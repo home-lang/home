@@ -194,7 +194,9 @@ test "cache - shipped memory driver" {
     defer instance.deinit();
 
     try instance.set("key", "value", null);
-    try testing.expectEqualStrings("value", instance.get("key").?);
+    const value = instance.get("key").?;
+    defer testing.allocator.free(value);
+    try testing.expectEqualStrings("value", value);
     try testing.expect(instance.has("key"));
     try testing.expect(instance.del("key"));
     try testing.expect(!instance.has("key"));
