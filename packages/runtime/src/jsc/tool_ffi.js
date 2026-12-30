@@ -18,7 +18,7 @@
   delete globalThis.__home_tool_ffi_read_scalar;
   delete globalThis.__home_tool_ffi_call;
 
-  const builtins = globalThis.__home_tool_builtins;
+  const builtins = globalThis.__home_tool_ffi_target || globalThis.__home_tool_builtins;
   if (!builtins || typeof rawDlopen !== 'function') return;
 
   function unsupported(message) {

@@ -3517,5 +3517,1061 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
     };
   };
 
+  out.initAssertExt = function initAssertExt(nativeStrictEqual, nativeNotStrictEqual) {
+  // ---- 7. node:assert enhanced AssertionError + partialDeepStrictEqual ----
+  if (builtins.assert) {
+    const assertMod = builtins.assert;
+    class NodeAssertionError extends Error {
+      constructor(options) {
+        if (options === null || typeof options !== 'object') {
+          const recv = options === null ? ' Received null'
+            : options === undefined ? ' Received undefined'
+            : typeof options === 'string' ? ` Received type string ('${options}')`
+            : typeof options === 'symbol' ? ` Received type symbol (${String(options)})`
+            : typeof options === 'bigint' ? ` Received type bigint (${options}n)`
+            : typeof options === 'function' ? ` Received function ${options.name}`
+            : ` Received type ${typeof options} (${String(options)})`;
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${recv}`, TypeError);
+        }
+        const hasMsg = options.message !== undefined;
+        const formatForDiff = (v, indent = '', seen = null) => {
+          if (v instanceof Error) {
+            const name = v.name || 'Error';
+            const header = v.message ? `[${name}: ${v.message}]` : `[${name}]`;
+            const hasCause = Object.prototype.hasOwnProperty.call(v, 'cause');
+            const ownKeys = Object.keys(v).filter((k) => k !== 'name' && k !== 'message' && k !== 'stack');
+            if (!hasCause && ownKeys.length === 0) return header;
+            if (!seen) seen = new WeakSet();
+            if (seen.has(v)) return '[Circular]';
+            seen.add(v);
+            const innerIndent = indent + '  ';
+            const propLines = [];
+            if (hasCause) {
+              const causeStr = formatForDiff(v.cause, innerIndent, seen);
+              propLines.push(`${innerIndent}[cause]: ${causeStr}`);
+            }
+            for (let i = 0; i < ownKeys.length; i++) {
+              const k = ownKeys[i];
+              propLines.push(`${innerIndent}${k}: ${formatForDiff(v[k], innerIndent, seen)}`);
+            }
+            return `${header} {\n${propLines.join(',\n')}\n${indent}}`;
+          }
+          if (Array.isArray(v) && v.length <= 120 && Object.keys(v).length === v.length) {
+            if (v.length === 0) return '[]';
+            if (!seen) seen = new WeakSet();
+            if (seen.has(v)) return '[Circular]';
+            seen.add(v);
+            const innerIndent = indent + '  ';
+            const items = [];
+            for (let i = 0; i < v.length; i++) {
+              items.push(`${innerIndent}${formatForDiff(v[i], innerIndent, seen)}${i < v.length - 1 ? ',' : ''}`);
+            }
+            return `[\n${items.join('\n')}\n${indent}]`;
+          }
+          if (typeof v === 'string') {
+            const nlParts = v.split('\n');
+            if (nlParts.length > 2) {
+              const lines = [];
+              for (let i = 0; i < nlParts.length - 1; i++) {
+                const seg = JSON.stringify(nlParts[i] + '\n').slice(1, -1).replace(/'/g, "\\'").replace(/\\"/g, '"');
+                lines.push((i === 0 ? '' : '  ') + `'${seg}' +`);
+              }
+              const lastSeg = JSON.stringify(nlParts[nlParts.length - 1]).slice(1, -1).replace(/'/g, "\\'").replace(/\\"/g, '"');
+              lines.push(`  '${lastSeg}'`);
+              return lines.join('\n');
+            }
+          }
+          if (typeof globalThis.__home_util_inspect === 'function') {
+            try {
+              let raw = globalThis.__home_util_inspect(v, { compact: false, depth: 1000, colors: false, sorted: true, customInspect: false });
+              if (Object.prototype.toString.call(v) === '[object Arguments]' && raw.startsWith('{')) {
+                raw = '[Arguments] ' + raw;
+              } else if (v !== null && typeof v === 'object' && !Array.isArray(v) && Object.getOwnPropertySymbols(v).length > 0 && raw.startsWith('{\n') && raw.endsWith('\n}')) {
+                const body = raw.slice(2, -2).split('\n');
+                if (body.length > 1 && body.every((ln) => ln.startsWith('  ') && !ln.startsWith('   '))) {
+                  const sorted = body.map((ln) => ln.endsWith(',') ? ln.slice(0, -1) : ln).sort();
+                  raw = `{\n${sorted.map((ln, idx) => idx < sorted.length - 1 ? ln + ',' : ln).join('\n')}\n}`;
+                }
+              }
+              return indent ? raw.replace(/\n/g, '\n' + indent) : raw;
+            } catch {}
+          }
+          try { return String(v); } catch { return '[Object]'; }
+        };
+        const runLineLcs = (aLines, eLines) => {
+          const stripC = (s) => s.endsWith(',') ? s.slice(0, -1) : s;
+          const sameLine = (a, b) => a === b || stripC(a) === stripC(b);
+          const m = aLines.length, n = eLines.length;
+          const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+          for (let i = m - 1; i >= 0; i--) {
+            for (let j = n - 1; j >= 0; j--) {
+              dp[i][j] = sameLine(aLines[i], eLines[j]) ? 1 + dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1]);
+            }
+          }
+          const snakeLen = (ai, ej) => {
+            let k = 0;
+            while (ai + k < m && ej + k < n && sameLine(aLines[ai + k], eLines[ej + k])) k++;
+            return k;
+          };
+          const rawOps = [];
+          let i = 0, j = 0;
+          while (i < m || j < n) {
+            if (i < m && j < n && sameLine(aLines[i], eLines[j])) {
+              rawOps.push({ t: ' ', l: aLines[i] });
+              i++; j++;
+            } else if (i < m && (j === n || dp[i + 1][j] > dp[i][j + 1] || (dp[i + 1][j] === dp[i][j + 1] && snakeLen(i + 1, j) >= snakeLen(i, j + 1)))) {
+              rawOps.push({ t: '+', l: aLines[i] });
+              i++;
+            } else {
+              rawOps.push({ t: '-', l: eLines[j] });
+              j++;
+            }
+          }
+          return rawOps;
+        };
+        const buildDeepDiff = (act, exp, strictLabel, customHead) => {
+          const aLines = formatForDiff(act).split('\n');
+          const eLines = formatForDiff(exp).split('\n');
+          let out = [];
+          let skipped = false;
+          if (aLines.length > 1 && eLines.length > 1 && aLines[0] === eLines[0] && aLines.length <= 200 && eLines.length <= 200) {
+            const rawOps = runLineLcs(aLines, eLines);
+            // Apply Node-style leading context elision when > 7 leading unchanged lines before first diff
+            let firstDiff = rawOps.findIndex((o) => o.t !== ' ');
+            if (firstDiff > 7) {
+              skipped = true;
+              for (let k = 0; k < 5; k++) out.push('  ' + rawOps[k].l);
+              out.push('...');
+              out.push('  ' + rawOps[firstDiff - 1].l);
+              for (let k = firstDiff; k < rawOps.length; k++) {
+                const op = rawOps[k];
+                out.push((op.t === ' ' ? '  ' : op.t + ' ') + op.l);
+              }
+            } else {
+              for (let k = 0; k < rawOps.length; k++) {
+                const op = rawOps[k];
+                out.push((op.t === ' ' ? '  ' : op.t + ' ') + op.l);
+              }
+            }
+          } else {
+            for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
+            for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
+          }
+          if (out.length > 50) {
+            out.length = 50;
+            out.push('...');
+            skipped = true;
+          }
+          const skipHdr = skipped ? '\n... Skipped lines' : '';
+          const head = customHead || `Expected values to be ${strictLabel}:`;
+          return `${head}\n+ actual - expected${skipHdr}\n\n${out.join('\n')}\n`;
+        };
+        const safeStr = (v) => {
+          if (typeof globalThis.__home_util_inspect === 'function') {
+            try { return globalThis.__home_util_inspect(v); } catch {}
+          }
+          try { return String(v); } catch { return '[Object]'; }
+        };
+        let msg;
+        const allowCustomDiff = (options.operator === 'strictEqual' || options.operator === 'deepStrictEqual' || options.operator === 'deepEqual') &&
+          String(options.message).length > 0 && ('actual' in options || 'expected' in options);
+        if (hasMsg && !allowCustomDiff) {
+          msg = String(options.message);
+        } else if (options.operator === 'deepStrictEqual') {
+          const customHead = (hasMsg && String(options.message).length > 0) ? String(options.message) : null;
+          msg = buildDeepDiff(options.actual, options.expected, 'strictly deep-equal', customHead);
+        } else if (options.operator === 'deepEqual') {
+          const customHead = (hasMsg && String(options.message).length > 0) ? String(options.message) : null;
+          msg = buildDeepDiff(options.actual, options.expected, 'loosely deep-equal', customHead);
+        } else if (options.operator === 'notDeepStrictEqual' || options.operator === 'notDeepEqual') {
+          const valLines = formatForDiff(options.actual).split('\n');
+          if (valLines.length > 46) {
+            valLines.length = 46;
+            valLines.push('...');
+          }
+          const lbl = options.operator === 'notDeepStrictEqual' ? 'strictly deep-equal' : 'loosely deep-equal';
+          msg = `Expected "actual" not to be ${lbl} to:\n\n${valLines.join('\n')}\n`;
+        } else if (options.operator === 'strictEqual') {
+          const customHead = (hasMsg && String(options.message).length > 0) ? String(options.message) : null;
+          const actObj = options.actual !== null && (typeof options.actual === 'object' || typeof options.actual === 'function');
+          const expObj = options.expected !== null && (typeof options.expected === 'object' || typeof options.expected === 'function');
+          if (actObj && expObj) {
+            const aFmt = formatForDiff(options.actual);
+            const eFmt = formatForDiff(options.expected);
+            if (!customHead && aFmt === eFmt) {
+              msg = `Values have same structure but are not reference-equal:\n\n${aFmt}\n`;
+            } else {
+              const aLines = aFmt.split('\n');
+              const eLines = eFmt.split('\n');
+              let out = [];
+              if (aLines.length > 1 && eLines.length > 1 && aLines[aLines.length - 1] === eLines[eLines.length - 1] && aLines.length <= 200 && eLines.length <= 200) {
+                const rawOps = runLineLcs(aLines, eLines);
+                for (let k = 0; k < rawOps.length; k++) {
+                  const op = rawOps[k];
+                  out.push((op.t === ' ' ? '  ' : op.t + ' ') + op.l);
+                }
+              } else {
+                for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
+                for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
+              }
+              const head = customHead || 'Expected "actual" to be reference-equal to "expected":';
+              msg = `${head}\n+ actual - expected\n\n${out.join('\n')}\n`;
+            }
+          } else {
+            const aFmt = formatForDiff(options.actual);
+            const eFmt = formatForDiff(options.expected);
+            const head = customHead || 'Expected values to be strictly equal:';
+            const bothStrings = typeof options.actual === 'string' && typeof options.expected === 'string' &&
+              !aFmt.includes('\n') && !eFmt.includes('\n');
+            let divergeIdx = 0;
+            if (bothStrings) {
+              const minL = Math.min(options.actual.length, options.expected.length);
+              while (divergeIdx < minL && options.actual[divergeIdx] === options.expected[divergeIdx]) divergeIdx++;
+            }
+            if (bothStrings && divergeIdx > 0 && options.actual.length >= 8 && options.expected.length >= 8) {
+              msg = `${head}\n+ actual - expected\n\n+ ${aFmt}\n- ${eFmt}\n${' '.repeat(3 + divergeIdx)}^\n`;
+            } else {
+              const isShort = !aFmt.includes('\n') && !eFmt.includes('\n') &&
+                typeof options.actual !== 'function' && typeof options.expected !== 'function' &&
+                (aFmt.length + eFmt.length) < 60;
+              if (isShort) {
+                msg = `${head}\n\n${aFmt} !== ${eFmt}\n`;
+              } else {
+                const aLines = aFmt.split('\n');
+                const eLines = eFmt.split('\n');
+                const out = [];
+                for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
+                for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
+                msg = `${head}\n+ actual - expected\n\n${out.join('\n')}\n`;
+              }
+            }
+          }
+        } else if (options.operator === 'notStrictEqual') {
+          if (typeof options.actual === 'object' && options.actual !== null) {
+            const valStr = formatForDiff(options.actual);
+            msg = valStr.length > 40 || valStr.includes('\n')
+              ? `Expected "actual" not to be reference-equal to "expected":\n\n${valStr}\n`
+              : `Expected "actual" not to be reference-equal to "expected": ${valStr}`;
+          } else {
+            const valStr = safeStr(options.actual);
+            msg = valStr.length > 40 || valStr.includes('\n')
+              ? `Expected "actual" to be strictly unequal to:\n\n${valStr}`
+              : `Expected "actual" to be strictly unequal to: ${valStr}`;
+          }
+        } else if (options.operator === '==' || options.operator === '!=' || options.operator === '===' || options.operator === '!==') {
+          msg = `${safeStr(options.actual)} ${options.operator} ${safeStr(options.expected)}`;
+        } else {
+          msg = `Expected values to be ${options.operator || 'equal'}:\n${safeStr(options.actual)} ${options.operator || '!=='} ${safeStr(options.expected)}`;
+        }
+        super(msg);
+        this.name = 'AssertionError';
+        this.code = 'ERR_ASSERTION';
+        this.actual = options.actual;
+        this.expected = options.expected;
+        this.operator = options.operator;
+        this.generatedMessage = !hasMsg;
+        const startFn = options.stackStartFn || options.stackStartFunction;
+        if (startFn && typeof Error.captureStackTrace === 'function') {
+          Error.captureStackTrace(this, startFn);
+        }
+        const header = `${this.name} [${this.code}]: ${this.message}`;
+        if (typeof this.stack !== 'string' || !this.stack.includes(this.message)) {
+          const desc = Object.create(null);
+          desc.value = this.stack ? `${header}\n${this.stack}` : header;
+          desc.writable = true;
+          desc.enumerable = false;
+          desc.configurable = true;
+          Object.defineProperty(this, 'stack', desc);
+        }
+      }
+      toString() {
+        return `${this.name} [${this.code}]: ${this.message}`;
+      }
+      [Symbol.for('nodejs.util.inspect.custom')]() {
+        const formatField = (val) => {
+          if (typeof val === 'string') {
+            const lines = val.split('\n');
+            if (lines.length > 10) {
+              let out = `'${JSON.stringify(lines[0] + '\n').slice(1, -1).replace(/'/g, "\\'").replace(/\\"/g, '"')}' +`;
+              for (let i = 1; i < 10; i++) {
+                const seg = JSON.stringify(lines[i] + '\n').slice(1, -1).replace(/'/g, "\\'").replace(/\\"/g, '"');
+                out += `\n    '${seg}' +`;
+              }
+              out += `\n    '...'`;
+              return out;
+            }
+            if (val.length > 488) {
+              const sliced = JSON.stringify(val.slice(0, 488)).slice(1, -1).replace(/'/g, "\\'").replace(/\\"/g, '"');
+              return `'${sliced}...'`;
+            }
+          }
+          if (typeof globalThis.__home_util_inspect === 'function') {
+            try { return globalThis.__home_util_inspect(val, { colors: false, depth: -1 }); } catch {}
+          }
+          return String(val);
+        };
+        const base = typeof this.stack === 'string' && this.stack.length > 0 ? this.stack : this.toString();
+        return `${base} {\n  generatedMessage: ${this.generatedMessage},\n  code: '${this.code}',\n  actual: ${formatField(this.actual)},\n  expected: ${formatField(this.expected)},\n  operator: '${this.operator}'\n}`;
+      }
+    }
+    Object.defineProperty(NodeAssertionError, Symbol.hasInstance, {
+      configurable: true,
+      value(inst) {
+        return Boolean(inst && typeof inst === 'object' && (inst.name === 'AssertionError' || inst.code === 'ERR_ASSERTION'));
+      },
+    });
+    try { Object.defineProperty(NodeAssertionError, 'name', { value: 'AssertionError', configurable: true }); } catch {}
+    assertMod.AssertionError = NodeAssertionError;
+    if (assertMod.strict) assertMod.strict.AssertionError = NodeAssertionError;
+
+    function isPartialMatch(actual, expected, seen = new WeakSet()) {
+      if (Object.is(actual, expected)) return true;
+      if (typeof actual !== 'object' || actual === null || typeof expected !== 'object' || expected === null) return false;
+      if (expected instanceof Date) return actual instanceof Date && Object.is(actual.getTime(), expected.getTime());
+      if (expected instanceof RegExp) return actual instanceof RegExp && actual.source === expected.source && actual.flags === expected.flags;
+      if (ArrayBuffer.isView(expected)) {
+        if (!ArrayBuffer.isView(actual) || actual.constructor !== expected.constructor || actual.byteLength !== expected.byteLength) return false;
+        const a = new Uint8Array(actual.buffer, actual.byteOffset, actual.byteLength);
+        const b = new Uint8Array(expected.buffer, expected.byteOffset, expected.byteLength);
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+      }
+      if (expected instanceof ArrayBuffer) {
+        if (!(actual instanceof ArrayBuffer) || actual.byteLength !== expected.byteLength) return false;
+        const a = new Uint8Array(actual), b = new Uint8Array(expected);
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+      }
+      if (typeof SharedArrayBuffer === 'function' && expected instanceof SharedArrayBuffer) {
+        if (!(actual instanceof SharedArrayBuffer) || actual.byteLength !== expected.byteLength) return false;
+        const a = new Uint8Array(actual), b = new Uint8Array(expected);
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+      }
+      if (seen.has(expected)) return true;
+      seen.add(expected);
+      if (expected instanceof Set) {
+        if (!(actual instanceof Set)) return false;
+        for (const item of expected) {
+          let found = false;
+          for (const candidate of actual) {
+            if (isPartialMatch(candidate, item, seen)) { found = true; break; }
+          }
+          if (!found) return false;
+        }
+        return true;
+      }
+      if (expected instanceof Map) {
+        if (!(actual instanceof Map)) return false;
+        for (const [k, v] of expected) {
+          if (actual.has(k)) {
+            if (!isPartialMatch(actual.get(k), v, seen)) return false;
+          } else {
+            let found = false;
+            for (const [ak, av] of actual) {
+              if (isPartialMatch(ak, k, seen) && isPartialMatch(av, v, seen)) { found = true; break; }
+            }
+            if (!found) return false;
+          }
+        }
+        return true;
+      }
+      if (expected instanceof Error) {
+        if (!(actual instanceof Error)) return false;
+        if (actual.name !== expected.name || actual.message !== expected.message) return false;
+      }
+      if (Array.isArray(expected)) {
+        if (!Array.isArray(actual)) return false;
+        let ai = 0;
+        for (const item of expected) {
+          let found = false;
+          while (ai < actual.length) {
+            if (isPartialMatch(actual[ai++], item, seen)) { found = true; break; }
+          }
+          if (!found) return false;
+        }
+        return true;
+      }
+      for (const key of Object.keys(expected)) {
+        if (!Object.prototype.hasOwnProperty.call(actual, key)) return false;
+        if (!isPartialMatch(actual[key], expected[key], seen)) return false;
+      }
+      for (const sym of Object.getOwnPropertySymbols(expected)) {
+        if (!Object.prototype.propertyIsEnumerable.call(expected, sym)) continue;
+        if (!Object.prototype.hasOwnProperty.call(actual, sym) || !Object.prototype.propertyIsEnumerable.call(actual, sym)) return false;
+        if (!isPartialMatch(actual[sym], expected[sym], seen)) return false;
+      }
+      return true;
+    }
+    assertMod.partialDeepStrictEqual = function partialDeepStrictEqual(actual, expected, message) {
+      if (!isPartialMatch(actual, expected)) {
+        throw new NodeAssertionError({ actual, expected, operator: 'partialDeepStrictEqual', message });
+      }
+    };
+    if (assertMod.strict) assertMod.strict.partialDeepStrictEqual = assertMod.partialDeepStrictEqual;
+    if (builtins.util && typeof builtins.util.isPartialDeepStrictEqual !== 'function') {
+      builtins.util.isPartialDeepStrictEqual = (actual, expected) => isPartialMatch(actual, expected);
+      if (builtins['node:util'] && builtins['node:util'] !== builtins.util) {
+        builtins['node:util'].isPartialDeepStrictEqual = builtins.util.isPartialDeepStrictEqual;
+      }
+    }
+  }
+
+
+  // Wire core assert methods onto enhanced NodeAssertionError
+  if (builtins.assert && builtins.assert.AssertionError) {
+    const a = builtins.assert;
+    const AE = a.AssertionError;
+    const failWith = (actual, expected, operator, message) => {
+      if (message instanceof Error || (builtins.util && builtins.util.types && builtins.util.types.isNativeError(message))) throw message;
+      throw new AE({ actual, expected, operator, message });
+    };
+    a.ok = function ok(value, message) {
+      if (!value) {
+        if (arguments.length === 0) {
+          const e = new AE({ actual: undefined, expected: true, operator: '==', message: 'No value argument passed to `assert.ok()`' });
+          e.generatedMessage = true;
+          throw e;
+        }
+        failWith(value, true, '==', message);
+      }
+    };
+    const failStrictEqual = function strictEqual(actual, expected, message) {
+      if (arguments.length < 2) throw nodeErr('ERR_MISSING_ARGS', 'The "actual" and "expected" arguments must be specified.', TypeError);
+      if (!Object.is(actual, expected)) failWith(actual, expected, 'strictEqual', message);
+    };
+    const failNotStrictEqual = function notStrictEqual(actual, expected, message) {
+      if (arguments.length < 2) throw nodeErr('ERR_MISSING_ARGS', 'The "actual" and "expected" arguments must be specified.', TypeError);
+      if (Object.is(actual, expected)) failWith(actual, expected, 'notStrictEqual', message);
+    };
+
+    if (typeof nativeStrictEqual === 'function') {
+      Object.defineProperty(nativeStrictEqual, '__fail', { value: failStrictEqual, writable: false, enumerable: false, configurable: false });
+      try { Object.defineProperty(nativeStrictEqual, 'name', { value: 'strictEqual', configurable: true }); } catch {}
+      try { Object.defineProperty(nativeStrictEqual, 'length', { value: 3, configurable: true }); } catch {}
+      a.strictEqual = nativeStrictEqual;
+    } else {
+      a.strictEqual = failStrictEqual;
+    }
+    if (typeof nativeNotStrictEqual === 'function') {
+      Object.defineProperty(nativeNotStrictEqual, '__fail', { value: failNotStrictEqual, writable: false, enumerable: false, configurable: false });
+      try { Object.defineProperty(nativeNotStrictEqual, 'name', { value: 'notStrictEqual', configurable: true }); } catch {}
+      try { Object.defineProperty(nativeNotStrictEqual, 'length', { value: 3, configurable: true }); } catch {}
+      a.notStrictEqual = nativeNotStrictEqual;
+    } else {
+      a.notStrictEqual = failNotStrictEqual;
+    }
+    const copyOwn = (src, dst) => {
+      const descs = Object.getOwnPropertyDescriptors(src);
+      for (const key of Reflect.ownKeys(descs)) {
+        if (key === 'length' || key === 'name' || key === 'prototype') continue;
+        try { Object.defineProperty(dst, key, descs[key]); } catch {}
+      }
+    };
+    const assertFn = function assert(value, message) {
+      if (value) return;
+      return a.ok.apply(this, arguments);
+    };
+    copyOwn(a, assertFn);
+    assertFn.ok = a.ok;
+    assertFn.strictEqual = a.strictEqual;
+    assertFn.notStrictEqual = a.notStrictEqual;
+    builtins.assert = assertFn;
+    builtins['node:assert'] = assertFn;
+    if (a.strict) {
+      const strictFn = function strict(value, message) {
+        if (value) return;
+        return a.ok.apply(this, arguments);
+      };
+      copyOwn(a.strict, strictFn);
+      strictFn.ok = a.ok;
+      strictFn.strictEqual = a.strictEqual;
+      strictFn.notStrictEqual = a.notStrictEqual;
+      strictFn.equal = a.strictEqual;
+      strictFn.notEqual = a.notStrictEqual;
+      strictFn.strict = strictFn;
+      assertFn.strict = strictFn;
+      builtins['assert/strict'] = strictFn;
+      builtins['node:assert/strict'] = strictFn;
+    }
+  }
+
+
+  // Node 24+ assert.Assert class, repl.Recoverable, domain.createDomain, async_hooks.asyncWrapProviders, worker_threads.markAsUncloneable
+  if (builtins.assert && typeof builtins.assert.Assert !== 'function') {
+    const assertBase = builtins.assert;
+    const assertStrictBase = builtins['assert/strict'] || builtins['node:assert/strict'] || assertBase.strict || assertBase;
+    class Assert {
+      constructor(options = {}) {
+        const opts = options && typeof options === 'object' ? options : {};
+        if (opts.diff !== undefined && opts.diff !== 'simple' && opts.diff !== 'full') {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.diff' must be one of: 'simple', 'full'. Received '${opts.diff}'`, TypeError);
+        }
+        const strictMode = opts.strict !== false;
+        const src = strictMode ? assertStrictBase : assertBase;
+        this.ok = src.ok;
+        this.fail = src.fail;
+        this.equal = strictMode ? src.strictEqual : src.equal;
+        this.notEqual = strictMode ? src.notStrictEqual : src.notEqual;
+        this.deepEqual = strictMode ? src.deepStrictEqual : src.deepEqual;
+        this.notDeepEqual = strictMode ? src.notDeepStrictEqual : src.notDeepEqual;
+        this.strictEqual = src.strictEqual;
+        this.notStrictEqual = src.notStrictEqual;
+        this.deepStrictEqual = src.deepStrictEqual;
+        this.notDeepStrictEqual = src.notDeepStrictEqual;
+        this.partialDeepStrictEqual = src.partialDeepStrictEqual || assertBase.partialDeepStrictEqual;
+        this.throws = src.throws;
+        this.doesNotThrow = src.doesNotThrow;
+        this.rejects = src.rejects;
+        this.doesNotReject = src.doesNotReject;
+        this.ifError = src.ifError;
+        this.match = src.match;
+        this.doesNotMatch = src.doesNotMatch;
+      }
+    }
+    builtins.assert.Assert = Assert;
+    if (builtins['node:assert']) builtins['node:assert'].Assert = Assert;
+    if (builtins['assert/strict']) builtins['assert/strict'].Assert = Assert;
+    if (builtins['node:assert/strict']) builtins['node:assert/strict'].Assert = Assert;
+  }
+
+
+
+    return { assertMod: builtins.assert, strictMod: builtins['assert/strict'] || (builtins.assert && builtins.assert.strict) };
+  };
+
+  out.initAllowedNodeEnvFlags = function initAllowedNodeEnvFlags() {
+      const baseFlags = [
+        '--conditions', '-C', '--diagnostic-dir', '--disable-proto', '--dns-result-order',
+        '--enable-fips', '--enable-source-maps', '--env-file', '--env-file-if-exists',
+        '--experimental-addon-modules', '--experimental-async-context-frame',
+        '--experimental-default-type', '--experimental-detect-module', '--experimental-import-meta-resolve',
+        '--experimental-loader', '--experimental-network-inspection', '--experimental-permission',
+        '--experimental-print-required-tla', '--experimental-require-module',
+        '--experimental-shadow-realm', '--experimental-specifier-resolution',
+        '--experimental-strip-types', '--experimental-test-coverage', '--experimental-test-module-mocks',
+        '--experimental-transform-types', '--experimental-vm-modules', '--experimental-wasm-modules',
+        '--expose-gc', '--force-context-aware', '--force-fips', '--force-node-api-uncaught-exceptions-policy',
+        '--frozen-intrinsics', '--heapsnapshot-near-heap-limit', '--heapsnapshot-signal',
+        '--http-max-http-header-size', '--icu-data-dir', '--import', '--input-type',
+        '--insecure-http-parser', '--inspect', '--inspect-brk', '--inspect-port', '--inspect-publish-uid',
+        '--max-http-header-size', '--max-old-space-size', '--network-family-autoselection-attempt-timeout',
+        '--no-addons', '--no-deprecation', '--no-experimental-detect-module', '--no-experimental-fetch',
+        '--no-experimental-global-customevent', '--no-experimental-global-webcrypto',
+        '--no-experimental-repl-await', '--no-experimental-require-module', '--no-experimental-sqlite',
+        '--no-experimental-strip-types', '--no-experimental-websocket', '--no-extra-info-on-fatal-exception',
+        '--no-force-async-hooks-checks', '--no-global-search-paths', '--no-network-family-autoselection',
+        '--no-warnings', '--openssl-config', '--openssl-legacy-provider', '--openssl-shared-config',
+        '--pending-deprecation', '--preserve-symlinks', '--preserve-symlinks-main', '--prof-process',
+        '--redirect-warnings', '--report-compact', '--report-dir', '--report-directory',
+        '--report-exclude-network', '--report-filename', '--report-on-fatalerror', '--report-on-signal',
+        '--report-signal', '--report-uncaught-exception', '--require', '-r', '--secure-heap',
+        '--secure-heap-min', '--stack-trace-limit', '--test-name-pattern', '--test-reporter',
+        '--test-reporter-destination', '--test-shard', '--throw-deprecation', '--title',
+        '--tls-cipher-list', '--tls-keylog', '--tls-max-v1.2', '--tls-max-v1.3',
+        '--tls-min-v1.0', '--tls-min-v1.1', '--tls-min-v1.2', '--tls-min-v1.3',
+        '--trace-deprecation', '--trace-event-categories', '--trace-event-file-pattern',
+        '--trace-exit', '--trace-sigint', '--trace-sync-io', '--trace-tls', '--trace-uncaught',
+        '--trace-warnings', '--track-heap-objects', '--unhandled-rejections', '--use-bundled-ca',
+        '--use-largepages', '--use-openssl-ca', '--use-system-ca', '--v8-pool-size',
+        '--watch', '--watch-path', '--watch-preserve-output', '--zero-fill-buffers',
+      ];
+      class NodeEnvironmentFlagsSet extends Set {
+        constructor(items) {
+          super(items);
+          this._normalized = new Set();
+          for (const f of items) {
+            this._normalized.add(f);
+            if (f.startsWith('--')) this._normalized.add(f.slice(2));
+          }
+        }
+        has(key) {
+          if (typeof key !== 'string') return false;
+          let k = key;
+          const eq = k.indexOf('=');
+          if (eq !== -1) k = k.slice(0, eq);
+          if (k.startsWith('--')) k = '--' + k.slice(2).replace(/_/g, '-');
+          else if (!k.startsWith('-')) k = k.replace(/_/g, '-');
+          return this._normalized.has(k);
+        }
+        add() { return this; }
+        delete() { return false; }
+        clear() {}
+      }
+      return new NodeEnvironmentFlagsSet(baseFlags);
+
+  };
+
+  out.initProcessReport = function initProcessReport(proc, prevReport) {
+      let nativeReportHeader = null;
+      if (prevReport && typeof prevReport.getReport === 'function') {
+        try {
+          const prevRep = prevReport.getReport();
+          if (prevRep && prevRep.header && typeof prevRep.header === 'object') {
+            nativeReportHeader = prevRep.header;
+          }
+        } catch {}
+      }
+      let reportDir = '';
+      let reportFilename = '';
+      let reportCompact = false;
+      let reportExcludeNetwork = false;
+      let reportExcludeEnv = false;
+      let reportOnFatalError = false;
+      let reportOnSignal = false;
+      let reportOnUncaughtException = false;
+      let reportSignal = 'SIGUSR2';
+      let reportSeq = 0;
+
+      const knownSignals = (builtins.os && builtins.os.constants && builtins.os.constants.signals) || {
+        SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGBUS: 7,
+        SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12, SIGPIPE: 13,
+        SIGALRM: 14, SIGTERM: 15, SIGCHLD: 17, SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20,
+        SIGTTIN: 21, SIGTTOU: 22, SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26,
+        SIGPROF: 27, SIGWINCH: 28, SIGIO: 29, SIGSYS: 31,
+      };
+
+      const buildReport = (err, targetFilename) => {
+        const osMod = builtins.os || {};
+        const now = new Date();
+        const mem = typeof proc.memoryUsage === 'function' ? proc.memoryUsage() : { rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 };
+        const resUsage = typeof proc.resourceUsage === 'function' ? proc.resourceUsage() : {};
+        const errStack = err && typeof err.stack === 'string'
+          ? err.stack.split('\n').slice(1).map((l) => l.trim()).filter(Boolean)
+          : [];
+        const errProps = {};
+        if (err && typeof err === 'object') {
+          for (const k of Object.keys(err)) {
+            if (k !== 'name' && k !== 'message' && k !== 'stack') errProps[k] = err[k];
+          }
+        }
+        return {
+          header: {
+            reportVersion: 4,
+            event: err ? 'Exception' : 'JavaScript API',
+            trigger: 'GetReport',
+            filename: targetFilename || null,
+            dumpEventTime: now.toISOString(),
+            dumpEventTimeStamp: String(now.getTime()),
+            processId: proc.pid || 0,
+            threadId: 0,
+            cwd: typeof proc.cwd === 'function' ? proc.cwd() : '',
+            commandLine: Array.isArray(proc.argv) ? proc.argv.slice() : [],
+            nodejsVersion: proc.version || 'v22.0.0',
+            wordSize: 64,
+            arch: proc.arch || 'arm64',
+            platform: proc.platform || 'darwin',
+            ...(nativeReportHeader && nativeReportHeader.glibcVersionRuntime ? { glibcVersionRuntime: nativeReportHeader.glibcVersionRuntime } : {}),
+            componentVersions: Object.assign({}, proc.versions || {}),
+            release: Object.assign({ name: 'node' }, proc.release || {}),
+            osName: typeof osMod.type === 'function' ? osMod.type() : (proc.platform || 'Darwin'),
+            osRelease: typeof osMod.release === 'function' ? osMod.release() : '',
+            osVersion: typeof osMod.version === 'function' ? osMod.version() : '',
+            osMachine: typeof osMod.machine === 'function' ? osMod.machine() : (proc.arch || 'arm64'),
+            cpus: typeof osMod.cpus === 'function' ? osMod.cpus() : [],
+            networkInterfaces: reportExcludeNetwork ? [] : (typeof osMod.networkInterfaces === 'function' ? Object.entries(osMod.networkInterfaces()).flatMap(([name, list]) => (list || []).map((i) => Object.assign({ name }, i))) : []),
+            host: typeof osMod.hostname === 'function' ? osMod.hostname() : 'localhost',
+          },
+          javascriptStack: {
+            message: err ? (err.name && err.message !== undefined ? `${err.name}: ${err.message}` : String(err)) : 'No stack.',
+            stack: errStack,
+            errorProperties: errProps,
+          },
+          javascriptHeap: {
+            totalMemory: mem.heapTotal || 0,
+            executableMemory: 0,
+            totalCommittedMemory: mem.heapTotal || 0,
+            availableMemory: typeof proc.availableMemory === 'function' ? proc.availableMemory() : 0,
+            totalGlobalHandlesMemory: 0,
+            usedGlobalHandlesMemory: 0,
+            usedMemory: mem.heapUsed || 0,
+            memoryLimit: 0,
+            mallocedMemory: mem.external || 0,
+            externalMemory: mem.external || 0,
+            peakMallocedMemory: mem.external || 0,
+            nativeContextCount: 1,
+            detachedContextCount: 0,
+            doesZapGarbage: 0,
+            heapSpaces: {},
+          },
+          nativeStack: [],
+          resourceUsage: {
+            rss: mem.rss || 0,
+            free_memory: typeof osMod.freemem === 'function' ? osMod.freemem() : 0,
+            total_memory: typeof osMod.totalmem === 'function' ? osMod.totalmem() : 0,
+            available_memory: typeof proc.availableMemory === 'function' ? proc.availableMemory() : 0,
+            maxRss: resUsage.maxRSS || 0,
+            constrained_memory: typeof proc.constrainedMemory === 'function' ? proc.constrainedMemory() : 0,
+            userCpuSeconds: (resUsage.userCPUTime || 0) / 1e6,
+            kernelCpuSeconds: (resUsage.systemCPUTime || 0) / 1e6,
+            cpuConsumptionPercent: 0,
+            userCpuConsumptionPercent: 0,
+            kernelCpuConsumptionPercent: 0,
+            pageFaults: { IORequired: resUsage.majorPageFault || 0, IONotRequired: resUsage.minorPageFault || 0 },
+            fsActivity: { reads: resUsage.fsRead || 0, writes: resUsage.fsWrite || 0 },
+          },
+          uvthreadResourceUsage: {
+            userCpuSeconds: (resUsage.userCPUTime || 0) / 1e6,
+            kernelCpuSeconds: (resUsage.systemCPUTime || 0) / 1e6,
+            cpuConsumptionPercent: 0,
+            userCpuConsumptionPercent: 0,
+            kernelCpuConsumptionPercent: 0,
+            fsActivity: { reads: resUsage.fsRead || 0, writes: resUsage.fsWrite || 0 },
+          },
+          libuv: [],
+          workers: [],
+          environmentVariables: reportExcludeEnv ? {} : Object.assign({}, proc.env || {}),
+          userLimits: {},
+          sharedObjects: [],
+        };
+      };
+
+      const makeReportObj = {
+        writeReport(file, err) {
+          if (typeof file === 'object' && file !== null) {
+            err = file;
+            file = undefined;
+          }
+          if (file !== undefined && typeof file !== 'string') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "file" argument must be of type string.', TypeError);
+          }
+          if (err !== undefined && (err === null || typeof err !== 'object')) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "err" argument must be of type object.', TypeError);
+          }
+          let outName = file || reportFilename;
+          if (!outName) {
+            const now = new Date();
+            const pad = (n, w = 2) => String(n).padStart(w, '0');
+            const ymd = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
+            const hms = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+            outName = `report.${ymd}.${hms}.${proc.pid || 0}.0.${pad(++reportSeq, 3)}.json`;
+          }
+          const pathMod = builtins.path;
+          const fullPath = (reportDir && pathMod && !pathMod.isAbsolute(outName)) ? pathMod.join(reportDir, outName) : outName;
+          const reportData = buildReport(err, fullPath);
+          const json = reportCompact ? JSON.stringify(reportData) : JSON.stringify(reportData, null, 2);
+          if (builtins.fs && typeof builtins.fs.writeFileSync === 'function') {
+            builtins.fs.writeFileSync(fullPath, json + '\n', 'utf8');
+          }
+          return fullPath;
+        },
+        getReport(err) {
+          if (err !== undefined && (err === null || typeof err !== 'object')) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "err" argument must be of type object.', TypeError);
+          }
+          return buildReport(err, null);
+        },
+        get directory() { return reportDir; },
+        set directory(val) {
+          if (typeof val !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "directory" argument must be of type string.', TypeError);
+          reportDir = val;
+        },
+        get filename() { return reportFilename; },
+        set filename(val) {
+          if (typeof val !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "filename" argument must be of type string.', TypeError);
+          reportFilename = val;
+        },
+        get compact() { return reportCompact; },
+        set compact(val) {
+          if (typeof val !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "compact" argument must be of type boolean.', TypeError);
+          reportCompact = val;
+        },
+        get excludeNetwork() { return reportExcludeNetwork; },
+        set excludeNetwork(val) {
+          if (typeof val !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "excludeNetwork" argument must be of type boolean.', TypeError);
+          reportExcludeNetwork = val;
+        },
+        get signal() { return reportSignal; },
+        set signal(val) {
+          if (typeof val !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "signal" argument must be of type string.', TypeError);
+          if (!Object.prototype.hasOwnProperty.call(knownSignals, val)) {
+            throw nodeErr('ERR_UNKNOWN_SIGNAL', `Unknown signal: ${val}`, TypeError);
+          }
+          reportSignal = val;
+        },
+        get reportOnFatalError() { return reportOnFatalError; },
+        set reportOnFatalError(val) {
+          if (typeof val !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "reportOnFatalError" argument must be of type boolean.', TypeError);
+          reportOnFatalError = val;
+        },
+        get reportOnSignal() { return reportOnSignal; },
+        set reportOnSignal(val) {
+          if (typeof val !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "reportOnSignal" argument must be of type boolean.', TypeError);
+          reportOnSignal = val;
+        },
+        get reportOnUncaughtException() { return reportOnUncaughtException; },
+        set reportOnUncaughtException(val) {
+          if (typeof val !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "reportOnUncaughtException" argument must be of type boolean.', TypeError);
+          reportOnUncaughtException = val;
+        },
+        get excludeEnv() { return reportExcludeEnv; },
+        set excludeEnv(val) {
+          if (typeof val !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "excludeEnv" argument must be of type boolean.', TypeError);
+          reportExcludeEnv = val;
+        },
+      };
+      Object.defineProperty(makeReportObj, '__home_full_report', { value: true, enumerable: false, configurable: false });
+      return makeReportObj;
+
+  };
+
+  out.initCryptoHasher = function initCryptoHasher() {
+    const CH_ALGS = Object.freeze([
+      'blake2b256', 'blake2b512', 'blake2s256',
+      'md4', 'md5', 'ripemd160',
+      'sha1', 'sha224', 'sha256', 'sha384', 'sha512',
+      'sha512-224', 'sha512-256',
+      'sha3-224', 'sha3-256', 'sha3-384', 'sha3-512',
+      'shake128', 'shake256',
+    ]);
+    const CH_BYTE_LENGTHS = {
+      md4: 16, md5: 16, ripemd160: 20, sha1: 20, 'sha-1': 20,
+      sha224: 28, 'sha-224': 28, sha256: 32, 'sha-256': 32,
+      sha384: 48, 'sha-384': 48, sha512: 64, 'sha-512': 64,
+      'sha512-224': 28, 'sha512-256': 32, sha512_256: 32,
+      'sha3-224': 28, 'sha3-256': 32, 'sha3-384': 48, 'sha3-512': 64,
+      blake2b256: 32, blake2b512: 64, blake2s256: 32,
+      shake128: 16, 'shake-128': 16, shake256: 32, 'shake-256': 32,
+    };
+    const makeInnerHasher = (alg, hmacKey) => (hmacKey !== undefined && hmacKey !== null
+      ? builtins.crypto.createHmac(alg, hmacKey)
+      : builtins.crypto.createHash(alg));
+    class CompatCryptoHasher {
+      constructor(algorithm, hmacKey) {
+        this._alg = String(algorithm);
+        this._hmacKey = hmacKey;
+        this._inner = makeInnerHasher(this._alg, this._hmacKey);
+      }
+      get algorithm() { return this._alg; }
+      get byteLength() { return CH_BYTE_LENGTHS[this._alg.toLowerCase()] || 32; }
+      update(data, encoding) {
+        const input = (data instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && data instanceof SharedArrayBuffer))
+          ? new Uint8Array(data)
+          : data;
+        this._inner.update(input, encoding);
+        return this;
+      }
+      digest(encoding) {
+        const prev = this._inner;
+        this._inner = makeInnerHasher(this._alg, this._hmacKey);
+        if (encoding === undefined) return prev.digest();
+        if (ArrayBuffer.isView(encoding)) {
+          const res = prev.digest();
+          const out = new Uint8Array(encoding.buffer, encoding.byteOffset, encoding.byteLength);
+          out.set(res.subarray(0, out.length));
+          return encoding;
+        }
+        return prev.digest(encoding);
+      }
+      copy() {
+        const c = Object.create(CompatCryptoHasher.prototype);
+        c._alg = this._alg;
+        c._hmacKey = this._hmacKey;
+        c._inner = this._inner.copy();
+        return c;
+      }
+      static hash(algorithm, data, encoding) {
+        return new CompatCryptoHasher(algorithm).update(data).digest(encoding);
+      }
+    }
+    Object.defineProperty(CompatCryptoHasher, 'algorithms', {
+      value: CH_ALGS,
+      writable: false,
+      enumerable: true,
+      configurable: true,
+    });
+    return CompatCryptoHasher;
+
+
+  };
+
+  out.initDateFallback = function initDateFallback(OrigDate, origDateParse) {
+    const MONTHS_3 = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+    const TZ_MAP = { ut: 0, utc: 0, gmt: 0, est: -300, edt: -240, cst: -360, cdt: -300, mst: -420, mdt: -360, pst: -480, pdt: -420 };
+    const SHORT_YEAR_OFFSET_RE = /(?:\b\d{1,2}\s+[a-zA-Z]{3,}\s+\d{1,2}\s+\d{1,2}:\d{2})|(?:^|[\s)])(?:EST|EDT|CST|CDT|MST|MDT|PST|PDT)(?:$|[\s(])/i;
+    const parseV8DateFallback = function parseV8DateFallback(str) {
+      if (typeof str !== 'string') return NaN;
+      const s0 = str.trim();
+      if (!s0) return NaN;
+      const isoDateOnly = /^([+-]?\d{6})-(\d{2})-(\d{2})$/.exec(s0);
+      if (isoDateOnly) {
+        const y = Number(isoDateOnly[1]);
+        const mo = Number(isoDateOnly[2]);
+        const d = Number(isoDateOnly[3]);
+        if (mo < 1 || mo > 12 || d < 1 || d > 31) return NaN;
+        const dt = new OrigDate(0);
+        dt.setUTCFullYear(y, mo - 1, d);
+        dt.setUTCHours(0, 0, 0, 0);
+        return dt.getTime();
+      }
+      const isoM = /^([+-]\d{6}|\d{4})(?:-(\d{2})(?:-(\d{2}))?)?T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(s0);
+      if (isoM) {
+        const y = Number(isoM[1]);
+        const mo = isoM[2] !== undefined ? Number(isoM[2]) : 1;
+        const d = isoM[3] !== undefined ? Number(isoM[3]) : 1;
+        const h = Number(isoM[4]);
+        const mi = Number(isoM[5]);
+        const sc = isoM[6] !== undefined ? Number(isoM[6]) : 0;
+        const ms = isoM[7] !== undefined ? Number(isoM[7].slice(0, 3).padEnd(3, '0')) : 0;
+        if (mo < 1 || mo > 12 || d < 1 || d > 31 || mi > 59 || sc > 59) return NaN;
+        if (h > 24 || (h === 24 && (mi !== 0 || sc !== 0 || ms !== 0))) return NaN;
+        if (isoM[8]) {
+          let offMin = 0;
+          if (isoM[8] !== 'Z') {
+            const sign = isoM[8][0] === '+' ? 1 : -1;
+            const clean = isoM[8].slice(1).replace(':', '');
+            const oh = Number(clean.slice(0, 2)), om = Number(clean.slice(2, 4));
+            if (oh > 23 || om > 59) return NaN;
+            offMin = sign * (oh * 60 + om);
+          }
+          const dt = new OrigDate(0);
+          dt.setUTCFullYear(y, mo - 1, d);
+          dt.setUTCHours(h, mi, sc, ms);
+          return dt.getTime() - offMin * 60000;
+        }
+        const dt = new OrigDate(0);
+        dt.setFullYear(y, mo - 1, d);
+        dt.setHours(h, mi, sc, ms);
+        return dt.getTime();
+      }
+      if (/^\d{4}-\d{2}-\d{2}T/i.test(s0)) return NaN;
+      const spIso = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s+([+-])(\d{2}):?(\d{2})$/.exec(s0);
+      if (spIso) {
+        const ms = spIso[7] ? Number(spIso[7].slice(0, 3).padEnd(3, '0')) : 0;
+        const sign = spIso[8] === '+' ? -1 : 1;
+        const offMs = sign * (Number(spIso[9]) * 60 + Number(spIso[10])) * 60000;
+        return OrigDate.UTC(Number(spIso[1]), Number(spIso[2]) - 1, Number(spIso[3]), Number(spIso[4]), Number(spIso[5]), Number(spIso[6] || 0), ms) + offMs;
+      }
+      let cleaned = '';
+      let depth = 0;
+      for (let i = 0; i < s0.length; i++) {
+        const ch = s0[i];
+        if (ch === '(') {
+          if (depth === 0) cleaned += ' ';
+          depth++;
+        } else if (ch === ')') {
+          if (depth === 0) return NaN;
+          depth--;
+          if (depth === 0) cleaned += ' ';
+        } else if (depth === 0) {
+          cleaned += ch;
+        }
+      }
+      if (/\d\([^)]*\)\s*(?:am|pm)\b/i.test(s0)) return NaN;
+      if (/[a-zA-Z]\([^)]*\)[a-zA-Z]/.test(s0)) {
+        const strippedRaw = s0.replace(/\([^)]*\)/g, '');
+        if (/\b(?:utc|ut|gmt|est|edt|cst|cdt|mst|mdt|pst|pdt)\b/i.test(strippedRaw) && !/\b(?:utc|ut|gmt|est|edt|cst|cdt|mst|mdt|pst|pdt)\b/i.test(cleaned)) {
+          return NaN;
+        }
+      }
+      const tokens = [];
+      let i = 0;
+      const n = cleaned.length;
+      while (i < n) {
+        const ch = cleaned[i];
+        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === ',') { i++; continue; }
+        const tm = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?=[zZ](?:\s|$)|[\s,\-+]|$)/.exec(cleaned.slice(i));
+        if (tm) {
+          tokens.push({ kind: 'time', h: Number(tm[1]), mi: Number(tm[2]), sc: tm[3] ? Number(tm[3]) : 0, ms: tm[4] ? Number(tm[4].slice(0, 3).padEnd(3, '0')) : 0 });
+          i += tm[0].length;
+          if (cleaned[i] === 'Z' || cleaned[i] === 'z') { tokens.push({ kind: 'tz', min: 0 }); i++; }
+          continue;
+        }
+        if ((ch === '+' || ch === '-') && i + 1 < n && cleaned[i + 1] >= '0' && cleaned[i + 1] <= '9') {
+          const prev = tokens.length > 0 ? tokens[tokens.length - 1] : null;
+          const isAfterTzOrTime = prev && (prev.kind === 'tz' || prev.kind === 'time' || prev.kind === 'ampm' || prev.kind === 'num');
+          const prevChar = i > 0 ? cleaned[i - 1] : ' ';
+          const attachedToWord = prevChar !== ' ' && prevChar !== '\t' && prevChar !== ',' && !(prev && prev.kind === 'tz');
+          if (ch === '+' || (!attachedToWord && isAfterTzOrTime)) {
+            const om = /^([+-])(\d{2}):(\d{2})(?=$|[\s,])|^([+-])(\d{1,4})(?=$|[\s,])/.exec(cleaned.slice(i));
+            if (om) {
+              let sign, oh, omin;
+              if (om[1]) { sign = om[1] === '+' ? 1 : -1; oh = Number(om[2]); omin = Number(om[3]); }
+              else {
+                sign = om[4] === '+' ? 1 : -1;
+                const digits = om[5];
+                if (digits.length <= 2) { oh = Number(digits); omin = 0; }
+                else if (digits.length === 3) { oh = Number(digits.slice(0, 1)); omin = Number(digits.slice(1)); }
+                else { oh = Number(digits.slice(0, 2)); omin = Number(digits.slice(2)); }
+              }
+              if (oh > 23 || omin > 59) return NaN;
+              tokens.push({ kind: 'offset', min: sign * (oh * 60 + omin) });
+              i += om[0].length;
+              continue;
+            }
+          }
+        }
+        if (ch === '-' || ch === '/' || ch === '.') { i++; continue; }
+        if (ch >= '0' && ch <= '9') {
+          let j = i;
+          while (j < n && cleaned[j] >= '0' && cleaned[j] <= '9') j++;
+          tokens.push({ kind: 'num', val: Number(cleaned.slice(i, j)), len: j - i });
+          i = j;
+          continue;
+        }
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+          let j = i;
+          while (j < n && ((cleaned[j] >= 'a' && cleaned[j] <= 'z') || (cleaned[j] >= 'A' && cleaned[j] <= 'Z'))) j++;
+          const word = cleaned.slice(i, j).toLowerCase();
+          if (word === 'am' || word === 'pm') tokens.push({ kind: 'ampm', val: word });
+          else if (TZ_MAP[word] !== undefined) tokens.push({ kind: 'tz', min: TZ_MAP[word] });
+          else if (word.length >= 3 && MONTHS_3[word.slice(0, 3)] !== undefined) tokens.push({ kind: 'month', val: MONTHS_3[word.slice(0, 3)] });
+          else tokens.push({ kind: 'word', val: word });
+          i = j;
+          continue;
+        }
+        let j = i + 1;
+        while (j < n && !/[0-9a-zA-Z\s,:\-+\/.]/.test(cleaned[j])) j++;
+        tokens.push({ kind: 'junk', val: cleaned.slice(i, j) });
+        i = j;
+      }
+      let month = null, time = null, ampm = null, tzMin = null, seenDatePart = false;
+      const nums = [];
+      for (let k = 0; k < tokens.length; k++) {
+        const t = tokens[k];
+        if (t.kind === 'month') { if (month !== null) return NaN; month = t.val; seenDatePart = true; }
+        else if (t.kind === 'num') { nums.push(t); seenDatePart = true; }
+        else if (t.kind === 'time') { if (time !== null) return NaN; time = t; seenDatePart = true; }
+        else if (t.kind === 'ampm') { if (ampm !== null) return NaN; ampm = t.val; seenDatePart = true; }
+        else if (t.kind === 'tz' || t.kind === 'offset') { tzMin = t.min; seenDatePart = true; }
+        else if (t.kind === 'word' || t.kind === 'junk') { if (seenDatePart) return NaN; }
+      }
+      let y, mo, d;
+      if (month !== null) {
+        if (nums.length !== 2) return NaN;
+        mo = month;
+        const a = nums[0], b = nums[1];
+        const aIsYear = a.val > 31 || (a.len === 4 && b.val <= 31);
+        if (aIsYear) { y = a.val; d = b.val; } else { d = a.val; y = b.val; }
+        const yTok = aIsYear ? a : b;
+        if (y >= 0 && y <= 49 && yTok.len <= 2) y += 2000;
+        else if (y >= 50 && y <= 99 && yTok.len <= 2) y += 1900;
+      } else {
+        if (nums.length !== 3) return NaN;
+        const a = nums[0], b = nums[1], c = nums[2];
+        if (a.val > 31 || a.len === 4) { y = a.val; mo = b.val - 1; d = c.val; }
+        else { mo = a.val - 1; d = b.val; y = c.val; }
+        if (y >= 0 && y <= 49 && c.len <= 2) y += 2000;
+        else if (y >= 50 && y <= 99 && c.len <= 2) y += 1900;
+      }
+      if (mo < 0 || mo > 11 || d < 1 || d > 31) return NaN;
+      let h = time ? time.h : 0, mi = time ? time.mi : 0, sc = time ? time.sc : 0, ms = time ? time.ms : 0;
+      if (ampm === 'pm' && h < 12) h += 12;
+      else if (ampm === 'am' && h === 12) h = 0;
+      if (h > 24 || mi > 59 || sc > 59 || (h === 24 && (mi || sc || ms))) return NaN;
+      const dt = new OrigDate(0);
+      if (tzMin !== null) {
+        dt.setUTCFullYear(y, mo, d);
+        dt.setUTCHours(h, mi, sc, ms);
+        return dt.getTime() - tzMin * 60000;
+      }
+      dt.setFullYear(y, mo, d);
+      dt.setHours(h, mi, sc, ms);
+      return dt.getTime();
+    };
+
+    return parseV8DateFallback;
+  };
+
   return out;
 };

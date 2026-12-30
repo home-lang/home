@@ -1381,6 +1381,7 @@ pub const Host = struct {
     // Quiescent GC bookkeeping (safe to run between turns when no JS frame is active)
     gc_work_ops: u32 = 0,
     gc_requested: bool = false,
+    had_explicit_gc: bool = false,
     last_gc_ms: i64 = 0,
     // Set by `home test` once all test suites and afterAll hooks settle so
     // lingering user setIntervals / Bun.serve handles do not hang exit.
@@ -2015,6 +2016,15 @@ pub const Host = struct {
                 }
                 loop_alive = probe_tick.active or timers.hasReferences() or self.hasActiveServer() or hasActiveFetches();
                 if (!loop_alive) {
+                    if (self.had_explicit_gc) {
+                        self.had_explicit_gc = false;
+                        api.JSGarbageCollect(self.ctx);
+                        if (comptime @import("build_options").use_zig_js) {
+                            var fin_exc: ?*types.JSValue = null;
+                            _ = api.ZJSEvaluateScriptUTF8(self.ctx, "", 0, null, null, 1, &fin_exc);
+                        }
+                        continue;
+                    }
                     try self.emitBeforeExit(uncaught_handler);
                     if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
                     if (self.force_quiesce) return null;
@@ -3748,7 +3758,10 @@ fn setSignalMaskNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
 
 fn gcRequestNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
-    if (currentHost(cx)) |host| host.gc_requested = true;
+    if (currentHost(cx)) |host| {
+        host.gc_requested = true;
+        host.had_explicit_gc = true;
+    }
     return api.JSValueMakeUndefined(cx);
 }
 

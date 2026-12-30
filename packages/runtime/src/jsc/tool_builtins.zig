@@ -89,6 +89,12 @@ fn evalLazyBuiltin(
         minified_js.tool_node_misc_ext
     else if (std.mem.eql(u8, name, "node_compat_lazy"))
         minified_js.tool_node_compat_lazy
+    else if (std.mem.eql(u8, name, "parse_args"))
+        minified_js.tool_parse_args
+    else if (std.mem.eql(u8, name, "glob"))
+        minified_js.tool_glob
+    else if (std.mem.eql(u8, name, "function_mocks"))
+        minified_js.tool_function_mocks
     else
         null;
     if (src) |s| {
@@ -181,6 +187,7 @@ fn assertNotStrictEqualNative(
 }
 
 fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptime is_app: bool, include_compat: bool) void {
+    _ = is_app;
     // Concatenate builtin bootstrap scripts at comptime so zig-js hashes, caches,
     // and evaluates ONE unified AST via ZJSContextSetScriptCacheDirectory instead
     // of 29 separate JSEvaluateScript roundtrips per process startup.
@@ -190,7 +197,7 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
         minified_js.tool_tty ++ "\n;\n" ++
         minified_js.tool_streams ++ "\n;\n" ++
         minified_js.tool_zlib ++ "\n;\n" ++
-        minified_js.tool_glob ++ "\n;\n" ++
+
         minified_js.tool_file ++ "\n;\n" ++
         minified_js.tool_async_hooks ++ "\n;\n" ++
         minified_js.tool_performance ++ "\n;\n" ++
@@ -201,8 +208,7 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
         minified_js.tool_dns ++ "\n;\n" ++
         minified_js.tool_path_win32 ++ "\n;\n" ++
         minified_js.tool_vm ++ "\n;\n" ++
-        (if (!is_app) minified_js.tool_function_mocks ++ "\n;\n" else "") ++
-        minified_js.tool_parse_args ++ "\n;\n" ++
+
         minified_js.tool_node_extras ++ "\n;\n";
 
     if (api.JSContextGetGlobalObject(ctx)) |g| {

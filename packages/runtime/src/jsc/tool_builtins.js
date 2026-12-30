@@ -2104,10 +2104,21 @@
     }
     return deprecate;
   })();
-  const parseArgsFactory = globalThis.__home_tool_parse_args_factory;
-  delete globalThis.__home_tool_parse_args_factory;
+  let _lazyParseArgs = null;
+  function lazyParseArgs(config) {
+    if (!_lazyParseArgs) {
+      if (typeof globalThis.__home_tool_parse_args_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('parse_args');
+      }
+      const f = globalThis.__home_tool_parse_args_factory;
+      delete globalThis.__home_tool_parse_args_factory;
+      _lazyParseArgs = typeof f === 'function' ? f(process) : (() => ({ values: {}, positionals: [] }));
+      utilApi.parseArgs = _lazyParseArgs;
+    }
+    return _lazyParseArgs.apply(this, arguments);
+  }
   const utilApi = {
-    parseArgs: parseArgsFactory(process),
+    parseArgs: lazyParseArgs,
     deprecate,
     promisify,
     inherits,
@@ -2218,9 +2229,27 @@
     enumerable: true,
     configurable: true,
   });
-  const functionMocksFactory = globalThis.__home_tool_function_mocks_factory;
-  delete globalThis.__home_tool_function_mocks_factory;
-  builtins['bun:test'] = typeof functionMocksFactory === 'function' ? functionMocksFactory() : {};
+  let _bunTestMocksLoaded = false;
+  let _bunTestMocksVal = null;
+  const ensureBunTestMocks = () => {
+    if (!_bunTestMocksLoaded) {
+      _bunTestMocksLoaded = true;
+      if (typeof globalThis.__home_tool_function_mocks_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('function_mocks');
+      }
+      const f = globalThis.__home_tool_function_mocks_factory;
+      delete globalThis.__home_tool_function_mocks_factory;
+      _bunTestMocksVal = typeof f === 'function' ? f() : {};
+      Object.defineProperty(builtins, 'bun:test', { value: _bunTestMocksVal, writable: true, enumerable: true, configurable: true });
+    }
+    return _bunTestMocksVal;
+  };
+  Object.defineProperty(builtins, 'bun:test', {
+    get: ensureBunTestMocks,
+    set(v) { _bunTestMocksLoaded = true; _bunTestMocksVal = v; Object.defineProperty(builtins, 'bun:test', { value: v, writable: true, enumerable: true, configurable: true }); },
+    enumerable: true,
+    configurable: true,
+  });
   builtins.assert = assert;
   builtins['node:assert'] = assert;
   builtins.constants = legacyConstants;
@@ -2280,10 +2309,21 @@
   builtins['node:child_process'] = childProcess;
   const fileFactory = globalThis.__home_tool_file_factory;
   delete globalThis.__home_tool_file_factory;
-  const globFactory = globalThis.__home_tool_glob_factory;
   const nativeGlob = globalThis.__home_tool_glob;
-  delete globalThis.__home_tool_glob_factory;
   delete globalThis.__home_tool_glob;
+  let _lazyGlobCtor = null;
+  function ensureBunGlob() {
+    if (!_lazyGlobCtor) {
+      if (typeof globalThis.__home_tool_glob_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('glob');
+      }
+      const f = globalThis.__home_tool_glob_factory;
+      delete globalThis.__home_tool_glob_factory;
+      _lazyGlobCtor = typeof f === 'function' ? f(nativeGlob) : class Glob {};
+      Object.defineProperty(bunApi, 'Glob', { value: _lazyGlobCtor, writable: true, enumerable: true, configurable: true });
+    }
+    return _lazyGlobCtor;
+  }
   let markdownLoaded = false;
   let markdownModVal = null;
   const ensureBunMarkdown = () => {
@@ -2324,7 +2364,13 @@
     if (!Number.isSafeInteger(result.bytesWritten) || result.bytesWritten < 0) throw new Error('Native write returned no byte count');
     return result.bytesWritten;
   }
-  const bunApi = { write, spawn: spawnFactory(nativeChild, timers), Glob: globFactory(nativeGlob), YAML: { parse: Home.parseYAML }, file: fileFactory(fsOperation, bufferApi.Buffer) };
+  const bunApi = { write, spawn: spawnFactory(nativeChild, timers), YAML: { parse: Home.parseYAML }, file: fileFactory(fsOperation, bufferApi.Buffer) };
+  Object.defineProperty(bunApi, 'Glob', {
+    get: ensureBunGlob,
+    set(v) { _lazyGlobCtor = v; Object.defineProperty(bunApi, 'Glob', { value: v, writable: true, enumerable: true, configurable: true }); },
+    enumerable: true,
+    configurable: true,
+  });
   Object.defineProperty(bunApi, 'markdown', {
     get: ensureBunMarkdown,
     set(v) { markdownLoaded = true; markdownModVal = v; Object.defineProperty(bunApi, 'markdown', { value: v, writable: true, enumerable: true, configurable: true }); },

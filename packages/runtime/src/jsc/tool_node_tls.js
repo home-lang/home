@@ -1204,7 +1204,7 @@ globalThis.__home_tool_init_tls = function(deps) {
         // Also of a session that is resumed, which may have been for another name.
         const { checkServerIdentity: check, hostname } = socket[kOptions];
         try {
-          this.verifyError = check(hostname, socket.getPeerCertificate(true)) || undefined;
+          this.verifyError = check(hostname, socket.getPeerCertificate(check !== checkServerIdentity)) || undefined;
         } catch (error) {
           this.verifyError = error;
           return error;

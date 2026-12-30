@@ -771,6 +771,7 @@ globalThis.__home_tool_init_cp_ext = function(deps) {
         let ipcSocket = null;
         let ipcSockPath = null;
         const pendingOut = [];
+        let forkPendingMsgs = 0;
         let ipcConnected = false;
         let recvBuf = '';
 
@@ -843,7 +844,8 @@ globalThis.__home_tool_init_cp_ext = function(deps) {
                   const schedForkIpc = (globalThis.process && typeof globalThis.process.nextTick === 'function')
                     ? globalThis.process.nextTick
                     : queueMicrotask;
-                  schedForkIpc(() => { if (child) child.emit('message', msgToEmit); });
+                  forkPendingMsgs++;
+                  schedForkIpc(() => { forkPendingMsgs--; if (child) child.emit('message', msgToEmit); });
                 }
                 return;
               }
@@ -868,7 +870,8 @@ globalThis.__home_tool_init_cp_ext = function(deps) {
                 const schedForkIpc = (globalThis.process && typeof globalThis.process.nextTick === 'function')
                   ? globalThis.process.nextTick
                   : queueMicrotask;
-                schedForkIpc(() => { if (child) child.emit('message', msgToEmit); });
+                forkPendingMsgs++;
+                schedForkIpc(() => { forkPendingMsgs--; if (child) child.emit('message', msgToEmit); });
               }
               if (pos < b.length) recvChunks.push(pos === 0 ? b : b.subarray(pos));
             });
@@ -891,6 +894,10 @@ globalThis.__home_tool_init_cp_ext = function(deps) {
         child = childProcess.spawn(execPath, [...execArgv, modStr, ...a], o);
 
         if (ipcSockPath && netMod && typeof child.send !== 'function') {
+          child._homeIpcState = {
+            get socket() { return ipcSocket; },
+            get pending() { return forkPendingMsgs; },
+          };
           child.on('exit', () => {
             ipcConnected = false;
             cleanupSock();

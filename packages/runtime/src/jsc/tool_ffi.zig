@@ -887,14 +887,31 @@ fn callNative(
 
 const install_glue = @embedFile("tool_ffi.js");
 
+fn initFfiNative(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    _: usize,
+    _: [*c]const ?*types.JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    const global: *types.JSGlobalObject = @ptrCast(api.JSContextGetGlobalObject(c) orelse return api.JSValueMakeBoolean(c, false));
+    callback.registerCallback(c, global, "__home_tool_ffi_dlopen", dlopenNative);
+    callback.registerCallback(c, global, "__home_tool_ffi_dlsym", dlsymNative);
+    callback.registerCallback(c, global, "__home_tool_ffi_dlclose", dlcloseNative);
+    callback.registerCallback(c, global, "__home_tool_ffi_ptr", ptrNative);
+    callback.registerCallback(c, global, "__home_tool_ffi_read_bytes", readBytesNative);
+    callback.registerCallback(c, global, "__home_tool_ffi_read_scalar", readScalarNative);
+    callback.registerCallback(c, global, "__home_tool_ffi_call", callNative);
+    const res = evaluate.evaluateUtf8Detailed(std.heap.page_allocator, c, install_glue, "home:tool-ffi-install", 1) catch return api.JSValueMakeBoolean(c, false);
+    defer res.deinit(std.heap.page_allocator);
+    return api.JSValueMakeBoolean(c, res.exception == null);
+}
+
 pub fn install(allocator: std.mem.Allocator, ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
-    callback.registerCallback(ctx, global, "__home_tool_ffi_dlopen", dlopenNative);
-    callback.registerCallback(ctx, global, "__home_tool_ffi_dlsym", dlsymNative);
-    callback.registerCallback(ctx, global, "__home_tool_ffi_dlclose", dlcloseNative);
-    callback.registerCallback(ctx, global, "__home_tool_ffi_ptr", ptrNative);
-    callback.registerCallback(ctx, global, "__home_tool_ffi_read_bytes", readBytesNative);
-    callback.registerCallback(ctx, global, "__home_tool_ffi_read_scalar", readScalarNative);
-    callback.registerCallback(ctx, global, "__home_tool_ffi_call", callNative);
-    const res = evaluate.evaluateUtf8Detailed(allocator, ctx, install_glue, "home:tool-ffi-install", 1) catch return;
+    callback.registerCallback(ctx, global, "__home_tool_ffi_init", initFfiNative);
+    const lazy_stub = "(()=>{const b=globalThis.__home_tool_builtins;const init=globalThis.__home_tool_ffi_init;delete globalThis.__home_tool_ffi_init;if(!b||typeof init!=='function')return;let loaded=false,val;const load=()=>{if(!loaded){loaded=true;Object.defineProperty(b,'bun:ffi',{value:undefined,writable:true,enumerable:true,configurable:true});globalThis.__home_tool_ffi_target=b;try{init();}finally{delete globalThis.__home_tool_ffi_target;}val=b['bun:ffi'];}return val;};Object.defineProperty(b,'bun:ffi',{get:load,set(v){loaded=true;val=v;Object.defineProperty(b,'bun:ffi',{value:v,writable:true,enumerable:true,configurable:true});},enumerable:true,configurable:true});})();";
+    const res = evaluate.evaluateUtf8Detailed(allocator, ctx, lazy_stub, null, 1) catch return;
     res.deinit(allocator);
 }

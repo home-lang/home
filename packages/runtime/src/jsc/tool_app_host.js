@@ -4028,6 +4028,7 @@
     let ipcRecvBuf = '';
     const existingIpcEnv = opts.env && opts.env.HOME_IPC_SOCKET;
     const useAdvIpc = opts.serialization === 'advanced';
+    let pendingIpcMsgs = 0;
     if (wantsIpc && !existingIpcEnv) {
       const netMod = builtins['node:net'] || builtins.net;
       const osMod = builtins['node:os'] || builtins.os;
@@ -4098,7 +4099,8 @@
                 const schedIpc = (globalThis.process && typeof globalThis.process.nextTick === 'function')
                   ? globalThis.process.nextTick
                   : queueMicrotask;
-                schedIpc(() => { ee.emit('message', msgToEmit); });
+                pendingIpcMsgs++;
+                schedIpc(() => { pendingIpcMsgs--; ee.emit('message', msgToEmit); });
               }
               return;
             }
@@ -4123,7 +4125,8 @@
               const schedIpc = (globalThis.process && typeof globalThis.process.nextTick === 'function')
                 ? globalThis.process.nextTick
                 : queueMicrotask;
-              schedIpc(() => { ee.emit('message', msgToEmit); });
+              pendingIpcMsgs++;
+              schedIpc(() => { pendingIpcMsgs--; ee.emit('message', msgToEmit); });
             }
             if (pos < b.length) ipcChunks.push(pos === 0 ? b : b.subarray(pos));
           });
@@ -4322,6 +4325,8 @@
     let timeoutTimer = null;
     let onAbort = null;
     let lastKillSig = null;
+    let exitEmitted = false;
+    let deferredClose = null;
     const clearAux = () => {
       if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
       if (opts.signal && onAbort && typeof opts.signal.removeEventListener === 'function') {
@@ -4356,12 +4361,55 @@
         }
         ee.exitCode = code;
         ee.signalCode = sig;
-        ipcConnected = false;
-        if (ee._cleanupIpc) ee._cleanupIpc();
+        const extIpc = ee._homeIpcState;
+        const getIpcSock = () => ipcSocket || (extIpc && extIpc.socket) || null;
+        const getPendingMsgs = () => pendingIpcMsgs + (extIpc ? extIpc.pending : 0);
+        const hadIpc = Boolean((wantsIpc && !existingIpcEnv) || extIpc);
+        const drainIpcSock = (limit) => {
+          if (typeof globalThis.__home_tool_net_pump !== 'function') return;
+          for (let d = 0; d < limit; d++) {
+            const s = getIpcSock();
+            if (!s || s.destroyed || s.readableEnded) break;
+            let bits = 0;
+            try { bits = globalThis.__home_tool_net_pump(); } catch { break; }
+            if (!(bits & 2)) break;
+          }
+        };
+        drainIpcSock(64);
         if (ee.stdin && typeof ee.stdin.destroy === 'function') ee.stdin.destroy();
-        ee.emit('exit', code, sig);
+        const schedExit = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+          ? globalThis.process.nextTick
+          : queueMicrotask;
+        const emitExitNow = () => {
+          drainIpcSock(16);
+          if (getPendingMsgs() > 0) {
+            schedExit(emitExitNow);
+            return;
+          }
+          ipcConnected = false;
+          if (ee._cleanupIpc) ee._cleanupIpc();
+          exitEmitted = true;
+          ee.emit('exit', code, sig);
+          if (deferredClose) {
+            const dc = deferredClose;
+            deferredClose = null;
+            ee.emit('close', dc[0], dc[1]);
+          }
+        };
+        if (hadIpc) {
+          queueMicrotask(() => {
+            drainIpcSock(16);
+            schedExit(emitExitNow);
+          });
+        } else {
+          emitExitNow();
+        }
       },
       _onClose(code, sig) {
+        if (!exitEmitted && ((wantsIpc && !existingIpcEnv) || ee._homeIpcState)) {
+          deferredClose = [code, sig];
+          return;
+        }
         ee.emit('close', code, sig);
       },
     };
