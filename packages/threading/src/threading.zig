@@ -23,6 +23,7 @@ const builtin = @import("builtin");
 
 pub const Thread = @import("thread.zig").Thread;
 pub const ThreadAttr = @import("thread.zig").ThreadAttr;
+pub const lockdep = @import("lockdep.zig");
 pub const Mutex = @import("mutex.zig").Mutex;
 pub const MutexAttr = @import("mutex.zig").MutexAttr;
 pub const StaticMutex = @import("mutex.zig").StaticMutex;

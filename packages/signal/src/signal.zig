@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+pub const sigterm_latch = @import("sigterm_latch.zig");
 
 const is_darwin = builtin.os.tag.isDarwin();
 
