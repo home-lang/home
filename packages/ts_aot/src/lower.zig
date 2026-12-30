@@ -21,6 +21,7 @@ const ir = @import("ir.zig");
 const mg = @import("module_graph.zig");
 const sema_mod = @import("sema.zig");
 const cp_mod = @import("const_pool.zig");
+const TargetTriple = @import("linker_driver.zig").TargetTriple;
 
 const LoopTarget = struct {
     break_bb: ir.BlockId,
@@ -134,6 +135,8 @@ pub const LowerContext = struct {
     graph: *const mg.ModuleGraph,
     sema: *const sema_mod.ProgramSema,
     const_pool: *cp_mod.ConstPool,
+    /// What the program runs on, which need not be what the compiler runs on.
+    target: TargetTriple,
     module_ir: ir.ModuleIr,
     class_has_ctor: std.StringHashMap(bool),
     class_decls: std.StringHashMap(ClassDeclRef),
@@ -157,17 +160,29 @@ pub const LowerContext = struct {
     owned_keys: std.ArrayListUnmanaged([]u8) = .empty,
     anon_fn_counter: u32 = 0,
 
+    /// Lowers a program for the system the compiler runs on.
     pub fn lowerGraph(
         allocator: std.mem.Allocator,
         graph: *const mg.ModuleGraph,
         sema: *const sema_mod.ProgramSema,
         const_pool: *cp_mod.ConstPool,
     ) !ir.ModuleIr {
+        return lowerGraphForTarget(allocator, graph, sema, const_pool, TargetTriple.host());
+    }
+
+    pub fn lowerGraphForTarget(
+        allocator: std.mem.Allocator,
+        graph: *const mg.ModuleGraph,
+        sema: *const sema_mod.ProgramSema,
+        const_pool: *cp_mod.ConstPool,
+        target: TargetTriple,
+    ) !ir.ModuleIr {
         var ctx = LowerContext{
             .allocator = allocator,
             .graph = graph,
             .sema = sema,
             .const_pool = const_pool,
+            .target = target,
             .module_ir = ir.ModuleIr.init(allocator),
             .class_has_ctor = std.StringHashMap(bool).init(allocator),
             .class_decls = std.StringHashMap(ClassDeclRef).init(allocator),
@@ -3704,16 +3719,16 @@ const FnBuilder = struct {
                         }
                     } else if (std.mem.eql(u8, oname, "path")) {
                         if (std.mem.eql(u8, fname, "sep")) {
-                            const sid = try self.ctx.module_ir.addString("/");
+                            const sid = try self.ctx.module_ir.addString(if (self.ctx.target.isWindows()) "\\" else "/");
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
                         }
                         if (std.mem.eql(u8, fname, "delimiter")) {
-                            const sid = try self.ctx.module_ir.addString(":");
+                            const sid = try self.ctx.module_ir.addString(if (self.ctx.target.isWindows()) ";" else ":");
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
                         }
                     } else if (std.mem.eql(u8, oname, "os")) {
                         if (std.mem.eql(u8, fname, "EOL")) {
-                            const sid = try self.ctx.module_ir.addString("\n");
+                            const sid = try self.ctx.module_ir.addString(if (self.ctx.target.isWindows()) "\r\n" else "\n");
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
                         }
                     } else if (std.mem.eql(u8, oname, "process")) {
@@ -11154,4 +11169,29 @@ test "LowerContext lowers template literals, for..of, **, Math.*, string/array m
     defer mod_ir.deinit();
     try mod_ir.verify();
     try testing.expect(mod_ir.functions.items.len >= 5);
+}
+
+test "LowerContext takes path.sep, path.delimiter and os.EOL from the target" {
+    const testing = std.testing;
+    const src =
+        \\import path from "node:path";
+        \\import os from "node:os";
+        \\console.log(path.sep, path.delimiter, os.EOL);
+    ;
+    for (std.enums.values(TargetTriple)) |target| {
+        var graph = try mg.ModuleGraph.loadFromMemory(testing.allocator, "separators.ts", src);
+        defer graph.deinit();
+        var sema = try sema_mod.ProgramSema.analyze(testing.allocator, &graph);
+        defer sema.deinit();
+        var pool = cp_mod.ConstPool.init(testing.allocator);
+        defer pool.deinit();
+        var mod_ir = try LowerContext.lowerGraphForTarget(testing.allocator, &graph, &sema, &pool, target);
+        defer mod_ir.deinit();
+
+        const posix = [_][]const u8{ "/", ":", "\n" };
+        const windows = [_][]const u8{ "\\", ";", "\r\n" };
+        const is_windows = target == .x86_64_windows or target == .aarch64_windows;
+        for (if (is_windows) windows else posix) |text| try testing.expect(mod_ir.string_index.contains(text));
+        for (if (is_windows) posix else windows) |text| try testing.expect(!mod_ir.string_index.contains(text));
+    }
 }

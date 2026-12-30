@@ -215,9 +215,13 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
         return err;
     };
 
+    const link_target = if (target_str) |t|
+        ts_aot.linker_driver.TargetTriple.parse(t) orelse return error.InvalidTargetTriple
+    else
+        ts_aot.linker_driver.TargetTriple.host();
     var pool = ts_aot.const_pool.ConstPool.init(c_alloc);
     defer pool.deinit();
-    var mod_ir = try ts_aot.lower.LowerContext.lowerGraph(c_alloc, &graph, &sema_res, &pool);
+    var mod_ir = try ts_aot.lower.LowerContext.lowerGraphForTarget(c_alloc, &graph, &sema_res, &pool, link_target);
     defer mod_ir.deinit();
     _ = try ts_aot.coroutine_lower.lowerModuleCoroutines(c_alloc, &mod_ir);
 
@@ -253,10 +257,6 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
     }
 
     const out_path = output_path orelse "a.out";
-    const link_target = if (target_str) |t|
-        ts_aot.linker_driver.TargetTriple.parse(t) orelse return error.InvalidTargetTriple
-    else
-        ts_aot.linker_driver.TargetTriple.host();
     const rt_lib_owned = resolveRuntimeArchive(c_alloc, io, link_target);
     defer if (rt_lib_owned) |p| c_alloc.free(p);
 

@@ -53,8 +53,12 @@ pub const TargetTriple = enum {
         };
     }
 
+    pub fn isWindows(self: TargetTriple) bool {
+        return self == .x86_64_windows or self == .aarch64_windows;
+    }
+
     pub fn objExt(self: TargetTriple) []const u8 {
-        return if (self == .x86_64_windows or self == .aarch64_windows) "obj" else "o";
+        return if (self.isWindows()) "obj" else "o";
     }
 };
 
@@ -94,7 +98,7 @@ pub fn computeModuleHashWithSalt(
     source_bytes: []const u8,
 ) [64]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("home-aot-v14\x00");
+    hasher.update("home-aot-v15\x00");
     hasher.update(target.zigTriple());
     hasher.update("\x00");
     hasher.update(@tagName(level));
