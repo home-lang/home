@@ -8434,6 +8434,9 @@ pub const contract_verifier = @import("contract_verifier.zig");
 /// Small-TCB zero-search witness replay oracle, VerifiedUnit gate, @budget, and refinements (RFC 0003).
 pub const witness_oracle = @import("witness_oracle.zig");
 
+/// Zero-cost static capability/effect resolution (`needs`/`provide`, `service`/`layer`, RFC 0003).
+pub const static_capabilities = @import("static_capabilities.zig");
+
 // =============================================================================
 // Tests
 // =============================================================================

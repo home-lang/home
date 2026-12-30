@@ -1622,6 +1622,24 @@ pub const Parser = struct {
         //   `fn name(args) RetType callconv(.C) { ... }`.
         try self.consumeOptionalCallconvSuffix();
 
+        // Contextual static capability row: `needs { Fs, Clock }` (RFC 0003).
+        var needs_clauses = std.ArrayList([]const u8).empty;
+        errdefer needs_clauses.deinit(self.allocator);
+        if (self.check(.Identifier) and std.mem.eql(u8, self.peek().lexeme, "needs")) {
+            const saved = self.current;
+            _ = self.advance();
+            if (self.match(&.{.LeftBrace})) {
+                while (!self.check(.RightBrace) and !self.isAtEnd()) {
+                    const cap_tok = try self.expect(.Identifier, "Expected capability name inside 'needs { ... }'");
+                    try needs_clauses.append(self.allocator, cap_tok.lexeme);
+                    if (!self.match(&.{.Comma})) break;
+                }
+                _ = try self.expect(.RightBrace, "Expected '}' after 'needs' capabilities");
+            } else {
+                self.current = saved;
+            }
+        }
+
         // Parse contract clauses: interleaved `requires` (preconditions) and
         // `ensures` (postconditions) in any order.
         var requires_clauses = std.ArrayList(ast.ContractClause).empty;
@@ -1752,9 +1770,10 @@ pub const Parser = struct {
             ast.SourceLocation.fromToken(name_token),
         );
 
-        // Set contract clauses and where bounds
+        // Set contract clauses, static capabilities, and where bounds
         fn_decl.requires_clauses = try requires_clauses.toOwnedSlice(self.allocator);
         fn_decl.ensures_clauses = try ensures_clauses.toOwnedSlice(self.allocator);
+        fn_decl.needs_clauses = try needs_clauses.toOwnedSlice(self.allocator);
         fn_decl.where_clauses = try where_clauses.toOwnedSlice(self.allocator);
         fn_decl.is_forward_decl = is_forward_decl;
         fn_decl.is_extern = is_extern;

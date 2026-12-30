@@ -2462,6 +2462,8 @@ pub const FnDecl = struct {
     /// Postconditions that must hold on function exit (ensures clauses)
     /// In ensures clauses, |result| binds the return value
     ensures_clauses: []const ContractClause = &.{},
+    /// Declared static capabilities (`fn f() needs { Fs, Clock }`, RFC 0003)
+    needs_clauses: []const []const u8 = &.{},
     /// Generic where-clause bounds (`where T: Display + Clone, U: Eq`)
     where_clauses: []const WhereBound = &.{},
 
@@ -2567,6 +2569,9 @@ pub const Program = struct {
                 }
                 if (decl.ensures_clauses.len > 0) {
                     allocator.free(decl.ensures_clauses);
+                }
+                if (decl.needs_clauses.len > 0) {
+                    allocator.free(decl.needs_clauses);
                 }
                 for (decl.where_clauses) |wc| {
                     if (wc.trait_bounds.len > 0) allocator.free(wc.trait_bounds);
