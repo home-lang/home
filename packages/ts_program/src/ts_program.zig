@@ -21,6 +21,7 @@ const builtin = @import("builtin");
 const ts_driver = @import("ts_driver");
 const ts_lexer = @import("ts_lexer");
 const ts_resolver = @import("ts_resolver");
+const slash_path = ts_resolver.slash_path;
 const ts_cache = @import("ts_cache");
 const tsconfig_mod = @import("tsconfig");
 const hir_mod_ns = @import("hir");
@@ -3376,7 +3377,7 @@ pub const Program = struct {
         else
             "";
         if (std.fs.path.dirname(anchor)) |dir| {
-            if (dir.len != 0) return std.fs.path.join(gpa, &.{ dir, "__inferred type names__.ts" });
+            if (dir.len != 0) return slash_path.join(gpa, &.{ dir, "__inferred type names__.ts" });
         }
         return gpa.dupe(u8, "__inferred type names__.ts");
     }
@@ -5257,7 +5258,7 @@ pub const Program = struct {
 
     fn resolveProgramRelativeModulePath(gpa: std.mem.Allocator, from_path: []const u8, spec: []const u8) ProgramError![]u8 {
         const dir = std.fs.path.dirname(from_path) orelse "";
-        return std.fs.path.resolve(gpa, &[_][]const u8{ dir, spec }) catch return error.OutOfMemory;
+        return slash_path.resolve(gpa, &[_][]const u8{ dir, spec }) catch return error.OutOfMemory;
     }
 
     fn programModulePathMatches(candidate: []const u8, target_path: []const u8) bool {
@@ -6597,7 +6598,7 @@ pub const Program = struct {
         if (std.fs.path.isAbsolute(raw)) return normalizeProgramPath(gpa, raw);
         const cwd = std.process.currentPathAlloc(std.Options.debug_io, gpa) catch return normalizeProgramPath(gpa, raw);
         defer gpa.free(cwd);
-        const joined = try std.fs.path.join(gpa, &.{ cwd, raw });
+        const joined = try slash_path.join(gpa, &.{ cwd, raw });
         defer gpa.free(joined);
         return normalizeProgramPath(gpa, joined);
     }
@@ -6861,7 +6862,7 @@ pub const Program = struct {
 
     fn resolveConfigRelativePath(self: *Program, config_dir: []const u8, raw: []const u8) ProgramError![]u8 {
         if (std.fs.path.isAbsolute(raw)) return normalizeProgramPath(self.gpa, raw);
-        const joined = try std.fs.path.join(self.gpa, &.{ config_dir, raw });
+        const joined = try slash_path.join(self.gpa, &.{ config_dir, raw });
         defer self.gpa.free(joined);
         return normalizeProgramPath(self.gpa, joined);
     }
@@ -6870,7 +6871,8 @@ pub const Program = struct {
         var parts: std.ArrayListUnmanaged([]const u8) = .empty;
         defer parts.deinit(gpa);
         const absolute = std.mem.startsWith(u8, raw, "/");
-        var it = std.mem.splitScalar(u8, raw, '/');
+        // Options given on the command line can hold native separators.
+        var it = std.mem.splitAny(u8, raw, if (builtin.os.tag == .windows) "/\\" else "/");
         while (it.next()) |part| {
             if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
             if (std.mem.eql(u8, part, "..") and parts.items.len != 0) {
@@ -8156,15 +8158,15 @@ pub const Program = struct {
             const nm = if (dir.len == 0)
                 try self.gpa.dupe(u8, "node_modules")
             else
-                try std.fs.path.join(self.gpa, &.{ dir, "node_modules" });
+                try slash_path.join(self.gpa, &.{ dir, "node_modules" });
             defer self.gpa.free(nm);
-            const at_types = try std.fs.path.join(self.gpa, &.{ nm, "@types" });
+            const at_types = try slash_path.join(self.gpa, &.{ nm, "@types" });
             defer self.gpa.free(at_types);
             try self.collectTypeLibraryNamesFromRoot(at_types, names, seen);
 
-            if (dir.len == 0 or std.mem.eql(u8, dir, "/")) break;
-            const parent = std.fs.path.dirname(dir) orelse "";
-            if (std.mem.eql(u8, parent, dir)) break;
+            // Above a root such as `/` or `C:/` is nothing, not the current directory.
+            const parent = std.fs.path.dirname(dir) orelse if (std.fs.path.isAbsolute(dir)) break else "";
+            if (dir.len == 0 or std.mem.eql(u8, parent, dir)) break;
             dir = parent;
         }
     }
@@ -8183,7 +8185,7 @@ pub const Program = struct {
         for (entries) |entry| {
             if (!entry.is_dir or entry.name.len == 0 or entry.name[0] == '.') continue;
             if (entry.name[0] == '@') {
-                const scope_root = try std.fs.path.join(self.gpa, &.{ root, entry.name });
+                const scope_root = try slash_path.join(self.gpa, &.{ root, entry.name });
                 defer self.gpa.free(scope_root);
                 try self.collectScopedTypeLibraryNames(scope_root, entry.name, names, seen);
                 continue;
@@ -8466,7 +8468,7 @@ pub const Program = struct {
     }
 
     fn directoryHasFile(self: *Program, directory: []const u8, file_name: []const u8) error{OutOfMemory}!bool {
-        const path = try std.fs.path.join(self.gpa, &.{ directory, file_name });
+        const path = try slash_path.join(self.gpa, &.{ directory, file_name });
         defer self.gpa.free(path);
         return self.resolver.fs.fileExists(path);
     }
@@ -8484,14 +8486,14 @@ pub const Program = struct {
             if (std.fs.path.isAbsolute(real)) dir = real;
         }
         while (true) {
-            const package = try std.fs.path.join(self.gpa, &.{ dir, "node_modules/typescript/package.json" });
+            const package = try slash_path.join(self.gpa, &.{ dir, "node_modules/typescript/package.json" });
             defer self.gpa.free(package);
             if (self.resolver.fs.fileExists(package)) {
                 const canonical = self.resolver.fs.realpath(self.gpa, package) catch try self.gpa.dupe(u8, package);
                 defer self.gpa.free(canonical);
                 const package_dir = std.fs.path.dirname(canonical) orelse return null;
-                const legacy_lib = try std.fs.path.join(self.gpa, &.{ package_dir, "lib" });
-                const marker = std.fs.path.join(self.gpa, &.{ legacy_lib, "lib.d.ts" }) catch |err| {
+                const legacy_lib = try slash_path.join(self.gpa, &.{ package_dir, "lib" });
+                const marker = slash_path.join(self.gpa, &.{ legacy_lib, "lib.d.ts" }) catch |err| {
                     self.gpa.free(legacy_lib);
                     return err;
                 };
@@ -8522,12 +8524,12 @@ pub const Program = struct {
                 defer self.gpa.free(platform_package);
                 var platform_dir = package_dir;
                 while (true) {
-                    const candidate = try std.fs.path.join(self.gpa, &.{ platform_dir, platform_package });
+                    const candidate = try slash_path.join(self.gpa, &.{ platform_dir, platform_package });
                     defer self.gpa.free(candidate);
                     if (self.resolver.fs.fileExists(candidate)) {
                         const real = self.resolver.fs.realpath(self.gpa, candidate) catch try self.gpa.dupe(u8, candidate);
                         defer self.gpa.free(real);
-                        return try std.fs.path.join(self.gpa, &.{ std.fs.path.dirname(real) orelse return null, "lib" });
+                        return try slash_path.join(self.gpa, &.{ std.fs.path.dirname(real) orelse return null, "lib" });
                     }
                     const parent = std.fs.path.dirname(platform_dir) orelse "";
                     if (platform_dir.len == 0 or std.mem.eql(u8, parent, platform_dir)) break;
@@ -8553,7 +8555,7 @@ pub const Program = struct {
         if (file_name.len == 0) return null;
         const library_path = if (default_library_path.len != 0) default_library_path else self.installed_library_path orelse "";
         if (library_path.len != 0) {
-            const candidate = try std.fs.path.join(self.gpa, &.{ library_path, file_name });
+            const candidate = try slash_path.join(self.gpa, &.{ library_path, file_name });
             if (self.resolver.fs.fileExists(candidate)) return candidate;
             self.gpa.free(candidate);
             return null;
@@ -8563,12 +8565,11 @@ pub const Program = struct {
             const candidate = if (dir.len == 0)
                 try self.gpa.dupe(u8, file_name)
             else
-                try std.fs.path.join(self.gpa, &.{ dir, file_name });
+                try slash_path.join(self.gpa, &.{ dir, file_name });
             if (self.resolver.fs.fileExists(candidate)) return candidate;
             self.gpa.free(candidate);
-            if (dir.len == 0 or std.mem.eql(u8, dir, "/")) break;
-            const parent = std.fs.path.dirname(dir) orelse "";
-            if (std.mem.eql(u8, parent, dir)) break;
+            const parent = std.fs.path.dirname(dir) orelse if (std.fs.path.isAbsolute(dir)) break else "";
+            if (dir.len == 0 or std.mem.eql(u8, parent, dir)) break;
             dir = parent;
         }
         return null;

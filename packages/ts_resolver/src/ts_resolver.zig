@@ -34,6 +34,7 @@ const std = @import("std");
 pub const FileNameContext = @import("filename_case").Context;
 pub const native_file_names = @import("native_file_names.zig");
 pub const root_inputs = @import("root_inputs.zig");
+pub const slash_path = @import("slash_path.zig");
 
 /// Owned by the calling solution revision. Consumers resolve a referenced
 /// project's source imports through its published declaration boundary.
@@ -308,7 +309,8 @@ pub const FileSystem = struct {
         readFile: *const fn (self: *anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8,
         /// Lists immediate directory entries. Caller frees with `freeDirEntries`.
         readDir: *const fn (self: *anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]DirEntry,
-        /// Returns the filesystem real path. Caller frees.
+        /// Returns the filesystem real path. Caller frees. A host may return
+        /// native separators; `FileSystem.realpath` replaces them.
         realpath: *const fn (self: *anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8,
     };
 
@@ -330,7 +332,7 @@ pub const FileSystem = struct {
         return self.vtable.readDir(self.ptr, gpa, path);
     }
     pub fn realpath(self: FileSystem, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8 {
-        return self.vtable.realpath(self.ptr, gpa, path);
+        return slash_path.normalize(try self.vtable.realpath(self.ptr, gpa, path));
     }
 
     pub fn freeDirEntries(gpa: std.mem.Allocator, entries: []DirEntry) void {
@@ -1019,7 +1021,7 @@ pub const Resolver = struct {
 
     fn traceDisplayPath(self: *Resolver, path: []const u8) []const u8 {
         if (self.config.trace_cwd.len == 0 or std.fs.path.isAbsolute(path)) return path;
-        return std.fs.path.resolve(self.arena.allocator(), &.{ self.config.trace_cwd, path }) catch path;
+        return slash_path.resolve(self.arena.allocator(), &.{ self.config.trace_cwd, path }) catch path;
     }
 
     /// `resolveImpl` plus the TS6086/6089/6090 banner traces. Separated

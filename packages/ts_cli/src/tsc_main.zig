@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 const ts_cli = @import("ts_cli");
 const ts_program = @import("ts_program");
 const ts_resolver = @import("ts_resolver");
+const slash_path = ts_resolver.slash_path;
 const ts_driver = @import("ts_driver");
 const bundled_libraries = ts_driver.bundled_libraries;
 const ts_diagnostics = @import("ts_diagnostics");
@@ -397,9 +398,9 @@ fn expandResponseFiles(
 /// holding `tsconfig.json`. `arena`-owned.
 fn resolveConfigPath(arena: std.mem.Allocator, base_dir: []const u8, ref: []const u8) ![]u8 {
     if (std.mem.endsWith(u8, ref, ".json")) {
-        return std.fs.path.resolve(arena, &.{ base_dir, ref });
+        return slash_path.resolve(arena, &.{ base_dir, ref });
     }
-    return std.fs.path.resolve(arena, &.{ base_dir, ref, "tsconfig.json" });
+    return slash_path.resolve(arena, &.{ base_dir, ref, "tsconfig.json" });
 }
 
 /// Built project-reference graph: parallel `nodes` (for `topoSortProjects`)
@@ -503,24 +504,24 @@ fn projectBuildInfoFilePath(arena: std.mem.Allocator, cfg_path: []const u8, cfg:
     const project_dir = std.fs.path.dirname(cfg_path) orelse ".";
     if (co.ts_buildinfo_file) |p| {
         if (std.fs.path.isAbsolute(p)) return try arena.dupe(u8, p);
-        return try std.fs.path.resolve(arena, &.{ project_dir, p });
+        return try slash_path.resolve(arena, &.{ project_dir, p });
     }
 
     const cfg_basename = std.fs.path.basename(cfg_path);
     const stem_len = std.mem.lastIndexOfScalar(u8, cfg_basename, '.') orelse cfg_basename.len;
     const buildinfo_basename = try std.fmt.allocPrint(arena, "{s}.tsbuildinfo", .{cfg_basename[0..stem_len]});
     if (co.out_dir) |out_dir| {
-        const output = try std.fs.path.resolve(arena, &.{ project_dir, out_dir });
+        const output = try slash_path.resolve(arena, &.{ project_dir, out_dir });
         if (co.root_dir) |root_dir| {
             const cwd = try std.process.currentPathAlloc(std.Options.debug_io, arena);
-            const root = try std.fs.path.resolve(arena, &.{ project_dir, root_dir });
-            const config_output = try std.fs.path.resolve(arena, &.{ project_dir, buildinfo_basename });
-            const relative = try std.fs.path.relative(arena, cwd, null, root, config_output);
-            return try std.fs.path.resolve(arena, &.{ output, relative });
+            const root = try slash_path.resolve(arena, &.{ project_dir, root_dir });
+            const config_output = try slash_path.resolve(arena, &.{ project_dir, buildinfo_basename });
+            const relative = try slash_path.relative(arena, cwd, root, config_output);
+            return try slash_path.resolve(arena, &.{ output, relative });
         }
-        return try std.fs.path.resolve(arena, &.{ output, buildinfo_basename });
+        return try slash_path.resolve(arena, &.{ output, buildinfo_basename });
     }
-    return try std.fs.path.resolve(arena, &.{ project_dir, buildinfo_basename });
+    return try slash_path.resolve(arena, &.{ project_dir, buildinfo_basename });
 }
 
 fn referencedProjectMustBeCompositeDiagnostic(gpa: std.mem.Allocator, ref_path: []const u8) ![]const u8 {
@@ -690,7 +691,7 @@ fn renderResolvedConfigJson(
         const abs_cfg = if (std.fs.path.isAbsolute(c.file_path))
             c.file_path
         else
-            try std.fs.path.resolve(arena, &.{ cwd, c.file_path });
+            try slash_path.resolve(arena, &.{ cwd, c.file_path });
         break :blk std.fs.path.dirname(abs_cfg) orelse cwd;
     } else cwd;
 
@@ -897,8 +898,8 @@ fn renderResolvedConfigJson(
         const abs_file = if (std.fs.path.isAbsolute(raw_file))
             raw_file
         else
-            try std.fs.path.resolve(arena, &.{ cwd, raw_file });
-        const rel = try std.fs.path.relative(arena, cwd, null, config_dir, abs_file);
+            try slash_path.resolve(arena, &.{ cwd, raw_file });
+        const rel = try slash_path.relative(arena, cwd, config_dir, abs_file);
         const formatted = try showConfigRelPath(arena, rel);
         try resolved_files.append(arena, formatted);
     }
@@ -918,13 +919,13 @@ fn renderResolvedConfigJson(
             if (!is_empty_container) {
                 var def_ex: std.ArrayListUnmanaged([]const u8) = .empty;
                 if (c.compiler_options.out_dir) |od| {
-                    const abs_od = if (std.fs.path.isAbsolute(od)) od else try std.fs.path.resolve(arena, &.{ config_dir, od });
+                    const abs_od = if (std.fs.path.isAbsolute(od)) od else try slash_path.resolve(arena, &.{ config_dir, od });
                     const norm_od = try arena.dupe(u8, abs_od);
                     std.mem.replaceScalar(u8, norm_od, '\\', '/');
                     try def_ex.append(arena, norm_od);
                 }
                 if (c.compiler_options.declaration_dir) |dd| {
-                    const abs_dd = if (std.fs.path.isAbsolute(dd)) dd else try std.fs.path.resolve(arena, &.{ config_dir, dd });
+                    const abs_dd = if (std.fs.path.isAbsolute(dd)) dd else try slash_path.resolve(arena, &.{ config_dir, dd });
                     const norm_dd = try arena.dupe(u8, abs_dd);
                     std.mem.replaceScalar(u8, norm_dd, '\\', '/');
                     var dup = false;
@@ -1331,7 +1332,7 @@ const ProjectBuildState = struct {
     fn track(self: *ProjectBuildState, path: []const u8) !void {
         if (self.paths.contains(path)) return;
         const allocator = self.arena.allocator();
-        const absolute = try std.fs.path.resolve(allocator, &.{path});
+        const absolute = try slash_path.resolve(allocator, &.{path});
         try self.paths.put(allocator, absolute, {});
     }
 
@@ -1729,7 +1730,7 @@ fn restoreSolutionBuildInfoInterests(gpa: std.mem.Allocator, arena: std.mem.Allo
     var info = ts_emit.tsbuildinfo.read(gpa, bytes) catch return;
     defer info.deinit(gpa);
     for (info.file_names) |name| {
-        const path = try std.fs.path.resolve(arena, &.{ std.fs.path.dirname(info_path) orelse ".", name });
+        const path = try slash_path.resolve(arena, &.{ std.fs.path.dirname(info_path) orelse ".", name });
         try state.track(path);
     }
 }
@@ -1744,10 +1745,10 @@ fn collectSolutionReferenceRedirects(gpa: std.mem.Allocator, arena: std.mem.Allo
     var configs: std.ArrayListUnmanaged(ts_resolver.ProjectReferenceConfig) = .empty;
     var roots: std.ArrayListUnmanaged([]const u8) = .empty;
     const cfg_abs = if (cfg.file_path.len > 0 and std.fs.path.isAbsolute(cfg.file_path))
-        try std.fs.path.resolve(arena, &.{cfg.file_path})
+        try slash_path.resolve(arena, &.{cfg.file_path})
     else blk: {
         const cwd = try std.process.currentPathAlloc(std.Options.debug_io, arena);
-        break :blk try std.fs.path.resolve(arena, &.{ cwd, if (cfg.file_path.len > 0) cfg.file_path else "tsconfig.json" });
+        break :blk try slash_path.resolve(arena, &.{ cwd, if (cfg.file_path.len > 0) cfg.file_path else "tsconfig.json" });
     };
     const cfg_dir = std.fs.path.dirname(cfg_abs) orelse "/";
     for (cfg.references) |reference| try roots.append(arena, try resolveConfigPath(arena, cfg_dir, reference));
@@ -1771,7 +1772,7 @@ fn collectSolutionReferenceRedirects(gpa: std.mem.Allocator, arena: std.mem.Allo
         const ref_co = reference.compiler_options;
         const ref_base_url: []const u8 = if (ref_co.base_url) |base_url| blk: {
             if (std.fs.path.isAbsolute(base_url) or reference.file_path.len == 0) break :blk base_url;
-            break :blk std.fs.path.resolve(arena, &.{ directory, base_url }) catch base_url;
+            break :blk slash_path.resolve(arena, &.{ directory, base_url }) catch base_url;
         } else "";
         const ref_paths = if (ref_co.paths) |paths|
             ts_resolver.Config.pathEntriesFromParallel(arena, paths.patterns, paths.substitutions) catch &.{}
@@ -1842,7 +1843,7 @@ fn collectTransitiveNoEmitReferenceDiagnostics(
         const child = child_configs[index] orelse continue;
         const disables_emit = no_emit_override orelse (child.compiler_options.no_emit == true);
         if (!disables_emit) continue;
-        const target = try std.fs.path.resolve(arena, &.{ directory, reference });
+        const target = try slash_path.resolve(arena, &.{ directory, reference });
         const message = try std.fmt.allocPrint(gpa, "Referenced project '{s}' may not disable emit.", .{target});
         out.append(gpa, .{
             .file_path = abs_cfg_path,
@@ -1893,7 +1894,7 @@ fn appendProjectReferenceDiagnostics(
         null;
 
     for (cfg.references, 0..) |reference, index| {
-        const ref_target = try std.fs.path.resolve(arena, &.{ abs_dir, reference });
+        const ref_target = try slash_path.resolve(arena, &.{ abs_dir, reference });
         const ref_cfg_path = try resolveConfigPath(arena, abs_dir, reference);
         if (config_watcher) |w| try w.track(ref_cfg_path);
         const ref_loc = if (index < cfg.reference_locations.len) cfg.reference_locations[index] else null;
@@ -2637,9 +2638,9 @@ fn changedSolutionReference(gpa: std.mem.Allocator, arena: std.mem.Allocator, cf
     for (cfg.references) |reference| {
         const project = try resolveConfigPath(arena, directory, reference);
         const prefix = try std.fmt.allocPrint(arena, "{s}/", .{std.fs.path.dirname(project) orelse "."});
-        if (std.mem.startsWith(u8, changed_path, prefix)) return try std.fs.path.resolve(arena, &.{ directory, reference });
+        if (std.mem.startsWith(u8, changed_path, prefix)) return try slash_path.resolve(arena, &.{ directory, reference });
         for (config.project_reference_redirects) |redirect| {
-            if (std.mem.eql(u8, redirect.output, changed_path) and std.mem.startsWith(u8, redirect.source, prefix)) return try std.fs.path.resolve(arena, &.{ directory, reference });
+            if (std.mem.eql(u8, redirect.output, changed_path) and std.mem.startsWith(u8, redirect.source, prefix)) return try slash_path.resolve(arena, &.{ directory, reference });
         }
     }
     return try arena.dupe(u8, changed_path);
@@ -3276,7 +3277,7 @@ fn resolveOutputDirectory(
 ) !?[]const u8 {
     if (override) |path| return path;
     const path = configured orelse return null;
-    return try std.fs.path.resolve(arena, &.{ std.fs.path.dirname(config_path) orelse ".", path });
+    return try slash_path.resolve(arena, &.{ std.fs.path.dirname(config_path) orelse ".", path });
 }
 
 fn hostUseCaseSensitiveFileNames() bool {
@@ -3305,7 +3306,7 @@ fn resolverConfigFromConfig(
             resolver_config.base_url = base_url;
         } else {
             const project_dir = std.fs.path.dirname(cfg.file_path) orelse ".";
-            resolver_config.base_url = try std.fs.path.resolve(arena, &.{ project_dir, base_url });
+            resolver_config.base_url = try slash_path.resolve(arena, &.{ project_dir, base_url });
         }
     }
     if (cfg.paths_base_path) |paths_base| {
@@ -3337,7 +3338,7 @@ fn resolverConfigFromConfig(
                 out_roots[idx] = if (root.len == 0 or std.fs.path.isAbsolute(root))
                     root
                 else
-                    try std.fs.path.resolve(arena, &.{ project_dir, root });
+                    try slash_path.resolve(arena, &.{ project_dir, root });
             }
             resolver_config.type_roots = out_roots;
         }
@@ -4299,7 +4300,7 @@ fn incrementalProgramCanSkip(gpa: std.mem.Allocator, arena: std.mem.Allocator, p
         // graph resolver requires an absolute path; missing lookup candidates
         // are watch interests, not loaded configuration freshness inputs.
         const cwd = std.process.currentPathAlloc(std.Options.debug_io, arena) catch return false;
-        const absolute = std.fs.path.resolve(arena, &.{ cwd, cfg.file_path }) catch return false;
+        const absolute = slash_path.resolve(arena, &.{ cwd, cfg.file_path }) catch return false;
         const resolved = ts_program.config_graph.resolve(gpa, arena, fs.fs(), absolute) catch return false;
         if (resolved.failure != null) return false;
         for (resolved.loaded_dependencies) |dependency| {
@@ -5001,7 +5002,7 @@ fn packageTypeCanAffectPath(file_path: []const u8) bool {
 fn nearestPackageJson(gpa: std.mem.Allocator, fs: ts_resolver.FileSystem, file_path: []const u8) !?[]u8 {
     var dir = std.fs.path.dirname(file_path) orelse return null;
     while (true) {
-        const candidate = try std.fs.path.join(gpa, &.{ dir, "package.json" });
+        const candidate = try slash_path.join(gpa, &.{ dir, "package.json" });
         if (fs.fileExists(candidate)) return candidate;
         gpa.free(candidate);
         const parent = std.fs.path.dirname(dir) orelse return null;
@@ -5679,9 +5680,9 @@ fn printCompositeProjectFileListDiagnosticsTracked(
                     const imp = prog.fileById(r.importer);
                     if (!imp.present) return;
                     const imp_abs = if (std.fs.path.isAbsolute(imp.path))
-                        try std.fs.path.resolve(alloc, &.{imp.path})
+                        try slash_path.resolve(alloc, &.{imp.path})
                     else
-                        try std.fs.path.resolve(alloc, &.{ diag_paths.directory, imp.path });
+                        try slash_path.resolve(alloc, &.{ diag_paths.directory, imp.path });
                     const line = switch (r.kind) {
                         .import => blk: {
                             const spec_q = try formatImportSpecifierQuoted(alloc, imp.source, r.specifier_text);
@@ -6019,7 +6020,7 @@ pub const LspProject = struct {
         else blk: {
             const cwd = try std.process.currentPathAlloc(std.Options.debug_io, self.gpa);
             defer self.gpa.free(cwd);
-            break :blk try std.fs.path.resolve(self.gpa, &.{ cwd, config_path });
+            break :blk try slash_path.resolve(self.gpa, &.{ cwd, config_path });
         };
         defer self.gpa.free(absolute);
         const uri = try std.fmt.allocPrint(self.gpa, "file://{s}", .{absolute});
@@ -6182,7 +6183,7 @@ pub const LspProject = struct {
             if (std.fs.path.isAbsolute(path)) break :blk path;
             const cwd = try std.process.currentPathAlloc(std.Options.debug_io, self.gpa);
             defer self.gpa.free(cwd);
-            owned_config_path = try std.fs.path.resolve(self.gpa, &.{ cwd, path });
+            owned_config_path = try slash_path.resolve(self.gpa, &.{ cwd, path });
             break :blk owned_config_path.?;
         } else null;
         var config_changed = false;
@@ -6316,7 +6317,7 @@ fn expandConfigDirForFile(arena: std.mem.Allocator, cfg: *tsconfig_mod.TsConfig)
         cfg.file_path
     else blk: {
         const cwd = std.process.currentPathAlloc(std.Options.debug_io, arena) catch return;
-        break :blk try std.fs.path.resolve(arena, &.{ cwd, cfg.file_path });
+        break :blk try slash_path.resolve(arena, &.{ cwd, cfg.file_path });
     };
     const dir = std.fs.path.dirname(absolute) orelse "/";
     try tsconfig_mod.expandConfigDir(arena, cfg, dir);
@@ -6353,7 +6354,7 @@ fn resolveConfigExtendsTracked(
             error.OutOfMemory => return error.OutOfMemory,
             else => return cfg,
         };
-        break :blk try std.fs.path.resolvePosix(arena, &.{ cwd, path });
+        break :blk try slash_path.resolve(arena, &.{ cwd, path });
     };
     const resolution = try ts_program.config_graph.resolve(gpa, arena, fs_impl.fs(), absolute);
     if (watcher) |config_watcher| config_watcher.trackMany(resolution.dependencies) catch {};
@@ -7512,9 +7513,9 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
     // TS5058).
     if (if (opts.watch and watch_session.reloading) null else explicit_project) |proj| {
         const cwd_for_proj = try std.process.currentPathAlloc(std.Options.debug_io, cfg_arena.allocator());
-        const resolved_proj = try std.fs.path.resolve(cfg_arena.allocator(), &.{ cwd_for_proj, proj });
+        const resolved_proj = try slash_path.resolve(cfg_arena.allocator(), &.{ cwd_for_proj, proj });
         if (directoryExistsOnDisk(gpa, proj)) {
-            const candidate = try std.fs.path.resolve(cfg_arena.allocator(), &.{ resolved_proj, "tsconfig.json" });
+            const candidate = try slash_path.resolve(cfg_arena.allocator(), &.{ resolved_proj, "tsconfig.json" });
             if (!fileExistsOnDisk(gpa, candidate)) {
                 const msg = try cannotFindTsConfigAtCurrentDirectoryDiagnostic(gpa, candidate);
                 defer gpa.free(msg);
@@ -7552,7 +7553,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
     if (opts.init_config) {
         if (fileExistsOnDisk(gpa, "tsconfig.json")) {
             const cwd = std.process.currentPathAlloc(std.Options.debug_io, cfg_arena.allocator()) catch ".";
-            const raw_abs = std.fs.path.join(cfg_arena.allocator(), &.{ cwd, "tsconfig.json" }) catch "tsconfig.json";
+            const raw_abs = slash_path.join(cfg_arena.allocator(), &.{ cwd, "tsconfig.json" }) catch "tsconfig.json";
             const norm_abs = normalizedMapSlashes(cfg_arena.allocator(), raw_abs) catch raw_abs;
             const msg = ts_cli.tsconfigAlreadyDefinedDiagnostic(gpa, norm_abs) catch std.process.exit(1);
             defer gpa.free(msg);
@@ -7631,7 +7632,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
         const read_source: ?[]const u8 = RealFs.read(gpa, path) catch |err| blk: {
             if (opts.watch) {
                 const cwd = try std.process.currentPathAlloc(std.Options.debug_io, cfg_arena.allocator());
-                const absolute = try std.fs.path.resolve(cfg_arena.allocator(), &.{ cwd, path });
+                const absolute = try slash_path.resolve(cfg_arena.allocator(), &.{ cwd, path });
                 const msg = try std.fmt.allocPrint(gpa, "error TS5083: Cannot read file '{s}'.", .{absolute});
                 defer gpa.free(msg);
                 printPlainGlobalDiagnostic(gpa, msg, cli_pretty);
@@ -7720,10 +7721,10 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
     if (loaded_cfg) |*cfg| {
         if (cfg.compiler_options.incremental != null or cfg.compiler_options.composite == true or cfg.compiler_options.ts_buildinfo_file != null) {
             const cwd = try std.process.currentPathAlloc(std.Options.debug_io, cfg_arena.allocator());
-            if (cfg.file_path.len != 0) cfg.file_path = try std.fs.path.resolve(cfg_arena.allocator(), &.{ cwd, cfg.file_path });
+            if (cfg.file_path.len != 0) cfg.file_path = try slash_path.resolve(cfg_arena.allocator(), &.{ cwd, cfg.file_path });
             for (input_files.items) |*path| {
                 if (std.fs.path.isAbsolute(path.*)) continue;
-                const absolute = try std.fs.path.resolve(gpa, &.{ cwd, path.* });
+                const absolute = try slash_path.resolve(gpa, &.{ cwd, path.* });
                 try owned_paths.append(gpa, absolute);
                 path.* = absolute;
             }
@@ -7746,7 +7747,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
             var validate_cfg = c;
             if (c.file_path.len != 0 and !std.fs.path.isAbsolute(c.file_path)) {
                 const cwd = try std.process.currentPathAlloc(std.Options.debug_io, cfg_arena.allocator());
-                validate_cfg.file_path = try std.fs.path.resolve(cfg_arena.allocator(), &.{ cwd, c.file_path });
+                validate_cfg.file_path = try slash_path.resolve(cfg_arena.allocator(), &.{ cwd, c.file_path });
             }
             var diags = try validate_cfg.validate(gpa);
             try locateIncrementalDiagnostics(gpa, cfg_arena.allocator(), cfg_src, diags, opts.declaration == null);
@@ -7794,7 +7795,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
                 const abs_cfg_path = if (c.file_path.len == 0 or std.fs.path.isAbsolute(c.file_path))
                     c.file_path
                 else
-                    try std.fs.path.resolve(cfg_arena.allocator(), &.{ cwd, c.file_path });
+                    try slash_path.resolve(cfg_arena.allocator(), &.{ cwd, c.file_path });
                 var err_count = pending_config_summary.count;
                 const is_container = isSolutionContainerConfig(c);
                 var empty_diags: std.ArrayListUnmanaged(tsconfig_mod.ValidationDiagnostic) = .empty;
@@ -7896,10 +7897,10 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
     if (loaded_cfg) |*cfg| {
         if (opts.out_dir != null or opts.root_dir != null or opts.declaration_dir != null or opts.ts_buildinfo_file != null or opts.type_roots != null) {
             const cwd = try std.process.currentPathAlloc(std.Options.debug_io, cfg_arena.allocator());
-            if (opts.out_dir) |dir| cfg.compiler_options.out_dir = try std.fs.path.resolve(cfg_arena.allocator(), &.{ cwd, dir });
-            if (opts.root_dir) |dir| cfg.compiler_options.root_dir = try std.fs.path.resolve(cfg_arena.allocator(), &.{ cwd, dir });
-            if (opts.declaration_dir) |dir| cfg.compiler_options.declaration_dir = try std.fs.path.resolve(cfg_arena.allocator(), &.{ cwd, dir });
-            if (opts.ts_buildinfo_file) |path| cfg.compiler_options.ts_buildinfo_file = try std.fs.path.resolve(cfg_arena.allocator(), &.{ cwd, path });
+            if (opts.out_dir) |dir| cfg.compiler_options.out_dir = try slash_path.resolve(cfg_arena.allocator(), &.{ cwd, dir });
+            if (opts.root_dir) |dir| cfg.compiler_options.root_dir = try slash_path.resolve(cfg_arena.allocator(), &.{ cwd, dir });
+            if (opts.declaration_dir) |dir| cfg.compiler_options.declaration_dir = try slash_path.resolve(cfg_arena.allocator(), &.{ cwd, dir });
+            if (opts.ts_buildinfo_file) |path| cfg.compiler_options.ts_buildinfo_file = try slash_path.resolve(cfg_arena.allocator(), &.{ cwd, path });
             if (opts.type_roots != null) {
                 if (cfg.compiler_options.type_roots) |roots| {
                     const resolved = try cfg_arena.allocator().alloc([]const u8, roots.len);
@@ -7907,7 +7908,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
                         resolved[idx] = if (root.len == 0 or std.fs.path.isAbsolute(root))
                             root
                         else
-                            try std.fs.path.resolve(cfg_arena.allocator(), &.{ cwd, root });
+                            try slash_path.resolve(cfg_arena.allocator(), &.{ cwd, root });
                     }
                     cfg.compiler_options.type_roots = resolved;
                 }
@@ -8934,9 +8935,8 @@ fn printProgramFileList(gpa: std.mem.Allocator, program: *const ts_program.Progr
         const file = program.files.items[file_id];
         // Source identities may be relative internally. The CLI listing
         // uses absolute lexical paths, retaining symlink identities.
-        const absolute = std.fs.path.resolve(gpa, &.{ base_dir, file.emitPath() }) catch continue;
+        const absolute = slash_path.resolve(gpa, &.{ base_dir, file.emitPath() }) catch continue;
         defer gpa.free(absolute);
-        if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, absolute, '\\', '/');
         printStdout("{s}\n", .{absolute});
     }
 }
@@ -9352,7 +9352,7 @@ fn matchImportedProgramFile(
         std.mem.eql(u8, spec_mod, ".") or
         std.mem.eql(u8, spec_mod, "..");
     if (is_relative) {
-        const resolved_raw = try std.fs.path.resolve(arena, &.{ from_dir, spec_mod });
+        const resolved_raw = try slash_path.resolve(arena, &.{ from_dir, spec_mod });
         const norm_spec = try normalizedMapSlashes(arena, resolved_raw);
         const spec_stem = stripTsModuleExtension(norm_spec);
         for (file.imports.items) |tid| {
@@ -9657,9 +9657,9 @@ fn encodeSourceMapUrl(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
 /// a new base, in which case they are relative to the common source directory.
 fn sourceMapLayout(arena: std.mem.Allocator, output: []const u8, source: []const u8, common: []const u8, co: tsconfig_mod.CompilerOptions) !SourceMapLayout {
     const cwd = try std.process.currentPathAlloc(std.Options.debug_io, arena);
-    const absolute_output = try std.fs.path.resolve(arena, &.{ cwd, output });
-    const absolute_source = try std.fs.path.resolve(arena, &.{ cwd, source });
-    const absolute_common = try std.fs.path.resolve(arena, &.{ cwd, common });
+    const absolute_output = try slash_path.resolve(arena, &.{ cwd, output });
+    const absolute_source = try slash_path.resolve(arena, &.{ cwd, source });
+    const absolute_common = try slash_path.resolve(arena, &.{ cwd, common });
     const output_dir = std.fs.path.dirname(absolute_output) orelse cwd;
     const map_name = try std.fmt.allocPrint(arena, "{s}.map", .{std.fs.path.basename(output)});
     const source_root = try normalizedMapSlashes(arena, co.source_root orelse "");
@@ -9668,25 +9668,25 @@ fn sourceMapLayout(arena: std.mem.Allocator, output: []const u8, source: []const
     var map_url: []const u8 = map_name;
     var url_directory = false;
     if (map_root.len != 0) {
-        const relative_source = try std.fs.path.relative(arena, cwd, null, absolute_common, absolute_source);
+        const relative_source = try slash_path.relative(arena, cwd, absolute_common, absolute_source);
         const source_subdir = std.fs.path.dirname(relative_source) orelse ".";
         if (std.mem.indexOf(u8, map_root, "://")) |scheme| {
             const path_start = std.mem.indexOfScalarPos(u8, map_root, scheme + 3, '/') orelse map_root.len;
-            const path = try std.fs.path.resolve(arena, &.{ "/", map_root[path_start..], source_subdir, map_name });
+            const path = try slash_path.resolve(arena, &.{ "/", map_root[path_start..], source_subdir, map_name });
             map_url = try std.fmt.allocPrint(arena, "{s}{s}", .{ map_root[0..path_start], path });
             url_directory = true;
         } else {
-            source_directory = try std.fs.path.resolve(arena, &.{ absolute_common, map_root, source_subdir });
-            const advertised = try std.fs.path.resolve(arena, &.{ source_directory, map_name });
-            map_url = if (std.fs.path.isAbsolute(map_root)) advertised else try std.fs.path.relative(arena, cwd, null, output_dir, advertised);
+            source_directory = try slash_path.resolve(arena, &.{ absolute_common, map_root, source_subdir });
+            const advertised = try slash_path.resolve(arena, &.{ source_directory, map_name });
+            map_url = if (std.fs.path.isAbsolute(map_root)) advertised else try slash_path.relative(arena, cwd, output_dir, advertised);
         }
     }
     const source_path = if (source_root.len != 0)
-        try std.fs.path.relative(arena, cwd, null, absolute_common, absolute_source)
+        try slash_path.relative(arena, cwd, absolute_common, absolute_source)
     else if (url_directory)
         try std.fmt.allocPrint(arena, "file://{s}", .{absolute_source})
     else
-        try std.fs.path.relative(arena, cwd, null, source_directory, absolute_source);
+        try slash_path.relative(arena, cwd, source_directory, absolute_source);
     return .{
         .source_root = if (source_root.len != 0 and source_root[source_root.len - 1] != '/') try std.fmt.allocPrint(arena, "{s}/", .{source_root}) else source_root,
         .source_path = try normalizedMapSlashes(arena, source_path),
@@ -9740,16 +9740,7 @@ fn printEmittedFilePath(gpa: std.mem.Allocator, path: []const u8) void {
         printStdout("TSFILE: {s}\n", .{path});
         return;
     };
-    const absolute = std.fs.path.resolve(arena, &.{ cwd, path }) catch path;
-    if (builtin.os.tag == .windows) {
-        const dup = arena.dupe(u8, absolute) catch {
-            printStdout("TSFILE: {s}\n", .{absolute});
-            return;
-        };
-        std.mem.replaceScalar(u8, dup, '\\', '/');
-        printStdout("TSFILE: {s}\n", .{dup});
-        return;
-    }
+    const absolute = slash_path.resolve(arena, &.{ cwd, path }) catch path;
     printStdout("TSFILE: {s}\n", .{absolute});
 }
 
@@ -10111,11 +10102,7 @@ const DiagnosticPaths = struct {
         if (self.cache.get(path)) |cached| return cached;
         const allocator = self.arena.allocator();
         const key = try allocator.dupe(u8, path);
-        const relative = if (comptime @hasDecl(std.fs.path, "relativeAlloc"))
-            try std.fs.path.relativeAlloc(allocator, self.directory, null, self.directory, path)
-        else
-            try std.fs.path.relative(allocator, self.directory, null, self.directory, path);
-        if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, relative, '\\', '/');
+        const relative = try slash_path.relative(allocator, self.directory, self.directory, path);
         try self.cache.put(allocator, key, relative);
         return relative;
     }
@@ -10152,12 +10139,12 @@ test "tsc_main: diagnostic paths are relative to the working directory and remai
     const allocator = std.testing.allocator;
     var paths = try DiagnosticPaths.init(allocator);
     defer paths.deinit();
-    var absolute = try std.fs.path.join(allocator, &.{ paths.directory, "virtual-root", "src", "main.ts" });
+    var absolute = try slash_path.join(allocator, &.{ paths.directory, "virtual-root", "src", "main.ts" });
     const expected = "virtual-root/src/main.ts";
     const first = try paths.display(absolute);
     try std.testing.expectEqualStrings(expected, first);
     allocator.free(absolute);
-    absolute = try std.fs.path.join(allocator, &.{ paths.directory, "virtual-root", "src", "main.ts" });
+    absolute = try slash_path.join(allocator, &.{ paths.directory, "virtual-root", "src", "main.ts" });
     defer allocator.free(absolute);
     const repeated = try paths.display(absolute);
     try std.testing.expect(first.ptr == repeated.ptr);
@@ -10196,7 +10183,7 @@ fn streamProgramDiagnosticsSorted(ctx: *StreamCtx) error{OutOfMemory}!void {
         if (!file.present or file.redirect_target != null) continue;
         const compilation = file.compilation orelse continue;
         if (compilation.diagnostics.items.len == 0) continue;
-        const path = try std.fs.path.resolve(ctx.gpa, &.{ ctx.paths.directory, file.path });
+        const path = try slash_path.resolve(ctx.gpa, &.{ ctx.paths.directory, file.path });
         order.append(ctx.gpa, .{ .file_id = @intCast(file_id), .absolute_path = path }) catch {
             ctx.gpa.free(path);
             return error.OutOfMemory;
@@ -10479,11 +10466,11 @@ fn expandProjectGlobs(
     const io = threaded.io();
     const cwd = std.Io.Dir.cwd();
     const exclude_base = if (std.fs.path.isAbsolute(project_dir))
-        try std.fs.path.resolve(gpa, &.{project_dir})
+        try slash_path.resolve(gpa, &.{project_dir})
     else blk: {
         const cwd_path = try std.process.currentPathAlloc(io, gpa);
         defer gpa.free(cwd_path);
-        break :blk try std.fs.path.resolve(gpa, &.{ cwd_path, project_dir });
+        break :blk try slash_path.resolve(gpa, &.{ cwd_path, project_dir });
     };
     defer gpa.free(exclude_base);
 
@@ -10847,7 +10834,7 @@ fn effectiveExcludeDiagnosticPatterns(
         const display = if (std.fs.path.isAbsolute(pattern))
             pattern
         else blk: {
-            const joined = try std.fs.path.join(gpa, &.{ project_dir, pattern });
+            const joined = try slash_path.join(gpa, &.{ project_dir, pattern });
             owned_defaults[index] = joined;
             break :blk joined;
         };
@@ -10997,7 +10984,7 @@ fn rootFileDiagnosticPath(gpa: std.mem.Allocator, path: []const u8, reason: Root
     // Config-listed roots are displayed as absolute paths; positional roots
     // keep their spelling. This allocation belongs to RootFileDiagnostics.
     if (reason == .files_list and !std.fs.path.isAbsolute(path)) {
-        return std.fs.path.resolve(gpa, &.{ cwd, path });
+        return slash_path.resolve(gpa, &.{ cwd, path });
     }
     return gpa.dupe(u8, path);
 }
@@ -11210,7 +11197,7 @@ fn reportOutputCollisionsTracked(
         var display_collision = collision;
         const directory = try std.process.currentPathAlloc(std.Options.debug_io, gpa);
         defer gpa.free(directory);
-        const absolute = try std.fs.path.resolve(gpa, &.{ directory, collision.output_path });
+        const absolute = try slash_path.resolve(gpa, &.{ directory, collision.output_path });
         defer gpa.free(absolute);
         if (has_config) display_collision.output_path = absolute;
         const message = try ts_cli.formatOutputCollision(gpa, display_collision);
@@ -11224,7 +11211,7 @@ fn reportOutputCollisionsTracked(
 /// Config paths retain their declaring directory even when invoked from elsewhere.
 fn configOutputDirectory(arena: std.mem.Allocator, cfg: tsconfig_mod.TsConfig, value: ?[]const u8) !?[]const u8 {
     const dir = value orelse return null;
-    return try std.fs.path.resolve(arena, &.{ std.fs.path.dirname(cfg.file_path) orelse ".", dir });
+    return try slash_path.resolve(arena, &.{ std.fs.path.dirname(cfg.file_path) orelse ".", dir });
 }
 
 /// Explicit rootDir wins; composite defaults to the config directory. Other
@@ -11232,16 +11219,16 @@ fn configOutputDirectory(arena: std.mem.Allocator, cfg: tsconfig_mod.TsConfig, v
 fn projectOutputRoot(arena: std.mem.Allocator, cfg: tsconfig_mod.TsConfig, inputs: []const []const u8) ![]const u8 {
     const cwd = try std.process.currentPathAlloc(std.Options.debug_io, arena);
     const project_dir = std.fs.path.dirname(cfg.file_path) orelse ".";
-    if (cfg.compiler_options.root_dir) |root| return std.fs.path.resolve(arena, &.{ cwd, project_dir, root });
-    if (cfg.compiler_options.composite == true) return std.fs.path.resolve(arena, &.{ cwd, project_dir });
+    if (cfg.compiler_options.root_dir) |root| return slash_path.resolve(arena, &.{ cwd, project_dir, root });
+    if (cfg.compiler_options.composite == true) return slash_path.resolve(arena, &.{ cwd, project_dir });
     var common: ?[]const u8 = null;
     for (inputs) |input| {
         if (ts_program.Program.isDeclarationPath(input)) continue;
-        const absolute = try std.fs.path.resolve(arena, &.{ cwd, input });
+        const absolute = try slash_path.resolve(arena, &.{ cwd, input });
         const directory = std.fs.path.dirname(absolute) orelse cwd;
         if (common == null) common = directory;
         while (common) |parent| {
-            const relative = try std.fs.path.relative(arena, cwd, null, parent, directory);
+            const relative = try slash_path.relative(arena, cwd, parent, directory);
             if (!std.mem.eql(u8, relative, "..") and !std.mem.startsWith(u8, relative, "../") and !std.mem.startsWith(u8, relative, "..\\") and !std.fs.path.isAbsolute(relative)) break;
             common = std.fs.path.dirname(parent) orelse return cwd;
         }
@@ -11264,9 +11251,9 @@ fn isJsonInputPath(path: []const u8) bool {
 fn jsonOutputShouldEmit(gpa: std.mem.Allocator, src_path: []const u8, out_path: []const u8) bool {
     const cwd = std.process.currentPathAlloc(std.Options.debug_io, gpa) catch return !std.mem.eql(u8, src_path, out_path);
     defer gpa.free(cwd);
-    const resolved_src = std.fs.path.resolve(gpa, &.{ cwd, src_path }) catch return !std.mem.eql(u8, src_path, out_path);
+    const resolved_src = slash_path.resolve(gpa, &.{ cwd, src_path }) catch return !std.mem.eql(u8, src_path, out_path);
     defer gpa.free(resolved_src);
-    const resolved_out = std.fs.path.resolve(gpa, &.{ cwd, out_path }) catch return !std.mem.eql(u8, src_path, out_path);
+    const resolved_out = slash_path.resolve(gpa, &.{ cwd, out_path }) catch return !std.mem.eql(u8, src_path, out_path);
     defer gpa.free(resolved_out);
     return !std.mem.eql(u8, resolved_src, resolved_out);
 }
@@ -11412,9 +11399,9 @@ fn computeOutPath(gpa: std.mem.Allocator, src_path: []const u8, out_dir: ?[]cons
     if (out_dir) |dir| {
         const cwd = try std.process.currentPathAlloc(std.Options.debug_io, gpa);
         defer gpa.free(cwd);
-        const relative = try std.fs.path.relative(gpa, cwd, null, output_root, stem);
+        const relative = try slash_path.relative(gpa, cwd, output_root, stem);
         defer gpa.free(relative);
-        const output_stem = try std.fs.path.resolve(gpa, &.{ dir, relative });
+        const output_stem = try slash_path.resolve(gpa, &.{ dir, relative });
         defer gpa.free(output_stem);
         return try std.fmt.allocPrint(gpa, "{s}{s}", .{ output_stem, ext });
     }
@@ -13734,7 +13721,7 @@ test "tsc_main: project configs inherit compiler options through extends" {
     }
     const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    const config_path = try std.fs.path.join(std.testing.allocator, &.{ root, "tsconfig.json" });
+    const config_path = try slash_path.join(std.testing.allocator, &.{ root, "tsconfig.json" });
     defer std.testing.allocator.free(config_path);
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -13806,12 +13793,12 @@ test "tsc_main: wildcard discovery honors TypeScript extension priority" {
         try std.testing.expectEqual(expected, origin);
     }
     for ([_][]const u8{ "a.ts", "b.d.ts", "b.js", "c.mts" }) |name| {
-        const path = try std.fs.path.join(std.testing.allocator, &.{ root, name });
+        const path = try slash_path.join(std.testing.allocator, &.{ root, name });
         defer std.testing.allocator.free(path);
         try std.testing.expect(pathInList(selected.items, path));
     }
     for ([_][]const u8{ "a.d.ts", "a.js", "c.d.mts", "c.mjs" }) |name| {
-        const path = try std.fs.path.join(std.testing.allocator, &.{ root, name });
+        const path = try slash_path.join(std.testing.allocator, &.{ root, name });
         defer std.testing.allocator.free(path);
         try std.testing.expect(!pathInList(selected.items, path));
     }
@@ -14021,7 +14008,7 @@ test "tsc_main: empty files list retains wildcard admission context" {
         \\  "include": ["unused/**/*", "**/*.ts"]
         \\}
     );
-    config.setFilePath(try std.fs.path.join(arena.allocator(), &.{ root, "tsconfig.json" }));
+    config.setFilePath(try slash_path.join(arena.allocator(), &.{ root, "tsconfig.json" }));
     var inputs: std.ArrayListUnmanaged([]const u8) = .empty;
     defer inputs.deinit(std.testing.allocator);
     var owned: std.ArrayListUnmanaged([]u8) = .empty;
@@ -14632,7 +14619,7 @@ test "LspProject: missing config root publishes TS6053 and clears on creation" {
     }
     const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", a);
     defer a.free(config_path);
-    const missing_path = try std.fs.path.resolve(a, &.{ std.fs.path.dirname(config_path).?, "missing.ts" });
+    const missing_path = try slash_path.resolve(a, &.{ std.fs.path.dirname(config_path).?, "missing.ts" });
     defer a.free(missing_path);
     const missing_uri = try std.fmt.allocPrint(a, "file://{s}", .{missing_path});
     defer a.free(missing_uri);
@@ -15680,10 +15667,7 @@ fn testLspConstructionAllocations(relative: bool, with_paths: bool) !void {
     };
     const cwd = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd);
-    const relative_config_path = if (comptime @hasDecl(std.fs.path, "relativeAlloc"))
-        try std.fs.path.relativeAlloc(allocator, cwd, null, cwd, config_path)
-    else
-        try std.fs.path.relative(allocator, cwd, null, cwd, config_path);
+    const relative_config_path = try slash_path.relative(allocator, cwd, cwd, config_path);
     defer allocator.free(relative_config_path);
     // Zig 0.17's global testing SafeAllocator uses a persistent bump-bucket
     // whose growingResizeBucket outcome varies across iterations of
@@ -15811,12 +15795,12 @@ test "tsc_main: project files keep arbitrary suffixes and directories keep their
     const directory = try temporary.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(directory);
     for ([_][]const u8{ "Project.Case.JSON", "project.custom", "as.json" }) |name| {
-        const supplied = try std.fs.path.join(std.testing.allocator, &.{ directory, name });
+        const supplied = try slash_path.join(std.testing.allocator, &.{ directory, name });
         defer std.testing.allocator.free(supplied);
         const resolved = (try resolveTsConfigPath(std.testing.allocator, supplied)).?;
         defer std.testing.allocator.free(resolved);
         const expected = if (std.mem.eql(u8, name, "as.json"))
-            try std.fs.path.join(std.testing.allocator, &.{ supplied, "tsconfig.json" })
+            try slash_path.join(std.testing.allocator, &.{ supplied, "tsconfig.json" })
         else
             try std.testing.allocator.dupe(u8, supplied);
         defer std.testing.allocator.free(expected);
@@ -16636,7 +16620,7 @@ const GenerateTraceSession = struct {
 
     fn writeLegend(self: *const GenerateTraceSession, arena: std.mem.Allocator) !void {
         if (self.legend_entries.items.len == 0) return;
-        const legend_path = try std.fs.path.join(arena, &.{ self.trace_dir, "legend.json" });
+        const legend_path = try slash_path.join(arena, &.{ self.trace_dir, "legend.json" });
         const json = try renderTraceLegendJson(self.gpa, self.legend_entries.items);
         defer self.gpa.free(json);
         try RealFs.write(self.gpa, legend_path, json);
@@ -16644,7 +16628,7 @@ const GenerateTraceSession = struct {
 };
 
 fn resolveNormalizedAbsolutePath(arena: std.mem.Allocator, base_dir: []const u8, path: []const u8) ![]u8 {
-    const resolved = try std.fs.path.resolve(arena, &.{ base_dir, path });
+    const resolved = try slash_path.resolve(arena, &.{ base_dir, path });
     return try normalizedMapSlashes(arena, resolved);
 }
 
@@ -16976,14 +16960,14 @@ fn writeTracePair(
 ) !TraceLegendEntry {
     const cwd = std.process.currentPathAlloc(std.Options.debug_io, arena) catch ".";
     const norm_cfg = if (config_path.len > 0) try resolveNormalizedAbsolutePath(arena, cwd, config_path) else "";
-    const trace_path = try normalizedMapSlashes(arena, try std.fs.path.join(arena, &.{ trace_dir, trace_name }));
+    const trace_path = try normalizedMapSlashes(arena, try slash_path.join(arena, &.{ trace_dir, trace_name }));
     const trace_json = try renderTraceJson(gpa, arena, config_path, root_dir, program, timings, include_check, include_emit, out_dir, jsx_preserve);
     defer gpa.free(trace_json);
     try RealFs.write(gpa, trace_path, trace_json);
 
     var types_path_opt: ?[]const u8 = null;
     if (include_types) {
-        const types_path = try normalizedMapSlashes(arena, try std.fs.path.join(arena, &.{ trace_dir, types_name }));
+        const types_path = try normalizedMapSlashes(arena, try slash_path.join(arena, &.{ trace_dir, types_name }));
         const types_json = try renderTraceTypesJson(gpa, program);
         defer gpa.free(types_json);
         try RealFs.write(gpa, types_path, types_json);
@@ -17027,7 +17011,7 @@ fn writeOrdinaryGenerateTrace(
         "trace.json",
         "types.json",
     );
-    const legend_path = try normalizedMapSlashes(arena, try std.fs.path.join(arena, &.{ trace_dir, "legend.json" }));
+    const legend_path = try normalizedMapSlashes(arena, try slash_path.join(arena, &.{ trace_dir, "legend.json" }));
     const legend_json = try renderTraceLegendJson(gpa, &.{entry});
     defer gpa.free(legend_json);
     try RealFs.write(gpa, legend_path, legend_json);

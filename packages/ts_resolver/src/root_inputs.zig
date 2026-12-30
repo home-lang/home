@@ -2,6 +2,7 @@
 //! fixed filename policy determines aliases, not existence or real paths.
 const std = @import("std");
 const FileNameContext = @import("filename_case").Context;
+const slash_path = @import("slash_path.zig");
 
 pub const Input = struct {
     authored_name: []const u8,
@@ -63,11 +64,7 @@ pub fn select(
     var by_name: std.HashMapUnmanaged([]const u8, usize, FileNameContext, 80) = .empty;
     const inputs = try allocator.alloc(Input, file_names.len);
     for (file_names, 0..) |name, index| {
-        const normalized = try std.fs.path.resolve(allocator, &.{ working_directory, try normalizeSlashes(allocator, name) });
-        // Native Windows resolution emits backslashes; compiler paths use '/'.
-        for (normalized) |*byte| if (byte.* == '\\') {
-            byte.* = '/';
-        };
+        const normalized = try slash_path.resolve(allocator, &.{ working_directory, try normalizeSlashes(allocator, name) });
         const entry = try by_name.getOrPutContext(allocator, normalized, context);
         if (!entry.found_existing) {
             entry.value_ptr.* = groups.items.len;

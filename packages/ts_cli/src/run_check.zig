@@ -13,6 +13,7 @@
 //!   parser, binder, or type checker.
 
 const std = @import("std");
+const slash_path = @import("ts_resolver").slash_path;
 
 pub const CliOverrides = struct {
     check: ?bool = null,
@@ -161,7 +162,7 @@ pub fn discoverTomlRunConfig(gpa: std.mem.Allocator, io: std.Io, start_dir: []co
     while (true) {
         var dir_cfg: TomlRunConfig = .{};
         for ([_][]const u8{ "bunfig.toml", "home.toml" }) |name| {
-            const candidate = std.fs.path.join(gpa, &.{ dir, name }) catch continue;
+            const candidate = slash_path.join(gpa, &.{ dir, name }) catch continue;
             defer gpa.free(candidate);
             const bytes = readFileLimited(gpa, io, candidate, 1024 * 1024) catch continue;
             defer gpa.free(bytes);
@@ -188,7 +189,7 @@ pub fn findNearestTsConfig(gpa: std.mem.Allocator, io: std.Io, start_dir: []cons
     var dir = try gpa.dupe(u8, start_dir);
     defer gpa.free(dir);
     while (true) {
-        const candidate = try std.fs.path.join(gpa, &.{ dir, "tsconfig.json" });
+        const candidate = try slash_path.join(gpa, &.{ dir, "tsconfig.json" });
         if (fileExists(io, candidate)) return candidate;
         gpa.free(candidate);
         const parent = std.fs.path.dirname(dir) orelse break;
@@ -233,13 +234,13 @@ pub fn resolveCacheDir(
             if (dir.len > 0) return gpa.dupe(u8, dir);
         }
         if (map.get("XDG_CACHE_HOME")) |xdg| {
-            if (xdg.len > 0) return std.fs.path.join(gpa, &.{ xdg, "home", "run-check" });
+            if (xdg.len > 0) return slash_path.join(gpa, &.{ xdg, "home", "run-check" });
         }
         if (map.get("HOME")) |home| {
-            if (home.len > 0) return std.fs.path.join(gpa, &.{ home, ".cache", "home", "run-check" });
+            if (home.len > 0) return slash_path.join(gpa, &.{ home, ".cache", "home", "run-check" });
         }
         if (map.get("TMPDIR")) |tmp| {
-            if (tmp.len > 0) return std.fs.path.join(gpa, &.{ tmp, "home-run-check" });
+            if (tmp.len > 0) return slash_path.join(gpa, &.{ tmp, "home-run-check" });
         }
     }
     return gpa.dupe(u8, "/tmp/home-run-check");
@@ -354,7 +355,7 @@ fn hashExtendsTarget(
     const candidate = if (std.fs.path.isAbsolute(spec))
         gpa.dupe(u8, spec) catch return
     else
-        std.fs.path.resolve(gpa, &.{ base_dir, spec }) catch return;
+        slash_path.resolve(gpa, &.{ base_dir, spec }) catch return;
     defer gpa.free(candidate);
 
     if (readFileLimited(gpa, io, candidate, 4 * 1024 * 1024)) |child_bytes| {
@@ -376,7 +377,7 @@ fn hashExtendsTarget(
 pub fn manifestPath(gpa: std.mem.Allocator, cache_dir: []const u8, key_hex: *const [64]u8) ![]u8 {
     const filename = try std.fmt.allocPrint(gpa, "{s}.manifest", .{key_hex[2..]});
     defer gpa.free(filename);
-    return std.fs.path.join(gpa, &.{ cache_dir, key_hex[0..2], filename });
+    return slash_path.join(gpa, &.{ cache_dir, key_hex[0..2], filename });
 }
 
 /// Returns true iff a cached clean check manifest exists for `key_hex` AND
@@ -556,13 +557,13 @@ test "run_check: manifest cache hits on unchanged graph and invalidates on file 
     const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(tmp_root);
 
-    const cache_dir = try std.fs.path.join(gpa, &.{ tmp_root, "cache" });
+    const cache_dir = try slash_path.join(gpa, &.{ tmp_root, "cache" });
     defer gpa.free(cache_dir);
-    const entry_path = try std.fs.path.join(gpa, &.{ tmp_root, "main.ts" });
+    const entry_path = try slash_path.join(gpa, &.{ tmp_root, "main.ts" });
     defer gpa.free(entry_path);
-    const dep_path = try std.fs.path.join(gpa, &.{ tmp_root, "dep.ts" });
+    const dep_path = try slash_path.join(gpa, &.{ tmp_root, "dep.ts" });
     defer gpa.free(dep_path);
-    const tsconfig_path = try std.fs.path.join(gpa, &.{ tmp_root, "tsconfig.json" });
+    const tsconfig_path = try slash_path.join(gpa, &.{ tmp_root, "tsconfig.json" });
     defer gpa.free(tsconfig_path);
 
     const entry_v1 = "import { x } from './dep';\nexport const y: number = x;\n";

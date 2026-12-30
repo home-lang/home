@@ -20,6 +20,7 @@ const ts_diagnostics = @import("ts_diagnostics");
 const ts_driver = @import("ts_driver");
 const ts_program = @import("ts_program");
 const ts_resolver = @import("ts_resolver");
+const slash_path = ts_resolver.slash_path;
 const tsconfig_mod = @import("tsconfig");
 const options_table = @import("options_table.zig");
 pub const run_check = @import("run_check.zig");
@@ -43,7 +44,7 @@ pub fn appendProjectFilePaths(
         const path = if (std.fs.path.isAbsolute(file))
             try gpa.dupe(u8, file)
         else
-            try std.fs.path.resolve(gpa, &.{ project_dir, file });
+            try slash_path.resolve(gpa, &.{ project_dir, file });
         owned.appendAssumeCapacity(path);
         inputs.appendAssumeCapacity(path);
     }
