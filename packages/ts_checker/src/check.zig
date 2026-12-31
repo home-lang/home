@@ -140432,7 +140432,7 @@ pub const Checker = struct {
                         if (try self.primitivePrototypeMember(access_obj_t, lit.value)) |t| {
                             break :blk try self.optionalChainResult(t, element_is_optional_chain);
                         }
-                        try self.reportPropertyDoesNotExist(node, lit.value);
+                        if (self.strict_flags.no_implicit_any) try self.reportPrimitiveElementImplicitAny(node, access_obj_t, lit.value);
                         break :blk types.Primitive.any;
                     }
                 }
@@ -187837,6 +187837,30 @@ pub const Checker = struct {
             return null;
         }
         return null;
+    }
+
+    /// `'foo'['bar']` or `(1)['bar']` under `noImplicitAny`. A string has a
+    /// numeric index signature, so tsgo reports the index there (TS7015).
+    fn reportPrimitiveElementImplicitAny(self: *Checker, node: NodeId, object_t: TypeId, key: hir_mod.StringId) CheckError!void {
+        const flags = self.interner.pool.flagsOf(object_t);
+        if (flags.is_string and !flags.is_union and !flags.is_intersection) {
+            return self.report(
+                hir_mod.elementOf(self.hir, node).index,
+                TsCodes.element_implicitly_any_index_not_number,
+                "Element implicitly has an 'any' type because index expression is not of type 'number'.",
+            );
+        }
+        const object_name: []const u8 = if (flags.is_union or flags.is_intersection)
+            (try self.allocSimpleTypeName(object_t)) orelse "object"
+        else if (flags.is_number)
+            "Number"
+        else if (flags.is_bigint)
+            "BigInt"
+        else
+            "Boolean";
+        const key_text = self.string_interner.get(key);
+        const index_name = try std.fmt.allocPrint(self.diag_arena.allocator(), "\"{s}\"", .{key_text});
+        try self.reportElementImplicitAnyMissingProperty(node, index_name, object_name, key_text);
     }
 
     fn reportElementImplicitAnyMissingProperty(
