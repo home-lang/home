@@ -192267,9 +192267,13 @@ pub const Checker = struct {
                 @memcpy(stack_i_members[0..raw_i_members.len], raw_i_members);
                 break :blk_im stack_i_members[0..raw_i_members.len];
             };
-            for (i_members_slice) |im| {
-                if (im >= pool.typeCount()) continue;
-                try self.inferFromPair(im, arg_t, subs);
+            // As in a union, the whole argument is only the last resort. The
+            // constraint of a bare `T` can name what the other parts infer.
+            for ([_]bool{ false, true }) |bare| {
+                for (i_members_slice) |im| {
+                    if (im >= pool.typeCount() or self.interner.isDirectTypeParameter(im) != bare) continue;
+                    try self.inferFromPair(im, arg_t, subs);
+                }
             }
             return;
         }
@@ -194588,11 +194592,16 @@ pub const Checker = struct {
                         continue;
                     }
                 }
+                if (self.interner.isDirectTypeParameter(member)) continue;
                 try self.inferFromArgument(member, arg_t, arg_node, subs);
             }
             // One literal supplies every part, so a callback in one part
             // waits for the candidates that another part's members give.
             if (objects.items.len > 0) try self.inferFromObjectLiteralArgument(objects.items, arg_t, arg_node, subs);
+            // The constraint of a bare `T` can name what the other parts infer.
+            for (members) |member| {
+                if (self.interner.isDirectTypeParameter(member)) try self.inferFromArgument(member, arg_t, arg_node, subs);
+            }
             return;
         }
         if (param_t >= types.Primitive.first_dynamic and
@@ -339748,6 +339757,18 @@ test "checker: an interface may narrow a generic method that returns itself" {
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a const type parameter keeps literals beside another part of an intersection" {
+    const b = try newBoundSetup(
+        \\interface C<T extends { type: string }> { useIt: T } declare function t<T1 extends { type: string }, const TC extends C<T1>>(c: { p: T1 } & TC): TC;
+        \\const r = t({ p: {} as { type: "foo" }, useIt: { type: "foo" } }); const kept: "foo" = r.useIt.type;
+        \\const wrong: "bar" = r.useIt.type;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
 
 test "checker: an empty object default takes the type of an optional property" {
