@@ -29,7 +29,7 @@ jobs:
         run: |
           T=$PWD/t; cd "$RUNNER_TEMP/buddy"; git apply "$T/buddy-plans.patch"
           M=node_modules/@stacksjs; rm -rf $M/stx/dist; cp -R "$RUNNER_TEMP/stx/packages/stx/dist" $M/stx/dist; cp "$RUNNER_TEMP/stx/packages/stx/package.json" $M/stx/package.json
-          rm -rf $M/components; cp -RL "$RUNNER_TEMP/stx/packages/components" $M/components; rm -rf $M/components/node_modules
+          mkdir "$RUNNER_TEMP/css"; curl -sSfL https://registry.npmjs.org/@stacksjs/ts-css/-/ts-css-0.3.36.tgz | tar xz -C "$RUNNER_TEMP/css"; rm -rf $M/ts-css/dist; cp -R "$RUNNER_TEMP/css/package/dist" $M/ts-css/dist; cp "$RUNNER_TEMP/css/package/package.json" $M/ts-css/package.json
           ls $M/ts-css/package.json && grep '"version"' $M/ts-css/package.json $M/stx/package.json
           sed -i '' "/rmSync(join(bundle, 'prepare-pages.js'))/d" scripts/stage-desktop-app.ts
           HARNESS_RUNTIME=bun BUDDY_RUNTIME=bun bun --config=/dev/null scripts/stage-desktop-app.ts
