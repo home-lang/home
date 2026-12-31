@@ -59,6 +59,9 @@ pub const SourceMap = struct {
     src_cached_ptr: ?[*]const u8 = null,
     src_cached_len: usize = 0,
     src_checkpoints: std.ArrayListUnmanaged(Checkpoint) = .empty,
+    /// The last position looked up. An emitter walks the source forwards, so
+    /// the next one is usually a few bytes further on.
+    src_cursor: Checkpoint = .{ .offset = 0, .line = 0, .col = 0 },
 
     pub fn init(gpa: std.mem.Allocator, file: []const u8) SourceMap {
         return .{
@@ -186,12 +189,12 @@ pub const SourceMap = struct {
         self.src_cached_ptr = null;
         self.src_cached_len = 0;
         self.src_checkpoints.clearRetainingCapacity();
+        self.src_cursor = .{ .offset = 0, .line = 0, .col = 0 };
         var at: Checkpoint = .{ .offset = 0, .line = 0, .col = 0 };
         try self.src_checkpoints.append(self.gpa, at);
         while (at.offset < source.len) {
-            // Stop on a character, not inside one, and never inside a CRLF.
             var end = @min(@as(usize, at.offset) + checkpoint_distance, source.len);
-            while (end < source.len and (source[end] & 0xc0 == 0x80 or (source[end] == '\n' and source[end - 1] == '\r'))) end += 1;
+            while (!canContinueFrom(source, end)) end += 1;
             const next = advanceTextPosition(source, at.offset, end, at.line, at.col);
             at = .{ .offset = @intCast(end), .line = next.line, .col = next.col };
             try self.src_checkpoints.append(self.gpa, at);
@@ -200,12 +203,28 @@ pub const SourceMap = struct {
         self.src_cached_len = source.len;
     }
 
+    /// Whether a scan may stop at `offset` and go on from there later: not
+    /// inside a character, and not inside a CRLF.
+    fn canContinueFrom(source: []const u8, offset: usize) bool {
+        if (offset == 0 or offset >= source.len) return true;
+        return source[offset] & 0xc0 != 0x80 and !(source[offset] == '\n' and source[offset - 1] == '\r');
+    }
+
     const LineCol = struct { line: u32, col: u32 };
 
-    fn lookupSrcPosition(self: *const SourceMap, source: []const u8, offset: usize) LineCol {
+    fn lookupSrcPosition(self: *SourceMap, source: []const u8, offset: usize) LineCol {
         const limit = @min(offset, source.len);
         const checkpoints = self.src_checkpoints.items;
         if (checkpoints.len == 0) return textPosition(source, limit);
+        const cursor = self.src_cursor;
+        const from = if (cursor.offset <= limit and limit - cursor.offset < checkpoint_distance) cursor else self.checkpointBefore(limit);
+        const found = advanceTextPosition(source, from.offset, limit, from.line, from.col);
+        if (canContinueFrom(source, limit)) self.src_cursor = .{ .offset = @intCast(limit), .line = found.line, .col = found.col };
+        return found;
+    }
+
+    fn checkpointBefore(self: *const SourceMap, limit: usize) Checkpoint {
+        const checkpoints = self.src_checkpoints.items;
         // Binary search for the last checkpoint at or before limit.
         var lo: usize = 0;
         var hi: usize = checkpoints.len;
@@ -217,8 +236,7 @@ pub const SourceMap = struct {
                 hi = mid;
             }
         }
-        const from = checkpoints[lo];
-        return advanceTextPosition(source, from.offset, limit, from.line, from.col);
+        return checkpoints[lo];
     }
 
     fn advanceTextPosition(text: []const u8, start: usize, limit: usize, init_line: u32, init_col: u32) LineCol {
@@ -602,6 +620,12 @@ test "SourceMap: a lookup matches a scan from the start, without rereading a lon
     try sm.ensureSrcCheckpoints(source.items);
     for (0..source.items.len + 2) |offset|
         try T.expectEqual(SourceMap.textPosition(source.items, offset), sm.lookupSrcPosition(source.items, offset));
+    // A lookup goes on from the one before it, wherever that one was.
+    var offset: usize = 0;
+    for ([_]usize{ 3, 7, 255, 256, 257, 1009 }) |stride| for (0..source.items.len) |_| {
+        offset = (offset + stride) % source.items.len;
+        try T.expectEqual(SourceMap.textPosition(source.items, offset), sm.lookupSrcPosition(source.items, offset));
+    };
 
     const checkpoints = sm.src_checkpoints.items;
     for (checkpoints[1..], checkpoints[0 .. checkpoints.len - 1]) |next, previous|
