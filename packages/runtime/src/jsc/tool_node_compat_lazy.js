@@ -11522,7 +11522,7 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
   const {
     BufferCtor, EventEmitter, SIGNAL_NAMES, activeChildren, builtins, bunApi, childProc,
     concatUint8, createPipeStream, createWritablePipe, fdClose, fdWriteFrom, fs,
-    fullAppMode, killNative, osMod, pathMod, spawnAsyncNative, spawnDetachedNative,
+    fullAppMode, killNative, osMod, pathMod, spawnAsyncNative,
     toSignalNumber, toUint8,
   } = deps;
   // -------------------------------------------------------------------------
@@ -11610,16 +11610,9 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
       extraFds: extraFds.length > 0 ? extraFds : undefined,
     };
 
-    // Only double-fork orphan when detached AND no pipes/extraFds are requested; when
-    // pipes or extraFds are requested with detached:true (Node process-group / fd-inherit pattern),
-    // fork+setsid keeps pipes/fds and waitpid/kill(pid) intact.
-    const hasIpcStdio = Boolean(o.env && (o.env.HOME_IPC_SOCKET || o.env.HOME_IPC_SOCK)) || (Array.isArray(o.stdio) && o.stdio.indexOf('ipc') !== -1);
-    const wantsPipes = stdinMode === 'pipe' || stdoutMode === 'pipe' || stderrMode === 'pipe' || hasIpcStdio || extraFds.length > 0;
-    if (o.detached && !wantsPipes) {
-      const dpid = spawnDetachedNative(JSON.stringify(argv), JSON.stringify(nativeOpts));
-      return { detached: true, pid: dpid, stdinFd: -1, stdoutFd: -1, stderrFd: -1, outTargetFd: -1, errTargetFd: -1 };
-    }
-
+    // A detached child is forked once and made a session leader, as in Node.js
+    // and Bun: kill(-pid) reaches its group, exit events carry the real status,
+    // and unref() lets it outlive this process.
     const started = spawnAsyncNative(JSON.stringify(argv), JSON.stringify(nativeOpts));
     if (extraPipePairs.length > 0) {
       const ipcSocks = globalThis.__home_tool_ipc_sockets;

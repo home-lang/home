@@ -784,6 +784,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         socket.removeListener('close', this._assignedSockOnClose);
         this._assignedSockOnClose = null;
       }
+      if (socket && this._onSockDrain && typeof socket.removeListener === 'function') {
+        socket.removeListener('drain', this._onSockDrain);
+        this._onSockDrain = null;
+        this._sockDrainAttached = false;
+      }
       if (this.socket === socket) {
         this.socket = null;
         this.connection = null;
@@ -1587,13 +1592,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           this._needDrain = true;
           if (!this._sockDrainAttached && typeof this.socket.once === 'function') {
             this._sockDrainAttached = true;
-            this.socket.once('drain', () => {
+            const onSockDrain = () => {
               this._sockDrainAttached = false;
+              this._onSockDrain = null;
               if (this._needDrain && !this.destroyed && !this.writableFinished && this.writableLength < this.writableHighWaterMark) {
                 this._needDrain = false;
                 this.emit('drain');
               }
-            });
+            };
+            this._onSockDrain = onSockDrain;
+            this.socket.once('drain', onSockDrain);
           }
         }
         if (unaccounted > 0) {
@@ -1773,6 +1781,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this.finished = true;
       }
       this._pendingWriteBytes = 0;
+      if (this.socket && this._onSockDrain && typeof this.socket.removeListener === 'function') {
+        this.socket.removeListener('drain', this._onSockDrain);
+        this._onSockDrain = null;
+        this._sockDrainAttached = false;
+      }
       if (this.socket && this.socket._httpMessage === this) this.socket._httpMessage = null;
       const done = this._onFinished;
       this._onFinished = null;
@@ -1796,6 +1809,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this.destroyed) return this;
       this.destroyed = true;
       if (err) this.errored = err;
+      if (this.socket && this._onSockDrain && typeof this.socket.removeListener === 'function') {
+        this.socket.removeListener('drain', this._onSockDrain);
+        this._onSockDrain = null;
+        this._sockDrainAttached = false;
+      }
       if (this.socket && !this.socket.destroyed) this.socket.destroy(err);
       queueMicrotask(() => {
         if (!this._closeEmitted) {

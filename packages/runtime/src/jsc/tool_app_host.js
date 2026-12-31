@@ -22,7 +22,6 @@
   const fetchPoll = globalThis.__home_app_fetch_poll;
   const fetchCancel = globalThis.__home_app_fetch_cancel;
   const spawnAsyncNative = globalThis.__home_app_spawn_async;
-  const spawnDetachedNative = globalThis.__home_app_spawn_detached;
   const waitpidNative = globalThis.__home_app_waitpid;
   const killNative = globalThis.__home_app_kill;
   const fdReadInto = globalThis.__home_app_fd_read_into;
@@ -2288,7 +2287,7 @@
             BufferCtor, EventEmitter, SIGNAL_NAMES, activeChildren, builtins, bunApi,
             childProc: childProc ? { spawnSync: _origCpSpawnSyncForApp } : null,
             concatUint8, createPipeStream, createWritablePipe, fdClose, fdWriteFrom, fs,
-            fullAppMode, killNative, osMod, pathMod, spawnAsyncNative, spawnDetachedNative,
+            fullAppMode, killNative, osMod, pathMod, spawnAsyncNative,
             toSignalNumber, toUint8,
           })
         : {};
