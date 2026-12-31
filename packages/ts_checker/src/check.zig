@@ -50064,6 +50064,9 @@ pub const Checker = struct {
         var static_string_idx: TypeId = if (parent_instance_t == null) base_index else types.Primitive.none;
         var static_number_idx: TypeId = types.Primitive.none;
         var static_symbol_idx: TypeId = types.Primitive.none;
+        // The types of methods whose computed name is some `symbol`.
+        var computed_symbol_idx: TypeId = types.Primitive.none;
+        var static_computed_symbol_idx: TypeId = types.Primitive.none;
         var static_readonly_domains: ReadonlyIndexDomains = .{ .string = false, .number = false, .symbol = false };
         var own_index_signatures: IndexSignatureDuplicateState = .{};
         var own_static_index_signatures: IndexSignatureDuplicateState = .{};
@@ -51446,6 +51449,18 @@ pub const Checker = struct {
                         if (op.value != hir_mod.none_node_id and !op_is_method and !dynamic_initializer_checked) {
                             _ = self.checkExpression(op.value) catch {};
                         }
+                        if (op_is_computed and op_is_method and op.value != hir_mod.none_node_id and
+                            computed_op_key_t != types.Primitive.any and computed_op_key_t != types.Primitive.unknown and
+                            try self.computedPropertyKeyTypeIsSymbolLike(computed_op_key_t))
+                        {
+                            const method_t = try self.checkFnSignatureOnly(op.value);
+                            if (hir_mod.fnTypeParams(self.hir, op.value).len > 0) self.popNarrowScope();
+                            const index: *TypeId = if (op.is_static) &static_computed_symbol_idx else &computed_symbol_idx;
+                            index.* = if (index.* == types.Primitive.none)
+                                method_t
+                            else
+                                self.interner.internUnion(&.{ index.*, method_t }) catch return error.OutOfMemory;
+                        }
                         continue;
                     }
                     const member_name = member_name_opt.?;
@@ -52297,6 +52312,10 @@ pub const Checker = struct {
         try self.mergeSameNameInterfaceMembers(node, &temporaries.instance_members);
         try self.checkIndexSignatureMemberCompatibility(node, temporaries.instance_members.items, string_idx, number_idx, symbol_idx);
         try self.checkIndexSignatureMemberCompatibility(node, temporaries.static_members.items, static_string_idx, static_number_idx, static_symbol_idx);
+        // A method named by some `symbol` is reachable through any `symbol`
+        // key. The index comes from the members, so they need no check.
+        if (symbol_idx == types.Primitive.none) symbol_idx = computed_symbol_idx;
+        if (static_symbol_idx == types.Primitive.none) static_symbol_idx = static_computed_symbol_idx;
         const class_static_name_id = self.string_interner.intern("name") catch return error.OutOfMemory;
         if (!objectMemberListContains(temporaries.static_members.items, class_static_name_id)) {
             try temporaries.static_members.append(self.gpa, .{
@@ -339248,4 +339267,16 @@ test "checker: the keys of an unnamed type are written out in a message" {
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
     try T.expectEqualStrings("Argument of type '\"z\"' is not assignable to parameter of type '\"a\"'.", b.base.checker.diagnostics.items[0].message);
+}
+
+test "checker: a method named by a symbol is reached through any symbol key" {
+    const b = try newBoundSetup(
+        \\declare const s: symbol; class F { [s](): number { return 0; } } class B extends F { [s](): number { return super[s](); } } const n: number = new B()[s]();
+        \\const k = Symbol(); const o = { get [k]() { return 1; }, set [k](x) { x.toFixed(); }, get [Symbol.isConcatSpreadable]() { return true; }, set [Symbol.isConcatSpreadable](x) { } };
+        \\const wrong: string = new B()[s]();
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
