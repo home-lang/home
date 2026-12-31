@@ -375,7 +375,7 @@ pub const Interpreter = struct {
                     }
 
                     // Execute defers at end of then block
-                    self.runDefers(&then_env, then_err);
+                    self.runDefers(&then_env);
 
                     if (then_err) |err| return err;
                 } else if (if_stmt.else_block) |else_block| {
@@ -392,7 +392,7 @@ pub const Interpreter = struct {
                     }
 
                     // Execute defers at end of else block
-                    self.runDefers(&else_env, else_err);
+                    self.runDefers(&else_env);
 
                     if (else_err) |err| return err;
                 }
@@ -421,7 +421,7 @@ pub const Interpreter = struct {
                     }
 
                     // Execute defers at end of iteration
-                    self.runDefers(&iter_env, iter_err);
+                    self.runDefers(&iter_env);
 
                     // Handle errors after defers
                     if (iter_err) |err| {
@@ -486,7 +486,7 @@ pub const Interpreter = struct {
                         }
 
                         // Execute defers at end of iteration
-                        self.runDefers(&iter_env, iter_err);
+                        self.runDefers(&iter_env);
 
                         if (iter_err) |err| {
                             if (err == error.Return) return err;
@@ -527,7 +527,7 @@ pub const Interpreter = struct {
                             };
                         }
 
-                        self.runDefers(&iter_env, iter_err);
+                        self.runDefers(&iter_env);
 
                         if (iter_err) |err| {
                             if (err == error.Return) return err;
@@ -577,7 +577,7 @@ pub const Interpreter = struct {
                             };
                         }
 
-                        self.runDefers(&iter_env, iter_err);
+                        self.runDefers(&iter_env);
 
                         if (iter_err) |err| {
                             if (err == error.Return) return err;
@@ -624,7 +624,7 @@ pub const Interpreter = struct {
                             };
                         }
 
-                        self.runDefers(&iter_env, iter_err);
+                        self.runDefers(&iter_env);
 
                         if (iter_err) |err| {
                             if (err == error.Return) return err;
@@ -832,7 +832,7 @@ pub const Interpreter = struct {
                 }
 
                 // Execute defers in reverse order (LIFO)
-                self.runDefers(&block_env, block_err);
+                self.runDefers(&block_env);
 
                 // Propagate any error that occurred
                 if (block_err) |err| {
@@ -9696,7 +9696,7 @@ pub const Interpreter = struct {
             }
 
             // Execute defers in reverse order before returning
-            self.runDefers(closure_env, closure_err);
+            self.runDefers(closure_env);
 
             // Handle return or error
             if (closure_err) |err| {
@@ -9751,7 +9751,7 @@ pub const Interpreter = struct {
             }
 
             // Execute defers in reverse order before returning
-            self.runDefers(&closure_env, closure_err);
+            self.runDefers(&closure_env);
 
             // Handle return or error
             if (closure_err) |err| {
@@ -9843,7 +9843,7 @@ pub const Interpreter = struct {
                 };
             }
 
-            self.runDefers(&closure_env, closure_err);
+            self.runDefers(&closure_env);
 
             if (closure_err) |err| {
                 if (err == error.Return) {
@@ -11560,20 +11560,18 @@ pub const Interpreter = struct {
         return error.UndefinedFunction;
     }
 
-    /// Run `env`'s deferred expressions in reverse order. `scope_err` is the
-    /// error the scope is exiting with. A deferred call to a user function
-    /// clears `return_value`, so when the scope is unwinding a `return` and the
-    /// defers leave the slot empty, the pending value is put back.
-    fn runDefers(self: *Interpreter, env: *Environment, scope_err: ?InterpreterError) void {
+    /// Run `env`'s deferred expressions in reverse order. They run after a
+    /// `return` picked its value, so nothing inside them, neither a called
+    /// function nor a `return` of their own, changes the pending value.
+    fn runDefers(self: *Interpreter, env: *Environment) void {
         const pending_return = self.return_value;
+        defer self.return_value = pending_return;
         const defers = env.getDefers();
         var i: usize = defers.len;
         while (i > 0) {
             i -= 1;
             _ = self.evaluateExpression(defers[i], env) catch {};
         }
-        const returning = if (scope_err) |err| err == error.Return else false;
-        if (returning and self.return_value == null) self.return_value = pending_return;
     }
 
     fn calculateRangeLength(range: @import("value.zig").RangeValue) i64 {
@@ -11680,24 +11678,15 @@ pub const Interpreter = struct {
             };
         }
 
-        // Capture the return value BEFORE running defers so deferred function calls
-        // (which clear/overwrite `self.return_value`) cannot clobber it into null!
-        const saved_ret: ?Value = if (func_err) |err| blk_sr: {
-            if (err == error.Return) {
-                const v = self.return_value orelse Value.Void;
-                self.return_value = null;
-                break :blk_sr v;
-            }
-            break :blk_sr null;
-        } else null;
-
         // Execute defers in reverse order before returning
-        self.runDefers(&func_env, func_err);
+        self.runDefers(&func_env);
 
         // Handle return or error
         const ret_value: Value = if (func_err) |err| blk: {
             if (err == error.Return) {
-                break :blk saved_ret orelse Value.Void;
+                const v = self.return_value orelse Value.Void;
+                self.return_value = null; // Clear to prevent leaking into next call
+                break :blk v;
             }
             return err;
         } else Value.Void;
@@ -11836,7 +11825,7 @@ pub const Interpreter = struct {
         } else null;
 
         // Execute defers in reverse order before returning
-        self.runDefers(&method_env, method_err);
+        self.runDefers(&method_env);
 
         // Handle return or error
         const ret_value: Value = if (method_err) |err| blk: {
@@ -11892,7 +11881,7 @@ pub const Interpreter = struct {
         } else null;
 
         // Execute defers in reverse order before returning
-        self.runDefers(&method_env, method_err);
+        self.runDefers(&method_env);
 
         // Handle return or error
         if (method_err) |err| {

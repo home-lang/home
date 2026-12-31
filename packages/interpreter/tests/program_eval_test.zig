@@ -607,7 +607,7 @@ test "eval: a value left behind by a call inside a defer does not replace the pe
     );
 }
 
-test "eval: a return inside a deferred block still sets the returned value" {
+test "eval: a return inside a deferred block does not replace the pending return" {
     try runProgram(
         \\fn final_return(): int {
         \\  defer {
@@ -624,9 +624,20 @@ test "eval: a return inside a deferred block still sets the returned value" {
         \\  return 7
         \\}
         \\
+        \\fn in_branch(on: bool): int {
+        \\  if on {
+        \\    defer {
+        \\      return 8
+        \\    }
+        \\    return 7
+        \\  }
+        \\  return 0
+        \\}
+        \\
         \\fn main() {
-        \\  assert(final_return() == 5)
-        \\  assert(earlier_return() == 6)
+        \\  assert(final_return() == 7)
+        \\  assert(earlier_return() == 7)
+        \\  assert(in_branch(true) == 7)
         \\}
     );
 }
