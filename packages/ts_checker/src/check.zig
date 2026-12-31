@@ -112265,6 +112265,14 @@ pub const Checker = struct {
         return false;
     }
 
+    /// Whether an alias is a mapped type over its own parameters. The keys and
+    /// modifiers such a type takes from an argument are not described by a
+    /// variance, so arguments that do not relate prove nothing
+    /// (tsgo `VarianceFlagsUnmeasurable`).
+    fn aliasMapsItsParameters(self: *Checker, info: GenericAliasInfo) bool {
+        return info.body_node != hir_mod.none_node_id and self.hir.kindOf(info.body_node) == .mapped_type;
+    }
+
     fn sameGenericInstantiationAssignableByVariance(self: *Checker, source_t: TypeId, target_t: TypeId) CheckError!?bool {
         if (source_t == target_t) return true;
         if (try self.standardMappedUtilityInstantiationRelation(source_t, target_t)) |ok| return ok;
@@ -112283,7 +112291,7 @@ pub const Checker = struct {
         if (try self.aliasVarianceNeedsStructuralComparison(info)) return null;
         // Unrelated keys can still make related objects, as with the optional
         // properties of `{ [P in K]?: X }`, so those compare their members.
-        const unrelated: ?bool = if (self.typeMapsOverKeys(info.body)) null else false;
+        const unrelated: ?bool = if (self.typeMapsOverKeys(info.body) or self.aliasMapsItsParameters(info)) null else false;
 
         for (info.params, source_args, target_args) |param_t, source_arg, target_arg| {
             const variance = self.typeParameterVariance(param_t);
@@ -178932,7 +178940,7 @@ pub const Checker = struct {
             info = self.generic_aliases.get(source_ref.name) orelse return null;
         }
 
-        const unrelated: ?bool = if (self.typeMapsOverKeys(info.body)) null else false;
+        const unrelated: ?bool = if (self.typeMapsOverKeys(info.body) or self.aliasMapsItsParameters(info)) null else false;
         for (info.params, source_args, target_args) |param_t, source_arg_node, target_arg_node| {
             const source_arg = try self.lowererLowerWithTypeParams(source_arg_node);
             const target_arg = try self.lowererLowerWithTypeParams(target_arg_node);
