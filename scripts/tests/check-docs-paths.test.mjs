@@ -44,6 +44,35 @@ describe("documentation path policy", () => {
     expect(result.violations).toEqual([]);
   });
 
+  test("accepts the failure messages that the compatibility suite publishes", () => {
+    const suite = resolve(import.meta.dir, "../run-upstream-compat-suite.py");
+    const failures = [
+      "Error: ENOENT: stat '/home/runner/work/home/home/a.js'",
+      "TypeError: failed at f (file:///home/runner/work/home/home/a.js:3:9)",
+      "Error: ENOENT: stat '/Users/alice/Code/home/a.js'",
+      "Error: EACCES: open '/root/home-compat/a.js'",
+      "Error: Cannot find packages/runtime/src/home/server",
+    ];
+    const command = Bun.spawnSync([
+      "python3",
+      "-c",
+      "import json, runpy, sys; print(json.dumps([runpy.run_path(sys.argv[1])['classify_error'](s) for s in json.loads(sys.argv[2])]))",
+      suite,
+      JSON.stringify(failures),
+    ]);
+
+    expect(command.stderr.toString()).toBe("");
+    const published = JSON.parse(command.stdout.toString());
+    expect(published).toEqual([
+      "Error: ENOENT: stat '<path>'",
+      "TypeError: failed at f (file://<path>)",
+      "Error: ENOENT: stat '<path>'",
+      "Error: EACCES: open '<path>'",
+      "Error: Cannot find packages/runtime/src/home/server",
+    ]);
+    expect(findPersonalHomePaths(published.join("\n"))).toEqual([]);
+  });
+
   test("fails the command when a leaked home path reaches JSON documentation", () => {
     const temporary = mkdtempSync(join(tmpdir(), "home-doc-paths-"));
     try {

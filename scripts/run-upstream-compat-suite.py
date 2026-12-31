@@ -169,7 +169,8 @@ def bun_subdir_category(rel: Path) -> str:
 
 def classify_error(output: str) -> str:
     def sanitize(s: str) -> str:
-        s = re.sub(r"/Users/[^\s'\"\)]+", "<path>", s)
+        # scripts/check-docs-paths.mjs rejects home folders in the published docs.
+        s = re.sub(r"(?<![A-Za-z0-9_.-])/(?:Users|home|root)/[^\s'\"\)]+", "<path>", s)
         s = re.sub(r":\d+:\d+", ":<line>", s)
         return s[:120]
 
