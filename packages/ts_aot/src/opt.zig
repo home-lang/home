@@ -6213,7 +6213,7 @@ fn vectorizeArraySumLoops(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats
 // ============================================================================
 
 const BoundArrays = struct {
-    arrs: [2]ir.ValueId = .{ ir.NONE_VAL, ir.NONE_VAL },
+    arrs: [4]ir.ValueId = .{ ir.NONE_VAL, ir.NONE_VAL, ir.NONE_VAL, ir.NONE_VAL },
     count: usize = 0,
     /// `0 <= idx < arr.length - margin` (so `idx + off` is safe for `0 <= off <= margin`).
     margin: i64 = 0,
@@ -6261,6 +6261,29 @@ fn extractUpperBoundArrays(f: *const ir.FunctionIr, bound_val: ir.ValueId, is_le
             out.arrs[0] = la.a;
             out.arrs[1] = lb.a;
             out.count = 2;
+            out.margin = 0;
+            return out;
+        }
+    }
+    // Fixed-size `alloc_packed_array_sized(bound_val)` (e.g. `new Int32Array(n)` with `i < n`):
+    // if the array is never mutated in length (no push/pop), `arr.length == bound_val` holds!
+    if (!is_le) {
+        for (f.insts.items) |ins| {
+            if (ins.dead or ins.op != .alloc_packed_array_sized or ins.a != bound_val) continue;
+            var len_mutated = false;
+            for (f.insts.items) |u| {
+                if (u.dead) continue;
+                if ((u.op == .packed_array_push or u.op == .packed_array_pop) and u.a == ins.id) {
+                    len_mutated = true;
+                    break;
+                }
+            }
+            if (!len_mutated and out.count < out.arrs.len) {
+                out.arrs[out.count] = ins.id;
+                out.count += 1;
+            }
+        }
+        if (out.count > 0) {
             out.margin = 0;
             return out;
         }

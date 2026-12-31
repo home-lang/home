@@ -104,6 +104,16 @@ fn computeSignedDivMagic64(d: i64) SignedDivMagic {
 }
 
 pub const Arm64SsaBackend = struct {
+    const ColdSetStub = struct {
+        branch_pos: usize,
+        resume_pos: usize,
+        ra: arm64.Assembler.Register,
+        rb: ?arm64.Assembler.Register,
+        const_idx: i64,
+        rc: ?arm64.Assembler.Register, // null => zero value
+        is_cbz_zero: bool,
+    };
+
     allocator: std.mem.Allocator,
     format: ObjFormat,
     asm_buf: arm64.Assembler,
@@ -112,6 +122,7 @@ pub const Arm64SsaBackend = struct {
     pending_calls: std.ArrayListUnmanaged(PendingCall) = .empty,
     pending_adrs: std.ArrayListUnmanaged(PendingAdr) = .empty,
     stackmaps: std.ArrayListUnmanaged(aot_rt.stackmap.StackMapEntry) = .empty,
+    cold_set_stubs: std.ArrayListUnmanaged(ColdSetStub) = .empty,
     active_plan: ?*const RegPlan = null,
     cur_inst_pos: u32 = 0,
 
@@ -148,6 +159,7 @@ pub const Arm64SsaBackend = struct {
             if (pa.symbol.len > 0) self.allocator.free(pa.symbol);
         }
         self.pending_adrs.deinit(self.allocator);
+        self.cold_set_stubs.deinit(self.allocator);
         self.stackmaps.deinit(self.allocator);
     }
 
@@ -342,7 +354,7 @@ pub const Arm64SsaBackend = struct {
     };
 
     fn isInstCallLike(inst: ir.Inst) bool {
-        if (inst.op == .set_packed_elem and inst.shape_id == 1) return false;
+        if (inst.op == .set_packed_elem) return false;
         if (inst.op == .packed_array_fill) return false;
         return isCallLike(inst.op);
     }
@@ -1128,7 +1140,9 @@ pub const Arm64SsaBackend = struct {
                                     fused_one = true;
                                     if (cand.a != ir.NONE_VAL and cand.a < n and def_pos[iid] > last_use_pos[cand.a]) last_use_pos[cand.a] = def_pos[iid];
                                 }
-                            } else if (cand.op == .mul_f64 and (inst.op == .add_f64 or inst.op == .sub_f64 or (inst.op == .neg_f64 and cand_id == inst.a))) {
+                            } else if (cand.op == .mul_f64 and inst.op == .neg_f64 and cand_id == inst.a) {
+                                // Only `-(a * b)` -> `fnmul` is IEEE-754 bit-exact; contracting `a * b ± c`
+                                // into `fmadd`/`fmsub` skips intermediate rounding and breaks ECMAScript parity.
                                 fused_mul[cand_id] = true;
                                 fused_one = true;
                                 if (cand.a != ir.NONE_VAL and cand.a < n and def_pos[iid] > last_use_pos[cand.a]) last_use_pos[cand.a] = def_pos[iid];
@@ -1666,6 +1680,18 @@ pub const Arm64SsaBackend = struct {
                                 locs[iid] = .{ .reg = CALLEE_REGS[ri] };
                                 callee_gpr_free[ri] = vend;
                                 if (ri + 1 > next_callee) next_callee = ri + 1;
+                                placed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!placed and !crosses_call) {
+                        const max_spill_scratch = if (scratch_limit > 3) scratch_limit - 3 else 0;
+                        for (0..max_spill_scratch) |ri| {
+                            if (leaf_gpr_free[ri] <= vstart) {
+                                locs[iid] = .{ .reg = SCRATCH_REGS[ri] };
+                                leaf_gpr_free[ri] = vend;
+                                if (ri + 1 > next_leaf_scratch) next_leaf_scratch = ri + 1;
                                 placed = true;
                                 break;
                             }
@@ -2402,6 +2428,7 @@ pub const Arm64SsaBackend = struct {
             }
         } else {
             try self.emitPrologue(&plan);
+            self.cold_set_stubs.clearRetainingCapacity();
             for (plan.emit_order, 0..) |bid, order_idx| {
                 const blk = &f.blocks.items[bid];
                 const next_bid: ?ir.BlockId = if (order_idx + 1 < plan.emit_order.len) plan.emit_order[order_idx + 1] else null;
@@ -2414,6 +2441,54 @@ pub const Arm64SsaBackend = struct {
                 }
             }
         }
+
+        // Emit out-of-line cold OOB slow-path stubs for `set_packed_elem` AFTER all hot blocks!
+        for (self.cold_set_stubs.items) |st| {
+            const stub_pos = self.asm_buf.getPosition();
+            if (st.is_cbz_zero) {
+                const imm19: u32 = @intCast((stub_pos - st.branch_pos) >> 2);
+                std.mem.writeInt(u32, self.asm_buf.code.items[st.branch_pos..][0..4], 0xB4000011 | ((imm19 & 0x7FFFF) << 5), .little);
+            } else if (st.rb == null) {
+                try self.asm_buf.patchBcond(st.branch_pos, .ls, stub_pos);
+            } else {
+                try self.asm_buf.patchBcond(st.branch_pos, .hs, stub_pos);
+            }
+            try self.asm_buf.movRegReg(.x16, st.ra);
+            if (st.rb) |rb_reg| try self.asm_buf.movRegReg(.x17, rb_reg);
+            if (st.rc) |rc_reg| {
+                try self.asm_buf.movRegReg(.x8, rc_reg);
+            } else {
+                try self.asm_buf.movRegImm64(.x8, 0);
+            }
+            try self.asm_buf.stpPreIndex(.x9, .x10, .sp, -16);
+            try self.asm_buf.stpPreIndex(.x11, .x12, .sp, -16);
+            try self.asm_buf.stpPreIndex(.x13, .x14, .sp, -16);
+            try self.asm_buf.stpPreIndex(.x15, .x30, .sp, -16);
+            try self.emitRaw32(0x6DBF47F0); // stp d16, d17, [sp, #-16]!
+            try self.emitRaw32(0x6DBF4FF2); // stp d18, d19, [sp, #-16]!
+            try self.emitRaw32(0x6DBF57F4); // stp d20, d21, [sp, #-16]!
+            try self.emitRaw32(0x6DBF5FF6); // stp d22, d23, [sp, #-16]!
+            try self.asm_buf.movRegReg(.x0, .x16);
+            if (st.rb != null) {
+                try self.asm_buf.movRegReg(.x1, .x17);
+            } else {
+                try self.asm_buf.movRegImm64(.x1, st.const_idx);
+            }
+            try self.asm_buf.movRegReg(.x2, .x8);
+            try self.emitCallSymbol("__home_rt_packed_arr_set");
+            try self.emitRaw32(0x6CC15FF6); // ldp d22, d23, [sp], #16
+            try self.emitRaw32(0x6CC157F4); // ldp d20, d21, [sp], #16
+            try self.emitRaw32(0x6CC14FF2); // ldp d18, d19, [sp], #16
+            try self.emitRaw32(0x6CC147F0); // ldp d16, d17, [sp], #16
+            try self.asm_buf.ldpPostIndex(.x15, .x30, .sp, 16);
+            try self.asm_buf.ldpPostIndex(.x13, .x14, .sp, 16);
+            try self.asm_buf.ldpPostIndex(.x11, .x12, .sp, 16);
+            try self.asm_buf.ldpPostIndex(.x9, .x10, .sp, 16);
+            const back_pos = self.asm_buf.getPosition();
+            try self.asm_buf.b(0);
+            try self.asm_buf.patchB(back_pos, st.resume_pos);
+        }
+        self.cold_set_stubs.clearRetainingCapacity();
 
         // Patch all intra-function branches (b, b.cond, cbz, cbnz, tbz, tbnz) with checked range validation.
         for (branches.items) |br| {
@@ -4270,11 +4345,11 @@ pub const Arm64SsaBackend = struct {
                         }
                         const ra = try self.loadValToReg(plan, inst.a, .x0);
                         const rc: arm64.Assembler.Register = if (is_zero_val) .x2 else try self.loadValToReg(plan, inst.c, .x2);
-                        try self.asm_buf.ldrRegMem(.x17, ra, 8); // len
+                        // Single `LDP x8, x17, [ra, #0]` loads BOTH `data` (x8) and `len` (x17)!
+                        try self.emitRaw32(0xA9404408 | (@as(u32, @intFromEnum(ra)) << 5));
                         const br_slow = if (idx_i == 0) blk_cbz: {
-                            // Single-instruction `cbz x17, slow` (`len == 0` -> slow path, eliminates `cmp x17, #0`!)
                             const pos = self.asm_buf.getPosition();
-                            try self.emitRaw32(0xB4000011);
+                            try self.emitRaw32(0xB4000011); // cbz x17, cold_stub
                             break :blk_cbz pos;
                         } else blk_cmp: {
                             try self.asm_buf.cmpRegImm(.x17, @intCast(idx_i));
@@ -4282,31 +4357,20 @@ pub const Arm64SsaBackend = struct {
                             try self.asm_buf.bcond(.ls, 0);
                             break :blk_cmp pos;
                         };
-                        try self.asm_buf.ldrRegMem(.x8, ra, 0); // data
                         if (is_zero_val) {
                             try self.emitRaw32(0xF900001F | (@as(u32, @intCast(idx_i)) << 10) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x8)) << 5));
                         } else {
                             try self.asm_buf.strRegMem(rc, .x8, byte_off);
                         }
-                        const br_done = self.asm_buf.getPosition();
-                        try self.asm_buf.b(0);
-                        const slow_pos = self.asm_buf.getPosition();
-                        if (idx_i == 0) {
-                            const imm19: u32 = @intCast((slow_pos - br_slow) >> 2);
-                            std.mem.writeInt(u32, self.asm_buf.code.items[br_slow..][0..4], 0xB4000011 | ((imm19 & 0x7FFFF) << 5), .little);
-                        } else {
-                            try self.asm_buf.patchBcond(br_slow, .ls, slow_pos);
-                        }
-                        try self.asm_buf.movRegReg(.x16, ra);
-                        if (is_zero_val) {
-                            try self.asm_buf.movRegImm64(.x2, 0);
-                        } else if (rc != .x2) {
-                            try self.asm_buf.movRegReg(.x2, rc);
-                        }
-                        try self.asm_buf.movRegReg(.x0, .x16);
-                        try self.asm_buf.movRegImm64(.x1, idx_i);
-                        try self.emitCallSymbol("__home_rt_packed_arr_set");
-                        try self.asm_buf.patchB(br_done, self.asm_buf.getPosition());
+                        try self.cold_set_stubs.append(self.allocator, .{
+                            .branch_pos = br_slow,
+                            .resume_pos = self.asm_buf.getPosition(),
+                            .ra = ra,
+                            .rb = null,
+                            .const_idx = idx_i,
+                            .rc = if (is_zero_val) null else rc,
+                            .is_cbz_zero = (idx_i == 0),
+                        });
                         return;
                     }
                 }
@@ -4325,33 +4389,28 @@ pub const Arm64SsaBackend = struct {
                     }
                     return;
                 }
-                // Inline fast path when `idx < len` (zero call overhead!)
+                // Hot path: 4 instructions (`LDP data/len; cmp; b.hs cold; str`), zero unconditional jump, cold OOB stub emitted out-of-line!
                 const ra = try self.loadValToReg(plan, inst.a, .x0);
                 const rb = try self.loadValToReg(plan, inst.b, .x1);
                 const rc: arm64.Assembler.Register = if (is_zero_val) .x2 else try self.loadValToReg(plan, inst.c, .x2);
-                try self.asm_buf.ldrRegMem(.x17, ra, 8); // len
+                try self.emitRaw32(0xA9404408 | (@as(u32, @intFromEnum(ra)) << 5)); // ldp x8, x17, [ra, #0]
                 try self.asm_buf.cmpRegReg(rb, .x17);
                 const br_slow = self.asm_buf.getPosition();
                 try self.asm_buf.bcond(.hs, 0);
-                try self.asm_buf.ldrRegMem(.x8, ra, 0); // data
                 if (is_zero_val) {
                     try self.emitRaw32(0xF820781F | (@as(u32, @intFromEnum(rb)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x8)) << 5));
                 } else {
                     try self.emitRaw32(0xF8207800 | (@as(u32, @intFromEnum(rb)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x8)) << 5) | @as(u32, @intFromEnum(rc)));
                 }
-                const br_done = self.asm_buf.getPosition();
-                try self.asm_buf.b(0);
-                const slow_pos = self.asm_buf.getPosition();
-                try self.asm_buf.patchBcond(br_slow, .hs, slow_pos);
-                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
-                if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
-                if (is_zero_val) {
-                    try self.asm_buf.movRegImm64(.x2, 0);
-                } else if (rc != .x2) {
-                    try self.asm_buf.movRegReg(.x2, rc);
-                }
-                try self.emitCallSymbol("__home_rt_packed_arr_set");
-                try self.asm_buf.patchB(br_done, self.asm_buf.getPosition());
+                try self.cold_set_stubs.append(self.allocator, .{
+                    .branch_pos = br_slow,
+                    .resume_pos = self.asm_buf.getPosition(),
+                    .ra = ra,
+                    .rb = rb,
+                    .const_idx = 0,
+                    .rc = if (is_zero_val) null else rc,
+                    .is_cbz_zero = false,
+                });
             },
             .packed_array_sum_i64, .packed_array_sum_f64 => {
                 if (plan.locs[inst.id] == .none) return;

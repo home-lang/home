@@ -1807,7 +1807,8 @@ fn cryptoX25519(
         var seed: [X25519.secret_length]u8 = undefined;
         const io = std.Io.Threaded.global_single_threaded.io();
         io.randomSecure(&seed) catch return api.JSValueMakeNull(c);
-        const kp = X25519.KeyPair.generateDeterministic(seed) catch return api.JSValueMakeNull(c);
+        const raw_kp = X25519.KeyPair.generateDeterministic(seed);
+        const kp = if (@typeInfo(@TypeOf(raw_kp)) == .error_union) raw_kp catch return api.JSValueMakeNull(c) else raw_kp;
         var out: [64]u8 = undefined;
         @memcpy(out[0..32], &kp.secret_key);
         @memcpy(out[32..64], &kp.public_key);
@@ -1816,7 +1817,8 @@ fn cryptoX25519(
     if (op == 1 and count >= 2) {
         const priv = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeNull(c);
         if (priv.len != X25519.secret_length) return api.JSValueMakeNull(c);
-        const pub_key = X25519.recoverPublicKey(priv[0..32].*) catch return api.JSValueMakeNull(c);
+        const raw_pub = X25519.recoverPublicKey(priv[0..32].*);
+        const pub_key = if (@typeInfo(@TypeOf(raw_pub)) == .error_union) raw_pub catch return api.JSValueMakeNull(c) else raw_pub;
         return managedBytes(c, &pub_key, exception);
     }
     if (op == 2 and count >= 3) {

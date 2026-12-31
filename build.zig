@@ -2777,7 +2777,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("packages/runtime/src/aot_rt/aot_rt.zig"),
             .target = target,
-            .optimize = opt_small,
+            .optimize = if (optimize == opt_debug) opt_fast else optimize,
             .strip = true,
             .unwind_tables = .none,
             .link_libc = true,
