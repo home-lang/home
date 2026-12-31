@@ -9,6 +9,7 @@ const cs = @import("compiled_shape.zig");
 const sm = @import("stackmap.zig");
 const fm = @import("feature_mask.zig");
 const windows = @import("windows.zig");
+const sockets = if (is_windows) @import("sockets_win32.zig") else @import("sockets_posix.zig");
 const node_path = if (is_windows) @import("path_win32.zig") else @import("path_posix.zig");
 
 const Value = nb.Value;
@@ -7237,7 +7238,7 @@ fn invokeSimpleClosure2(clo: *const SimpleClosure, a0: usize, a1: usize) void {
     fn_ptr(a0, a1, if (clo.env) |e| @intFromPtr(e) else 0, @intFromPtr(clo.fn_ptr));
 }
 
-// ---- Minimal POSIX `node:http` Server Runtime for Zero-JIT AOT Binaries ----
+// ---- Minimal `node:http` Server Runtime for Zero-JIT AOT Binaries ----
 
 pub const AotHttpReq = extern struct {
     method: SimpleStr,
@@ -7245,7 +7246,7 @@ pub const AotHttpReq = extern struct {
 };
 
 pub const AotHttpRes = struct {
-    fd: std.posix.fd_t,
+    fd: sockets.Socket,
     status: i64 = 200,
     headers_buf: [2048]u8 = undefined,
     headers_len: usize = 0,
@@ -7253,7 +7254,7 @@ pub const AotHttpRes = struct {
 };
 
 pub const AotHttpServer = struct {
-    fd: std.posix.fd_t = -1,
+    fd: sockets.Socket = sockets.invalid,
     port: i64 = 0,
     handler: SimpleClosure,
     running: bool = false,
@@ -7326,43 +7327,11 @@ pub export fn __home_rt_http_server_listen(
     cb_opt: ?*const SimpleClosure,
 ) callconv(.c) ?*AotHttpServer {
     const srv = srv_opt orelse return null;
-    if (comptime is_windows) return srv;
     _ = host_opt;
-    // Ignore SIGPIPE so client disconnects never terminate the server process.
-    const act = std.posix.Sigaction{
-        .handler = .{ .handler = std.posix.SIG.IGN },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(std.posix.SIG.PIPE, &act, null);
-
-    const sock_rc = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-    if (sock_rc < 0) return srv;
-    const fd: std.posix.fd_t = @intCast(sock_rc);
-    var one: c_int = 1;
-    _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
-
     const bind_port: u16 = if (port_in >= 0 and port_in <= 65535) @intCast(port_in) else 0;
-    var addr: std.posix.sockaddr.in = std.mem.zeroes(std.posix.sockaddr.in);
-    addr.family = std.posix.AF.INET;
-    addr.port = std.mem.nativeToBig(u16, bind_port);
-    addr.addr = std.mem.nativeToBig(u32, 0x7f000001); // 127.0.0.1
-    if (std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in)) != 0) {
-        _ = std.c.close(fd);
-        return srv;
-    }
-    if (std.c.listen(fd, 256) != 0) {
-        _ = std.c.close(fd);
-        return srv;
-    }
-    var bound_addr: std.posix.sockaddr.in = std.mem.zeroes(std.posix.sockaddr.in);
-    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    if (std.c.getsockname(fd, @ptrCast(&bound_addr), &bound_len) == 0) {
-        srv.port = std.mem.bigToNative(u16, bound_addr.port);
-    } else {
-        srv.port = bind_port;
-    }
-    srv.fd = fd;
+    const listener = sockets.listenLoopback(bind_port, 256) orelse return srv;
+    srv.port = listener.port;
+    srv.fd = listener.socket;
     srv.running = true;
     g_http_servers.append(std.heap.c_allocator, srv) catch {};
     if (cb_opt) |cb| {
@@ -7380,11 +7349,9 @@ pub export fn __home_rt_http_server_address_port(srv_opt: ?*const AotHttpServer)
 pub export fn __home_rt_http_server_close(srv_opt: ?*AotHttpServer, cb_opt: ?*const SimpleClosure) callconv(.c) void {
     const srv = srv_opt orelse return;
     srv.running = false;
-    if (comptime !is_windows) {
-        if (srv.fd >= 0) {
-            _ = std.c.close(srv.fd);
-            srv.fd = -1;
-        }
+    if (srv.fd != sockets.invalid) {
+        sockets.close(srv.fd);
+        srv.fd = sockets.invalid;
     }
     if (cb_opt) |cb| invokeSimpleClosure0(cb);
 }
@@ -7415,7 +7382,6 @@ pub export fn __home_rt_http_res_end(res_opt: ?*AotHttpRes, body_opt: ?*const Si
     const res = res_opt orelse return;
     if (res.ended) return;
     res.ended = true;
-    if (comptime is_windows) return;
     const body = if (body_opt) |b| b.slice() else "";
     var out_buf: [4096]u8 = undefined;
     var w: usize = 0;
@@ -7433,10 +7399,10 @@ pub export fn __home_rt_http_res_end(res_opt: ?*AotHttpRes, body_opt: ?*const Si
     if (body.len > 0 and w + body.len <= out_buf.len) {
         @memcpy(out_buf[w..][0..body.len], body);
         w += body.len;
-        _ = std.c.write(res.fd, &out_buf, w);
+        sockets.send(res.fd, out_buf[0..w]);
     } else {
-        _ = std.c.write(res.fd, &out_buf, w);
-        if (body.len > 0) _ = std.c.write(res.fd, body.ptr, body.len);
+        sockets.send(res.fd, out_buf[0..w]);
+        if (body.len > 0) sockets.send(res.fd, body);
     }
 }
 
@@ -7455,15 +7421,12 @@ fn reqHasConnectionClose(buf: []const u8) bool {
     return false;
 }
 
-fn handleHttpRead(srv: *AotHttpServer, cfd: std.posix.fd_t, req_buf: *[2048]u8) enum { keep_open, close_conn, would_block } {
-    const n_rc = std.c.read(cfd, req_buf, req_buf.len);
-    if (n_rc < 0) {
-        const err_no = std.c._errno().*;
-        if (err_no == @intFromEnum(std.c.E.AGAIN)) return .would_block;
-        return .close_conn;
-    }
-    if (n_rc == 0) return .close_conn;
-    const n: usize = @intCast(n_rc);
+fn handleHttpRead(srv: *AotHttpServer, cfd: sockets.Socket, req_buf: *[2048]u8) enum { keep_open, close_conn, would_block } {
+    const n = sockets.receive(cfd, req_buf) catch |err| return switch (err) {
+        error.WouldBlock => .would_block,
+        error.Failed => .close_conn,
+    };
+    if (n == 0) return .close_conn;
     const raw = req_buf[0..n];
     var m_end: usize = 0;
     while (m_end < raw.len and raw[m_end] != ' ') : (m_end += 1) {}
@@ -7479,25 +7442,16 @@ fn handleHttpRead(srv: *AotHttpServer, cfd: std.posix.fd_t, req_buf: *[2048]u8) 
     return if (reqHasConnectionClose(raw)) .close_conn else .keep_open;
 }
 
-fn setNonBlocking(fd: std.posix.fd_t) void {
-    const fl = std.c.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
-    if (fl >= 0) {
-        const o_nonblock: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
-        _ = std.c.fcntl(fd, std.posix.F.SETFL, fl | o_nonblock);
-    }
-}
-
 fn runHttpServerLoop(srv: *AotHttpServer) void {
-    if (comptime is_windows) return;
-    setNonBlocking(srv.fd);
+    sockets.setNonBlocking(srv.fd);
     const MAX_CLIENTS = 128;
-    var pfds: [1 + MAX_CLIENTS]std.posix.pollfd = undefined;
+    var pfds: [1 + MAX_CLIENTS]sockets.PollFd = undefined;
     var n_fds: usize = 1;
-    pfds[0] = .{ .fd = srv.fd, .events = std.posix.POLL.IN, .revents = 0 };
+    pfds[0] = .{ .fd = srv.fd, .events = sockets.POLL.IN, .revents = 0 };
     var req_buf: [2048]u8 = undefined;
 
-    while (srv.running and srv.fd >= 0) {
-        const ready = std.c.poll(&pfds, @intCast(n_fds), 1000);
+    while (srv.running and srv.fd != sockets.invalid) {
+        const ready = sockets.poll(pfds[0..n_fds], 1000);
         if (ready <= 0) continue;
 
         // 1. Service all readable client sockets first.
@@ -7509,12 +7463,12 @@ fn runHttpServerLoop(srv: *AotHttpServer) void {
                 continue;
             }
             const cfd = pfds[i].fd;
-            var close_conn = (rev & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and (rev & std.posix.POLL.IN) == 0;
-            if (!close_conn and (rev & std.posix.POLL.IN) != 0) {
+            var close_conn = (rev & (sockets.POLL.HUP | sockets.POLL.ERR | sockets.POLL.NVAL)) != 0 and (rev & sockets.POLL.IN) == 0;
+            if (!close_conn and (rev & sockets.POLL.IN) != 0) {
                 if (handleHttpRead(srv, cfd, &req_buf) == .close_conn) close_conn = true;
             }
             if (close_conn) {
-                _ = std.c.close(cfd);
+                sockets.close(cfd);
                 n_fds -= 1;
                 pfds[i] = pfds[n_fds];
             } else {
@@ -7523,19 +7477,16 @@ fn runHttpServerLoop(srv: *AotHttpServer) void {
         }
 
         // 2. Drain ALL pending accepts in one pass and immediately try non-blocking read!
-        if ((pfds[0].revents & std.posix.POLL.IN) != 0) {
+        if ((pfds[0].revents & sockets.POLL.IN) != 0) {
             while (n_fds < 1 + MAX_CLIENTS) {
-                const cfd_rc = std.c.accept(srv.fd, null, null);
-                if (cfd_rc < 0) break;
-                const cfd: std.posix.fd_t = @intCast(cfd_rc);
-                var one: c_int = 1;
-                _ = std.c.setsockopt(cfd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, @ptrCast(&one), @sizeOf(c_int));
-                setNonBlocking(cfd);
+                const cfd = sockets.accept(srv.fd) orelse break;
+                sockets.setNoDelay(cfd);
+                sockets.setNonBlocking(cfd);
                 const st = handleHttpRead(srv, cfd, &req_buf);
                 if (st == .close_conn) {
-                    _ = std.c.close(cfd);
+                    sockets.close(cfd);
                 } else {
-                    pfds[n_fds] = .{ .fd = cfd, .events = std.posix.POLL.IN, .revents = 0 };
+                    pfds[n_fds] = .{ .fd = cfd, .events = sockets.POLL.IN, .revents = 0 };
                     n_fds += 1;
                 }
             }
@@ -7543,7 +7494,7 @@ fn runHttpServerLoop(srv: *AotHttpServer) void {
     }
     var ci: usize = 1;
     while (ci < n_fds) : (ci += 1) {
-        _ = std.c.close(pfds[ci].fd);
+        sockets.close(pfds[ci].fd);
     }
 }
 

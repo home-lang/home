@@ -2785,7 +2785,7 @@ pub fn build(b: *std.Build) void {
     });
     // The system libraries `packages/ts_aot/src/linker_driver.zig` names for compiled programs.
     if (target.result.os.tag == .windows) {
-        for ([_][]const u8{ "bcrypt", "advapi32", "userenv", "ntdll" }) |name| {
+        for ([_][]const u8{ "bcrypt", "advapi32", "userenv", "ntdll", "ws2_32" }) |name| {
             aot_rt_pkg.linkSystemLibrary(name, .{});
             home_aot_rt_lib.root_module.linkSystemLibrary(name, .{});
         }

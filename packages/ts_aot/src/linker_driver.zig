@@ -262,7 +262,7 @@ pub fn buildLinkArgv(
 
     const is_windows = (opts.target == .x86_64_windows or opts.target == .aarch64_windows);
     // What the runtime archive imports besides kernel32, which every Windows program gets.
-    if (is_windows) try argv.appendSlice(allocator, &.{ "-lbcrypt", "-ladvapi32", "-luserenv", "-lntdll" });
+    if (is_windows) try argv.appendSlice(allocator, &.{ "-lbcrypt", "-ladvapi32", "-luserenv", "-lntdll", "-lws2_32" });
     const is_macos = (opts.target == .aarch64_macos or opts.target == .x86_64_macos);
     const is_linux = (opts.target == .aarch64_linux or opts.target == .x86_64_linux);
 
@@ -2227,7 +2227,7 @@ test "linker_driver Wave 12A: cache_salt invalidation, Windows /OPT:REF /SUBSYST
         if (std.mem.eql(u8, arg, "-Wl,/SUBSYSTEM:WINDOWS")) has_subsys_win = true;
     }
     try testing.expect(has_opt_ref and has_opt_icf and has_debug_none and has_subsys_win);
-    for ([_][]const u8{ "-lbcrypt", "-ladvapi32", "-luserenv", "-lntdll" }) |lib| {
+    for ([_][]const u8{ "-lbcrypt", "-ladvapi32", "-luserenv", "-lntdll", "-lws2_32" }) |lib| {
         for (argv.items) |arg| {
             if (std.mem.eql(u8, arg, lib)) break;
         } else return error.MissingSystemLibrary;
