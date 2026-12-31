@@ -38,13 +38,13 @@ jobs:
           printf '#!/bin/sh\nexec sleep 600 > /dev/null 2>&1 < /dev/null\n' > "$RUNNER_TEMP/window"; chmod +x "$RUNNER_TEMP/window"
       - name: Prepare the page on Home
         run: |
-          cd "$APP"; export HOME_BE_TOOL=1 BUDDY_DATA_DIR=$RUNNER_TEMP/prep HARNESS_DATA_DIR=$RUNNER_TEMP/prep
+          cd "$APP"; mkdir -p $RUNNER_TEMP/prep; export HOME=$RUNNER_TEMP/prep HOME_BE_TOOL=1 BUDDY_DATA_DIR=$RUNNER_TEMP/prep HARNESS_DATA_DIR=$RUNNER_TEMP/prep
           time "$NEW" --config=/dev/null --no-env-file packages/server/bundle/prepare-pages.js "$RUNNER_TEMP/pages-home" 2>&1 | tail -5
           cp -R storage/pages "$RUNNER_TEMP/pages-bun"; ls -la "$RUNNER_TEMP"/pages-*/page-plans; cp -R "$RUNNER_TEMP"/pages-* "$RUNNER_TEMP/out/"
       - name: Time
         if: matrix.part == 'time'
         run: |
-          export HOME_BE_TOOL=1 TURNS=2
+          export HOME_BE_TOOL=1 TURNS=2 ALL=1
           for n in 1 2 3; do
             PAGES_FROM=$RUNNER_TEMP/pages-bun SAVE="$RUNNER_TEMP/out/bun$n" t/pages.sh bun$n 491$n cold "$(which bun)" --config=/dev/null --no-env-file
             PAGES_FROM=$RUNNER_TEMP/pages-home SAVE="$RUNNER_TEMP/out/home$n" t/pages.sh home$n 492$n cold "$NEW" --config=/dev/null --no-env-file

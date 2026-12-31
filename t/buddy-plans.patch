@@ -31,28 +31,52 @@ index 22a4ddf2..07d0861e 100644
    const child = Bun.spawn([join(resources, 'bun'), main, ...process.argv.slice(2)], {
 diff --git a/app/Desktop/prepare-pages.ts b/app/Desktop/prepare-pages.ts
 new file mode 100644
-index 00000000..2fec6eec
+index 00000000..099dc48c
 --- /dev/null
 +++ b/app/Desktop/prepare-pages.ts
-@@ -0,0 +1,20 @@
-+import { dataRoot } from '@buddy/server/app-root'
-+import { emptyState } from '@buddy/engine'
-+import { collectPreparedPages, pageStateDirectory } from '@buddy/server/prepared-pages'
-+import { renderHarnessView, viewProps } from '@buddy/server/views'
+@@ -0,0 +1,44 @@
++import type { Command } from '@buddy/engine'
++import { copyFileSync, mkdirSync } from 'node:fs'
++import { join } from 'node:path'
 +import process from 'node:process'
++import { derivedId } from '@buddy/engine'
++import { appRoot, dataRoot } from '@buddy/server/app-root'
++import { collectPreparedPages, pageStateDirectory } from '@buddy/server/prepared-pages'
++import { serve } from '@buddy/server'
 +
 +/**
-+ * Compile the workspace page while the app is built.
++ * Compile Buddy's pages while the app is built.
 + *
 + *   <the app's runtime> packages/server/bundle/prepare-pages.js <output folder>
 + *
 + * `scripts/stage-desktop-app.ts` runs it in the staged app, on the runtime the
 + * app ships with: stx uses a compiled page only with the versions that made it.
-+ * One page serves every thread, the start page and new threads.
++ * It opens each page of a new install, then a thread. One page serves them all.
 + */
 +const output = process.argv[2]
 +if (!output) throw new Error('Name the folder to write the pages to.')
-+if (await renderHarnessView(viewProps(emptyState(), { serverUrl: 'ws://127.0.0.1/ws' })) === null) throw new Error('The workspace page is missing.')
++
++const pages = ['/', '/inbox', '/threads', '/issues', '/pull-requests', '/tools', '/usage', '/buddies', '/settings/about/licenses']
++const database = join(dataRoot(), 'database')
++mkdirSync(database, { recursive: true })
++copyFileSync(join(appRoot, 'database/template.sqlite'), join(database, 'stacks.sqlite'))
++const host = await serve({ port: 0, databasePath: join(database, 'stacks.sqlite') })
++const dispatch = (id: string, command: Command) => host.engine.dispatch({ id, at: Date.now(), command })
++const open = async (page: string): Promise<void> => {
++  const response = await fetch(`http://127.0.0.1:${host.server.port}${page}`)
++  if (!response.ok) throw new Error(`${page} answered ${response.status}: ${(await response.text()).slice(0, 500)}`)
++  await response.arrayBuffer()
++}
++
++for (const page of pages) await open(page)
++// The sidebar's profiles and threads bring styles of their own.
++for (const name of ['One', 'Two']) await dispatch(name, { type: 'profile.create', name })
++await dispatch('folder', { type: 'workspace.add', profileId: derivedId('One'), path: dataRoot() })
++await dispatch('trust', { type: 'workspace.trust', workspaceId: derivedId('folder'), trusted: true })
++await dispatch('thread', { type: 'session.create', workspaceId: derivedId('folder'), driverKind: 'claude' })
++await open(`/s/${derivedId('thread')}`)
++await open(`/?profile=${derivedId('One')}`)
++host.stop()
 +collectPreparedPages(pageStateDirectory(dataRoot()), output)
 +process.exit(0)
 diff --git a/packages/server/package.json b/packages/server/package.json
@@ -124,7 +148,7 @@ index 00000000..52f0499b
 +  catch { return null }
 +}
 diff --git a/packages/server/src/views.ts b/packages/server/src/views.ts
-index 68ea7c0d..9182ad6c 100644
+index 68ea7c0d..018a36ff 100644
 --- a/packages/server/src/views.ts
 +++ b/packages/server/src/views.ts
 @@ -554,7 +554,8 @@ export async function renderHarnessView(props: ViewProps): Promise<string | null
@@ -199,6 +223,15 @@ index 68ea7c0d..9182ad6c 100644
    if (!cachedRenderer) {
      // Socket-only hosts never need the renderer. Web requests load its STX
      // subpath directly so rendering does not also load the other SDK features.
+@@ -598,6 +614,8 @@ export async function renderHarnessTemplate(path: string, props: Record<string,
+   }
+   return cachedRenderer.renderView(path, props, {
+     ...cachedRenderer.ui,
++    pagePlans: !process.env.NO_PLANS,
++    debug: Boolean(process.env.PLAN_DEBUG),
+     ...options,
+     stateDir: join(dataRoot(), 'storage/framework/stx'),
+     buildMode: 'serve',
 diff --git a/packages/server/test/prepared-pages.test.ts b/packages/server/test/prepared-pages.test.ts
 new file mode 100644
 index 00000000..cb8131d9
@@ -379,6 +412,383 @@ index 76f7aacf..f270c73c 100644
  it('renders both handoff endpoints as text and retains the divider for old turns', async () => {
    const state = stateWith()
    const providerHandoff: NonNullable<TurnState['providerHandoff']> = {
+diff --git a/resources/partials/buddy-route-attention.stx b/resources/partials/buddy-route-attention.stx
+index 808b3d12..3701934b 100644
+--- a/resources/partials/buddy-route-attention.stx
++++ b/resources/partials/buddy-route-attention.stx
+@@ -1,5 +1,4 @@
+ <script client>
+-const attentionAsset = @json(attentionCodecUrl)
+ const routeNativeDesktop = useNativeDesktop()
+ const routeNotificationPreference = useLocalStorage('harness.thread-notification-mode', 'off')
+ const routeInAppNotices = useLocalStorage('harness.thread-in-app-notices', false)
+diff --git a/resources/views/buddy-buddies.stx b/resources/views/buddy-buddies.stx
+index 6d357487..ce90c259 100644
+--- a/resources/views/buddy-buddies.stx
++++ b/resources/views/buddy-buddies.stx
+@@ -853,7 +853,9 @@ onUnmounted(() => {
+               class="px-3 min-h-10 font-medium text-xs rounded-full buddies-select"
+             >
+               <option value="">All profiles</option>
+-              <option :for="prof in initialProfiles" :key="prof.id" :value="String(prof.id)" :text="prof.name"></option>
++              @foreach(initialProfiles as prof)
++                <option value="{{ prof.id }}">{{ prof.name }}</option>
++              @endforeach
+             </select>
+           </div>
+ 
+diff --git a/resources/views/buddy-inbox.stx b/resources/views/buddy-inbox.stx
+index 1bfa3a68..9e13f9ed 100644
+--- a/resources/views/buddy-inbox.stx
++++ b/resources/views/buddy-inbox.stx
+@@ -1,5 +1,6 @@
+ <script server>
+ export const view = $props
++defineClientPayload({})
+ </script>
+ 
+ <script client>
+diff --git a/resources/views/buddy-issues.stx b/resources/views/buddy-issues.stx
+index 41b432cd..db3d101a 100644
+--- a/resources/views/buddy-issues.stx
++++ b/resources/views/buddy-issues.stx
+@@ -101,14 +101,22 @@ export const reactionAction = $props.reactionAction
+ export const olderActivityHref = $props.olderActivityHref
+ export const newerActivityHref = $props.newerActivityHref
+ export const states = [{ value: 'open', name: 'Open' }, { value: 'closed', name: 'Closed' }, { value: 'all', name: 'All states' }]
++defineClientPayload({
++  attentionAsset: attentionCodecUrl,
++  issueScope: savedViewScope,
++  projectSearchNames: projectFilters.map(item => [item.id, (item.name + ' ' + item.path).toLowerCase()]),
++  hiddenProjectIds,
++  savedViewDetail,
++  profileIds: profiles.map(item => String(item.id)),
++  repositoryKeys: repositories.map(item => item.toLowerCase()),
++})
+ </script>
+ <script client>
+ import { loadOlderAzureComments } from '../client/issue-activity'
+ import { initialSavedViews, issueViews, savedViewsMenu } from '../client/saved-views'
+ 
+-const issueScope = @json(savedViewScope)
+-const projectNames = new Map(@json(projectFilters.map(item => [item.id, (item.name + ' ' + item.path).toLowerCase()])))
+-const hiddenProjects = state(@json(hiddenProjectIds))
++const projectNames = new Map(projectSearchNames)
++const hiddenProjects = state(hiddenProjectIds)
+ const projectSearch = state('')
+ const projectVisibility = derived(() => hiddenProjects().length ? hiddenProjects().length + ' hidden' : 'All shown')
+ const matchingProjects = derived(() => {
+@@ -127,9 +135,9 @@ const savedViewState = state(initialSavedViews())
+ const listViews = savedViewsMenu({
+   kind: issueViews,
+   scope: () => issueScope,
+-  detail: @json(savedViewDetail),
+-  profiles: @json(profiles.map(item => String(item.id))),
+-  repositories: @json(repositories.map(item => item.toLowerCase())),
++  detail: savedViewDetail,
++  profiles: profileIds,
++  repositories: repositoryKeys,
+   elements: () => ({ menu: savedViewMenuRef.current, trigger: savedViewTrigger.current,
+     dialog: savedViewDialog.current, nameInput: savedViewNameInput.current }),
+   publish: value => savedViewState.set(value),
+diff --git a/resources/views/buddy-licenses.stx b/resources/views/buddy-licenses.stx
+index 4a198482..e0e2ca0a 100644
+--- a/resources/views/buddy-licenses.stx
++++ b/resources/views/buddy-licenses.stx
+@@ -2,11 +2,11 @@
+ const view = $props
+ export const initialQuery = view.query
+ export const licenseSearchFields = view.entries.map(entry => [entry.name, entry.version, entry.license, entry.surfaces].join(' ').toLowerCase())
++defineClientPayload({ initialQuery, searchFields: licenseSearchFields })
+ </script>
+ 
+ <script client>
+-const licenseQuery = state(@json(initialQuery))
+-const searchFields = @json(licenseSearchFields)
++const licenseQuery = state(initialQuery)
+ const searchWords = derived(() => licenseQuery().toLowerCase().trim().split(/\s+/).filter(Boolean))
+ const licenseMatches = index => searchWords().every(word => searchFields[index]?.includes(word))
+ const resultCount = derived(() => searchFields.filter((_, index) => licenseMatches(index)).length)
+diff --git a/resources/views/buddy-pull-requests.stx b/resources/views/buddy-pull-requests.stx
+index 01b873bb..5c268fce 100644
+--- a/resources/views/buddy-pull-requests.stx
++++ b/resources/views/buddy-pull-requests.stx
+@@ -155,6 +155,40 @@ export const linkedPatchLabel = linkedPatch ? lineLabel(linkedPatch.start)
+ export const linkedPatchHref = linkedPatch ? commentsBase + '&reviewHead=' + selected.head + '&reviewBase=' + selected.baseSha + '&reviewLine=' + linkedPatch.line
+   + (linkedPatch.line === linkedPatch.start ? '' : '&reviewStart=' + linkedPatch.start) + '#' + linkedPatch.line : ''
+ export const conversationOnPage = conversations.some(thread => thread.anchor === conversationAnchor)
++defineClientPayload({
++  attentionAsset: attentionCodecUrl,
++  initialViewedStates,
++  viewedNotice,
++  initialConversationStates,
++  initialReviewMessages: conversationOnPage && conversationNotice ? { [conversationAnchor]: conversationNotice } : {},
++  replyDraftStorage,
++  initialReplyDrafts,
++  initialReplyMessages: replyDraft ? { [replyDraft.anchor]: replyDraft.message } : replyNotice ? { [conversationAnchor]: replyNotice } : {},
++  knownCommentPages: initialCommentPages,
++  commentsPageBase: commentsBase,
++  commentsApi: commentsAction,
++  commentsAccount: selected?.conversationViewer || '',
++  commentsHead: selected?.head || '',
++  linkedPatch,
++  patchBase: commentsBase,
++  patchHead: selected?.head || '',
++  patchBaseSha: selected?.baseSha || '',
++  inlineReviewApi: inlineReviewAction,
++  inlineReviewViewer: selected?.reviewViewer?.id || '',
++  inlineReviewPage: detailPage,
++  requestedReviewEdit: inlineReviewEditId,
++  inlineReviewStorage,
++  guideAction,
++  searchableLabels: labelOptions.map(label => [label.key, (label.name + ' ' + label.description).toLowerCase()]),
++  initialDiffColorScheme,
++  savedViewScope,
++  activeFilterCount,
++  savedViewDetail,
++  profileIds: profiles.map(profile => String(profile.id)),
++  repositoryKeys: repositories.map(repository => repository.name.toLowerCase()),
++  suggestedViewName: filters.involvement === 'reviewing' ? 'PRs requesting my review' : '',
++  pageRange: { page, through },
++})
+ </script>
+ @if(tab === 'code')
+ <script client>
+@@ -168,23 +202,18 @@ function openDeleteBranchDialog() {
+   openLegacyBranchDeletion(deleteBranchDialog.current, deleteBranchTrigger.current)
+ }
+ 
+-const fileViewedStates = state(@json(initialViewedStates))
++const fileViewedStates = state(initialViewedStates)
+ const viewedUpdate = state('')
+-const viewedMessage = state(@json(viewedNotice))
+-const reviewThreads = state(@json(initialConversationStates))
++const viewedMessage = state(viewedNotice)
++const reviewThreads = state(initialConversationStates)
+ const reviewPending = state({})
+-const reviewMessages = state(@json(conversationOnPage && conversationNotice ? { [conversationAnchor]: conversationNotice } : {}))
+-const replyDrafts = useSessionStorage(@json(replyDraftStorage), @json(initialReplyDrafts), { listenToStorageChanges: false })
+-const replyMessages = state(@json(replyDraft ? { [replyDraft.anchor]: replyDraft.message } : replyNotice ? { [conversationAnchor]: replyNotice } : {}))
++const reviewMessages = state(initialReviewMessages)
++const replyDrafts = useSessionStorage(replyDraftStorage, initialReplyDrafts, { listenToStorageChanges: false })
++const replyMessages = state(initialReplyMessages)
+ const replySending = state({})
+ const sentReviewReplies = state({})
+-const knownCommentPages = @json(initialCommentPages)
+-const commentsPageBase = @json(commentsBase)
+-const commentsApi = @json(commentsAction)
+-const commentsAccount = @json(selected?.conversationViewer || '')
+-const commentsHead = @json(selected?.head || '')
+ const reviewCommentPages = state({})
+-const patchSelection = state(@json(linkedPatch))
++const patchSelection = state(linkedPatch)
+ const extendPatch = state(false)
+ const patchMessage = state('')
+ const showPatchLink = state(false)
+@@ -197,21 +226,14 @@ const storedPrWrap = useLocalStorage('harness.diffWrap', true)
+ const prWrapOverride = state(null)
+ const prDiffWrap = derived(() => prWrapOverride() ?? (storedPrWrap() !== false))
+ const prIgnoreWhitespace = derived(() => prWhitespaceOverride() ?? (diffWhitespacePreference() !== false))
+-const patchBase = @json(commentsBase)
+-const patchHead = @json(selected?.head || '')
+-const patchBaseSha = @json(selected?.baseSha || '')
+ const patchDesktop = useNativeDesktop()
+-const inlineReviewApi = @json(inlineReviewAction)
+-const inlineReviewViewer = @json(selected?.reviewViewer?.id || '')
+ const inlineReviewReady = state(Boolean(inlineReviewViewer))
+-const inlineReviewPage = @json(detailPage)
+-const requestedReviewEdit = @json(inlineReviewEditId)
+ const reviewComposerBox = useRef('reviewComposerBox')
+ const reviewPreviewBox = useRef('reviewPreviewBox')
+ const reviewDialogBox = useRef('reviewDialogBox')
+ const reviewOpenButton = useRef('reviewOpenButton')
+ const emptyInlineReview = { head: patchHead, base: patchBaseSha, comments: [], summary: '', verdict: 'COMMENT', intent: '' }
+-const inlineReview = useLocalStorage(@json(inlineReviewStorage), emptyInlineReview)
++const inlineReview = useLocalStorage(inlineReviewStorage, emptyInlineReview)
+ const reviewEditor = state(null)
+ const reviewEditorError = state('')
+ const submittingInlineReview = state(false)
+@@ -853,7 +875,7 @@ async function sendReviewReply(event) {
+ const guideProgress = useRef('guideProgress')
+ // The page is drawn by the host, so it is read again once the guide is ready.
+ useInterval(async () => {
+-  const response = await fetch(@json(guideAction)).catch(() => null)
++  const response = await fetch(guideAction).catch(() => null)
+   if (response?.ok && !(await response.json()).running) guideProgress.current?.ownerDocument.location.reload()
+ }, 3000)
+ </script>
+@@ -880,7 +902,6 @@ function dismissWorkflowApproval(event) {
+ }
+ 
+ const labelSearch = state('')
+-const searchableLabels = @json(labelOptions.map(label => [label.key, (label.name + ' ' + label.description).toLowerCase()]))
+ const matchingLabelIds = derived(() => {
+   const search = labelSearch().trim().toLowerCase()
+   return new Set(searchableLabels.filter(([, text]) => text.includes(search)).map(([id]) => id))
+@@ -896,7 +917,7 @@ import { pullRequestLiveSearch } from '../client/pull-request-live-search'
+ import { initialSavedViews, pullRequestViews, savedViewsMenu } from '../client/saved-views'
+ 
+ const prFocusRoot = useRef('prFocusRoot')
+-const prDiffColorScheme = state(@json(initialDiffColorScheme))
++const prDiffColorScheme = state(initialDiffColorScheme)
+ useEventListener('pageshow', event => {
+   if (event.persisted && prFocusRoot.current)
+     prDiffColorScheme.set(diffColorSchemeFromCookie(prFocusRoot.current.ownerDocument.cookie))
+@@ -922,7 +943,7 @@ function rememberPrFocus(event) {
+   prFocus.remember(event.target)
+ }
+ 
+-const currentSavedPrScope = state(@json(savedViewScope))
++const currentSavedPrScope = state(savedViewScope)
+ const savedViewTitle = 'PR view'
+ const savedViewMenuRef = useRef('savedViewMenuRef')
+ const savedViewTrigger = useRef('savedViewTrigger')
+@@ -935,7 +956,7 @@ const prDraftChoice = useRef('prDraftChoice')
+ const prShownDraft = useRef('prShownDraft')
+ const prSearchPending = state('')
+ const prSearchStatus = state('')
+-const prFilterCount = state(@json(activeFilterCount))
++const prFilterCount = state(activeFilterCount)
+ const prFiltersName = derived(() => prFilterCount() ? 'Filters (' + prFilterCount() + ')' : 'Filters')
+ let livePrSearch
+ const prFiltersMenu = useRef('prFiltersMenu')
+@@ -943,10 +964,10 @@ const prFiltersTrigger = useRef('prFiltersTrigger')
+ const listViews = savedViewsMenu({
+   kind: pullRequestViews,
+   scope: currentSavedPrScope,
+-  detail: @json(savedViewDetail),
+-  profiles: @json(profiles.map(profile => String(profile.id))),
+-  repositories: @json(repositories.map(repository => repository.name.toLowerCase())),
+-  suggestedName: @json(filters.involvement === 'reviewing' ? 'PRs requesting my review' : ''),
++  detail: savedViewDetail,
++  profiles: profileIds,
++  repositories: repositoryKeys,
++  suggestedName: suggestedViewName,
+   elements: () => ({ menu: savedViewMenuRef.current, trigger: savedViewTrigger.current,
+     dialog: savedViewDialog.current, nameInput: savedViewNameInput.current }),
+   publish: value => savedViewState.set(value),
+@@ -968,7 +989,7 @@ onMount(() => {
+         shown.value = result.draft
+       }
+       listViews.scopeChanged()
+-    }, value => prSearchPending.set(value), message => prSearchStatus.set(message), @json({ page, through }))
++    }, value => prSearchPending.set(value), message => prSearchStatus.set(message), pageRange)
+   }
+   listViews.mount()
+   const root = prFocusRoot.current
+diff --git a/resources/views/buddy-threads.stx b/resources/views/buddy-threads.stx
+index 7bc5dfde..812a8a09 100644
+--- a/resources/views/buddy-threads.stx
++++ b/resources/views/buddy-threads.stx
+@@ -30,12 +30,11 @@ export const filters = [
+     options: [{ value: '', name: 'Any tag' }, ...tags.map(item => ({ value: item.name, name: item.name + ' (' + item.threads + ')' }))] },
+   { name: 'group', label: 'Group by', value: groupBy, options: $props.groupings },
+ ]
++defineClientPayload({ attentionAsset: attentionCodecUrl, threadScope: scope, rowIds, profileIds: profiles.map(item => String(item.id)) })
+ </script>
+ <script client>
+ import { initialSavedViews, savedViewsMenu, threadViews } from '../client/saved-views'
+ 
+-const threadScope = @json(scope)
+-const rowIds = @json(rowIds)
+ const selected = state([])
+ const selectedLabel = derived(() => selected().length ? selected().length + ' selected' : 'Select all')
+ const savedViewTitle = 'thread view'
+@@ -48,7 +47,7 @@ const listViews = savedViewsMenu({
+   kind: threadViews,
+   scope: () => threadScope,
+   detail: '',
+-  profiles: @json(profiles.map(item => String(item.id))),
++  profiles: profileIds,
+   repositories: [],
+   elements: () => ({ menu: savedViewMenuRef.current, trigger: savedViewTrigger.current,
+     dialog: savedViewDialog.current, nameInput: savedViewNameInput.current }),
+diff --git a/resources/views/buddy-tools.stx b/resources/views/buddy-tools.stx
+index 867468b7..53da0ee0 100644
+--- a/resources/views/buddy-tools.stx
++++ b/resources/views/buddy-tools.stx
+@@ -1,11 +1,10 @@
+ <script server>
+ export const view = $props
+ export const target = { kind: view.kind, repository: view.repository, number: view.number, project: view.project }
++defineClientPayload({ target, firstRun: view.run })
+ </script>
+ 
+ <script client>
+-const target = @json(target)
+-const firstRun = @json(view.run)
+ const toolsRoot = useRef('toolsRoot')
+ const confirmDialog = useRef('confirmDialog')
+ const projects = state([])
+diff --git a/resources/views/buddy-usage.stx b/resources/views/buddy-usage.stx
+index 49b464e7..2c58a0e9 100644
+--- a/resources/views/buddy-usage.stx
++++ b/resources/views/buddy-usage.stx
+@@ -1,20 +1,22 @@
+ <script server>
+ export const view = $props
+ export const initialLimitsUrl = view.metric === 'limits' ? view.limitsUrl : ''
++defineClientPayload({
++  limitUrl: initialLimitsUrl,
++  usagePeriodValue: view.period,
++  usageProfileValue: view.profile,
++  usageTimeZone: view.timeZone,
++})
+ </script>
+ 
+ <script client>
+ const usageRoot = useRef('usageRoot')
+-const limitUrl = @json(initialLimitsUrl)
+-const usagePeriodValue = @json(view.period)
+-const usageProfileValue = @json(view.profile)
+ const limitState = state('loading')
+ const limitAccounts = state([])
+ const wrappedOpen = state(false)
+ const wrappedLoading = state(false)
+ const wrappedReport = state(null)
+ const wrappedError = state('')
+-const usageTimeZone = @json(view.timeZone)
+ const historyError = state('')
+ let limitRequest
+ 
+diff --git a/resources/views/buddy-workflows.stx b/resources/views/buddy-workflows.stx
+index 44464c8b..d32a3676 100644
+--- a/resources/views/buddy-workflows.stx
++++ b/resources/views/buddy-workflows.stx
+@@ -38,10 +38,18 @@ export const initialView = {
+ export const refreshHref = $props.showDetail && $props.detail
+   ? listHref + '&run=' + $props.detail.runId
+   : listHref
++defineClientPayload({
++  attentionAsset: attentionCodecUrl,
++  initialView,
++  workflowPollAddress: pollHref,
++  workflowCanPoll: mode === 'runs',
++  initialThreadTabs,
++  initialThread,
++})
+ </script>
+ 
+ <script client>
+-const workflowView = state(@json(initialView))
++const workflowView = state(initialView)
+ const workflowRefreshPending = state(false)
+ const workflowConnection = state('')
+ const workflowSelectedChild = state('')
+@@ -53,11 +61,9 @@ const workflowChildPreview = derived(() => {
+ })
+ const cancelRunDialog = useRef('cancelRunDialog')
+ const workflowRoot = useRef('workflowRoot')
+-const workflowPollAddress = @json(pollHref)
+-const workflowCanPoll = @json(mode === 'runs')
+ let workflowDocument = new AbortController()
+-const workflowThreadTabs = state(@json(initialThreadTabs))
+-const workflowThreadId = state(@json(initialThread))
++const workflowThreadTabs = state(initialThreadTabs)
++const workflowThreadId = state(initialThread)
+ const workflowThread = derived(() => workflowThreadTabs().find(tab => tab.id === workflowThreadId()) || null)
+ const workflowThreadFrame = useRef('workflowThreadFrame')
+ const workflowThreadLoaded = state(false)
 diff --git a/scripts/check-macos-installer.ts b/scripts/check-macos-installer.ts
 index 62d81ae9..421739ac 100644
 --- a/scripts/check-macos-installer.ts
@@ -395,40 +805,9 @@ index 62d81ae9..421739ac 100644
    if (complaints.length) throw new Error(`The app could not build its pages:\n${complaints.join('\n').slice(0, 2000)}`)
  
 diff --git a/scripts/stage-desktop-app.ts b/scripts/stage-desktop-app.ts
-index b6ab9d9c..acc0ce1e 100644
+index d6bceb62..4dc151c3 100644
 --- a/scripts/stage-desktop-app.ts
 +++ b/scripts/stage-desktop-app.ts
-@@ -71,7 +71,7 @@ for (const path of sourceFiles('packages', 'resources', 'config', 'package.json'
-   // The bundle holds the packages' code. The rest is their manifests and notices.
-   if (/^packages\/[^/]+\/(?:src|test|tests)\//.test(path)) continue
-   // The website this project started from and the phone app are not part of this app.
--  if (/^resources\/(?:assets|emails|native|stores|views\/(?!harness))/.test(path)) continue
-+  if (/^resources\/(?:assets|emails|native|stores|views\/(?!buddy))/.test(path)) continue
-   copy(path)
- }
- 
-@@ -130,10 +130,10 @@ function keepSource(path: string): void {
-   pageModules.add(path)
-   if (!existsSync(join(app, path))) copy(path)
-   const source = readFileSync(join(root, path), 'utf8')
--  for (const match of source.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*(['"])(\.{1,2}\/[^'"\n]+|@harness\/[^'"\n]+)\1/g)) {
-+  for (const match of source.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*(['"])(\.{1,2}\/[^'"\n]+|@buddy\/[^'"\n]+)\1/g)) {
-     const specifier = match[2]!
-     if (specifier.startsWith('@buddy/')) {
--      const [, name, subpath] = /^@harness\/([^/]+)(\/.+)?$/.exec(specifier)!
-+      const [, name, subpath] = /^@buddy\/([^/]+)(\/.+)?$/.exec(specifier)!
-       const entry = manifestOf(join(root, 'packages', name!)).exports?.[subpath ? `.${subpath}` : '.']
-       if (!entry || subpath) throw new Error(`${path} imports ${specifier}, which the installed app cannot find.`)
-       workspaces.add(name!)
-@@ -153,7 +153,7 @@ for (const path of sourceFiles('resources', 'config')) {
- // Workspace packages are links in a checkout. A bundle cannot rely on links
- // surviving the copy, so each one re-exports the real file.
- for (const name of workspaces) {
--  const target = join(app, 'node_modules/@harness', name)
-+  const target = join(app, 'node_modules/@buddy', name)
-   const entry = join(app, 'packages', name, manifestOf(join(root, 'packages', name)).exports!['.']!)
-   mkdirSync(target, { recursive: true })
-   writeFileSync(join(target, 'index.ts'), `export * from ${JSON.stringify(relative(target, entry))}\n`)
 @@ -206,7 +206,7 @@ for (const directory of found) {
  
  const bundle = join(app, 'packages/server/bundle')
@@ -438,16 +817,17 @@ index b6ab9d9c..acc0ce1e 100644
      .map(path => join(root, path)),
    outdir: bundle,
    target: 'bun',
-@@ -236,6 +236,17 @@ for (const [name, contents] of [[CLIENT_CODEC, await bundleClientCodec()], [HIGH
+@@ -236,6 +236,18 @@ for (const [name, contents] of [[CLIENT_CODEC, await bundleClientCodec()], [HIGH
    writeFileSync(join(bundle, name), contents)
  }
  
-+// The first page a new install opens is as quick as the ones after it. Its data
-+// folder is a scratch one, and the environment is what the launcher leaves the app.
++// The first page a new install opens is as quick as the ones after it. The home
++// and data folders are scratch ones, so nothing of this computer gets into a page.
 +const pages = join(output, 'pages')
-+const { HOME = '', PATH = '', TMPDIR = '' } = process.env
++const { PATH = '', TMPDIR = '' } = process.env
++mkdirSync(pages, { recursive: true })
 +const prepared = Bun.spawnSync([process.execPath, '--config=/dev/null', '--no-env-file', join(bundle, 'prepare-pages.js'), join(app, 'storage/pages')], {
-+  cwd: app, env: { HOME, PATH, TMPDIR, BUDDY_DATA_DIR: pages, HARNESS_DATA_DIR: pages }, stderr: 'pipe',
++  cwd: app, env: { HOME: pages, PATH, TMPDIR, BUDDY_DATA_DIR: pages, HARNESS_DATA_DIR: pages }, stderr: 'pipe',
 +})
 +if (prepared.exitCode !== 0) throw new Error(`The app's pages could not be compiled:\n${prepared.stderr.toString().slice(-2000)}`)
 +rmSync(pages, { recursive: true, force: true })

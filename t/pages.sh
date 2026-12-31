@@ -5,6 +5,7 @@ D=$RUNNER_TEMP/data-$L
 if [ $C = cold ]; then rm -rf "$D"; mkdir -p "$D/database"; gunzip -c t/seed.sqlite.gz > "$D/database/stacks.sqlite"; fi
 mkdir -p "$D/storage/framework/stx"; [ -n "$PAGES_FROM" ] && cp -R "$PAGES_FROM/" "$D/storage/framework/stx/"
 T=$PWD/t; ids=(1450304136 1433526517 1416748898 1534192231); G=
+[ -n "$ALL" ] && G=,/s/1450304136,/s/1433526517,/inbox,/threads,/issues,/pull-requests,/usage,/buddies,/tools?project=1,/settings/about/licenses,/new
 for n in $(seq 1 ${TURNS:-6}); do for i in "${ids[@]}"; do G=$G,/s/$i; done; done
 cd "$APP"
 echo "== $L $C"
