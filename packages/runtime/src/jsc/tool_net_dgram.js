@@ -3755,7 +3755,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins, isAppMode) {
       }
       [Symbol.for('home.cloneBlockList')]() {
         const cloned = new BlockList();
-        cloned[kBlockListRules] = this[kBlockListRules].slice();
+        cloned[kBlockListRules] = this[kBlockListRules];
         return cloned;
       }
       addAddress(address, type = 'ipv4') {

@@ -695,27 +695,12 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
               addEventListener: () => {},
               removeEventListener: () => {},
             };
+            workerSelf.self = workerSelf;
             this._workerSelf = workerSelf;
 
             try {
-              const fn = new Function(
-                'self',
-                'postMessage',
-                'close',
-                'BroadcastChannel',
-                'addEventListener',
-                'removeEventListener',
-                sourceCode,
-              );
-              fn.call(
-                workerSelf,
-                workerSelf,
-                workerPostMessage,
-                workerSelf.close,
-                ScopedBroadcastChannel,
-                workerSelf.addEventListener,
-                workerSelf.removeEventListener,
-              );
+              const fn = new Function('__homeWorkerSelf', 'with (__homeWorkerSelf) {\n' + sourceCode + '\n}');
+              fn.call(workerSelf, workerSelf);
               const queued = workerInstance._pendingMessages.splice(0);
               for (let i = 0; i < queued.length; i++) {
                 workerInstance._deliverToWorker(queued[i].data, queued[i].ports);
@@ -6933,6 +6918,9 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
         if (value && typeof value === 'object' && typeof value.__homeFilePath === 'string' && globalThis.Bun && typeof globalThis.Bun.file === 'function') {
           return globalThis.Bun.file(value.__homeFilePath);
         }
+        if (value && typeof value === 'object' && typeof value[Symbol.for('home.cloneBlockList')] === 'function') {
+          return value[Symbol.for('home.cloneBlockList')]();
+        }
         // The environment turns what is assigned to it into text, so it is a proxy.
         if (value !== undefined && value === globalThis.process?.env) value = { ...value };
         const transfer = options && typeof options === 'object' ? options.transfer : undefined;
@@ -9929,33 +9917,102 @@ globalThis.__home_tool_init_bc_mc = function(builtins, argError) {
       }
       postMessage(data, transfer) {
         const s = getMpState(this);
-        const transferList = Array.isArray(transfer)
-          ? transfer
-          : (transfer && typeof transfer === 'object' && Array.isArray(transfer.transfer) ? transfer.transfer : null);
+        const makeDataCloneErr = (msg) => (
+          typeof globalThis.DOMException === 'function'
+            ? new globalThis.DOMException(msg, 'DataCloneError')
+            : Object.assign(new Error(msg), { name: 'DataCloneError' })
+        );
+        let transferIterable = null;
+        if (transfer !== undefined && transfer !== null) {
+          if (typeof transfer !== 'object') {
+            throw new TypeError('The "transfer" argument must be an object or iterable');
+          }
+          if (Array.isArray(transfer)) {
+            transferIterable = transfer;
+          } else if (typeof transfer[Symbol.iterator] === 'function') {
+            transferIterable = Array.from(transfer);
+          } else if ('transfer' in transfer) {
+            if (transfer.transfer !== undefined) {
+              if (!transfer.transfer || typeof transfer.transfer[Symbol.iterator] !== 'function') {
+                throw new TypeError('options.transfer is not iterable');
+              }
+              transferIterable = Array.from(transfer.transfer);
+            }
+          } else {
+            throw new TypeError('The "transfer" argument must be an iterable or an object with a transfer property');
+          }
+        }
         const rawPorts = [];
         const nonPortTransfers = [];
-        if (transferList) {
+        if (transferIterable) {
           const seenTransfer = new Set();
-          for (let i = 0; i < transferList.length; i++) {
-            const item = transferList[i];
+          const len = transferIterable.length >>> 0;
+          for (let i = 0; i < len; i++) {
+            if (!(i in transferIterable)) {
+              throw makeDataCloneErr('Transfer list contains undefined/empty entry');
+            }
+            const item = transferIterable[i];
+            if (item === null || typeof item !== 'object') {
+              throw makeDataCloneErr('Value in transfer list is not transferable');
+            }
             if (seenTransfer.has(item)) {
-              throw typeof globalThis.DOMException === 'function'
-                ? new globalThis.DOMException('Duplicate transferable object', 'DataCloneError')
-                : Object.assign(new Error('Duplicate transferable object'), { name: 'DataCloneError' });
+              throw makeDataCloneErr('Duplicate transferable object');
             }
             seenTransfer.add(item);
             if (item instanceof MessagePort) {
               if (item === this || item === s.peer) {
-                throw typeof globalThis.DOMException === 'function'
-                  ? new globalThis.DOMException('Cannot transfer source or target MessagePort', 'DataCloneError')
-                  : Object.assign(new Error('Cannot transfer source or target MessagePort'), { name: 'DataCloneError' });
+                throw makeDataCloneErr('Cannot transfer source or target MessagePort');
+              }
+              const ps = getMpState(item);
+              if (ps.neutered) {
+                throw makeDataCloneErr('MessagePort has already been neutered');
               }
               rawPorts.push(item);
-            } else {
+            } else if (item instanceof ArrayBuffer) {
               nonPortTransfers.push(item);
+            } else {
+              throw makeDataCloneErr('Value in transfer list is not transferable');
             }
           }
         }
+        const rawPortSet = new Set(rawPorts);
+        // Validate data is cloneable BEFORE mutating/neutering transferred ports!
+        const checkCloneable = (val, seen) => {
+          if (val === null || val === undefined) return;
+          const t = typeof val;
+          if (t === 'boolean' || t === 'number' || t === 'string' || t === 'bigint') return;
+          if (t === 'function' || t === 'symbol') {
+            throw makeDataCloneErr(`${t} could not be cloned.`);
+          }
+          if (seen.has(val)) return;
+          seen.add(val);
+          if (val instanceof MessagePort) {
+            if (!rawPortSet.has(val)) {
+              throw makeDataCloneErr('MessagePort must be in transfer list');
+            }
+            return;
+          }
+          if (val instanceof MessageChannel) {
+            throw makeDataCloneErr('MessageChannel could not be cloned.');
+          }
+          if (val instanceof ArrayBuffer || ArrayBuffer.isView(val) || val instanceof Date || val instanceof RegExp || val instanceof Error) return;
+          if (typeof val[Symbol.for('home.cloneBlockList')] === 'function') return;
+          if (typeof val.__homeFilePath === 'string' || (typeof globalThis.Blob === 'function' && val instanceof globalThis.Blob)) return;
+          if (Array.isArray(val)) {
+            for (let i = 0; i < val.length; i++) checkCloneable(val[i], seen);
+            return;
+          }
+          if (val instanceof Map) {
+            for (const [mk, mv] of val.entries()) { checkCloneable(mk, seen); checkCloneable(mv, seen); }
+            return;
+          }
+          if (val instanceof Set) {
+            for (const sv of val.values()) checkCloneable(sv, seen);
+            return;
+          }
+          for (const k of Object.keys(val)) checkCloneable(val[k], seen);
+        };
+        checkCloneable(data, new Set());
         const portMap = new Map();
         const transferredPorts = [];
         for (let i = 0; i < rawPorts.length; i++) {
@@ -9963,17 +10020,65 @@ globalThis.__home_tool_init_bc_mc = function(builtins, argError) {
           portMap.set(rawPorts[i], np);
           transferredPorts.push(np);
         }
-        let cloned;
-        if (portMap.has(data)) {
-          cloned = portMap.get(data);
-        } else if (typeof globalThis.structuredClone === 'function') {
-          try {
-            cloned = nonPortTransfers.length > 0
-              ? globalThis.structuredClone(data, { transfer: nonPortTransfers })
-              : globalThis.structuredClone(data);
-          } catch {
-            cloned = data;
+        const cloneWithPorts = (val, seen) => {
+          if (val === null || typeof val !== 'object') return val;
+          if (portMap.has(val)) return portMap.get(val);
+          if (seen.has(val)) return seen.get(val);
+          if (typeof val[Symbol.for('home.cloneBlockList')] === 'function') return val[Symbol.for('home.cloneBlockList')]();
+          if (val instanceof Date) return new Date(val.getTime());
+          if (val instanceof RegExp) return new RegExp(val.source, val.flags);
+          if (val instanceof Error) {
+            const e = new val.constructor(val.message);
+            if (val.stack !== undefined) e.stack = val.stack;
+            if (val.code !== undefined) e.code = val.code;
+            seen.set(val, e);
+            return e;
           }
+          if (val instanceof ArrayBuffer) {
+            const c = val.slice(0);
+            seen.set(val, c);
+            return c;
+          }
+          if (ArrayBuffer.isView(val)) {
+            const bc = cloneWithPorts(val.buffer, seen);
+            const v = val instanceof DataView ? new DataView(bc, val.byteOffset, val.byteLength) : new val.constructor(bc, val.byteOffset, val.length);
+            seen.set(val, v);
+            return v;
+          }
+          if (Array.isArray(val)) {
+            const a = new Array(val.length);
+            seen.set(val, a);
+            for (let i = 0; i < val.length; i++) a[i] = cloneWithPorts(val[i], seen);
+            return a;
+          }
+          if (val instanceof Map) {
+            const m = new Map();
+            seen.set(val, m);
+            for (const [mk, mv] of val.entries()) m.set(cloneWithPorts(mk, seen), cloneWithPorts(mv, seen));
+            return m;
+          }
+          if (val instanceof Set) {
+            const st = new Set();
+            seen.set(val, st);
+            for (const sv of val.values()) st.add(cloneWithPorts(sv, seen));
+            return st;
+          }
+          const o = {};
+          seen.set(val, o);
+          for (const k of Object.keys(val)) o[k] = cloneWithPorts(val[k], seen);
+          return o;
+        };
+        let cloned;
+        if (portMap.size > 0) {
+          cloned = cloneWithPorts(data, new Map());
+          for (let i = 0; i < nonPortTransfers.length; i++) {
+            const ab = nonPortTransfers[i];
+            if (typeof ab.transfer === 'function') { try { ab.transfer(); } catch {} }
+          }
+        } else if (typeof globalThis.structuredClone === 'function') {
+          cloned = nonPortTransfers.length > 0
+            ? globalThis.structuredClone(data, { transfer: nonPortTransfers })
+            : globalThis.structuredClone(data);
         } else {
           cloned = data;
         }
@@ -11113,6 +11218,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
 
       let pendingFormData = null;
       let pendingBodyAsync = null;
+      let pendingBodyStream = null;
       if (input && typeof input === 'object' && typeof input.url === 'string') {
         url = input.url;
         if (input.method) method = String(input.method).toUpperCase();
@@ -11130,6 +11236,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
           pendingBodyAsync = async () => new Uint8Array(await blob.arrayBuffer());
         } else if (bodyStream) {
           const stream = bodyStream;
+          pendingBodyStream = stream;
           pendingBodyAsync = async () => drainStreamToBytes(stream);
         } else if (bodyBytes) {
           reqBody = bodyBytes;
@@ -11166,6 +11273,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
             pendingBodyAsync = null;
           } else if (typeof init.body === 'object' && (typeof init.body.getReader === 'function' || typeof init.body[Symbol.asyncIterator] === 'function')) {
             const stream = init.body;
+            pendingBodyStream = stream;
             pendingBodyAsync = async () => drainStreamToBytes(stream);
             pendingFormData = null;
           } else {
@@ -11233,7 +11341,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
           const { statusCode: status, headers } = response;
           if (redirect !== 'manual' && headers.location && [301, 302, 303, 307, 308].includes(status)) {
             response.resume();
-            if (redirect === 'error') return fail(new TypeError(`Unexpected redirect from ${target.href}`));
+            if (redirect === 'error') return fail(new TypeError(`UnexpectedRedirect from ${target.href}`));
             redirects += 1;
             if (redirects > 20) return fail(new TypeError('Too many redirects'));
             let next;
@@ -11345,7 +11453,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         const resolveWrapped = redirect === 'error'
           ? (resp) => {
               if (resp && resp.status >= 300 && resp.status < 400) {
-                reject(new TypeError('fetch failed: redirect not allowed (redirect: error)'));
+                reject(new TypeError('fetch failed: UnexpectedRedirect (redirect: error)'));
               } else {
                 resolve(resp);
               }
@@ -11376,10 +11484,43 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         return;
       }
       if (pendingBodyAsync) {
+        if (signal && signal.aborted) {
+          const reason = signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+          if (pendingBodyStream && typeof pendingBodyStream.cancel === 'function') {
+            try { Promise.resolve(pendingBodyStream.cancel(reason)).catch(() => {}); } catch {}
+          }
+          reject(reason);
+          return;
+        }
+        let settled = false;
+        const onPreAbort = () => {
+          if (settled) return;
+          settled = true;
+          const reason = signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+          if (pendingBodyStream && typeof pendingBodyStream.cancel === 'function') {
+            try { Promise.resolve(pendingBodyStream.cancel(reason)).catch(() => {}); } catch {}
+          }
+          reject(reason);
+        };
+        if (signal && typeof signal.addEventListener === 'function') {
+          signal.addEventListener('abort', onPreAbort, { once: true });
+        }
         pendingBodyAsync().then((bytes) => {
+          if (settled) return;
+          settled = true;
+          if (signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onPreAbort);
+          }
           reqBody = bytes;
           startNativeFetch();
-        }).catch(reject);
+        }).catch((err) => {
+          if (settled) return;
+          settled = true;
+          if (signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onPreAbort);
+          }
+          reject(err);
+        });
         return;
       }
 
@@ -11595,15 +11736,18 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
       }
 
       function handleFailure(err) {
-        if (!finishPending(reqId)) return;
+        const rec = pendingReqs.get(reqId);
+        if (!rec || rec.settled) return;
         if (errorHandler) {
           try {
             Promise.resolve(errorHandler(err)).then(sendResponse, () => {
+              if (!finishPending(reqId)) return;
               httpFinish(reqId, 500, '[["content-type","text/plain"]]', encodeUtf8('Internal Server Error'), null);
             });
             return;
           } catch {}
         }
+        if (!finishPending(reqId)) return;
         const msg = (err && err.message) ? String(err.message) : 'Internal Server Error';
         httpFinish(reqId, 500, '[["content-type","text/plain"]]', encodeUtf8(msg), null);
       }
@@ -13361,9 +13505,10 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
     const delim = encodeUtf8('--' + boundary);
     const buf = BufferCtor.from(bytes);
     let pos = buf.indexOf(delim);
+    let sawEnd = false;
     while (pos !== -1) {
       let partStart = pos + delim.length;
-      if (buf[partStart] === 45 && buf[partStart + 1] === 45) break; // '--' end
+      if (buf[partStart] === 45 && buf[partStart + 1] === 45) { sawEnd = true; break; } // '--' end
       if (buf[partStart] === 13 && buf[partStart + 1] === 10) partStart += 2;
       else if (buf[partStart] === 10) partStart += 1;
       const nextPos = buf.indexOf(delim, partStart);
@@ -13392,6 +13537,9 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
         }
       }
       pos = nextPos;
+    }
+    if (!sawEnd) {
+      throw new TypeError('FormData parse error missing final boundary');
     }
     return fd;
   }
@@ -13501,6 +13649,8 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
           if (!s.headers.has('content-type')) s.headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
         } else if (typeof body === 'object' && (typeof body.getReader === 'function' || typeof body[Symbol.asyncIterator] === 'function')) {
           s.bodyStream = body;
+        } else if (typeof SharedArrayBuffer === 'function' && body instanceof SharedArrayBuffer) {
+          s.bodyBytes = new Uint8Array(body).slice();
         } else {
           s.bodyBytes = toUint8(body);
         }
@@ -13533,29 +13683,70 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
     get method() { return getReqState(this).method; }
     get headers() { return getReqState(this).headers; }
     get signal() { return getReqState(this).signal; }
-    get bodyUsed() { return getReqState(this).bodyUsed; }
+    get bodyUsed() {
+      const s = getReqState(this);
+      if (s.bodyUsed) return true;
+      if (s.bodyStream && (s.bodyStream.locked || s.bodyStream._disturbed || s.bodyStream._homeDisturbed)) {
+        s.bodyUsed = true;
+        return true;
+      }
+      return false;
+    }
     get body() {
       const s = getReqState(this);
-      if (s.bodyStream) return s.bodyStream;
+      const watchStream = (st) => {
+        if (st && typeof st === 'object' && !st.__homeBodyWatched) {
+          try {
+            Object.defineProperty(st, '__homeBodyWatched', { value: true, configurable: true });
+            if (typeof st.getReader === 'function') {
+              const origGetReader = st.getReader;
+              Object.defineProperty(st, 'getReader', {
+                value: function getReader() {
+                  s.bodyUsed = true;
+                  try { st._homeDisturbed = true; } catch {}
+                  return origGetReader.apply(this, arguments);
+                },
+                configurable: true,
+                writable: true,
+              });
+            }
+            if (typeof st[Symbol.asyncIterator] === 'function') {
+              const origAsyncIter = st[Symbol.asyncIterator];
+              Object.defineProperty(st, Symbol.asyncIterator, {
+                value: function() {
+                  s.bodyUsed = true;
+                  try { st._homeDisturbed = true; } catch {}
+                  return origAsyncIter.apply(this, arguments);
+                },
+                configurable: true,
+                writable: true,
+              });
+            }
+          } catch {}
+        }
+        return st;
+      };
+      if (s.bodyStream) return watchStream(s.bodyStream);
       if (s.bodyFormData) {
         const fdInfo = s.bodyFormData;
         s.bodyStream = makeAsyncBytesStream(async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes);
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
       if (s.bodyBlob) {
         const blob = s.bodyBlob;
         s.bodyStream = makeAsyncBytesStream(async () => new Uint8Array(await blob.arrayBuffer()));
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
       if (s.bodyBytes) {
         s.bodyStream = makeByteStream(s.bodyBytes);
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
       return null;
     }
     async _consumeBytes() {
       const s = getReqState(this);
-      if (s.bodyUsed) throw new TypeError('Body already used');
+      if (s.bodyStream && s.bodyStream.locked) throw new TypeError('ReadableStream is locked');
+      if (s.bodyUsed || (s.bodyStream && (s.bodyStream._disturbed || s.bodyStream._homeDisturbed))) throw new TypeError('Body already used');
       s.bodyUsed = true;
       if (s.bodyStream) return drainStreamToBytes(s.bodyStream);
       if (s.bodyFormData) {
@@ -13720,8 +13911,8 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
       } else if (ArrayBuffer.isView(body)) {
         s.bodyBytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
         s.implicitContentType = 'application/octet-stream';
-      } else if (body instanceof ArrayBuffer) {
-        s.bodyBytes = new Uint8Array(body);
+      } else if (body instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && body instanceof SharedArrayBuffer)) {
+        s.bodyBytes = new Uint8Array(body).slice();
         s.implicitContentType = 'application/octet-stream';
       } else if (isBlobLike(body)) {
         if (body._bytes instanceof Uint8Array) {
@@ -13793,26 +13984,31 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
       if (s.bodyFormData) {
         const fdInfo = s.bodyFormData;
         s.bodyStream = makeAsyncBytesStream(async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes);
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
       if (s.bodyBlob) {
         const blob = s.bodyBlob;
         s.bodyStream = makeAsyncBytesStream(async () => new Uint8Array(await blob.arrayBuffer()));
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
       if (s.bodyFileTemp) {
         s.bodyStream = makeFileBackingStream(s.bodyFileTemp, true);
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
       if (s.homeFilePath) {
         s.bodyStream = makeFileBackingStream(s.homeFilePath, false);
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
-      return makeByteStream(s.bodyBytes);
+      if (s.bodyBytes) {
+        s.bodyStream = makeByteStream(s.bodyBytes);
+        return watchStream(s.bodyStream);
+      }
+      return null;
     }
     async _consumeBytes() {
       const s = getRespState(this);
-      if (s.bodyUsed) throw new TypeError('Body already used');
+      if (s.bodyStream && s.bodyStream.locked) throw new TypeError('ReadableStream is locked');
+      if (s.bodyUsed || (s.bodyStream && (s.bodyStream._disturbed || s.bodyStream._homeDisturbed))) throw new TypeError('Body already used');
       s.bodyUsed = true;
       if (s.bodyStream) return drainStreamToBytes(s.bodyStream);
       if (s.bodyFormData) {
@@ -15095,31 +15291,43 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'delete' on 'Headers': 1 argument required");
       return origDelete.call(this, name);
     };
-    if (typeof OrigHeaders.prototype._allEntries === 'function') {
-      const makeLiveIter = (self, kind) => {
-        checkHdrRecv(self);
-        let idx = 0;
-        const iter = {
-          next() {
-            const es = self._allEntries();
-            if (idx >= es.length) return { value: undefined, done: true };
-            const pair = es[idx++];
-            return { value: kind === 0 ? pair[0] : (kind === 1 ? pair[1] : pair), done: false };
-          },
-          [Symbol.iterator]() { return this; },
-        };
-        return iter;
-      };
-      OrigHeaders.prototype.keys = function keys() { return makeLiveIter(this, 0); };
-      OrigHeaders.prototype.values = function values() { return makeLiveIter(this, 1); };
-      OrigHeaders.prototype.entries = function entries() { return makeLiveIter(this, 2); };
-      OrigHeaders.prototype[Symbol.iterator] = OrigHeaders.prototype.entries;
-      OrigHeaders.prototype.forEach = function forEach(cb, thisArg) {
-        checkHdrRecv(this);
-        if (typeof cb !== 'function') throw new TypeError("Failed to execute 'forEach' on 'Headers': parameter 1 is not of type 'Function'");
-        return origForEach.call(this, cb, thisArg);
-      };
-    }
+    const origEntriesFn = OrigHeaders.prototype.entries;
+    const snapshotEntries = (self) => {
+      if (typeof self._allEntries === 'function') return self._allEntries();
+      if (typeof origEntriesFn === 'function') return Array.from(origEntriesFn.call(self));
+      const out = [];
+      origForEach.call(self, (v, k) => out.push([k, v]));
+      out.sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+      return out;
+    };
+    const hdrIterState = new WeakMap();
+    const HeadersIteratorPrototype = Object.create(Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())));
+    Object.defineProperty(HeadersIteratorPrototype, Symbol.toStringTag, { value: 'Headers Iterator', configurable: true });
+    HeadersIteratorPrototype.next = function next() {
+      const st = hdrIterState.get(this);
+      if (!st) throw new TypeError('Illegal invocation');
+      const es = snapshotEntries(st.self);
+      if (st.idx >= es.length) return { value: undefined, done: true };
+      const pair = es[st.idx++];
+      return { value: st.kind === 0 ? pair[0] : (st.kind === 1 ? pair[1] : pair), done: false };
+    };
+    HeadersIteratorPrototype[Symbol.iterator] = function() { return this; };
+    const makeLiveIter = (self, kind) => {
+      checkHdrRecv(self);
+      const iter = Object.create(HeadersIteratorPrototype);
+      hdrIterState.set(iter, { self, kind, idx: 0 });
+      return iter;
+    };
+    OrigHeaders.prototype.keys = function keys() { return makeLiveIter(this, 0); };
+    OrigHeaders.prototype.values = function values() { return makeLiveIter(this, 1); };
+    OrigHeaders.prototype.entries = function entries() { return makeLiveIter(this, 2); };
+    OrigHeaders.prototype[Symbol.iterator] = OrigHeaders.prototype.entries;
+    OrigHeaders.prototype.forEach = function forEach(cb, thisArg) {
+      checkHdrRecv(this);
+      if (typeof cb !== 'function') throw new TypeError("Failed to execute 'forEach' on 'Headers': parameter 1 is not of type 'Function'");
+      return origForEach.call(this, cb, thisArg);
+    };
+
     Object.defineProperty(OrigHeaders.prototype, '__homeCookieAppendWrapped', { value: true, configurable: true });
     if (typeof OrigHeaders.prototype.toJSON !== 'function') {
       Object.defineProperty(OrigHeaders.prototype, 'toJSON', {
@@ -15143,6 +15351,9 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
     }
     const WrappedHeaders = function Headers(init) {
       if (!new.target) throw new TypeError("Class constructor Headers cannot be invoked without 'new'");
+      if (init !== undefined && init !== null && typeof init === 'object' && Symbol.iterator in init && typeof init[Symbol.iterator] !== 'function') {
+        throw new TypeError('Headers init object has non-callable Symbol.iterator');
+      }
       if (Array.isArray(init)) {
         let cookieCount = 0;
         for (let i = 0; i < init.length; i++) {

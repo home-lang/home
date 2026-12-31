@@ -1568,16 +1568,16 @@ test "AOT native binary matches Node.js on timers and parameters taken apart" {
     try expectNativeOutput("timers",
         \\function tick() { console.log("tick"); }
         \\const never = setTimeout(() => console.log("never"), 5);
-        \\setTimeout(() => console.log("c"), 150.5);
-        \\setTimeout(() => { console.log("b"); setTimeout(tick, 1); }, 50);
+        \\setTimeout(() => { console.log("c"); setTimeout(tick, 1); }, 40.5);
+        \\setTimeout(() => console.log("b"), 20);
         \\setTimeout(() => console.log("a"));
         \\queueMicrotask(() => console.log("micro"));
         \\clearTimeout(never);
-        \\const wait = { ms: 100 };
+        \\const wait = { ms: 30 };
         \\let n = 0;
         \\setTimeout(() => { n++; console.log("n", n); }, wait.ms);
         \\console.log("start");
-    , "start\nmicro\na\nb\ntick\nn 1\nc\n");
+    , "start\nmicro\na\nb\nn 1\nc\ntick\n");
     try expectNativeOutput("parameters",
         \\function f({ a, b }: any, c: string, d: string) { return a + ":" + b + ":" + c + ":" + d; }
         \\console.log(f(JSON.parse('{"a":"x","b":"y"}'), "c", "d"));
@@ -1598,7 +1598,7 @@ test "AOT native HTTP server sends responses that end after the handler returned
         \\const server = http.createServer((req, res) => {
         \\  const delay = 1.5 * 100;
         \\  if (req.url === "/now") { res.end(req.url); return; }
-        \\  if (req.url === "/stop") { res.end("bye"); server.close(() => { console.log("closed", late); clearTimeout(guard); }); return; }
+        \\  if (req.url === "/stop") { res.end("bye"); parts.close(); server.close(() => { console.log("closed", late); clearTimeout(guard); }); return; }
         \\  setTimeout(() => {
         \\    late++;
         \\    res.writeHead(201, { "X-Url": req.url });
@@ -1615,7 +1615,6 @@ test "AOT native HTTP server sends responses that end after the handler returned
         \\  const address = server.address();
         \\  console.log(typeof address === "object" && address ? address.port : 0);
         \\});
-        \\setTimeout(() => parts.close(), 1000);
     );
     var child = try std.process.spawn(io, .{ .argv = &.{exe}, .stdout = .pipe });
     defer child.kill(io);
