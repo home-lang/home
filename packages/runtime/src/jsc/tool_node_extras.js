@@ -1525,6 +1525,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       userAgent: { get() { return 'Home/1.0 (Bun/1.4.3 compatible)'; }, enumerable: true, configurable: true },
       platform: { get() { return plat; }, enumerable: true, configurable: true },
       onLine: { get() { return true; }, enumerable: true, configurable: true },
+      maxTouchPoints: { get() { return 0; }, enumerable: true, configurable: true },
       language: { get() { return process.env.LANG ? process.env.LANG.split('.')[0].replace('_', '-') : 'en-US'; }, enumerable: true, configurable: true },
       languages: { get() { return Object.freeze([this.language]); }, enumerable: true, configurable: true },
       [Symbol.toStringTag]: { value: 'Navigator', configurable: true },

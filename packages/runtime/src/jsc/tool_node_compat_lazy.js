@@ -12693,6 +12693,31 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
   }
 
 
+    // Bun hands out web ReadableStreams; the pipe underneath stays the owner of
+    // the descriptor and is what the exit path drains.
+    function createBunPipeReadableStream(pipe) {
+      if (typeof globalThis.ReadableStream !== 'function') return pipe;
+      const reader = pipe.getReader();
+      let cancelled = false;
+      return new globalThis.ReadableStream({
+        pull(controller) {
+          return reader.read().then((step) => {
+            if (cancelled) return;
+            if (step.done) {
+              controller.close();
+              return;
+            }
+            const val = step.value;
+            controller.enqueue(new Uint8Array(val.buffer, val.byteOffset, val.byteLength));
+          });
+        },
+        cancel() {
+          cancelled = true;
+          pipe.destroy();
+        },
+      });
+    }
+
     // Full app-runtime Bun.spawn with real streaming stdout/stderr pipes
     const _bunSpawnImpl = function bunSpawn(cmdOrOpts, maybeOpts) {
       let argv, opts;
@@ -12724,8 +12749,10 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
         throw makeSpawnError(info.error, info.errno, String(argv[0]), argv.slice(1));
       }
 
-      const stdoutStream = info.stdoutFd >= 0 ? createPipeStream(info.stdoutFd) : null;
-      const stderrStream = info.stderrFd >= 0 ? createPipeStream(info.stderrFd) : null;
+      const stdoutPipe = info.stdoutFd >= 0 ? createPipeStream(info.stdoutFd) : null;
+      const stderrPipe = info.stderrFd >= 0 ? createPipeStream(info.stderrFd) : null;
+      const stdoutStream = stdoutPipe ? createBunPipeReadableStream(stdoutPipe) : null;
+      const stderrStream = stderrPipe ? createBunPipeReadableStream(stderrPipe) : null;
       const stdinStream = info.stdinFd >= 0 ? createWritablePipe(info.stdinFd) : null;
 
       if (isStdinData && info.stdinFd >= 0) {
@@ -12804,8 +12831,8 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
           _signalCode: null,
           _signalNumber: 0,
           _referenced: true,
-          _stdoutPipe: stdoutStream,
-          _stderrPipe: stderrStream,
+          _stdoutPipe: stdoutPipe,
+          _stderrPipe: stderrPipe,
           _onExit(code, sig, sigNum) {
             exitCode = code;
             signalCode = sig;

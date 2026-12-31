@@ -483,8 +483,25 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     const proc = globalThis.process;
     if (!fs || !path || !proc || typeof proc.cwd !== 'function') return [];
     const cwd = proc.cwd();
-    const bunfigPath = customConfigPath ? path.resolve(cwd, String(customConfigPath)) : path.join(cwd, 'bunfig.toml');
-    if (!fs.existsSync(bunfigPath)) return [];
+    let bunfigPath = '';
+    if (customConfigPath) {
+      bunfigPath = path.resolve(cwd, String(customConfigPath));
+      if (!fs.existsSync(bunfigPath)) return [];
+    } else {
+      let dir = cwd;
+      while (true) {
+        const cand = path.join(dir, 'bunfig.toml');
+        if (fs.existsSync(cand)) {
+          bunfigPath = cand;
+          break;
+        }
+        const parent = path.dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+      if (!bunfigPath) return [];
+    }
+    const bunfigDir = path.dirname(bunfigPath);
     let content;
     try { content = fs.readFileSync(bunfigPath, 'utf8'); } catch { return []; }
     const lines = content.split(/\r?\n/);
@@ -546,9 +563,9 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         } catch {}
       }
       if (spec.startsWith('.') || spec.startsWith('/')) {
-        resolved.push(path.resolve(cwd, spec));
+        resolved.push(path.resolve(bunfigDir, spec));
       } else {
-        const localCand = path.resolve(cwd, spec);
+        const localCand = path.resolve(bunfigDir, spec);
         resolved.push(fs.existsSync(localCand) ? localCand : spec);
       }
     }
