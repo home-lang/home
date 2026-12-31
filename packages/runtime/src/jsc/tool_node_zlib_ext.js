@@ -2,6 +2,7 @@
 globalThis.__home_tool_init_zlib_ext = function(deps) {
   'use strict';
   const { builtins, Buffer, Transform, nodeErr, nativeBrotli: nativeBrotliDep } = deps;
+  const nativeBufferConcat = Buffer.concat.bind(Buffer);
   // ---- 4. node:zlib streaming classes + unzip + crc32 + option validation ----
   if (builtins.zlib) {
     const zlib = builtins.zlib;
@@ -472,7 +473,7 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
         parts.push(buf.subarray(off, off + chunkLen));
         off += chunkLen;
       }
-      return Buffer.concat(parts);
+      return nativeBufferConcat(parts);
     }
 
     function decodeZstdRawFrame(buf) {
@@ -539,7 +540,7 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
         }
       }
       if (contentChecksum) pos += 4;
-      return chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+      return chunks.length > 0 ? nativeBufferConcat(chunks) : Buffer.alloc(0);
     }
 
     const ZSTD_CONSTANTS = {
@@ -690,6 +691,11 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
       this._zlibAdlerS1 = 1;
       this._zlibAdlerS2 = 0;
       this._zlibChunks = [];
+      this._procGzipHdrSent = false;
+      this._procDeflateHdrSent = false;
+      this._procSyncFlushed = false;
+      this._procEmittedLen = 0;
+      this._procNativeDoneAt = -1;
       this._writeState = new Uint32Array(2);
       const selfZ = this;
       let handleWriteInProgress = false;
@@ -784,6 +790,11 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
       this._closed = true;
       this._handle = null;
       this._zlibChunks = [];
+      this._procGzipHdrSent = false;
+      this._procDeflateHdrSent = false;
+      this._procSyncFlushed = false;
+      this._procEmittedLen = 0;
+      this._procNativeDoneAt = -1;
       cb(err);
     };
     ZlibBase.prototype._transform = function _transform(chunk, _enc, cb) {
@@ -1312,15 +1323,341 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
       this._zlibChunks = [];
       this._zlibHeaderChecked = false;
       this._zlibDone = false;
+      this._zlibHeaderEmitted = false;
+      this._zlibAdlerS1 = 1;
+      this._zlibAdlerS2 = 0;
+      this._zlibCrc32 = 0;
+      this._zlibIsize = 0;
+      this._procGzipHdrSent = false;
+      this._procDeflateHdrSent = false;
+      this._procSyncFlushed = false;
+      this._procEmittedLen = 0;
+      this._procNativeDoneAt = -1;
       this.bytesWritten = 0;
       this.bytesRead = 0;
     };
-    ZlibBase.prototype._processChunk = function _processChunk(chunk, _flushFlag) {
-      const b = toZlibInput(chunk);
-      this.bytesWritten += b.byteLength;
-      const out = this._zlibSyncFn(b, Object.assign({}, this._zlibOpts, { info: false }));
-      this.bytesRead += out.byteLength;
-      return out;
+    const appendStoredDeflateBlocks = (pending, parts) => {
+      let srcOff = 0;
+      while (srcOff < pending.byteLength) {
+        const chunkLen = Math.min(65535, pending.byteLength - srcOff);
+        const nlen = (~chunkLen) & 0xffff;
+        parts.push(Buffer.from([0x00, chunkLen & 0xff, (chunkLen >>> 8) & 0xff, nlen & 0xff, (nlen >>> 8) & 0xff]));
+        parts.push(pending.subarray(srcOff, srcOff + chunkLen));
+        srcOff += chunkLen;
+      }
+    };
+    const checkDecompressStreamHeader = (inst, m, all) => {
+      if (m === 'Gunzip' && all.byteLength >= 2) {
+        inst._zlibHeaderChecked = true;
+        if (all[0] !== 0x1f || all[1] !== 0x8b) {
+          throw makeZlibDataErr('incorrect header check', -3);
+        }
+      } else if (m === 'Inflate' && all.byteLength >= 2) {
+        if ((all[0] & 0x0f) !== 8 || (all[0] >> 4) > 7 || ((all[0] * 256 + all[1]) % 31) !== 0) {
+          inst._zlibHeaderChecked = true;
+          throw makeZlibDataErr('incorrect header check', -3);
+        }
+        if ((all[1] & 0x20) !== 0) {
+          if (all.byteLength >= 6) {
+            inst._zlibHeaderChecked = true;
+            if (!inst._zlibOpts || !inst._zlibOpts.dictionary) {
+              throw makeZlibDataErr('Missing dictionary', 2);
+            }
+            const dictBuf = toZlibInput(inst._zlibOpts.dictionary);
+            const wantAdler = all.readUInt32BE(2);
+            if (adler32(dictBuf) !== wantAdler) {
+              throw makeZlibDataErr('Bad dictionary', -3);
+            }
+          }
+        } else {
+          inst._zlibHeaderChecked = true;
+        }
+      } else if (m === 'Unzip' && all.byteLength >= 2) {
+        inst._zlibHeaderChecked = true;
+        const isGz = all[0] === 0x1f && all[1] === 0x8b;
+        const isZl = (all[0] & 0x0f) === 8 && (all[0] >> 4) <= 7 && ((all[0] * 256 + all[1]) % 31) === 0;
+        if (!isGz && !isZl) {
+          throw makeZlibDataErr('incorrect header check', -3);
+        }
+      } else if (m === 'ZstdDecompress' && all.byteLength >= 4) {
+        inst._zlibHeaderChecked = true;
+        const isZstd = all[0] === 0x28 && all[1] === 0xb5 && all[2] === 0x2f && all[3] === 0xfd;
+        const isSkip = (all[0] & 0xf0) === 0x50 && all[1] === 0x2a && all[2] === 0x4d && all[3] === 0x18;
+        if (!isZstd && !isSkip) {
+          throw makeZlibDataErr('Unknown frame descriptor', -3);
+        }
+      } else if (m === 'InflateRaw' && all.byteLength >= 1) {
+        const btype = (all[0] >> 1) & 3;
+        if (btype === 3) {
+          inst._zlibHeaderChecked = true;
+          throw makeZlibDataErr('invalid block type', -3);
+        }
+        if (btype === 0 && all.byteLength >= 5) {
+          const blen = all[1] | (all[2] << 8);
+          const nlen = all[3] | (all[4] << 8);
+          if (((blen ^ nlen) & 0xffff) !== 0xffff) {
+            inst._zlibHeaderChecked = true;
+            throw makeZlibDataErr('invalid stored block lengths', -3);
+          }
+          inst._zlibHeaderChecked = true;
+        } else if (btype !== 0) {
+          inst._zlibHeaderChecked = true;
+        }
+      }
+    };
+    ZlibBase.prototype._processChunk = function _processChunk(chunk, flushFlag) {
+      if (!this._handle || this._closed) {
+        throw nodeErr('ERR_INVALID_STATE', 'zlib binding closed');
+      }
+      try {
+        const b = toZlibInput(chunk);
+        const m = this._zlibMode;
+        const isZstd = m === 'ZstdCompress' || m === 'ZstdDecompress';
+        const defaultFinish = isZstd ? 2 : 4;
+        const flag = flushFlag === undefined ? defaultFinish : flushFlag;
+        const isFinish = isZstd ? (flag === 2 || flag === 4) : (flag === 4);
+        const isSyncFlush = isZstd ? (flag === 1) : (flag === 1 || flag === 2 || flag === 3);
+        const effMaxOut = (this._zlibOpts && typeof this._zlibOpts.maxOutputLength === 'number')
+          ? this._zlibOpts.maxOutputLength
+          : (typeof zlib._capturedMaxLength === 'number' ? zlib._capturedMaxLength : Infinity);
+        const emitChunk = (outBuf) => {
+          if (this.bytesRead + outBuf.byteLength > effMaxOut) {
+            throw nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${effMaxOut} bytes`, RangeError);
+          }
+          this.bytesRead += outBuf.byteLength;
+          return outBuf;
+        };
+
+        this.bytesWritten += b.byteLength;
+        if (b.byteLength > 0) {
+          this._zlibChunks.push(Buffer.from(b));
+        }
+
+        if (m === 'Gzip') {
+          if (!isFinish && !isSyncFlush) {
+            if (!this._procGzipHdrSent && b.byteLength > 0) {
+              this._procGzipHdrSent = true;
+              this._zlibCrc32 = 0;
+              this._zlibIsize = 0;
+              return emitChunk(Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03]));
+            }
+            return emitChunk(Buffer.alloc(0));
+          }
+          if (isSyncFlush) {
+            this._procSyncFlushed = true;
+            const parts = [];
+            if (!this._procGzipHdrSent) {
+              this._procGzipHdrSent = true;
+              this._zlibCrc32 = 0;
+              this._zlibIsize = 0;
+              parts.push(Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03]));
+            }
+            const pending = this._zlibChunks.length === 0 ? Buffer.alloc(0)
+              : (this._zlibChunks.length === 1 ? this._zlibChunks[0] : nativeBufferConcat(this._zlibChunks));
+            this._zlibChunks = [];
+            if (pending.byteLength > 0) {
+              this._zlibCrc32 = updateCrc32(this._zlibCrc32 || 0, pending);
+              this._zlibIsize = ((this._zlibIsize || 0) + pending.byteLength) >>> 0;
+              appendStoredDeflateBlocks(pending, parts);
+            }
+            parts.push(Buffer.from([0x00, 0x00, 0x00, 0xff, 0xff]));
+            return emitChunk(parts.length === 1 ? parts[0] : nativeBufferConcat(parts));
+          }
+          const pending = this._zlibChunks.length === 0 ? Buffer.alloc(0)
+            : (this._zlibChunks.length === 1 ? this._zlibChunks[0] : nativeBufferConcat(this._zlibChunks));
+          this._zlibChunks = [];
+          if (this._procSyncFlushed) {
+            const gParts = [];
+            if (!this._procGzipHdrSent) {
+              this._procGzipHdrSent = true;
+              this._zlibCrc32 = 0;
+              this._zlibIsize = 0;
+              gParts.push(Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03]));
+            }
+            if (pending.byteLength > 0) {
+              this._zlibCrc32 = updateCrc32(this._zlibCrc32 || 0, pending);
+              this._zlibIsize = ((this._zlibIsize || 0) + pending.byteLength) >>> 0;
+              appendStoredDeflateBlocks(pending, gParts);
+            }
+            gParts.push(Buffer.from([0x01, 0x00, 0x00, 0xff, 0xff]));
+            const ftr = Buffer.alloc(8);
+            ftr.writeUInt32LE((this._zlibCrc32 || 0) >>> 0, 0);
+            ftr.writeUInt32LE((this._zlibIsize || 0) >>> 0, 4);
+            gParts.push(ftr);
+            return emitChunk(nativeBufferConcat(gParts));
+          }
+          const out = this._zlibSyncFn(pending, Object.assign({}, this._zlibOpts, { info: false }));
+          const emit = this._procGzipHdrSent ? Buffer.from(out.subarray(10)) : out;
+          return emitChunk(emit);
+        }
+
+        if (m === 'Deflate') {
+          const hdrByte1 = this._level === 0 ? 0x01 : 0x9c;
+          if (!isFinish && !isSyncFlush) {
+            if (!this._procDeflateHdrSent && b.byteLength > 0) {
+              this._procDeflateHdrSent = true;
+              this._zlibAdlerS1 = 1;
+              this._zlibAdlerS2 = 0;
+              return emitChunk(Buffer.from([0x78, hdrByte1]));
+            }
+            return emitChunk(Buffer.alloc(0));
+          }
+          if (isSyncFlush) {
+            this._procSyncFlushed = true;
+            const parts = [];
+            if (!this._procDeflateHdrSent) {
+              this._procDeflateHdrSent = true;
+              this._zlibAdlerS1 = 1;
+              this._zlibAdlerS2 = 0;
+              parts.push(Buffer.from([0x78, hdrByte1]));
+            }
+            const pending = this._zlibChunks.length === 0 ? Buffer.alloc(0)
+              : (this._zlibChunks.length === 1 ? this._zlibChunks[0] : nativeBufferConcat(this._zlibChunks));
+            this._zlibChunks = [];
+            if (pending.byteLength > 0) {
+              for (let i = 0; i < pending.byteLength; i++) {
+                this._zlibAdlerS1 = (this._zlibAdlerS1 + pending[i]) % 65521;
+                this._zlibAdlerS2 = (this._zlibAdlerS2 + this._zlibAdlerS1) % 65521;
+              }
+              appendStoredDeflateBlocks(pending, parts);
+            }
+            parts.push(Buffer.from([0x00, 0x00, 0x00, 0xff, 0xff]));
+            return emitChunk(parts.length === 1 ? parts[0] : nativeBufferConcat(parts));
+          }
+          const pending = this._zlibChunks.length === 0 ? Buffer.alloc(0)
+            : (this._zlibChunks.length === 1 ? this._zlibChunks[0] : nativeBufferConcat(this._zlibChunks));
+          this._zlibChunks = [];
+          if (this._procSyncFlushed) {
+            const parts = [];
+            if (!this._procDeflateHdrSent) {
+              this._procDeflateHdrSent = true;
+              this._zlibAdlerS1 = 1;
+              this._zlibAdlerS2 = 0;
+              parts.push(Buffer.from([0x78, hdrByte1]));
+            }
+            if (pending.byteLength > 0) {
+              for (let i = 0; i < pending.byteLength; i++) {
+                this._zlibAdlerS1 = (this._zlibAdlerS1 + pending[i]) % 65521;
+                this._zlibAdlerS2 = (this._zlibAdlerS2 + this._zlibAdlerS1) % 65521;
+              }
+              appendStoredDeflateBlocks(pending, parts);
+            }
+            parts.push(Buffer.from([0x01, 0x00, 0x00, 0xff, 0xff]));
+            const chk = ((this._zlibAdlerS2 << 16) | this._zlibAdlerS1) >>> 0;
+            parts.push(Buffer.from([(chk >>> 24) & 0xff, (chk >>> 16) & 0xff, (chk >>> 8) & 0xff, chk & 0xff]));
+            return emitChunk(nativeBufferConcat(parts));
+          }
+          const out = this._zlibSyncFn(pending, Object.assign({}, this._zlibOpts, { info: false }));
+          const emit = this._procDeflateHdrSent ? Buffer.from(out.subarray(2)) : out;
+          return emitChunk(emit);
+        }
+
+        if (m === 'DeflateRaw') {
+          if (!isFinish && !isSyncFlush) {
+            return emitChunk(Buffer.alloc(0));
+          }
+          if (isSyncFlush) {
+            this._procSyncFlushed = true;
+            const parts = [];
+            const pending = this._zlibChunks.length === 0 ? Buffer.alloc(0)
+              : (this._zlibChunks.length === 1 ? this._zlibChunks[0] : nativeBufferConcat(this._zlibChunks));
+            this._zlibChunks = [];
+            if (pending.byteLength > 0) appendStoredDeflateBlocks(pending, parts);
+            parts.push(Buffer.from([0x00, 0x00, 0x00, 0xff, 0xff]));
+            return emitChunk(parts.length === 1 ? parts[0] : nativeBufferConcat(parts));
+          }
+          const pending = this._zlibChunks.length === 0 ? Buffer.alloc(0)
+            : (this._zlibChunks.length === 1 ? this._zlibChunks[0] : nativeBufferConcat(this._zlibChunks));
+          this._zlibChunks = [];
+          if (this._procSyncFlushed) {
+            const parts = [];
+            if (pending.byteLength > 0) appendStoredDeflateBlocks(pending, parts);
+            parts.push(Buffer.from([0x01, 0x00, 0x00, 0xff, 0xff]));
+            return emitChunk(nativeBufferConcat(parts));
+          }
+          const out = this._zlibSyncFn(pending, Object.assign({}, this._zlibOpts, { info: false }));
+          return emitChunk(out);
+        }
+
+        if (m === 'ZstdCompress') {
+          if (!isFinish) return emitChunk(Buffer.alloc(0));
+          const pending = this._zlibChunks.length === 0 ? Buffer.alloc(0)
+            : (this._zlibChunks.length === 1 ? this._zlibChunks[0] : nativeBufferConcat(this._zlibChunks));
+          this._zlibChunks = [];
+          const out = this._zlibSyncFn(pending, Object.assign({}, this._zlibOpts, { info: false }));
+          return emitChunk(out);
+        }
+
+        // Decompression modes: Gunzip, Unzip, Inflate, InflateRaw, ZstdDecompress
+        if (!this._zlibHeaderChecked && this._zlibChunks.length > 0) {
+          const hdrBuf = this._zlibChunks.length === 1 ? this._zlibChunks[0] : nativeBufferConcat(this._zlibChunks);
+          checkDecompressStreamHeader(this, m, hdrBuf);
+        }
+
+        if (!isFinish && !isSyncFlush) {
+          return emitChunk(Buffer.alloc(0));
+        }
+
+        if (isSyncFlush) {
+          if (this._zlibChunks.length === 0) return emitChunk(Buffer.alloc(0));
+          if (this._procNativeDoneAt === this.bytesWritten && this.bytesWritten > 0) {
+            return emitChunk(Buffer.alloc(0));
+          }
+          if (b.byteLength > 0 && this.bytesWritten > 262144) {
+            return emitChunk(Buffer.alloc(0));
+          }
+          const all = this._zlibChunks.length === 1 ? this._zlibChunks[0] : nativeBufferConcat(this._zlibChunks);
+          try {
+            const strictOpts = Object.assign({}, this._zlibOpts, { info: false });
+            if (!isZstd) strictOpts.finishFlush = 4;
+            const out = this._zlibSyncFn(all, strictOpts);
+            const delta = this._procEmittedLen > 0
+              ? Buffer.from(out.subarray(Math.min(this._procEmittedLen, out.byteLength)))
+              : out;
+            this._procEmittedLen = out.byteLength;
+            this._procNativeDoneAt = this.bytesWritten;
+            return emitChunk(delta);
+          } catch (err) {
+            if (!isZstd && err && err.code === 'Z_BUF_ERROR') {
+              const codecName = m === 'Gunzip' ? 'gunzip'
+                : (m === 'Unzip' ? 'unzip' : (m === 'Inflate' ? 'inflate' : 'inflateRaw'));
+              const partial = inflatePartialDeflate(all, codecName);
+              if (partial && partial.byteLength > this._procEmittedLen) {
+                const delta = Buffer.from(partial.subarray(this._procEmittedLen));
+                this._procEmittedLen = partial.byteLength;
+                return emitChunk(delta);
+              }
+              return emitChunk(Buffer.alloc(0));
+            }
+            if (isZstd && err && (err.code === 'ZSTD_error_srcSize_wrong' || err.code === 'Z_BUF_ERROR')) {
+              return emitChunk(Buffer.alloc(0));
+            }
+            throw err;
+          }
+        }
+
+        if (this._procNativeDoneAt === this.bytesWritten && this.bytesWritten > 0) {
+          this._zlibChunks = [];
+          return emitChunk(Buffer.alloc(0));
+        }
+        const all = this._zlibChunks.length === 0 ? Buffer.alloc(0)
+          : (this._zlibChunks.length === 1 ? this._zlibChunks[0] : nativeBufferConcat(this._zlibChunks));
+        this._zlibChunks = [];
+        const out = this._zlibSyncFn(all, Object.assign({}, this._zlibOpts, { info: false }));
+        const delta = this._procEmittedLen > 0
+          ? Buffer.from(out.subarray(Math.min(this._procEmittedLen, out.byteLength)))
+          : out;
+        this._procEmittedLen = out.byteLength;
+        this._procNativeDoneAt = this.bytesWritten;
+        return emitChunk(delta);
+      } finally {
+        if (this._handle && typeof this._handle.close === 'function') {
+          this._handle.close();
+        }
+        if (typeof this.close === 'function') {
+          this.close();
+        }
+      }
     };
     ZlibBase.prototype.close = function close(cb) {
       if (cb !== undefined && typeof cb !== 'function') {
@@ -1629,7 +1966,7 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
         parts.push(src.subarray(off, off + chunkLen));
         off += chunkLen;
       }
-      return Buffer.concat(parts);
+      return nativeBufferConcat(parts);
     }
 
     function brotliDecodeUncompressed(input, opts = {}) {
@@ -1701,7 +2038,7 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
         e.code = 'ERR__ERROR_FORMAT_PADDING_2';
         throw e;
       }
-      const outBuf = chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+      const outBuf = chunks.length > 0 ? nativeBufferConcat(chunks) : Buffer.alloc(0);
       if (opts._returnConsumed) return { out: outBuf, consumed: consumedBytes };
       return outBuf;
     }
@@ -1865,6 +2202,7 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
         this._brChunks = [];
         this._brOpts = o;
         this._brHeaderEmitted = false;
+        this._closed = false;
         this.bytesWritten = 0;
         this.bytesRead = 0;
         this._handle = {
@@ -1874,6 +2212,94 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
       }
       Object.setPrototypeOf(BrotliCompress.prototype, Brotli.prototype);
       Object.setPrototypeOf(BrotliCompress, Brotli);
+      BrotliCompress.prototype._destroy = function _destroy(err, cb) {
+        this._closed = true;
+        this._handle = null;
+        this._brChunks = [];
+        if (typeof cb === 'function') cb(err);
+      };
+      BrotliCompress.prototype._processChunk = function _processChunk(chunk, flushFlag) {
+        if (!this._handle || this._closed) {
+          throw nodeErr('ERR_INVALID_STATE', 'zlib binding closed');
+        }
+        try {
+          const b = snapshotBytes(chunk);
+          const flag = flushFlag === undefined ? 2 : flushFlag;
+          this.bytesWritten += b.length;
+          if (b.length > 0) this._brChunks.push(b);
+          if (flag === 0) {
+            return Buffer.alloc(0);
+          }
+          if (flag === 1) {
+            if (!origBrotliCompressSync && this._brChunks.length > 0) {
+              const pending = this._brChunks.length === 1 ? this._brChunks[0] : nativeBufferConcat(this._brChunks);
+              this._brChunks = [];
+              const parts = [];
+              let off = 0;
+              while (off < pending.length) {
+                const chunkLen = Math.min(65535, pending.length - off);
+                const bits = [];
+                const pushBits = (val, n) => { for (let i = 0; i < n; i++) bits.push((val >> i) & 1); };
+                if (!this._brHeaderEmitted) {
+                  this._brHeaderEmitted = true;
+                  pushBits(1, 1);
+                  pushBits(5, 3);
+                }
+                pushBits(0, 1);
+                pushBits(0, 2);
+                pushBits(chunkLen - 1, 16);
+                pushBits(1, 1);
+                while (bits.length % 8 !== 0) bits.push(0);
+                const hdr = Buffer.alloc(bits.length >> 3);
+                for (let i = 0; i < bits.length; i++) if (bits[i]) hdr[i >> 3] |= (1 << (i & 7));
+                parts.push(hdr, pending.subarray(off, off + chunkLen));
+                off += chunkLen;
+              }
+              if (parts.length > 0) {
+                const out = nativeBufferConcat(parts);
+                this.bytesRead += out.length;
+                return out;
+              }
+            }
+            return Buffer.alloc(0);
+          }
+          const pending = this._brChunks.length === 0 ? Buffer.alloc(0)
+            : (this._brChunks.length === 1 ? this._brChunks[0] : nativeBufferConcat(this._brChunks));
+          this._brChunks = [];
+          if (this._brHeaderEmitted && !origBrotliCompressSync) {
+            const parts = [];
+            let off = 0;
+            while (off < pending.length) {
+              const chunkLen = Math.min(65535, pending.length - off);
+              const bits = [];
+              const pushBits = (val, n) => { for (let i = 0; i < n; i++) bits.push((val >> i) & 1); };
+              pushBits(0, 1);
+              pushBits(0, 2);
+              pushBits(chunkLen - 1, 16);
+              pushBits(1, 1);
+              while (bits.length % 8 !== 0) bits.push(0);
+              const hdr = Buffer.alloc(bits.length >> 3);
+              for (let i = 0; i < bits.length; i++) if (bits[i]) hdr[i >> 3] |= (1 << (i & 7));
+              parts.push(hdr, pending.subarray(off, off + chunkLen));
+              off += chunkLen;
+            }
+            parts.push(Buffer.from([0x03]));
+            const tail = nativeBufferConcat(parts);
+            this.bytesRead += tail.length;
+            return tail;
+          }
+          const out = zlib.brotliCompressSync(pending, Object.assign({}, this._brOpts, { info: false }));
+          this.bytesRead += out.length;
+          return out;
+        } finally {
+          if (this._handle && typeof this._handle.close === 'function') {
+            this._handle.close();
+          }
+          if (typeof this.close === 'function') {
+            this.close();
+          }
+        }
+      };
       BrotliCompress.prototype._transform = function _transform(chunk, _enc, cb) {
         try {
           const b = snapshotBytes(chunk);
@@ -1974,6 +2400,7 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
         this._brHeaderChecked = false;
         this._brDone = false;
         this._brPaused = null;
+        this._closed = false;
         this._brChunkSize = (typeof o.chunkSize === 'number' && o.chunkSize >= 64) ? o.chunkSize : 16384;
         this._brMaxOut = typeof o.maxOutputLength === 'number' ? o.maxOutputLength : Infinity;
         this._brDecHandle = (!origBrotliDecompressSync && nativeBrotli && typeof nativeBrotli.decOpen === 'function')
@@ -2190,6 +2617,9 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
         } catch (err) { cb(err); }
       };
       BrotliDecompress.prototype.reset = function reset() {
+        if (!this._handle || this._closed) {
+          throw nodeErr('ERR_INVALID_STATE', 'zlib binding closed');
+        }
         if (this._closeNativeDec) this._closeNativeDec();
         this._brChunks = [];
         this._brHeaderChecked = false;
@@ -2208,8 +2638,92 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
       };
       BrotliDecompress.prototype._destroy = function _destroy(err, cb) {
         if (this._closeNativeDec) this._closeNativeDec();
+        this._closed = true;
+        this._handle = null;
+        this._brChunks = [];
         this._brPaused = null;
         if (typeof cb === 'function') cb(err);
+      };
+      BrotliDecompress.prototype._processChunk = function _processChunk(chunk, flushFlag) {
+        if (!this._handle || this._closed) {
+          throw nodeErr('ERR_INVALID_STATE', 'zlib binding closed');
+        }
+        try {
+          const b = snapshotBytes(chunk);
+          const flag = flushFlag === undefined ? 2 : flushFlag;
+          if (this._brDecHandle > 0 && nativeBrotli && typeof nativeBrotli.decStep === 'function') {
+            if (this._brDone) return Buffer.alloc(0);
+            const outParts = [];
+            const stepBuf = (bufSlice, allowFinishEof) => {
+              let localOff = 0;
+              while (!this._brDone && this._brDecHandle > 0) {
+                const res = nativeBrotli.decStep(this._brDecHandle, bufSlice, localOff, this._brChunkSize);
+                if (!res || res.byteLength < 5) {
+                  this._closeNativeDec();
+                  throw makeBrotliErr('INVALID_METABLOCK');
+                }
+                const status = res[0];
+                const consumed = (res[1] | (res[2] << 8) | (res[3] << 16) | (res[4] << 24)) >>> 0;
+                localOff += consumed;
+                this.bytesWritten += consumed;
+                const produced = res.byteLength - 5;
+                if (produced > 0) {
+                  this.bytesRead += produced;
+                  if (this.bytesRead > this._brMaxOut) {
+                    this._closeNativeDec();
+                    throw makeBrotliErr('EXCESS_OUTPUT', this._brMaxOut);
+                  }
+                  outParts.push(Buffer.from(res.subarray(5)));
+                }
+                if (status === 0) {
+                  this._closeNativeDec();
+                  throw makeBrotliErr('INVALID_METABLOCK');
+                }
+                if (status === 1) {
+                  this._closeNativeDec();
+                  this._brDone = true;
+                  return;
+                }
+                if (status === 2 && localOff >= bufSlice.byteLength) {
+                  if (allowFinishEof) {
+                    this._closeNativeDec();
+                    throw makeBrotliErr('UNEXPECTED_EOF');
+                  }
+                  return;
+                }
+              }
+            };
+            if (b.byteLength > 0) {
+              stepBuf(new Uint8Array(b.buffer, b.byteOffset, b.byteLength), false);
+            }
+            if (flag === 2 && !this._brDone) {
+              stepBuf(new Uint8Array(0), true);
+            }
+            return outParts.length === 0 ? Buffer.alloc(0)
+              : (outParts.length === 1 ? outParts[0] : nativeBufferConcat(outParts));
+          }
+          this.bytesWritten += b.byteLength;
+          if (b.byteLength > 0) this._brChunks.push(b);
+          if (flag !== 2) return Buffer.alloc(0);
+          if (this._brDone) {
+            this._brChunks = [];
+            return Buffer.alloc(0);
+          }
+          const all = this._brChunks.length === 0 ? Buffer.alloc(0)
+            : (this._brChunks.length === 1 ? this._brChunks[0] : nativeBufferConcat(this._brChunks));
+          this._brChunks = [];
+          const out = zlib.brotliDecompressSync(all, Object.assign({}, this._brOpts, { info: false }));
+          this._brDone = true;
+          this.bytesRead += out.length;
+          return out;
+        } finally {
+          if (this._handle && typeof this._handle.close === 'function') {
+            this._handle.close();
+          }
+          if (typeof this.close === 'function') {
+            this.close();
+          }
+        }
       };
       BrotliDecompress.prototype.close = function close(cb) {
         if (this._closeNativeDec) this._closeNativeDec();
