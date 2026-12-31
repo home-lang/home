@@ -23,6 +23,21 @@ const keywords = @import("token.zig").keywords;
 /// var tokens = try lexer.tokenize();
 /// defer tokens.deinit();
 /// ```
+const ident_continue_table: [256]bool = blk: {
+    var t: [256]bool = @splat(false);
+    for ('a'..'z' + 1) |ch| t[ch] = true;
+    for ('A'..'Z' + 1) |ch| t[ch] = true;
+    for ('0'..'9' + 1) |ch| t[ch] = true;
+    t['_'] = true;
+    break :blk t;
+};
+
+const digit_table: [256]bool = blk: {
+    var t: [256]bool = @splat(false);
+    for ('0'..'9' + 1) |ch| t[ch] = true;
+    break :blk t;
+};
+
 pub const Lexer = struct {
     /// The complete source code being lexed
     source: []const u8,
@@ -32,8 +47,8 @@ pub const Lexer = struct {
     current: usize,
     /// Current line number (1-indexed)
     line: usize,
-    /// Current column number (1-indexed)
-    column: usize,
+    /// Byte offset of the start of the current line (column = pos - line_start + 1)
+    line_start: usize,
     /// Column where current token started
     start_column: usize,
     /// Memory allocator for token list
@@ -58,7 +73,7 @@ pub const Lexer = struct {
             .start = 0,
             .current = 0,
             .line = 1,
-            .column = 1,
+            .line_start = 0,
             .start_column = 1,
             .allocator = allocator,
             .interp_stack = @splat(0),
@@ -69,7 +84,7 @@ pub const Lexer = struct {
     /// Check if we've reached the end of the source.
     ///
     /// Returns: true if no more characters to scan, false otherwise
-    fn isAtEnd(self: *Lexer) bool {
+    inline fn isAtEnd(self: *Lexer) bool {
         return self.current >= self.source.len;
     }
 
@@ -79,18 +94,17 @@ pub const Lexer = struct {
     /// and column counter. Line tracking is handled separately in skipWhitespace.
     ///
     /// Returns: The character at the current position before advancing
-    fn advance(self: *Lexer) u8 {
+    inline fn advance(self: *Lexer) u8 {
         const c = self.source[self.current];
         self.current += 1;
-        self.column += 1;
         return c;
     }
 
     /// Peek at the current character without advancing.
     ///
     /// Returns: Current character, or 0 if at end of source
-    fn peek(self: *Lexer) u8 {
-        if (self.isAtEnd()) return 0;
+    inline fn peek(self: *Lexer) u8 {
+        if (self.current >= self.source.len) return 0;
         return self.source[self.current];
     }
 
@@ -100,7 +114,7 @@ pub const Lexer = struct {
     /// like "==", "->", and "/*".
     ///
     /// Returns: Character at current + 1, or 0 if beyond end of source
-    fn peekNext(self: *Lexer) u8 {
+    inline fn peekNext(self: *Lexer) u8 {
         if (self.current + 1 >= self.source.len) return 0;
         return self.source[self.current + 1];
     }
@@ -115,11 +129,9 @@ pub const Lexer = struct {
     ///   - expected: Character to match against
     ///
     /// Returns: true and advances if match, false and doesn't advance otherwise
-    fn match(self: *Lexer, expected: u8) bool {
-        if (self.isAtEnd()) return false;
-        if (self.source[self.current] != expected) return false;
+    inline fn match(self: *Lexer, expected: u8) bool {
+        if (self.current >= self.source.len or self.source[self.current] != expected) return false;
         self.current += 1;
-        self.column += 1;
         return true;
     }
 
@@ -133,64 +145,72 @@ pub const Lexer = struct {
     ///   - token_type: The type of token to create
     ///
     /// Returns: New Token with current lexeme and position
-    fn makeToken(self: *Lexer, token_type: TokenType) Token {
-        const lexeme = self.source[self.start..self.current];
-        return Token.init(token_type, lexeme, self.line, self.start_column);
+    inline fn makeToken(self: *Lexer, token_type: TokenType) Token {
+        return .{
+            .type = token_type,
+            .lexeme = self.source[self.start..self.current],
+            .line = self.line,
+            .column = self.start_column,
+        };
     }
 
     /// Skip whitespace and comments. Returns `true` if an unterminated `/*` block comment was encountered.
     fn skipWhitespace(self: *Lexer) bool {
-        while (!self.isAtEnd()) {
-            const c = self.peek();
-            switch (c) {
+        const src = self.source;
+        var pos = self.current;
+        while (pos < src.len) {
+            switch (src[pos]) {
                 ' ', '\r', '\t' => {
-                    _ = self.advance();
+                    pos += 1;
                 },
                 '\n' => {
+                    pos += 1;
                     self.line += 1;
-                    self.column = 0;
-                    _ = self.advance();
+                    self.line_start = pos;
                 },
                 '/' => {
-                    if (self.peekNext() == '/') {
+                    if (pos + 1 < src.len and src[pos + 1] == '/') {
                         // Check for doc comment (///)
-                        if (self.current + 2 < self.source.len and self.source[self.current + 2] == '/') {
-                            // This is a doc comment - don't skip it, return to scanToken
+                        if (pos + 2 < src.len and src[pos + 2] == '/') {
+                            self.current = pos;
                             return false;
                         }
-                        // Skip single-line comment //
-                        while (self.peek() != '\n' and !self.isAtEnd()) {
-                            _ = self.advance();
-                        }
-                    } else if (self.peekNext() == '*') {
-                        // Skip multi-line comment /* */
-                        self.start = self.current;
-                        self.start_column = self.column;
-                        _ = self.advance(); // consume /
-                        _ = self.advance(); // consume *
+                        pos += 2;
+                        while (pos < src.len and src[pos] != '\n') : (pos += 1) {}
+                    } else if (pos + 1 < src.len and src[pos + 1] == '*') {
+                        self.start = pos;
+                        self.start_column = pos - self.line_start + 1;
+                        pos += 2;
 
                         var closed = false;
-                        while (!self.isAtEnd()) {
-                            if (self.peek() == '*' and self.peekNext() == '/') {
-                                _ = self.advance(); // consume *
-                                _ = self.advance(); // consume /
+                        while (pos < src.len) {
+                            if (src[pos] == '*' and pos + 1 < src.len and src[pos + 1] == '/') {
+                                pos += 2;
                                 closed = true;
                                 break;
                             }
-                            if (self.peek() == '\n') {
+                            if (src[pos] == '\n') {
+                                pos += 1;
                                 self.line += 1;
-                                self.column = 0;
+                                self.line_start = pos;
+                            } else {
+                                pos += 1;
                             }
-                            _ = self.advance();
                         }
+                        self.current = pos;
                         if (!closed) return true;
                     } else {
+                        self.current = pos;
                         return false;
                     }
                 },
-                else => return false,
+                else => {
+                    self.current = pos;
+                    return false;
+                },
             }
         }
+        self.current = pos;
         return false;
     }
 
@@ -278,7 +298,7 @@ pub const Lexer = struct {
             } else {
                 if (c == '\n') {
                     self.line += 1;
-                    self.column = 0;
+                    self.line_start = self.current + 1;
                 }
                 _ = self.advance();
             }
@@ -305,7 +325,7 @@ pub const Lexer = struct {
             }
             if (self.peek() == '\n') {
                 self.line += 1;
-                self.column = 0;
+                self.line_start = self.current + 1;
             }
             _ = self.advance();
         }
@@ -374,7 +394,7 @@ pub const Lexer = struct {
             } else {
                 if (self.peek() == '\n') {
                     self.line += 1;
-                    self.column = 0;
+                    self.line_start = self.current + 1;
                 }
                 _ = self.advance();
             }
@@ -593,7 +613,7 @@ pub const Lexer = struct {
             } else {
                 if (self.peek() == '\n') {
                     self.line += 1;
-                    self.column = 0;
+                    self.line_start = self.current + 1;
                 }
                 _ = self.advance();
             }
@@ -694,7 +714,7 @@ pub const Lexer = struct {
             } else {
                 if (self.peek() == '\n') {
                     self.line += 1;
-                    self.column = 0;
+                    self.line_start = self.current + 1;
                 }
                 _ = self.advance();
             }
@@ -783,7 +803,7 @@ pub const Lexer = struct {
 
             if (self.peek() == '\n') {
                 self.line += 1;
-                self.column = 0;
+                self.line_start = self.current + 1;
             }
             _ = self.advance();
         }
@@ -793,13 +813,15 @@ pub const Lexer = struct {
     }
 
     /// Check for and consume valid type suffix (i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, f32, f64)
-    fn parseTypeSuffix(self: *Lexer) void {
+    inline fn parseTypeSuffix(self: *Lexer) void {
+        if (self.current >= self.source.len) return;
+        const c = self.source[self.current];
+        if (c != 'i' and c != 'u' and c != 'f') return;
         if (!self.isTypeSuffixAt(self.current)) return;
 
-        _ = self.advance(); // consume 'i', 'u', or 'f'
-        while (std.ascii.isDigit(self.peek())) {
-            _ = self.advance();
-        }
+        var pos = self.current + 1;
+        while (pos < self.source.len and digit_table[self.source[pos]]) : (pos += 1) {}
+        self.current = pos;
     }
 
     /// Lex a numeric literal (integer or float).
@@ -814,11 +836,12 @@ pub const Lexer = struct {
     ///
     /// Returns: Integer or Float token
     fn number(self: *Lexer) Token {
+        const src = self.source;
         // Check for base prefix (binary, hex, octal)
         // Note: We're called after advance() consumed the first digit,
         // so check source[start] for the '0' prefix
-        if (self.source[self.start] == '0') {
-            const next = self.peek();
+        if (src[self.start] == '0' and self.current < src.len) {
+            const next = src[self.current];
             if (next == 'b' or next == 'B') {
                 return self.binaryNumber();
             } else if (next == 'x' or next == 'X') {
@@ -829,46 +852,26 @@ pub const Lexer = struct {
         }
 
         // Decimal number (with optional underscores)
-        while (std.ascii.isDigit(self.peek()) or self.peek() == '_') {
-            if (self.peek() == '_') {
-                _ = self.advance(); // Skip underscore
-                continue;
-            }
-            _ = self.advance();
-        }
+        var pos = self.current;
+        while (pos < src.len and (digit_table[src[pos]] or src[pos] == '_')) : (pos += 1) {}
+        self.current = pos;
 
         // Check for decimal point
-        if (self.peek() == '.' and std.ascii.isDigit(self.peekNext())) {
-            _ = self.advance(); // Consume '.'
-
-            while (std.ascii.isDigit(self.peek()) or self.peek() == '_') {
-                if (self.peek() == '_') {
-                    _ = self.advance();
-                    continue;
-                }
-                _ = self.advance();
-            }
+        if (pos + 1 < src.len and src[pos] == '.' and digit_table[src[pos + 1]]) {
+            pos += 1; // Consume '.'
+            while (pos < src.len and (digit_table[src[pos]] or src[pos] == '_')) : (pos += 1) {}
+            self.current = pos;
 
             // Check for exponent (scientific notation)
-            if (self.peek() == 'e' or self.peek() == 'E') {
-                _ = self.advance(); // Consume 'e' or 'E'
-
-                // Optional +/- sign
-                if (self.peek() == '+' or self.peek() == '-') {
-                    _ = self.advance();
-                }
-
-                // Exponent digits (required)
-                if (!std.ascii.isDigit(self.peek())) {
+            if (pos < src.len and (src[pos] == 'e' or src[pos] == 'E')) {
+                pos += 1;
+                if (pos < src.len and (src[pos] == '+' or src[pos] == '-')) pos += 1;
+                if (pos >= src.len or !digit_table[src[pos]]) {
+                    self.current = pos;
                     return self.makeToken(.Invalid);
                 }
-                while (std.ascii.isDigit(self.peek()) or self.peek() == '_') {
-                    if (self.peek() == '_') {
-                        _ = self.advance();
-                        continue;
-                    }
-                    _ = self.advance();
-                }
+                while (pos < src.len and (digit_table[src[pos]] or src[pos] == '_')) : (pos += 1) {}
+                self.current = pos;
             }
 
             // Check for float type suffix (f32, f64)
@@ -878,25 +881,15 @@ pub const Lexer = struct {
         }
 
         // Check for scientific notation in integer (e.g., 1e10)
-        if (self.peek() == 'e' or self.peek() == 'E') {
-            _ = self.advance(); // Consume 'e' or 'E'
-
-            // Optional +/- sign
-            if (self.peek() == '+' or self.peek() == '-') {
-                _ = self.advance();
-            }
-
-            // Exponent digits (required)
-            if (!std.ascii.isDigit(self.peek())) {
+        if (pos < src.len and (src[pos] == 'e' or src[pos] == 'E')) {
+            pos += 1;
+            if (pos < src.len and (src[pos] == '+' or src[pos] == '-')) pos += 1;
+            if (pos >= src.len or !digit_table[src[pos]]) {
+                self.current = pos;
                 return self.makeToken(.Invalid);
             }
-            while (std.ascii.isDigit(self.peek()) or self.peek() == '_') {
-                if (self.peek() == '_') {
-                    _ = self.advance();
-                    continue;
-                }
-                _ = self.advance();
-            }
+            while (pos < src.len and (digit_table[src[pos]] or src[pos] == '_')) : (pos += 1) {}
+            self.current = pos;
 
             // Check for float type suffix (f32, f64)
             self.parseTypeSuffix();
@@ -1033,12 +1026,17 @@ pub const Lexer = struct {
     ///
     /// Returns: Keyword token if matched, otherwise Identifier token
     fn identifier(self: *Lexer) Token {
-        while (std.ascii.isAlphanumeric(self.peek()) or self.peek() == '_') {
-            _ = self.advance();
-        }
+        const src = self.source;
+        var pos = self.current;
+        while (pos < src.len and ident_continue_table[src[pos]]) : (pos += 1) {}
+        self.current = pos;
 
-        const text = self.source[self.start..self.current];
-        const token_type = keywords.get(text) orelse .Identifier;
+        const text = src[self.start..pos];
+        const first = text[0];
+        const token_type: TokenType = if (text.len >= 2 and text.len <= 8 and ((first >= 'a' and first <= 'z') or first == 'S'))
+            keywords.get(text) orelse .Identifier
+        else
+            .Identifier;
 
         return self.makeToken(token_type);
     }
@@ -1046,10 +1044,10 @@ pub const Lexer = struct {
     /// Scan a label identifier (e.g., 'outer for labeled loops)
     /// The leading ' has already been consumed
     fn labelIdentifier(self: *Lexer) Token {
-        // Scan the rest of the identifier (after the ')
-        while (std.ascii.isAlphanumeric(self.peek()) or self.peek() == '_') {
-            _ = self.advance();
-        }
+        const src = self.source;
+        var pos = self.current;
+        while (pos < src.len and ident_continue_table[src[pos]]) : (pos += 1) {}
+        self.current = pos;
 
         // Return as an identifier token (including the leading ')
         return self.makeToken(.Identifier);
@@ -1071,100 +1069,24 @@ pub const Lexer = struct {
         }
 
         self.start = self.current;
-        self.start_column = self.column;
+        self.start_column = self.current - self.line_start + 1;
 
-        if (self.isAtEnd()) {
+        if (self.current >= self.source.len) {
             return self.makeToken(.Eof);
         }
 
-        const c = self.advance();
+        const c = self.source[self.current];
+        self.current += 1;
 
-        // Identifiers and keywords
-        if (std.ascii.isAlphabetic(c) or c == '_') {
-            // Check for raw string prefix 'r'
-            if (c == 'r' and (self.peek() == '"' or self.peek() == '#')) {
-                return self.rawString();
-            }
-            return self.identifier();
-        }
-
-        // Numbers
-        if (std.ascii.isDigit(c)) {
-            return self.number();
-        }
-
-        // String literals
-        if (c == '"') {
-            return self.string();
-        }
-
-        // Single-quote delimiter — three possible interpretations:
-        //   1. Char literal:       'a'   or  '\n'  (exactly one char + closing ')
-        //   2. Label identifier:   'outer  (identifier-start chars, no closing ')
-        //   3. String literal:     'multi char content'  (multi-char + closing ')
-        //
-        // We disambiguate by scanning forward: if we hit a closing `'` on the
-        // same line and the content is longer than a char literal would be,
-        // it's a string. Char literals and labels get the legacy handling.
-        if (c == '\'') {
-            // Look ahead for a closing single quote on the same line,
-            // handling escapes and stopping at newline.
-            var look: usize = self.current;
-            var found_close: bool = false;
-            var content_bytes: usize = 0;
-            while (look < self.source.len) {
-                const lc = self.source[look];
-                if (lc == '\n') break;
-                if (lc == '\\' and look + 1 < self.source.len) {
-                    // Escape sequence counts as one character, including \xHH, \uHHHH, \u{...}.
-                    const esc = self.source[look + 1];
-                    if (esc == 'x' and look + 3 < self.source.len) {
-                        look += 4;
-                    } else if (esc == 'u' and look + 2 < self.source.len) {
-                        if (self.source[look + 2] == '{') {
-                            var end_b = look + 3;
-                            while (end_b < self.source.len and self.source[end_b] != '}' and self.source[end_b] != '\n') : (end_b += 1) {}
-                            look = if (end_b < self.source.len and self.source[end_b] == '}') end_b + 1 else look + 2;
-                        } else if (look + 5 < self.source.len) {
-                            look += 6;
-                        } else {
-                            look += 2;
-                        }
-                    } else {
-                        look += 2;
-                    }
-                    content_bytes += 1;
-                    continue;
-                }
-                if (lc == '\'') {
-                    found_close = true;
-                    break;
-                }
-                look += 1;
-                content_bytes += 1;
-            }
-
-            if (found_close and content_bytes != 1) {
-                // Multi-char (or empty) single-quoted literal → treat as
-                // a string literal. Reuse singleQuotedString.
-                return self.singleQuotedString();
-            }
-
-            // Single char or no closing quote → use the original logic:
-            // decide between char literal and label.
-            const next = self.peek();
-            if (std.ascii.isAlphabetic(next) or next == '_') {
-                const after_next = self.peekNext();
-                if (after_next != '\'') {
-                    // Label like 'outer
-                    return self.labelIdentifier();
-                }
-            }
-            return self.charLiteral();
-        }
-
-        // Operators and punctuation
         return switch (c) {
+            'a'...'q', 's'...'z', 'A'...'Z', '_' => self.identifier(),
+            'r' => if (self.current < self.source.len and (self.source[self.current] == '"' or self.source[self.current] == '#'))
+                self.rawString()
+            else
+                self.identifier(),
+            '0'...'9' => self.number(),
+            '"' => self.string(),
+            '\'' => self.scanSingleQuote(),
             '(' => self.makeToken(.LeftParen),
             ')' => self.makeToken(.RightParen),
             '{' => blk: {
@@ -1259,6 +1181,55 @@ pub const Lexer = struct {
             '~' => if (self.match('/')) self.makeToken(.TildeSlash) else self.makeToken(.Tilde),
             else => self.makeToken(.Invalid),
         };
+    }
+
+    fn scanSingleQuote(self: *Lexer) Token {
+        var look: usize = self.current;
+        var found_close: bool = false;
+        var content_bytes: usize = 0;
+        while (look < self.source.len) {
+            const lc = self.source[look];
+            if (lc == '\n') break;
+            if (lc == '\\' and look + 1 < self.source.len) {
+                const esc = self.source[look + 1];
+                if (esc == 'x' and look + 3 < self.source.len) {
+                    look += 4;
+                } else if (esc == 'u' and look + 2 < self.source.len) {
+                    if (self.source[look + 2] == '{') {
+                        var end_b = look + 3;
+                        while (end_b < self.source.len and self.source[end_b] != '}' and self.source[end_b] != '\n') : (end_b += 1) {}
+                        look = if (end_b < self.source.len and self.source[end_b] == '}') end_b + 1 else look + 2;
+                    } else if (look + 5 < self.source.len) {
+                        look += 6;
+                    } else {
+                        look += 2;
+                    }
+                } else {
+                    look += 2;
+                }
+                content_bytes += 1;
+                continue;
+            }
+            if (lc == '\'') {
+                found_close = true;
+                break;
+            }
+            look += 1;
+            content_bytes += 1;
+        }
+
+        if (found_close and content_bytes != 1) {
+            return self.singleQuotedString();
+        }
+
+        const next = self.peek();
+        if (std.ascii.isAlphabetic(next) or next == '_') {
+            const after_next = self.peekNext();
+            if (after_next != '\'') {
+                return self.labelIdentifier();
+            }
+        }
+        return self.charLiteral();
     }
 
     /// Tokenize the entire source code and return all tokens
