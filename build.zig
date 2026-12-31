@@ -3858,6 +3858,11 @@ pub fn build(b: *std.Build) void {
             }),
         });
         database_tests.root_module.addImport("database", database_pkg);
+        for ([_][]const u8{ "migrations", "orm", "typed_orm" }) |name| {
+            const module = createPackage(b, b.fmt("packages/database/src/{s}.zig", .{name}), target, optimize, zig_test_framework);
+            module.addImport("database", database_pkg);
+            database_tests.root_module.addImport(name, module);
+        }
         database_tests.root_module.linkSystemLibrary("sqlite3", .{});
         database_tests.root_module.link_libc = true;
 

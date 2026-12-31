@@ -26,7 +26,7 @@ test "orm: field and schema SQL use caller-owned writers" {
         .auto_increment = true,
     };
     var field_buffer: [128]u8 = undefined;
-    try testing.expectEqualStrings("id INTEGER PRIMARY KEY AUTOINCREMENT", try field.toSQL(&field_buffer));
+    try testing.expectEqualStrings("\"id\" INTEGER PRIMARY KEY AUTOINCREMENT", try field.toSQL(&field_buffer));
 
     var schema = orm.Schema.init(testing.allocator, "widgets");
     defer schema.deinit();
@@ -34,7 +34,7 @@ test "orm: field and schema SQL use caller-owned writers" {
     const sql = try schema.toCreateSQL();
     defer testing.allocator.free(sql);
     try testing.expectEqualStrings(
-        "CREATE TABLE IF NOT EXISTS widgets (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP\n)",
+        "CREATE TABLE IF NOT EXISTS \"widgets\" (\n  \"id\" INTEGER PRIMARY KEY AUTOINCREMENT,\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP\n)",
         sql,
     );
 }
@@ -44,7 +44,7 @@ test "typed orm: model schema generation uses allocator-explicit storage" {
     const sql = try WidgetModel.createTableSQL(testing.allocator);
     defer testing.allocator.free(sql);
     try testing.expectEqualStrings(
-        "CREATE TABLE IF NOT EXISTS typed_widgets (\n  id BIGINT PRIMARY KEY AUTOINCREMENT,\n  name TEXT\n)",
+        "CREATE TABLE IF NOT EXISTS \"typed_widgets\" (\n  \"id\" BIGINT PRIMARY KEY AUTOINCREMENT,\n  \"name\" TEXT\n)",
         sql,
     );
 }
