@@ -194959,8 +194959,11 @@ pub const Checker = struct {
                         const substituted_constraint_t = self.substituteType(raw_constraint_t, subs) catch raw_constraint_t;
                         const constraint_t = (try self.reduceDisplayedAliasInstance(substituted_constraint_t)) orelse substituted_constraint_t;
                         prefer_literal = constraint_t < self.interner.pool.typeCount() and
-                            self.interner.pool.flagsOf(constraint_t).is_conditional and
-                            self.propertyKeyLiteralUnionPart(constraint_t) != null;
+                            ((self.interner.pool.flagsOf(constraint_t).is_conditional and
+                                self.propertyKeyLiteralUnionPart(constraint_t) != null) or
+                                // `P extends Routes[M]` once `M` is decided.
+                                (constraint_t != raw_constraint_t and !self.containsFreeTypeParameter(constraint_t) and
+                                    self.typeIsKeyofLikeLiteralConstraint(constraint_t)));
                     }
                 }
                 if (self.interner.typeParameterIsConst(param_t) or prefer_literal) {
@@ -340290,6 +340293,19 @@ test "checker: an argument keeps the literals its constraint asks for inside" {
     const b = try newBoundSetup(
         \\const css = <T extends Record<string, `${number}px` | `${number}%`>>(t: T) => t; css({ w: "1px", h: "50%" }).w; declare function deep<T extends { x: { y: "a" | "b" } }>(t: T): T; deep({ x: { y: "a" } }); declare function list<T extends { x: ("a" | "b")[] }>(t: T): T; list({ x: ["a", "b"] });
         \\deep({ x: { y: "c" } });
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an argument keeps its literal once another argument decides the constraint" {
+    const b = try newBoundSetup(
+        \\interface Mp { get: "/u" | "/p"; post: "/u" } declare function call<M extends keyof Mp, P extends Mp[M]>(m: M, p: P): P; const a: "/u" = call("get", "/u"); const b: "/p" = call("get", "/p");
+        \\const c: "/p" = call("get", "/u");
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
