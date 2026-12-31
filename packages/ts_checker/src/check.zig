@@ -138818,6 +138818,7 @@ pub const Checker = struct {
                                 &call_subs,
                             );
                         }
+                        try self.inferFromPredicateParameters(effective_callee_t, args, arg_types.items, &call_subs);
                         try self.bindUnreachedTypeParameters(node, effective_callee_t, param_ts, arg_types.items, &call_subs);
                         if (call_subs.count() > 0) {
                             try self.normalizeCallInferenceSubstitutions(effective_callee_t, &call_subs);
@@ -157082,6 +157083,7 @@ pub const Checker = struct {
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
         defer subs.deinit(self.gpa);
         try self.inferCallSubstitutions(sig, args, arg_types, &subs);
+        try self.inferFromPredicateParameters(sig, args, arg_types, &subs);
         if (args.len != 0) try self.inferDefaultedParametersFromContext(sig, self.hir.parentOf(args[0]), &subs);
         try self.applyGenericSignatureDefaults(sig, &subs);
         if (subs.count() == 0) return sig;
@@ -157246,6 +157248,7 @@ pub const Checker = struct {
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
         defer subs.deinit(self.gpa);
         try self.inferCallSubstitutions(sig, args, arg_types, &subs);
+        try self.inferFromPredicateParameters(sig, args, arg_types, &subs);
         if (args.len != 0) try self.inferDefaultedParametersFromContext(sig, self.hir.parentOf(args[0]), &subs);
         try self.applyGenericSignatureDefaults(sig, &subs);
         if (subs.count() > 0) {
@@ -197747,6 +197750,40 @@ pub const Checker = struct {
         }
         for (parts.items) |part| if (try self.typeMapsOverTypeParameter(part, type_param, depth + 1)) return true;
         return false;
+    }
+
+    /// A type guard passed for `(x: T) => x is U` decides `U` first. When no
+    /// other argument decides `T`, what the guard accepts does.
+    fn inferFromPredicateParameters(
+        self: *Checker,
+        sig: TypeId,
+        args: []const NodeId,
+        arg_types: []const TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!void {
+        for (0..@min(self.interner.signatureParams(sig).len, args.len, arg_types.len)) |i| {
+            const param_t = self.onlyCallbackMember(self.interner.signatureParams(sig)[i]) orelse continue;
+            if (self.functionExpressionHasContextSensitiveParameters(args[i])) continue;
+            if (!self.signature_predicates.contains(param_t) and
+                !self.signature_param_predicates.contains(.{ .signature = sig, .param_index = @intCast(i) })) continue;
+            const guard_t = self.firstSignatureType(arg_types[i]) orelse continue;
+            if (self.rest_signatures.contains(param_t) or self.rest_signatures.contains(guard_t)) continue;
+            var accepted: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+            defer accepted.deinit(self.gpa);
+            const count = @min(self.interner.signatureParams(param_t).len, self.interner.signatureParams(guard_t).len);
+            for (0..count) |index| {
+                try self.inferFromPair(
+                    self.interner.signatureParams(param_t)[index],
+                    self.interner.signatureParams(guard_t)[index],
+                    &accepted,
+                );
+            }
+            var entries = accepted.iterator();
+            while (entries.next()) |entry| {
+                if (subs.contains(entry.key_ptr.*) or self.containsFreeTypeParameter(entry.value_ptr.*)) continue;
+                try subs.put(self.gpa, entry.key_ptr.*, entry.value_ptr.*);
+            }
+        }
     }
 
     /// A parameter without a default that no argument mentions is its
@@ -340374,5 +340411,18 @@ test "checker: callbacks passed to a rest parameter are typed by the other argum
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a type guard argument decides what the guard accepts" {
+    const b = try newBoundSetup(
+        \\declare function wrap<T, U extends T>(g: (x: T) => x is U): (x: T) => x is U; declare function isN(x: string | number): x is number; declare function isS(x: unknown): x is string; const h = wrap(isN); h("a"); wrap(isS)(true); declare const v: string | number; if (h(v)) v.toFixed();
+        \\h(true);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
