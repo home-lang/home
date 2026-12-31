@@ -13226,6 +13226,10 @@ pub const Parser = struct {
             // the global builtin name. The checker resolves them to
             // `Primitive.string_t`, `Primitive.number_t`, etc.
             .kw_any, .kw_unknown, .kw_never, .kw_void, .kw_string, .kw_number, .kw_boolean, .kw_bigint, .kw_symbol, .kw_object, .kw_undefined, .kw_null => blk: {
+                // `string.X` is a qualified name (tsgo `parseNonArrayType`).
+                if (self.peekAt(1).kind == .dot and t.kind != .kw_void and t.kind != .kw_null) {
+                    return try self.parseTypeReference();
+                }
                 _ = self.advance();
                 const id = try self.internToken(t);
                 var end_pos = t.span.end;
@@ -39953,4 +39957,8 @@ test "parser: an unclosed parameter list reads on like tsc" {
     try expectSyntaxErrors("const f = function( {}\nconst x: number = 1;\n", &.{ .{ 1005, 23 }, .{ 1005, 29 }, .{ 1005, 42 } });
     try expectSyntaxErrors("function f( {}\n\nfunction g() {}\nconst x = 1;\n", &.{.{ 1005, 16 }});
     try expectSyntaxErrors("async function f( {}\nconst x: number = 1;\n", &.{ .{ 1005, 21 }, .{ 1005, 27 }, .{ 1005, 40 }, .{ 1005, 42 } });
+}
+
+test "parser: a primitive keyword may start a qualified type name" {
+    try expectSyntaxErrors("var v: string.X;\nvar w: symbol.Y.Z;\n", &.{});
 }
