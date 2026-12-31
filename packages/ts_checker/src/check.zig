@@ -37248,6 +37248,11 @@ pub const Checker = struct {
                 if (hir_mod.conditionalOf(self.hir, parent).cond == expr_node) return null;
                 return try self.contextualTargetTypeForExpression(parent);
             },
+            .await_expr => {
+                const awaited_t = try self.contextualTargetTypeForExpression(parent) orelse return null;
+                if (awaited_t == types.Primitive.none or self.typeIsAnyLike(awaited_t) or self.containsFreeTypeParameter(awaited_t)) return null;
+                return try self.orPromiseLike(awaited_t);
+            },
             .array_literal => {
                 if (try self.expressionIsOverloadedCallArgument(parent)) return null;
                 const array_t = (try self.contextualTargetTypeForExpression(parent)) orelse return null;
@@ -37306,6 +37311,7 @@ pub const Checker = struct {
                     callee_t = try self.checkExpression(c.callee);
                 }
                 if (callee_t == types.Primitive.none or callee_t >= self.interner.pool.typeCount()) return null;
+                if (idx == 0) if (try self.contextualPromiseAllArgument(parent, c.callee)) |argument_t| return argument_t;
                 if (try self.contextualSignatureForCall(parent, callee_t, args)) |sig| {
                     return try self.contextualCallArgumentType(sig, c.callee, args, idx);
                 }
@@ -37950,6 +37956,56 @@ pub const Checker = struct {
         return subs.count() != 0;
     }
 
+    /// Where `U[]` is returned and `[string, number][]` is expected, the `U`
+    /// a callback returns is expected to be `[string, number]` (tsgo's return
+    /// mapper). What a callback receives still comes from the arguments.
+    fn returnedArrayContext(
+        self: *Checker,
+        sig: TypeId,
+        type_params: []const TypeId,
+        argument: NodeId,
+        return_t: TypeId,
+        target_t: TypeId,
+    ) CheckError!?TypeId {
+        if (target_t == types.Primitive.none or self.typeIsAnyLike(target_t) or
+            !self.array_origin_types.contains(return_t)) return null;
+        const element_t = self.interner.objectNumberIndex(return_t);
+        if (std.mem.indexOfScalar(TypeId, type_params, element_t) == null) return null;
+        const list_t = try self.nonNullishAccessType(target_t);
+        if (!self.array_origin_types.contains(list_t)) return null;
+        const expected_t = self.interner.objectNumberIndex(list_t);
+        if (expected_t == types.Primitive.none or self.typeIsAnyLike(expected_t) or self.containsFreeTypeParameter(expected_t)) return null;
+        switch (self.hir.kindOf(argument)) {
+            .arrow_fn, .fn_expr, .fn_decl => {
+                // What an async callback returns is compared with `U` itself,
+                // so an expected `Promise<X>` says nothing about it.
+                if (hir_mod.fnDeclOf(self.hir, argument).flags.is_async and
+                    !self.typeAdmitsUnpromisedValue(expected_t)) return null;
+                for (self.interner.signatureParams(sig)) |parameter_t| {
+                    const callback = self.firstSignatureType(parameter_t) orelse continue;
+                    for (self.interner.signatureParams(callback)) |received_t| {
+                        if (self.typeContainsSpecificTypeParameter(received_t, element_t, 0)) return null;
+                    }
+                }
+            },
+            else => {},
+        }
+        var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer subs.deinit(self.gpa);
+        try subs.put(self.gpa, element_t, expected_t);
+        return try self.substituteType(sig, &subs);
+    }
+
+    fn typeAdmitsUnpromisedValue(self: *Checker, t: TypeId) bool {
+        if (t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(t).is_union) {
+            for (self.interner.unionMembers(t)) |member| {
+                if (self.typeAdmitsUnpromisedValue(member)) return true;
+            }
+            return false;
+        }
+        return self.promiseLikeResult(t) != .promised;
+    }
+
     /// `on("click", e => {})` with `h: Handler<K>`: only the earlier
     /// arguments say which branch of the conditional is the callback's type.
     fn signatureParameterIsConditional(self: *Checker, sig: TypeId, index: usize) bool {
@@ -37999,6 +38055,8 @@ pub const Checker = struct {
                             if (try self.settleObjectLiteralCallbackParameters(sig, type_params, args[0], target_t, &subs))
                                 break :blk try self.substituteType(sig, &subs);
                         }
+                        if (try self.returnedArrayContext(sig, type_params, args[arg_index], raw_return, target_t)) |contextual_sig|
+                            break :blk contextual_sig;
                         if (target_t != types.Primitive.none and target_t != types.Primitive.any and
                             target_t != types.Primitive.unknown and raw_return < self.interner.pool.typeCount() and
                             self.interner.pool.flagsOf(raw_return).is_instantiation)
@@ -38905,6 +38963,13 @@ pub const Checker = struct {
         const resolved_target = try self.resolveGenericType(target_t);
         var tuple_t = self.interner.objectNumberIndex(resolved_target);
         if (tuple_t == types.Primitive.none) tuple_t = (try self.iterableProtocolElementType(resolved_target)) orelse return false;
+        // `Promise.all` accepts `T | PromiseLike<T>` for each element.
+        if (tuple_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(tuple_t).is_union) {
+            for (self.interner.unionMembers(tuple_t)) |member| {
+                if (self.isTupleShapedTarget(member)) return true;
+            }
+            return false;
+        }
         return self.isTupleShapedTarget(tuple_t);
     }
 
@@ -339346,4 +339411,16 @@ test "checker: a promise returned from an async callback resolves to what the ca
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 4);
+}
+
+test "checker: Promise.all passes an expected pair on to async callbacks" {
+    const b = try newBoundSetup(
+        \\declare const xs: string[]; type P = [string, number]; declare function same<T>(v: T[]): T[]; const a: P[] = same(xs.map((e) => [e, 1]));
+        \\async function f() { const b: P[] = await Promise.all(xs.map(async (e) => [e, 1])); const c: Promise<P[]> = Promise.all(xs.map(async (e) => [e, 1])); }
+        \\const d: P[] = same(xs.map((e) => [1, e]));
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
