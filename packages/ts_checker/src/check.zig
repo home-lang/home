@@ -77933,6 +77933,9 @@ pub const Checker = struct {
     fn interfaceDeclScopesMatchExistingType(self: *Checker, iface_decl: NodeId, name: hir_mod.StringId) bool {
         const previous = self.last_iface_decl_for_name.get(name) orelse return false;
         if (self.nearestLexicalBlock(iface_decl) != self.nearestLexicalBlock(previous)) return false;
+        // Blocks of one namespace share only what they export.
+        if (self.declarationContainer(iface_decl) != self.declarationContainer(previous) and
+            !(self.namespaceBlockExports(iface_decl) and self.namespaceBlockExports(previous))) return false;
         var a_stack: [8]hir_mod.StringId = undefined;
         var a_path: std.ArrayListUnmanaged(hir_mod.StringId) = .initBuffer(&a_stack);
         var a_heap = false;
@@ -77956,6 +77959,41 @@ pub const Checker = struct {
             if (a != b) return false;
         }
         return true;
+    }
+
+    /// Whether `decl` is visible outside the namespace block that holds it. An
+    /// ambient block exports every declaration unless it has an export list or
+    /// an export assignment. True for a declaration outside any namespace.
+    fn namespaceBlockExports(self: *Checker, decl: NodeId) bool {
+        if (self.declarationNodeIsExported(decl)) return true;
+        const block = self.declarationContainer(decl);
+        if (block == hir_mod.none_node_id) return true;
+        switch (self.hir.kindOf(block)) {
+            .namespace_decl, .module_decl => {},
+            else => return true,
+        }
+        if (!self.nodeIsInAmbientContext(decl)) return false;
+        for (hir_mod.namespaceBody(self.hir, block)) |statement| {
+            if (self.hir.kindOf(statement) == .export_decl and
+                hir_mod.exportOf(self.hir, statement).decl == hir_mod.none_node_id) return false;
+        }
+        return true;
+    }
+
+    /// Whether an export list of the namespace block exports its declaration
+    /// `name` under that same name.
+    fn exportListNames(self: *Checker, block: NodeId, name: hir_mod.StringId) bool {
+        for (hir_mod.namespaceBody(self.hir, block)) |statement| {
+            if (self.hir.kindOf(statement) != .export_decl) continue;
+            const ex = hir_mod.exportOf(self.hir, statement);
+            if (ex.decl != hir_mod.none_node_id or self.string_interner.get(ex.module).len != 0) continue;
+            for (hir_mod.exportNamed(self.hir, statement)) |spec_node| {
+                if (self.hir.kindOf(spec_node) != .import_specifier) continue;
+                const spec = hir_mod.importSpecifierOf(self.hir, spec_node);
+                if (spec.imported == name and self.exportSpecifierExportedName(spec_node, spec) == name) return true;
+            }
+        }
+        return false;
     }
 
     fn collectEnclosingNamespacePathBounded(
@@ -339818,6 +339856,18 @@ test "checker: an intersection with string collapses when its other part is stri
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: blocks of a namespace merge only the interfaces they export" {
+    const b = try newBoundSetup(
+        \\namespace A { export interface P { x: number; self(): P } } namespace A { interface P { y: string } export declare const inner: P; inner.y; } declare const p: A.P; p.x; p.self().x;
+        \\p.y;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
 }
 
 test "checker: an underscore excuses an unused using declaration or loop variable" {
