@@ -52152,6 +52152,9 @@ pub const Checker = struct {
                     {
                         effective_field_t = try self.widenFreshLiteralType(field_t);
                     }
+                    if (op.type_annotation == hir_mod.none_node_id and jsdoc_field_t == null and op.value != hir_mod.none_node_id) {
+                        effective_field_t = try self.widenNullishInitializer(op.value, effective_field_t);
+                    }
                     const field_member: types.ObjectMember = .{
                         .name = member_name,
                         .type = effective_field_t,
@@ -103491,6 +103494,8 @@ pub const Checker = struct {
         const kind = self.hir.kindOf(decl);
         if (kind != .var_decl and kind != .let_decl and kind != .const_decl) return false;
         const v = hir_mod.varDeclOf(self.hir, decl);
+        // A pattern declares the elements, never the array itself.
+        if (v.name == hir_mod.none_node_id or self.hir.kindOf(v.name) != .identifier) return false;
         return self.strict_flags.no_implicit_any and self.isEmptyArrayLiteral(v.init) and
             v.type_annotation == hir_mod.none_node_id and !v.is_ambient and
             !self.varDeclHasJsDocTypeTag(decl) and !self.whole_file_is_declaration_file and
@@ -107086,6 +107091,11 @@ pub const Checker = struct {
                 (init_type == types.Primitive.null_t or init_type == types.Primitive.undefined_t))
             {
                 init_type = types.Primitive.any;
+            }
+            if (declared_type == types.Primitive.none and
+                (self.hir.kindOf(v.init) == .array_literal or self.hir.kindOf(v.init) == .object_literal))
+            {
+                init_type = try self.widenNullishInitializer(v.init, init_type);
             }
             if (declared_type == types.Primitive.none and
                 init_type == types.Primitive.undefined_t and
@@ -220718,6 +220728,132 @@ pub const Checker = struct {
             return types.Primitive.any;
         }
         return t;
+    }
+
+    /// Without strict null checks `null`, `undefined` and array holes widen to
+    /// `any` in the type a declaration infers, also inside array and object
+    /// literals (tsgo `getWidenedType`). A variable declared as `undefined`
+    /// does not.
+    fn widenNullishInitializer(self: *Checker, node: NodeId, t: TypeId) CheckError!TypeId {
+        if (self.strict_flags.strict_null_checks) return t;
+        if (self.nodeIsWideningNullish(node)) return types.Primitive.any;
+        return switch (self.hir.kindOf(node)) {
+            .array_literal => try self.widenNullishArrayLiteral(node, t),
+            .object_literal => try self.widenNullishObjectLiteral(node, t),
+            else => t,
+        };
+    }
+
+    fn widenNullishObjectLiteral(self: *Checker, node: NodeId, t: TypeId) CheckError!TypeId {
+        if (t >= self.interner.pool.typeCount()) return t;
+        const flags = self.interner.pool.flagsOf(t);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection or flags.is_signature) return t;
+        const members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(t));
+        defer self.gpa.free(members);
+        var changed = false;
+        for (hir_mod.objectLiteralProps(self.hir, node)) |prop| {
+            if (self.hir.kindOf(prop) != .object_property) continue;
+            const property = hir_mod.objectPropertyOf(self.hir, prop);
+            const name = (try self.classMemberNameFromPropertyKey(property.key, property.is_computed)) orelse continue;
+            for (members) |*member| {
+                if (member.name != name) continue;
+                const widened = try self.widenNullishInitializer(property.value, member.type);
+                if (widened == member.type) continue;
+                member.type = widened;
+                changed = true;
+            }
+        }
+        if (!changed) return t;
+        return self.interner.internObjectTypeWithIndexAndSymbol(
+            members,
+            self.interner.objectStringIndex(t),
+            self.interner.objectNumberIndex(t),
+            self.interner.objectSymbolIndex(t),
+        ) catch return error.OutOfMemory;
+    }
+
+    fn widenNullishArrayLiteral(self: *Checker, node: NodeId, t: TypeId) CheckError!TypeId {
+        if (t >= self.interner.pool.typeCount() or
+            self.isTupleShapedTarget(t) or self.interner.objectNumberIndex(t) == types.Primitive.none) return t;
+        const elements = hir_mod.arrayLiteralElements(self.hir, node);
+        if (elements.len == 0) return t;
+        var element_types: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer element_types.deinit(self.gpa);
+        var declared_nullish: TypeId = types.Primitive.none;
+        var saw_widening = false;
+        var changed = false;
+        // How deep the literals nest whose innermost element says nothing.
+        var open_layers: usize = 0;
+        for (elements) |element| {
+            if (self.nodeIsWideningNullish(element)) {
+                saw_widening = true;
+                continue;
+            }
+            if (self.hir.kindOf(element) == .spread) return t;
+            const element_t = self.widenLiteralType(self.hir.typeOf(element));
+            if (element_t == types.Primitive.null_t or element_t == types.Primitive.undefined_t) {
+                if (declared_nullish != types.Primitive.undefined_t) declared_nullish = element_t;
+                continue;
+            }
+            const widened = try self.widenNullishInitializer(element, element_t);
+            if (widened != element_t) changed = true;
+            const layers = self.openArrayLiteralLayers(element);
+            if (layers != 0) {
+                open_layers = @max(open_layers, layers);
+                continue;
+            }
+            try self.appendUniqueTypeId(&element_types, widened);
+        }
+        // `undefined[]` is a subtype of every other array, so an open literal
+        // adds nothing beside an element with at least as many layers.
+        if (open_layers != 0) {
+            for (element_types.items) |element_t| {
+                if (self.arrayLayerCount(element_t) >= open_layers) break;
+            } else {
+                var open_t: TypeId = types.Primitive.any;
+                for (0..open_layers) |_| open_t = try self.automaticArrayType(open_t);
+                try self.appendUniqueTypeId(&element_types, open_t);
+                changed = true;
+            }
+        }
+        if (element_types.items.len == 0) {
+            if (declared_nullish != types.Primitive.none) return try self.automaticArrayType(declared_nullish);
+            return try self.automaticArrayType(types.Primitive.any);
+        }
+        if (!changed and !(saw_widening or declared_nullish != types.Primitive.none)) return t;
+        return try self.automaticArrayType(try self.inferArrayLiteralElementType(element_types.items));
+    }
+
+    /// The number of array literals nested in `node` when none of them holds
+    /// more than `null`, `undefined`, holes or empty literals; otherwise 0.
+    fn openArrayLiteralLayers(self: *Checker, node: NodeId) usize {
+        if (self.hir.kindOf(node) != .array_literal) return 0;
+        var inner: usize = 0;
+        for (hir_mod.arrayLiteralElements(self.hir, node)) |element| {
+            if (self.nodeIsWideningNullish(element)) continue;
+            const layers = self.openArrayLiteralLayers(element);
+            if (layers == 0) return 0;
+            inner = @max(inner, layers);
+        }
+        return inner + 1;
+    }
+
+    fn arrayLayerCount(self: *Checker, t: TypeId) usize {
+        var current = t;
+        var layers: usize = 0;
+        while (current < self.interner.pool.typeCount() and self.array_origin_types.contains(current)) : (layers += 1) {
+            current = self.interner.objectNumberIndex(current);
+        }
+        return layers;
+    }
+
+    /// `null`, `undefined` or a hole, whose types widen to `any`.
+    fn nodeIsWideningNullish(self: *Checker, node: NodeId) bool {
+        if (node == hir_mod.none_node_id) return true;
+        return switch (self.hir.kindOf(node)) {
+            .literal_null, .literal_undefined => true,
+            else => false,
+        };
     }
 
     fn bestCommonReturnType(self: *Checker, candidates: []const TypeId) CheckError!TypeId {
