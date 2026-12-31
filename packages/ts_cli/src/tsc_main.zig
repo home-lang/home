@@ -2545,8 +2545,7 @@ fn locateIncrementalDiagnostics(gpa: std.mem.Allocator, arena: std.mem.Allocator
     for (diagnostics) |*diagnostic| {
         if (source.len == 0) continue;
         const map_conflict = diagnostic.code == 5051 or
-            diagnostic.code == 5095 or
-            diagnostic.code == 5096 or
+            tsconfig_mod.namesOptionValue(diagnostic.code) or
             diagnostic.code == 5102 or
             diagnostic.code == 5106 or
             diagnostic.code == 5108 or
@@ -2559,7 +2558,7 @@ fn locateIncrementalDiagnostics(gpa: std.mem.Allocator, arena: std.mem.Allocator
             diagnostic.location = primary.compiler_options_key_location;
             for (primary.compiler_option_locations) |location| {
                 if (!std.mem.eql(u8, location.name, diagnostic.field) and !std.mem.eql(u8, location.name, diagnostic.related_field)) continue;
-                diagnostic.location = if (diagnostic.code == 5095 or diagnostic.code == 5096 or diagnostic.code == 5108) location.value else location.key;
+                diagnostic.location = if (tsconfig_mod.namesOptionValue(diagnostic.code) or diagnostic.code == 5108) location.value else location.key;
                 break;
             }
         } else diagnostic.location = primary.compilerOptionKeyLocation("declaration") orelse primary.compiler_options_key_location;

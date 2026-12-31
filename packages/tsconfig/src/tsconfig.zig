@@ -1145,13 +1145,13 @@ pub const TsConfig = struct {
             const source_map_conflict = (diagnostic.code == 5053 and (std.mem.eql(u8, diagnostic.field, "sourceMap") or std.mem.eql(u8, diagnostic.field, "allowJs"))) or
                 diagnostic.code == 5051 or
                 ((diagnostic.code == 5053 or diagnostic.code == 5069) and std.mem.eql(u8, diagnostic.field, "mapRoot"));
-            if ((diagnostic.code == 5052 or diagnostic.code == 5069 or diagnostic.code == 5095 or diagnostic.code == 5096 or source_map_conflict) and diagnostic.location == null) {
+            if ((diagnostic.code == 5052 or diagnostic.code == 5069 or namesOptionValue(diagnostic.code) or source_map_conflict) and diagnostic.location == null) {
                 var found = false;
                 for (self.compiler_option_locations) |location| {
                     if (!std.mem.eql(u8, location.name, diagnostic.field) and
                         !std.mem.eql(u8, location.name, diagnostic.related_field)) continue;
                     var copy = diagnostic;
-                    copy.location = if (diagnostic.code == 5095 or diagnostic.code == 5096) location.value else location.key;
+                    copy.location = if (namesOptionValue(diagnostic.code)) location.value else location.key;
                     // All entries share one message allocation; the first
                     // returned entry remains its sole owner.
                     if (found) copy.owns_message = false;
@@ -1235,6 +1235,15 @@ pub const ValidationDiagnostic = struct {
     /// at the value when one was supplied and at the key otherwise.
     location: ?jsonc.SourceLocation = null,
 };
+
+/// Whether tsc points at the value of the option instead of its name
+/// (`createOptionValueDiagnostic`).
+pub fn namesOptionValue(code: u32) bool {
+    return switch (code) {
+        5095, 5096, 5109, 5110 => true,
+        else => false,
+    };
+}
 
 pub fn freeValidationDiagnostics(gpa: std.mem.Allocator, diags: []ValidationDiagnostic) void {
     for (diags) |d| {
@@ -4821,6 +4830,7 @@ test "tsconfig.validate: node moduleResolution reports TS5110 for incompatible m
     try t.expectEqual(@as(u32, 5110), diags[0].code);
     try t.expectEqualStrings("module", diags[0].field);
     try t.expectEqualStrings("Option 'module' must be set to 'Node16' when option 'moduleResolution' is set to 'Node16'.", diags[0].message);
+    try t.expectEqual(cfg.compiler_option_locations[0].value.pos, diags[0].location.?.pos);
 }
 
 test "tsconfig.validate: node module and moduleResolution compatible pairs pass" {
