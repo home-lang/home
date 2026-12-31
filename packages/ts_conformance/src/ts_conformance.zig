@@ -22213,6 +22213,8 @@ test "conformance: everyTypeWithInitializer passes clean" {
         .name = "everyTypeWithInitializer",
         .path = "everyTypeWithInitializer.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
         \\interface I {
         \\    id: number;
         \\}
@@ -22469,6 +22471,8 @@ test "conformance: incrementOperatorWithAnyOtherType passes clean" {
         .name = "incrementOperatorWithAnyOtherType",
         .path = "incrementOperatorWithAnyOtherType.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
         \\var ANY: any;
         \\var ANY1: any;
         \\var ANY2: any[] = ["", ""];
@@ -22529,6 +22533,8 @@ test "conformance: decrementOperatorWithAnyOtherType passes clean" {
         .name = "decrementOperatorWithAnyOtherType",
         .path = "decrementOperatorWithAnyOtherType.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
         \\var ANY: any;
         \\var ANY1: any;
         \\var ANY2: any[] = ["", ""];
@@ -22682,6 +22688,7 @@ test "conformance: generatorTypeCheck30 passes clean" {
         .name = "generatorTypeCheck30",
         .path = "generatorTypeCheck30.ts",
         .source =
+        \\//@target: ES6
         \\function* g2(): Iterator<Iterable<(x: string) => number>> {
         \\    yield function* () {
         \\        yield x => x.length;
@@ -22722,6 +22729,8 @@ test "conformance: parserAmbiguityWithBinaryOperator1 passes clean" {
         .name = "parserAmbiguityWithBinaryOperator1",
         .path = "parserAmbiguityWithBinaryOperator1.ts",
         .source =
+        \\// @strict: false
+        \\// @target: es2015
         \\function f1() {
         \\    var a, b, c;
         \\    if (a < b || b > (c + 1)) { }
@@ -22743,6 +22752,8 @@ test "conformance: parserAmbiguityWithBinaryOperator2 passes clean" {
         .name = "parserAmbiguityWithBinaryOperator2",
         .path = "parserAmbiguityWithBinaryOperator2.ts",
         .source =
+        \\// @strict: false
+        \\// @target: es2015
         \\function f() {
         \\    var a, b, c;
         \\    if (a < b && b > (c + 1)) { }
@@ -22764,6 +22775,8 @@ test "conformance: parserAmbiguityWithBinaryOperator3 passes clean" {
         .name = "parserAmbiguityWithBinaryOperator3",
         .path = "parserAmbiguityWithBinaryOperator3.ts",
         .source =
+        \\// @strict: false
+        \\// @target: es2015
         \\function f() {
         \\    var a, b, c;
         \\    if (a < b && b < (c + 1)) { }
@@ -23047,6 +23060,9 @@ test "conformance: stringLiteralTypesInUnionTypes02 passes clean" {
         .name = "stringLiteralTypesInUnionTypes02",
         .path = "stringLiteralTypesInUnionTypes02.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
+        \\// @declaration: true
         \\type T = string | "foo" | "bar" | "baz";
         \\
         \\var x: "foo" | "bar" | "baz" | string = undefined;
@@ -23083,6 +23099,7 @@ test "conformance: mappedTypeOverlappingStringEnumKeys passes clean" {
         .name = "mappedTypeOverlappingStringEnumKeys",
         .path = "mappedTypeOverlappingStringEnumKeys.ts",
         .source =
+        \\// @target: es2015
         \\enum TerrestrialAnimalTypes {
         \\  CAT = "cat",
         \\  DOG = "dog"
@@ -23362,6 +23379,8 @@ test "conformance: objectRestParameter passes clean" {
         .name = "objectRestParameter",
         .path = "objectRestParameter.ts",
         .source =
+        \\// @strict: false
+        \\// @target: es2015
         \\function cloneAgain({ a, ...clone }: { a: number, b: string }): void {
         \\}
         \\
@@ -23507,6 +23526,8 @@ test "conformance: classStaticBlock28 passes clean" {
         .name = "classStaticBlock28",
         .path = "classStaticBlock28.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: true
         \\let foo: number;
         \\
         \\class C {
@@ -23569,6 +23590,8 @@ test "conformance: memberFunctionsWithPublicOverloads passes clean" {
         .name = "memberFunctionsWithPublicOverloads",
         .path = "memberFunctionsWithPublicOverloads.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
         \\class C {
         \\    public foo(x: number);
         \\    public foo(x: number, y: string);
@@ -23880,6 +23903,8 @@ test "conformance: functionExpressionContextualTyping1 passes clean" {
         .name = "functionExpressionContextualTyping1",
         .path = "functionExpressionContextualTyping1.ts",
         .source =
+        \\// @strict: false
+        \\// @target: es2015
         \\enum E { red, blue }
         \\
         \\var a0: (n: number, s: string) => number = (num, str) => {
@@ -23965,6 +23990,8 @@ test "conformance: privateNameFieldInitializer passes clean" {
         .syntax_target_es2015 = true,
         .path = "privateNameFieldInitializer.ts",
         .source =
+        \\// @strict: false
+        \\// @target: es2015
         \\class A {
         \\    #field = 10;
         \\    #uninitialized;
@@ -24153,6 +24180,8 @@ test "conformance: privateNameLateSuper passes clean" {
         .syntax_target_es2015 = true,
         .path = "privateNameLateSuper.ts",
         .source =
+        \\// @strict: false
+        \\// @target: es2015
         \\class B {}
         \\class A extends B {
         \\    #x;
@@ -24178,6 +24207,8 @@ test "conformance: anyAssignableToEveryType2 passes clean" {
         .name = "anyAssignableToEveryType2",
         .path = "anyAssignableToEveryType2.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
         \\interface I {
         \\    [x: string]: any;
         \\    foo: any;
@@ -24369,6 +24400,8 @@ test "conformance: subtypesOfAny passes clean" {
         .name = "subtypesOfAny",
         .path = "subtypesOfAny.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
         \\interface I {
         \\    [x: string]: any;
         \\    foo: any;
@@ -24496,6 +24529,8 @@ test "conformance: arrayLiteralWidened passes clean" {
         .name = "arrayLiteralWidened",
         .path = "arrayLiteralWidened.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
         \\var a = [];
         \\var a = [,,];
         \\
@@ -24559,6 +24594,10 @@ test "conformance: decoratorOnClassMethod18 passes clean" {
         .name = "decoratorOnClassMethod18",
         .path = "decoratorOnClassMethod18.ts",
         .source =
+        \\// @strict: false
+        \\// @target: esnext
+        \\// @experimentaldecorators: true
+        \\// @emitdecoratormetadata: true
         \\declare var decorator: any;
         \\
         \\class Foo {
@@ -24610,6 +24649,8 @@ test "conformance: stringLiteralTypeIsSubtypeOfString passes clean" {
         .name = "stringLiteralTypeIsSubtypeOfString",
         .path = "stringLiteralTypeIsSubtypeOfString.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
         \\function f1(x: 'a');
         \\function f1(x: string);
         \\function f1(x: string) { }
@@ -24801,6 +24842,8 @@ test "conformance: superCallBeforeThisAccessing1 passes clean" {
         .name = "superCallBeforeThisAccessing1",
         .path = "superCallBeforeThisAccessing1.ts",
         .source =
+        \\// @strict: false
+        \\// @target: es2015
         \\declare var Factory: any
         \\
         \\class Base {
@@ -24833,6 +24876,8 @@ test "conformance: generatorTypeCheck46 passes clean" {
         .name = "generatorTypeCheck46",
         .path = "generatorTypeCheck46.ts",
         .source =
+        \\// @strict: false
+        \\//@target: ES6
         \\declare function foo<T, U>(x: T, fun: () => Iterable<(x: T) => U>, fun2: (y: U) => T): T;
         \\
         \\foo("", function* () {
@@ -24881,6 +24926,8 @@ test "conformance: emitArrowFunctionES6 passes clean" {
         .name = "emitArrowFunctionES6",
         .path = "emitArrowFunctionES6.ts",
         .source =
+        \\// @strict: false
+        \\// @target:es6
         \\var f1 = () => { }
         \\var f2 = (x: string, y: string) => { }
         \\var f3 = (x: string, y: number, ...rest) => { }
@@ -25909,6 +25956,8 @@ test "conformance: symbolProperty48 passes clean" {
         .name = "symbolProperty48",
         .path = "symbolProperty48.ts",
         .source =
+        \\// @strict: false
+        \\//@target: ES6
         \\namespace M {
         \\    var Symbol;
         \\
@@ -25983,6 +26032,8 @@ test "conformance: TwoInternalModulesThatMergeEachWithExportedInterfacesOfTheSam
         .name = "TwoInternalModulesThatMergeEachWithExportedInterfacesOfTheSameName",
         .path = "TwoInternalModulesThatMergeEachWithExportedInterfacesOfTheSameName.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
         \\namespace A {
         \\    export interface Point {
         \\        x: number;
@@ -26034,6 +26085,8 @@ test "conformance: TwoInternalModulesThatMergeEachWithExportedAndNonExportedInte
         .name = "TwoInternalModulesThatMergeEachWithExportedAndNonExportedInterfacesOfTheSameName",
         .path = "TwoInternalModulesThatMergeEachWithExportedAndNonExportedInterfacesOfTheSameName.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
         \\namespace A {
         \\    export interface Point {
         \\        x: number;
@@ -26114,6 +26167,7 @@ test "conformance: localesObjectArgument passes clean" {
         .name = "localesObjectArgument",
         .path = "localesObjectArgument.ts",
         .source =
+        \\// @target: es2020
         \\const enUS = new Intl.Locale("en-US");
         \\const deDE = new Intl.Locale("de-DE");
         \\const jaJP = new Intl.Locale("ja-JP");
@@ -26194,6 +26248,8 @@ test "conformance: intlNumberFormatES2020 passes clean" {
         .name = "intlNumberFormatES2020",
         .path = "intlNumberFormatES2020.ts",
         .source =
+        \\// @target: es2020
+        \\// @strict: true
         \\const { notation, style, signDisplay } = new Intl.NumberFormat('en-NZ').resolvedOptions();
         \\
         \\new Intl.NumberFormat('en-NZ', {});
@@ -27760,15 +27816,24 @@ test "conformance: esDecorators_classExpression_namedEvaluation_10 passes clean"
         .name = "esDecorators-classExpression-namedEvaluation.10",
         .path = "esDecorators-classExpression-namedEvaluation.10.ts",
         .source =
+        \\// @target: es2022
+        \\// @noEmitHelpers: true
+        \\// @noTypesAndSymbols: true
+        \\
         \\declare let dec: any, f: any;
+        \\
+        \\// 10.2.1.3 RS: EvaluateBody
+        \\//   Initializer : `=` AssignmentExpression
         \\
         \\{ class C { static x = @dec class {}; } }
         \\{ class C { static "x" = @dec class {}; } }
         \\{ class C { static 0 = @dec class {}; } }
         \\{ class C { static ["x"] = @dec class {}; } }
         \\{ class C { static [0] = @dec class {}; } }
+        \\// @ts-ignore
         \\{ class C { static [f()] = @dec class {}; } }
         \\
+        \\// __proto__ is not special in a class field
         \\{ class C { static __proto__ = @dec class {}; } }
         \\{ class C { static "__proto__" = @dec class {}; } }
         \\
@@ -27777,11 +27842,14 @@ test "conformance: esDecorators_classExpression_namedEvaluation_10 passes clean"
         \\{ class C { static 0 = class { @dec y: any }; } }
         \\{ class C { static ["x"] = class { @dec y: any }; } }
         \\{ class C { static [0] = class { @dec y: any }; } }
+        \\// @ts-ignore
         \\{ class C { static [f()] = @dec class {}; } }
         \\
+        \\// __proto__ is not special in a class field
         \\{ class C { static __proto__ = class { @dec y: any }; } }
         \\{ class C { static "__proto__" = class { @dec y: any }; } }
         \\
+        \\// ensure nested named evaluation happens when field is also transformed
         \\{ class C { @dec static x = @dec class {}; } }
         ,
         .expects_error = false,
@@ -28841,6 +28909,8 @@ test "conformance: arrayLiterals2ES5 passes clean" {
         .name = "arrayLiterals2ES5",
         .path = "arrayLiterals2ES5.ts",
         .source =
+        \\// @strict: false
+        \\// @target: es2015
         \\var a0 = [,, 2, 3, 4]
         \\var a1 = ["hello", "world"]
         \\var a2 = [, , , ...a0, "hello"];
@@ -29083,6 +29153,8 @@ test "conformance: arrowFunctionExpressions passes clean" {
         .name = "arrowFunctionExpressions",
         .path = "arrowFunctionExpressions.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
         \\var a = (p: string) => p.length;
         \\var a = (p: string) => { return p.length; }
         \\
@@ -29453,6 +29525,7 @@ test "conformance: nominalSubtypeCheckOfTypeParameter passes clean" {
         .name = "nominalSubtypeCheckOfTypeParameter",
         .path = "nominalSubtypeCheckOfTypeParameter.ts",
         .source =
+        \\// @target: es2015
         \\interface BinaryTuple<T, S> {
         \\    first: T
         \\    second: S
@@ -29485,6 +29558,8 @@ test "conformance: anyAssignabilityInInheritance passes clean" {
         .name = "anyAssignabilityInInheritance",
         .path = "anyAssignabilityInInheritance.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
         \\interface I {
         \\    [x: string]: any;
         \\    foo: any;
@@ -35274,6 +35349,9 @@ test "conformance: globalModuleExportNotInDeclarationFile matches TS1315 baselin
         .name = "globalModuleExportNotInDeclarationFile",
         .path = "err5.ts",
         .source =
+        \\// @target: es2015
+        \\// @strict: false
+        \\// @module: commonjs
         \\// Illegal, may not appear in implementation files
         \\export var v;
         \\export as namespace C2;
