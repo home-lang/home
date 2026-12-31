@@ -7208,6 +7208,345 @@ fn callClosure0Naked() callconv(.naked) void {
     }
 }
 
+fn callClosure2Naked() callconv(.naked) void {
+    const builtin = @import("builtin");
+    if (builtin.cpu.arch == .aarch64) {
+        asm volatile (
+            \\mov x15, x2
+            \\br x3
+        );
+    } else if (builtin.cpu.arch == .x86_64) {
+        if (builtin.os.tag == .windows) {
+            asm volatile (
+                \\mov %%r8, %%r11
+                \\jmp *%%r9
+            );
+        } else {
+            asm volatile (
+                \\mov %%rdx, %%r11
+                \\jmp *%%rcx
+            );
+        }
+    } else {
+        @compileError("unsupported arch for 2-arg closure trampoline");
+    }
+}
+
+fn invokeSimpleClosure2(clo: *const SimpleClosure, a0: usize, a1: usize) void {
+    const fn_ptr: *const fn (usize, usize, usize, usize) callconv(.c) void = @ptrCast(&callClosure2Naked);
+    fn_ptr(a0, a1, if (clo.env) |e| @intFromPtr(e) else 0, @intFromPtr(clo.fn_ptr));
+}
+
+// ---- Minimal POSIX `node:http` Server Runtime for Zero-JIT AOT Binaries ----
+
+pub const AotHttpReq = extern struct {
+    method: SimpleStr,
+    url: SimpleStr,
+};
+
+pub const AotHttpRes = struct {
+    fd: std.posix.fd_t,
+    status: i64 = 200,
+    headers_buf: [2048]u8 = undefined,
+    headers_len: usize = 0,
+    ended: bool = false,
+};
+
+pub const AotHttpServer = struct {
+    fd: std.posix.fd_t = -1,
+    port: i64 = 0,
+    handler: SimpleClosure,
+    running: bool = false,
+};
+
+var g_http_servers: std.ArrayListUnmanaged(*AotHttpServer) = .empty;
+
+extern "c" fn fflush(stream: ?*anyopaque) c_int;
+
+fn httpStatusText(status: i64) []const u8 {
+    return switch (status) {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        else => "OK",
+    };
+}
+
+fn httpHeaderAppend(res: *AotHttpRes, name: []const u8, val: Value) void {
+    var vbuf: [128]u8 = undefined;
+    var vslice: []const u8 = "";
+    if (val.isNumber()) {
+        const fv = val.asNumber();
+        if (@trunc(fv) == fv and fv >= -9007199254740992.0 and fv <= 9007199254740992.0) {
+            vslice = std.fmt.bufPrint(&vbuf, "{d}", .{@as(i64, @intFromFloat(fv))}) catch "0";
+        } else {
+            vslice = formatF64Into(&vbuf, fv, false) orelse "0";
+        }
+    } else switch (val.tag() orelse .undefined) {
+        .string => vslice = if (compiledStr(val)) |ss| ss.slice() else "",
+        .boolean => vslice = if (val.asBool()) "true" else "false",
+        else => return,
+    }
+    const need = name.len + 2 + vslice.len + 2;
+    if (res.headers_len + need > res.headers_buf.len) return;
+    @memcpy(res.headers_buf[res.headers_len..][0..name.len], name);
+    res.headers_len += name.len;
+    res.headers_buf[res.headers_len] = ':';
+    res.headers_buf[res.headers_len + 1] = ' ';
+    res.headers_len += 2;
+    @memcpy(res.headers_buf[res.headers_len..][0..vslice.len], vslice);
+    res.headers_len += vslice.len;
+    res.headers_buf[res.headers_len] = '\r';
+    res.headers_buf[res.headers_len + 1] = '\n';
+    res.headers_len += 2;
+}
+
+pub export fn __home_rt_http_create_server(handler_opt: ?*const SimpleClosure) callconv(.c) ?*AotHttpServer {
+    const clo = handler_opt orelse return null;
+    const srv = std.heap.c_allocator.create(AotHttpServer) catch return null;
+    srv.* = .{ .handler = clo.* };
+    return srv;
+}
+
+pub export fn __home_rt_http_server_listen(
+    srv_opt: ?*AotHttpServer,
+    port_in: i64,
+    host_opt: ?*const SimpleStr,
+    cb_opt: ?*const SimpleClosure,
+) callconv(.c) ?*AotHttpServer {
+    const srv = srv_opt orelse return null;
+    if (comptime is_windows) return srv;
+    _ = host_opt;
+    // Ignore SIGPIPE so client disconnects never terminate the server process.
+    const act = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.PIPE, &act, null);
+
+    const sock_rc = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    if (sock_rc < 0) return srv;
+    const fd: std.posix.fd_t = @intCast(sock_rc);
+    var one: c_int = 1;
+    _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+
+    const bind_port: u16 = if (port_in >= 0 and port_in <= 65535) @intCast(port_in) else 0;
+    var addr: std.posix.sockaddr.in = std.mem.zeroes(std.posix.sockaddr.in);
+    addr.family = std.posix.AF.INET;
+    addr.port = std.mem.nativeToBig(u16, bind_port);
+    addr.addr = std.mem.nativeToBig(u32, 0x7f000001); // 127.0.0.1
+    if (std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in)) != 0) {
+        _ = std.c.close(fd);
+        return srv;
+    }
+    if (std.c.listen(fd, 256) != 0) {
+        _ = std.c.close(fd);
+        return srv;
+    }
+    var bound_addr: std.posix.sockaddr.in = std.mem.zeroes(std.posix.sockaddr.in);
+    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    if (std.c.getsockname(fd, @ptrCast(&bound_addr), &bound_len) == 0) {
+        srv.port = std.mem.bigToNative(u16, bound_addr.port);
+    } else {
+        srv.port = bind_port;
+    }
+    srv.fd = fd;
+    srv.running = true;
+    g_http_servers.append(std.heap.c_allocator, srv) catch {};
+    if (cb_opt) |cb| {
+        invokeSimpleClosure0(cb);
+        _ = fflush(null);
+    }
+    return srv;
+}
+
+pub export fn __home_rt_http_server_address_port(srv_opt: ?*const AotHttpServer) callconv(.c) i64 {
+    const srv = srv_opt orelse return 0;
+    return srv.port;
+}
+
+pub export fn __home_rt_http_server_close(srv_opt: ?*AotHttpServer, cb_opt: ?*const SimpleClosure) callconv(.c) void {
+    const srv = srv_opt orelse return;
+    srv.running = false;
+    if (comptime !is_windows) {
+        if (srv.fd >= 0) {
+            _ = std.c.close(srv.fd);
+            srv.fd = -1;
+        }
+    }
+    if (cb_opt) |cb| invokeSimpleClosure0(cb);
+}
+
+pub export fn __home_rt_http_res_write_head(res_opt: ?*AotHttpRes, status: i64, headers_bits: u64) callconv(.c) ?*AotHttpRes {
+    const res = res_opt orelse return null;
+    res.status = status;
+    res.headers_len = 0;
+    const v = Value.fromBits(headers_bits);
+    if (v.tag() == .object) {
+        const obj = v.asPtr(cs.AotObjectHeader);
+        const sid: usize = @intCast(obj.gc.word >> 32);
+        if (sid != 0 and sid < g_shape_fields.items.len) {
+            for (g_shape_fields.items[sid].items) |f| {
+                httpHeaderAppend(res, f.name, readShapeField(obj, f));
+            }
+        }
+        if (obj.overflow) |ov| {
+            for (ov.entries.items) |e| {
+                if (!e.deleted) httpHeaderAppend(res, e.key, e.value);
+            }
+        }
+    }
+    return res;
+}
+
+pub export fn __home_rt_http_res_end(res_opt: ?*AotHttpRes, body_opt: ?*const SimpleStr) callconv(.c) void {
+    const res = res_opt orelse return;
+    if (res.ended) return;
+    res.ended = true;
+    if (comptime is_windows) return;
+    const body = if (body_opt) |b| b.slice() else "";
+    var out_buf: [4096]u8 = undefined;
+    var w: usize = 0;
+    const head_line = std.fmt.bufPrint(&out_buf, "HTTP/1.1 {d} {s}\r\n", .{ res.status, httpStatusText(res.status) }) catch return;
+    w += head_line.len;
+    if (res.headers_len > 0 and w + res.headers_len + 2 <= out_buf.len) {
+        @memcpy(out_buf[w..][0..res.headers_len], res.headers_buf[0..res.headers_len]);
+        w += res.headers_len;
+    }
+    if (w + 2 <= out_buf.len) {
+        out_buf[w] = '\r';
+        out_buf[w + 1] = '\n';
+        w += 2;
+    }
+    if (body.len > 0 and w + body.len <= out_buf.len) {
+        @memcpy(out_buf[w..][0..body.len], body);
+        w += body.len;
+        _ = std.c.write(res.fd, &out_buf, w);
+    } else {
+        _ = std.c.write(res.fd, &out_buf, w);
+        if (body.len > 0) _ = std.c.write(res.fd, body.ptr, body.len);
+    }
+}
+
+fn reqHasConnectionClose(buf: []const u8) bool {
+    // Fast case-insensitive check for "connection: close" in HTTP request headers.
+    const needle = "connection:";
+    if (buf.len < needle.len + 5) return false;
+    var i: usize = 0;
+    while (i + needle.len <= buf.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(buf[i .. i + needle.len], needle)) {
+            var j = i + needle.len;
+            while (j < buf.len and (buf[j] == ' ' or buf[j] == '\t')) : (j += 1) {}
+            if (j + 5 <= buf.len and std.ascii.eqlIgnoreCase(buf[j .. j + 5], "close")) return true;
+        }
+    }
+    return false;
+}
+
+fn handleHttpRead(srv: *AotHttpServer, cfd: std.posix.fd_t, req_buf: *[2048]u8) enum { keep_open, close_conn, would_block } {
+    const n_rc = std.c.read(cfd, req_buf, req_buf.len);
+    if (n_rc < 0) {
+        const err_no = std.c._errno().*;
+        if (err_no == @intFromEnum(std.c.E.AGAIN)) return .would_block;
+        return .close_conn;
+    }
+    if (n_rc == 0) return .close_conn;
+    const n: usize = @intCast(n_rc);
+    const raw = req_buf[0..n];
+    var m_end: usize = 0;
+    while (m_end < raw.len and raw[m_end] != ' ') : (m_end += 1) {}
+    const u_start: usize = if (m_end < raw.len) m_end + 1 else m_end;
+    var u_end: usize = u_start;
+    while (u_end < raw.len and raw[u_end] != ' ' and raw[u_end] != '\r') : (u_end += 1) {}
+    var req = AotHttpReq{
+        .method = .{ .ptr = raw.ptr, .len = m_end },
+        .url = .{ .ptr = raw.ptr + u_start, .len = u_end - u_start },
+    };
+    var res = AotHttpRes{ .fd = cfd };
+    invokeSimpleClosure2(&srv.handler, @intFromPtr(&req), @intFromPtr(&res));
+    return if (reqHasConnectionClose(raw)) .close_conn else .keep_open;
+}
+
+fn setNonBlocking(fd: std.posix.fd_t) void {
+    const fl = std.c.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
+    if (fl >= 0) {
+        const o_nonblock: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
+        _ = std.c.fcntl(fd, std.posix.F.SETFL, fl | o_nonblock);
+    }
+}
+
+fn runHttpServerLoop(srv: *AotHttpServer) void {
+    if (comptime is_windows) return;
+    setNonBlocking(srv.fd);
+    const MAX_CLIENTS = 128;
+    var pfds: [1 + MAX_CLIENTS]std.posix.pollfd = undefined;
+    var n_fds: usize = 1;
+    pfds[0] = .{ .fd = srv.fd, .events = std.posix.POLL.IN, .revents = 0 };
+    var req_buf: [2048]u8 = undefined;
+
+    while (srv.running and srv.fd >= 0) {
+        const ready = std.c.poll(&pfds, @intCast(n_fds), 1000);
+        if (ready <= 0) continue;
+
+        // 1. Service all readable client sockets first.
+        var i: usize = 1;
+        while (i < n_fds) {
+            const rev = pfds[i].revents;
+            if (rev == 0) {
+                i += 1;
+                continue;
+            }
+            const cfd = pfds[i].fd;
+            var close_conn = (rev & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and (rev & std.posix.POLL.IN) == 0;
+            if (!close_conn and (rev & std.posix.POLL.IN) != 0) {
+                if (handleHttpRead(srv, cfd, &req_buf) == .close_conn) close_conn = true;
+            }
+            if (close_conn) {
+                _ = std.c.close(cfd);
+                n_fds -= 1;
+                pfds[i] = pfds[n_fds];
+            } else {
+                i += 1;
+            }
+        }
+
+        // 2. Drain ALL pending accepts in one pass and immediately try non-blocking read!
+        if ((pfds[0].revents & std.posix.POLL.IN) != 0) {
+            while (n_fds < 1 + MAX_CLIENTS) {
+                const cfd_rc = std.c.accept(srv.fd, null, null);
+                if (cfd_rc < 0) break;
+                const cfd: std.posix.fd_t = @intCast(cfd_rc);
+                var one: c_int = 1;
+                _ = std.c.setsockopt(cfd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, @ptrCast(&one), @sizeOf(c_int));
+                setNonBlocking(cfd);
+                const st = handleHttpRead(srv, cfd, &req_buf);
+                if (st == .close_conn) {
+                    _ = std.c.close(cfd);
+                } else {
+                    pfds[n_fds] = .{ .fd = cfd, .events = std.posix.POLL.IN, .revents = 0 };
+                    n_fds += 1;
+                }
+            }
+        }
+    }
+    var ci: usize = 1;
+    while (ci < n_fds) : (ci += 1) {
+        _ = std.c.close(pfds[ci].fd);
+    }
+}
+
 fn invokeSimpleClosure0(clo: *const SimpleClosure) void {
     const fn_ptr: *const fn (usize, usize) callconv(.c) void = @ptrCast(&callClosure0Naked);
     fn_ptr(if (clo.env) |e| @intFromPtr(e) else 0, @intFromPtr(clo.fn_ptr));
@@ -7299,6 +7638,10 @@ pub export fn __home_rt_drain_event_loop() callconv(.c) void {
         }
         const idx = best_idx orelse {
             g_timers.clearRetainingCapacity();
+            for (g_http_servers.items) |srv| {
+                if (srv.running) runHttpServerLoop(srv);
+            }
+            g_http_servers.clearRetainingCapacity();
             return;
         };
         const now = monotonicNowNs();

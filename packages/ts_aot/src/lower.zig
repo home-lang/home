@@ -44,7 +44,7 @@ const ValueNotes = struct {
         "set_vals",  "date_vals",    "text_encoder_vals", "text_decoder_vals", "url_vals",
         "usp_vals",  "ab_vals",      "dv_vals",           "buf_vals",          "stat_vals",
         "aead_vals", "ed25519_vals", "x25519_vals",       "hash_vals",         "bigint_vals",
-        "regex_array_vals", "dyn_regex_vals",
+        "regex_array_vals", "dyn_regex_vals", "http_server_vals", "http_res_vals",
     };
 
     types: [type_maps.len]?ir.ValType = @splat(null),
@@ -643,7 +643,8 @@ pub const LowerContext = struct {
                     if (inst.symbol) |s| {
                         if (std.mem.eql(u8, s, "__home_rt_has_prop_str") or
                             std.mem.eql(u8, s, "__home_rt_json_stringify_boxed") or
-                            std.mem.eql(u8, s, "__home_rt_json_stringify_arr")) by_name = true;
+                            std.mem.eql(u8, s, "__home_rt_json_stringify_arr") or
+                            std.mem.eql(u8, s, "__home_rt_http_res_write_head")) by_name = true;
                     }
                 },
                 .alloc_aot_obj => if (inst.shape_id > 0) try used.put(inst.shape_id, {}),
@@ -1097,6 +1098,9 @@ pub const LowerContext = struct {
             }
             try f.param_types.append(self.allocator, pty);
             const pv = try f.emit(entry, .{ .id = 0, .op = .param, .ty = pty, .imm_i64 = p_idx });
+            if (std.mem.startsWith(u8, sym_name, "__fn_http_handler_") and user_pi == 1) {
+                try builder.http_res_vals.put(pv, {});
+            }
             var param_sid: ?sema_mod.ShapeId = null;
             if (typeRefName(&mod.hir, &mod.sint, pp.type_annotation)) |tn| {
                 if (self.sema.class_to_shape.get(tn)) |sid| {
@@ -1447,6 +1451,8 @@ const FnBuilder = struct {
     regex_ids: std.AutoHashMap(ir.ValueId, cp_mod.RegexId),
     regex_array_vals: std.AutoHashMap(ir.ValueId, void),
     dyn_regex_vals: std.AutoHashMap(ir.ValueId, void),
+    http_server_vals: std.AutoHashMap(ir.ValueId, void),
+    http_res_vals: std.AutoHashMap(ir.ValueId, void),
     null_as_aot_obj_keys: std.StringHashMap(void),
     local_fn_aliases: std.StringHashMap([]const u8),
     /// Capturing closures created in this function, so calls by name can use their direct signature.
@@ -1521,6 +1527,8 @@ const FnBuilder = struct {
             .regex_ids = std.AutoHashMap(ir.ValueId, cp_mod.RegexId).init(ctx.allocator),
             .regex_array_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
             .dyn_regex_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
+            .http_server_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
+            .http_res_vals = std.AutoHashMap(ir.ValueId, void).init(ctx.allocator),
             .null_as_aot_obj_keys = std.StringHashMap(void).init(ctx.allocator),
             .local_fn_aliases = std.StringHashMap([]const u8).init(ctx.allocator),
             .known_closures = std.AutoHashMap(ir.ValueId, KnownClosure).init(ctx.allocator),
@@ -1568,6 +1576,8 @@ const FnBuilder = struct {
         self.regex_ids.deinit();
         self.regex_array_vals.deinit();
         self.dyn_regex_vals.deinit();
+        self.http_server_vals.deinit();
+        self.http_res_vals.deinit();
         self.null_as_aot_obj_keys.deinit();
         self.known_closures.deinit();
         self.number_vals.deinit();
@@ -6212,6 +6222,27 @@ const FnBuilder = struct {
                                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
                             }
                         }
+                        if (std.mem.eql(u8, oname, "http")) {
+                            if (std.mem.eql(u8, mname, "createServer") and args_hir.len >= 1) {
+                                const hnode = args_hir[0];
+                                const hk = self.hir.kindOf(hnode);
+                                const clo_v = if (hk == .arrow_fn or hk == .fn_expr)
+                                    (try self.lowerClosureFunction(hnode, "http_handler")).closure_val
+                                else
+                                    try self.lowerExpr(hnode);
+                                const sp = try self.f.emitCallArgs(&.{clo_v});
+                                const srv = try self.f.emit(self.cur_block, .{
+                                    .id = 0,
+                                    .op = .call_static,
+                                    .ty = .raw_ptr_t,
+                                    .symbol = try self.f.internSymbol("__home_rt_http_create_server"),
+                                    .args_start = sp.start,
+                                    .args_len = sp.len,
+                                });
+                                try self.http_server_vals.put(srv, {});
+                                return srv;
+                            }
+                        }
                         if (std.mem.eql(u8, oname, "crypto")) {
                             if (std.mem.eql(u8, mname, "randomUUID")) {
                                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_crypto_random_uuid") });
@@ -8013,6 +8044,129 @@ const FnBuilder = struct {
                             }
                             const sp = try self.f.emitCallArgs(&.{ recv, fb_v, anc_v, input_v });
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .bool_t, .symbol = try self.f.internSymbol("__home_rt_regex_test"), .args_start = sp.start, .args_len = sp.len });
+                        }
+                    }
+                    if (self.http_server_vals.contains(recv)) {
+                        if (std.mem.eql(u8, mname, "listen")) {
+                            var port_v = if (lowered_args.items.len >= 1) lowered_args.items[0] else try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            if (self.f.insts.items[port_v].ty == .f64_t) {
+                                port_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = port_v });
+                            }
+                            var host_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            var cb_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            for (lowered_args.items[1..]) |av| {
+                                const aty = self.f.insts.items[av].ty;
+                                if (aty == .js_string_t) {
+                                    host_v = av;
+                                } else if (aty == .js_closure_t) {
+                                    cb_v = av;
+                                }
+                            }
+                            const sp = try self.f.emitCallArgs(&.{ recv, port_v, host_v, cb_v });
+                            const out_srv = try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .call_static,
+                                .ty = .raw_ptr_t,
+                                .symbol = try self.f.internSymbol("__home_rt_http_server_listen"),
+                                .args_start = sp.start,
+                                .args_len = sp.len,
+                            });
+                            try self.http_server_vals.put(out_srv, {});
+                            return out_srv;
+                        }
+                        if (std.mem.eql(u8, mname, "address")) {
+                            const sp = try self.f.emitCallArgs(&.{recv});
+                            const port_v = try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .call_static,
+                                .ty = .i64_t,
+                                .symbol = try self.f.internSymbol("__home_rt_http_server_address_port"),
+                                .args_start = sp.start,
+                                .args_len = sp.len,
+                            });
+                            // Allocate a tiny shaped `{ port: i64 }` object so `typeof addr === "object" && addr ? addr.port : ...` works natively!
+                            const sid: sema_mod.ShapeId = @intCast(self.sema.shapes.items.len + self.ctx.dyn_shapes.items.len + 1);
+                            var shape = sema_mod.InferredShape{
+                                .id = sid,
+                                .name = try std.fmt.allocPrint(self.allocator, "__http_addr_{d}", .{sid}),
+                                .module_id = self.mod.id,
+                                .is_class = false,
+                                .is_sealed = true,
+                            };
+                            errdefer shape.deinit(self.allocator);
+                            try shape.fields.append(self.allocator, .{
+                                .name = try self.allocator.dupe(u8, "port"),
+                                .kind = .i64_val,
+                                .slot_index = 0,
+                            });
+                            try self.ctx.dyn_shapes.append(self.allocator, shape);
+                            const obj = try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .alloc_aot_obj,
+                                .ty = .aot_obj_t,
+                                .shape_id = sid,
+                                .imm_i64 = 1,
+                            });
+                            try self.val_shapes.put(obj, sid);
+                            _ = try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .store_field,
+                                .ty = .void_t,
+                                .a = obj,
+                                .b = port_v,
+                                .shape_id = sid,
+                                .slot_index = 0,
+                            });
+                            return obj;
+                        }
+                        if (std.mem.eql(u8, mname, "close")) {
+                            const cb_v = if (lowered_args.items.len >= 1) lowered_args.items[0] else try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            const sp = try self.f.emitCallArgs(&.{ recv, cb_v });
+                            _ = try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .call_static,
+                                .ty = .void_t,
+                                .symbol = try self.f.internSymbol("__home_rt_http_server_close"),
+                                .args_start = sp.start,
+                                .args_len = sp.len,
+                            });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                        }
+                    }
+                    if (self.http_res_vals.contains(recv)) {
+                        if (std.mem.eql(u8, mname, "writeHead") and lowered_args.items.len >= 1) {
+                            var st_v = lowered_args.items[0];
+                            if (self.f.insts.items[st_v].ty == .f64_t) {
+                                st_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = st_v });
+                            }
+                            const hdr_v = if (lowered_args.items.len >= 2)
+                                try self.boxValue(lowered_args.items[1], .unknown)
+                            else
+                                try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                            const sp = try self.f.emitCallArgs(&.{ recv, st_v, hdr_v });
+                            const out_r = try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .call_static,
+                                .ty = .raw_ptr_t,
+                                .symbol = try self.f.internSymbol("__home_rt_http_res_write_head"),
+                                .args_start = sp.start,
+                                .args_len = sp.len,
+                            });
+                            try self.http_res_vals.put(out_r, {});
+                            return out_r;
+                        }
+                        if (std.mem.eql(u8, mname, "end")) {
+                            const body_v = if (lowered_args.items.len >= 1) lowered_args.items[0] else try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            const sp = try self.f.emitCallArgs(&.{ recv, body_v });
+                            _ = try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .call_static,
+                                .ty = .void_t,
+                                .symbol = try self.f.internSymbol("__home_rt_http_res_end"),
+                                .args_start = sp.start,
+                                .args_len = sp.len,
+                            });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
                         }
                     }
                     if (self.dyn_regex_vals.contains(recv) and std.mem.eql(u8, mname, "test") and lowered_args.items.len >= 1) {
