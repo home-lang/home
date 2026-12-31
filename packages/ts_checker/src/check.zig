@@ -105091,6 +105091,19 @@ pub const Checker = struct {
         if (element.default_value == hir_mod.none_node_id or element.flags.is_computed_binding_key) return property_t;
         var default_t = self.hir.typeOf(element.default_value);
         if (default_t == types.Primitive.none) default_t = try self.checkExpression(element.default_value);
+        if (self.hir.kindOf(element.default_value) == .object_literal and
+            hir_mod.objectLiteralProps(self.hir, element.default_value).len == 0)
+        {
+            // The literal `{}` is a subtype of a type whose members are all
+            // optional, which absorbs it (tsgo `UnionReductionSubtype`).
+            const present_t = self.subtractType(property_t, types.Primitive.undefined_t) catch property_t;
+            if (present_t >= types.Primitive.first_dynamic and present_t < self.interner.pool.typeCount()) {
+                const flags = self.interner.pool.flagsOf(present_t);
+                if ((flags.is_object_type or flags.is_intersection) and !flags.is_union and
+                    !self.containsFreeTypeParameter(present_t) and
+                    (self.engine.isAssignableTo(default_t, present_t) catch false)) return present_t;
+            }
+        }
         return self.destructuringSourceWithDefault(property_t, default_t);
     }
 
@@ -339638,6 +339651,17 @@ test "checker: an interface may narrow a generic method that returns itself" {
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an empty object default takes the type of an optional property" {
+    const b = try newBoundSetup(
+        \\interface Opts { b?: string } declare const foo: { o?: Opts & object; r?: { a: number } }; const { o = {} } = foo; o.b;
+        \\const { r = {} } = foo; r.a;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
