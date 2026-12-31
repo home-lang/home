@@ -20,6 +20,7 @@ from pathlib import Path as _ProcPath
 _proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
 if _proc_lib not in _proc_sys.path:
     _proc_sys.path.insert(0, _proc_lib)
+from _ts_exit_contract import no_emit_error_exit
 from proc import run_process_group as _run_process_group
 
 WRONG = 'export const x: number = "wrong";\n'
@@ -257,7 +258,7 @@ def main() -> None:
                     assert outputs == expected_outputs, (case, mode, phase, engine, outputs, expected_outputs)
                     error_phase = phase in ("error", "unchanged-error", "noemit-error", "strict") or native_layout_error
                     noemit = settings.get("noEmit", False)
-                    expected_exit = (2 if mode == "project" and noemit and engine != "native" else 1) if error_phase else 0
+                    expected_exit = (no_emit_error_exit(engine) if mode == "project" and noemit else 1) if error_phase else 0
                     assert run.returncode == expected_exit and not run.stderr, (case, mode, phase, engine, run)
                     assert bool(run.stdout) == error_phase, (case, mode, phase, engine, run.stdout)
                     assert state["roots"] == sorted(sources), (case, mode, phase, engine, state)

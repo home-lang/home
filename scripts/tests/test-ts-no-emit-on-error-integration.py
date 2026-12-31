@@ -22,6 +22,7 @@ from pathlib import Path as _ProcPath
 _proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
 if _proc_lib not in _proc_sys.path:
     _proc_sys.path.insert(0, _proc_lib)
+from _ts_exit_contract import no_emit_error_exit
 from proc import run_process_group as _run_process_group
 import time
 
@@ -240,8 +241,8 @@ def main() -> None:
                 expected_exit = 0 if kind == 'clean' else (2 if stems and kind != 'collision' else 1)
                 if mode == 'build' and engine == 'classic' and kind == 'semantic' and stems:
                     expected_exit = 1  # 5.7's builder exits 1 after emitting; native 7/Home exit 2.
-                if options.get('noEmit') and kind != 'clean' and mode == 'project' and engine != 'native':
-                    expected_exit = 2  # The installed classic/native versions differ here.
+                if options.get('noEmit') and kind != 'clean' and mode == 'project':
+                    expected_exit = no_emit_error_exit(engine)
                 check(result.returncode == expected_exit, f'{label}: exit {result.returncode}, expected {expected_exit}')
                 check(stdout == diagnostics(kind, engine, directory) and stderr == '', f'{label}: complete diagnostic streams')
                 expected = []
