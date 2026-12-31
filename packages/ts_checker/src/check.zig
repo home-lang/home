@@ -101530,7 +101530,14 @@ pub const Checker = struct {
         }
         if (!flags.is_literal or (!flags.is_string and !flags.is_number)) return false;
         const name = (try self.propertyNameFromLiteralType(t)) orelse return false;
-        if (std.mem.indexOfScalar(hir_mod.StringId, names.items, name) != null) return true;
+        // Members of different enums may name the same property. Its key is
+        // then either of them.
+        if (std.mem.indexOfScalar(hir_mod.StringId, names.items, name)) |index| {
+            if (key_types.items[index] != t) {
+                key_types.items[index] = self.interner.internUnion(&.{ key_types.items[index], t }) catch return error.OutOfMemory;
+            }
+            return true;
+        }
         try names.append(self.gpa, name);
         try key_types.append(self.gpa, t);
         return true;
