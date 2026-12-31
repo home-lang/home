@@ -379,6 +379,13 @@ pub const OwnershipTracker = struct {
             return error.UseAfterMove;
         }
 
+        // Reading a Copy value leaves it in place, so shared borrows of it stay valid.
+        if (!self.isMovable(info.type) and info.state != .MutBorrowed) {
+            for (info.borrows.items) |active| {
+                if (active.is_mutable) break;
+            } else return;
+        }
+
         // Check if borrowed (check both state and borrow list so joined states never fail open)
         if (info.state == .Borrowed or info.state == .MutBorrowed or info.borrows.items.len > 0) {
             if (info.borrows.items.len > 0) {

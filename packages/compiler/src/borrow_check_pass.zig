@@ -1082,6 +1082,7 @@ pub const BorrowCheckPass = struct {
             error.MultipleMutableBorrows => .MultipleMutableBorrows,
             error.BorrowWhileMutablyBorrowed => .BorrowWhileMutablyBorrowed,
             error.MutBorrowWhileBorrowed => .MutBorrowWhileBorrowed,
+            error.MoveWhileBorrowed => .MoveWhileBorrowed,
             else => return err,
         };
 

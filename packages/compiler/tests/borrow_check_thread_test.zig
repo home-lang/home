@@ -138,3 +138,29 @@ test "Send/Sync #806: Arc<Mutex<T>>, Atomic<T>, and Send structs are accepted in
     try testing.expect(res.passed);
     try testing.expectEqual(@as(usize, 0), res.codes.len);
 }
+
+test "borrow check: a Copy value can be read while it is borrowed" {
+    const res = try runBorrowCheck(
+        \\fn read() {
+        \\    let local: i32 = 1
+        \\    let p = &local
+        \\    let copy: i32 = local
+        \\}
+    );
+    defer testing.allocator.free(res.codes);
+    try testing.expect(res.passed);
+}
+
+test "borrow check: moving a borrowed value is reported as E0505" {
+    const res = try runBorrowCheck(
+        \\fn take() {
+        \\    let text = "hi"
+        \\    let p = &text
+        \\    let moved = text
+        \\}
+    );
+    defer testing.allocator.free(res.codes);
+    try testing.expect(!res.passed);
+    try testing.expectEqual(@as(usize, 1), res.codes.len);
+    try testing.expectEqualStrings("E0505", res.codes[0]);
+}
