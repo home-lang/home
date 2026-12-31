@@ -1,0 +1,458 @@
+diff --git a/app/Desktop/launcher.ts b/app/Desktop/launcher.ts
+index 22a4ddf2..07d0861e 100644
+--- a/app/Desktop/launcher.ts
++++ b/app/Desktop/launcher.ts
+@@ -4,13 +4,14 @@ import process from 'node:process'
+ import { migrateCompiledDatabase } from '@stacksjs/database/compiled-migrations'
+ import { logToFileWhenDetached } from '@stacksjs/desktop-build/agent-launcher'
+ import { applyWidenedPath, desktopAppPaths, pickAgentPort } from '@stacksjs/desktop-build/webview-agent'
++import { installPreparedPages, pageStateDirectory } from '@buddy/server/prepared-pages'
+ import { joinPaths, loginShellPath } from './shell-path'
+ 
+ /**
+  * The executable inside Buddy.app.
+  *
+  * It prepares what a checkout already has: a data folder, a migrated
+- * database, and the PATH a terminal would have, so agent CLIs are found. Then
++ * database, compiled pages, and the PATH a terminal would have, so agent CLIs are found. Then
+  * it runs the same code from Resources/app. The executable is a compiled Bun
+  * binary, so it also serves as that code's runtime, through Resources/bun.
+  */
+@@ -46,6 +47,10 @@ async function start(): Promise<number> {
+   })
+   if (applied.length) console.log(`Applied ${applied.length} database change(s).${backup ? ` The previous database is at ${backup}.` : ''}`)
+ 
++  // Without them the app compiles the pages itself, only later.
++  try { installPreparedPages(join(app, 'storage/pages'), pageStateDirectory(dataDir)) }
++  catch (error) { console.error('The prepared pages could not be copied:', error) }
++
+   // The same port each time, because the window keeps drafts per address.
+   const port = String(pickAgentPort({ port: Number(process.env.BUDDY_PORT || process.env.HARNESS_PORT) || undefined, portFile: join(dataDir, 'host.port') }))
+   const child = Bun.spawn([join(resources, 'bun'), main, ...process.argv.slice(2)], {
+diff --git a/app/Desktop/prepare-pages.ts b/app/Desktop/prepare-pages.ts
+new file mode 100644
+index 00000000..2fec6eec
+--- /dev/null
++++ b/app/Desktop/prepare-pages.ts
+@@ -0,0 +1,20 @@
++import { dataRoot } from '@buddy/server/app-root'
++import { emptyState } from '@buddy/engine'
++import { collectPreparedPages, pageStateDirectory } from '@buddy/server/prepared-pages'
++import { renderHarnessView, viewProps } from '@buddy/server/views'
++import process from 'node:process'
++
++/**
++ * Compile the workspace page while the app is built.
++ *
++ *   <the app's runtime> packages/server/bundle/prepare-pages.js <output folder>
++ *
++ * `scripts/stage-desktop-app.ts` runs it in the staged app, on the runtime the
++ * app ships with: stx uses a compiled page only with the versions that made it.
++ * One page serves every thread, the start page and new threads.
++ */
++const output = process.argv[2]
++if (!output) throw new Error('Name the folder to write the pages to.')
++if (await renderHarnessView(viewProps(emptyState(), { serverUrl: 'ws://127.0.0.1/ws' })) === null) throw new Error('The workspace page is missing.')
++collectPreparedPages(pageStateDirectory(dataRoot()), output)
++process.exit(0)
+diff --git a/packages/server/package.json b/packages/server/package.json
+index 2e5e3ff6..1a92d35c 100644
+--- a/packages/server/package.json
++++ b/packages/server/package.json
+@@ -9,7 +9,9 @@
+     "./app-root": "./src/app-root.ts",
+     "./app-update": "./src/app-update.ts",
+     "./buddy-command": "./src/buddy-command.ts",
+-    "./direct-environment": "./src/direct-environment.ts"
++    "./direct-environment": "./src/direct-environment.ts",
++    "./prepared-pages": "./src/prepared-pages.ts",
++    "./views": "./src/views.ts"
+   },
+   "dependencies": {
+     "@anthropic-ai/sdk": "^0.122.0",
+diff --git a/packages/server/src/prepared-pages.ts b/packages/server/src/prepared-pages.ts
+new file mode 100644
+index 00000000..52f0499b
+--- /dev/null
++++ b/packages/server/src/prepared-pages.ts
+@@ -0,0 +1,47 @@
++import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
++import { join } from 'node:path'
++
++/**
++ * The workspace page as the app's build compiled it. A new install fills it in
++ * for each thread from the first one on, instead of compiling it first.
++ */
++
++/** What stx kept of a page: the page, the files it links, and what those were made from. */
++const PARTS = ['page-plans', 'css-assets', 'module-bundles', 'bundle-cache', 'cache', 'analysis.tsv']
++/** Names the build these pages came from. */
++const MARKER = 'prepared'
++
++/** Where stx keeps its files in a data folder. */
++export const pageStateDirectory = (dataDir: string): string => join(dataDir, 'storage/framework/stx')
++
++/** Collect what a render left in `state`, for `installPreparedPages` to put back on another computer. */
++export function collectPreparedPages(state: string, output: string): void {
++  const plans = existsSync(join(state, 'page-plans')) ? readdirSync(join(state, 'page-plans')).filter(name => name.endsWith('.json')).sort() : []
++  if (!plans.length) throw new Error('stx compiled no page.')
++  mkdirSync(output, { recursive: true })
++  for (const part of PARTS) {
++    if (existsSync(join(state, part))) cpSync(join(state, part), join(output, part), { recursive: true })
++  }
++  const made = plans.map(name => `${name}\0${readFileSync(join(state, 'page-plans', name), 'utf8')}`).join('\0')
++  writeFileSync(join(output, MARKER), Bun.hash(made).toString(36))
++}
++
++/** Put a build's pages in place, once per build. Returns whether there was anything to do. */
++export function installPreparedPages(prepared: string, state: string): boolean {
++  const build = readMarker(prepared)
++  if (!build || readMarker(state) === build) return false
++  // Pages of the version before cannot be used again, and each is large.
++  rmSync(join(state, 'page-plans'), { recursive: true, force: true })
++  mkdirSync(state, { recursive: true })
++  for (const part of PARTS) {
++    if (existsSync(join(prepared, part))) cpSync(join(prepared, part), join(state, part), { recursive: true })
++  }
++  // Last, so a copy that was interrupted is made again.
++  writeFileSync(join(state, MARKER), build)
++  return true
++}
++
++function readMarker(directory: string): string | null {
++  try { return readFileSync(join(directory, MARKER), 'utf8') }
++  catch { return null }
++}
+diff --git a/packages/server/src/views.ts b/packages/server/src/views.ts
+index 68ea7c0d..9182ad6c 100644
+--- a/packages/server/src/views.ts
++++ b/packages/server/src/views.ts
+@@ -554,7 +554,8 @@ export async function renderHarnessView(props: ViewProps): Promise<string | null
+   const path = resolveView()
+   if (!path) return null
+   // Keep request data in the document and let browsers cache the shared workspace setup.
+-  const html = await renderHarnessTemplate(path, props as unknown as Record<string, unknown>, { externalizePageSetup: true })
++  // Threads differ in little of the page, so it is compiled once and filled in.
++  const html = await renderHarnessTemplate(path, props as unknown as Record<string, unknown>, { externalizePageSetup: true, pagePlans: true })
+   const responses = props.activeSession?.turns.filter(turn => turn.response)
+   if (!responses?.length) return html
+ 
+@@ -563,27 +564,42 @@ export async function renderHarnessView(props: ViewProps): Promise<string | null
+   if (!cachedMarkdownRenderer) {
+     cachedMarkdownRenderer = (await import('./transcript-markdown')).renderTranscriptMarkdown
+   }
+-  const renderTranscriptMarkdown = cachedMarkdownRenderer
+-  const byTurn = new Map(responses.map(turn => [String(turn.id), turn]))
+-  return new HTMLRewriter().on('[data-ssr-response]', {
+-    element(element) {
+-      const turn = byTurn.get(element.getAttribute('data-ssr-response') ?? '')
+-      if (!turn) return
+-      if (turn.status === 'running' && element.hasAttribute('data-live-response')) {
+-        // HTMLRewriter escapes the attribute's quotes. Encode existing
+-        // ampersands so the browser preserves the original Markdown source.
+-        element.setAttribute('data-response-source', JSON.stringify(turn.response).replaceAll('&', '&amp;').replaceAll('<', '&lt;'))
+-      }
+-      element.setInnerContent(renderTranscriptMarkdown(turn.response), { html: true })
+-      if (turn.finalResponse) {
+-        element.setAttribute('data-response-variant', 'full')
+-        element.after(`<div class="transcript-markdown" data-response data-response-variant="answer">${renderTranscriptMarkdown(turn.finalResponse)}</div>`, { html: true })
+-      }
+-    },
+-  }).transform(html)
++  return insertResponses(html, new Map(responses.map(turn => [String(turn.id), turn])), cachedMarkdownRenderer)
+ }
+ 
+-export async function renderHarnessTemplate(path: string, props: Record<string, unknown>, options: { autoShell?: boolean, externalizePageSetup?: boolean } = {}) {
++const RESPONSE_ELEMENT = ' data-ssr-response="'
++
++type RenderedResponse = NonNullable<ViewProps['activeSession']>['turns'][number]
++
++/** Write each response into the empty element the page keeps for it. */
++export function insertResponses(
++  html: string,
++  turns: ReadonlyMap<string, Pick<RenderedResponse, 'response' | 'finalResponse' | 'status'>>,
++  renderTranscriptMarkdown: (source: string) => string,
++): string {
++  const chunks: string[] = []
++  let copied = 0
++  let at = html.indexOf(RESPONSE_ELEMENT)
++  while (at !== -1) {
++    const idStart = at + RESPONSE_ELEMENT.length
++    const idEnd = html.indexOf('"', idStart)
++    const tagEnd = html.indexOf('>', idEnd)
++    const turn = turns.get(html.slice(idStart, idEnd))
++    if (turn?.response && html.startsWith('</div>', tagEnd + 1)) {
++      const isLive = turn.status === 'running' && html.slice(html.lastIndexOf('<', at), tagEnd).includes(' data-live-response')
++      const source = isLive ? ` data-response-source="${Bun.escapeHTML(JSON.stringify(turn.response))}"` : ''
++      const variant = turn.finalResponse ? ' data-response-variant="full"' : ''
++      chunks.push(html.slice(copied, tagEnd), source, variant, '>', renderTranscriptMarkdown(turn.response), '</div>')
++      if (turn.finalResponse)
++        chunks.push(`<div class="transcript-markdown" data-response data-response-variant="answer">${renderTranscriptMarkdown(turn.finalResponse)}</div>`)
++      copied = tagEnd + '></div>'.length
++    }
++    at = html.indexOf(RESPONSE_ELEMENT, idEnd)
++  }
++  return chunks.length ? chunks.join('') + html.slice(copied) : html
++}
++
++export async function renderHarnessTemplate(path: string, props: Record<string, unknown>, options: { autoShell?: boolean, externalizePageSetup?: boolean, pagePlans?: boolean, debug?: boolean } = {}) {
+   if (!cachedRenderer) {
+     // Socket-only hosts never need the renderer. Web requests load its STX
+     // subpath directly so rendering does not also load the other SDK features.
+diff --git a/packages/server/test/prepared-pages.test.ts b/packages/server/test/prepared-pages.test.ts
+new file mode 100644
+index 00000000..cb8131d9
+--- /dev/null
++++ b/packages/server/test/prepared-pages.test.ts
+@@ -0,0 +1,54 @@
++import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
++import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { collectPreparedPages, installPreparedPages, pageStateDirectory } from '../src/prepared-pages'
++
++describe('pages prepared by the build', () => {
++  let directory = ''
++  beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'buddy-pages-')) })
++  afterEach(() => rmSync(directory, { recursive: true, force: true }))
++
++  /** A build whose render left one compiled page and one file it links. */
++  function build(name: string, page: string): string {
++    const state = join(directory, `${name}-state`)
++    mkdirSync(join(state, 'page-plans'), { recursive: true })
++    mkdirSync(join(state, 'css-assets'))
++    mkdirSync(join(state, 'bundle-tmp'))
++    writeFileSync(join(state, 'page-plans', `${name}.json`), page)
++    writeFileSync(join(state, 'css-assets/a.css'), '.a{}')
++    const output = join(directory, name)
++    collectPreparedPages(state, output)
++    return output
++  }
++
++  it('puts a build in place once, and the next one over it', () => {
++    const state = pageStateDirectory(join(directory, 'data'))
++    const first = build('one', 'first')
++    expect(existsSync(join(first, 'bundle-tmp'))).toBe(false)
++    expect(installPreparedPages(first, state)).toBe(true)
++    expect(readFileSync(join(state, 'page-plans/one.json'), 'utf8')).toBe('first')
++    expect(readFileSync(join(state, 'css-assets/a.css'), 'utf8')).toBe('.a{}')
++
++    // What the app compiled for itself since stays for as long as the version does.
++    writeFileSync(join(state, 'page-plans/own.json'), 'own')
++    writeFileSync(join(state, 'css-assets/own.css'), '.own{}')
++    expect(installPreparedPages(first, state)).toBe(false)
++    expect(readdirSync(join(state, 'page-plans')).sort()).toEqual(['one.json', 'own.json'])
++
++    expect(installPreparedPages(build('two', 'second'), state)).toBe(true)
++    expect(readdirSync(join(state, 'page-plans'))).toEqual(['two.json'])
++    // An open window may still ask for a file of the version before.
++    expect(existsSync(join(state, 'css-assets/own.css'))).toBe(true)
++  })
++
++  it('leaves a folder alone when the app came without pages', () => {
++    const state = pageStateDirectory(join(directory, 'data'))
++    expect(installPreparedPages(join(directory, 'missing'), state)).toBe(false)
++    expect(existsSync(state)).toBe(false)
++  })
++
++  it('refuses a build that compiled nothing', () => {
++    expect(() => collectPreparedPages(join(directory, 'empty'), join(directory, 'out'))).toThrow('stx compiled no page.')
++  })
++})
+diff --git a/packages/server/test/views.test.ts b/packages/server/test/views.test.ts
+index 76f7aacf..f270c73c 100644
+--- a/packages/server/test/views.test.ts
++++ b/packages/server/test/views.test.ts
+@@ -1,6 +1,7 @@
+ import type { HarnessEvent } from '@buddy/contract'
+ import type { HarnessState, ProfileState, SessionState, TurnState } from '@buddy/engine'
+-import { describe, expect, it } from 'bun:test'
++import type { ViewProps } from '../src/views'
++import { describe, expect, it, spyOn } from 'bun:test'
+ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+ import { tmpdir } from 'node:os'
+ import { join } from 'node:path'
+@@ -8,7 +9,7 @@ import { apply, emptyState } from '@buddy/engine'
+ import { ThreadMessageIndex } from '../src/thread-message-index'
+ import { recentSearchThreads, searchThreadMentions, searchThreads, threadSearchPickQuery } from '../src/thread-search'
+ import { THREAD_SEARCH_PICK_WINDOW_MS, ThreadSearchHistory } from '../src/thread-search-history'
+-import { renderHarnessTemplate, renderHarnessView, viewProps } from '../src/views'
++import { insertResponses, renderHarnessTemplate, renderHarnessView, viewProps } from '../src/views'
+ 
+ /**
+  * A turn with every field the projection sets.
+@@ -117,6 +118,97 @@ it('renders transcript markup in threads and keeps settled responses out of clie
+   finally { process.chdir(previousCwd) }
+ })
+ 
++it('writes each response into its own element and leaves the rest of the page alone', () => {
++  const element = (id: number, live = '') => `<div class="transcript-markdown" data-response${live} data-ssr-response="${id}"></div>`
++  const page = `<p title="a > b">one</p>${element(1)}<i>two</i>${element(2)}${element(3)}${element(4, ' data-live-response')}<p>end</p>`
++  const html = insertResponses(page, new Map([
++    ['1', { response: 'first $& $1', status: 'complete' }],
++    ['3', { response: 'full', finalResponse: 'answer', status: 'complete' }],
++    ['4', { response: '"a" & <b>&amp;', status: 'running' }],
++  ]), source => `<p>${Bun.escapeHTML(source)}</p>`)
++
++  expect(html).toContain('data-ssr-response="1"><p>first $&amp; $1</p></div><i>two</i>')
++  expect(html).toContain(element(2))
++  expect(html).toContain('data-ssr-response="3" data-response-variant="full"><p>full</p></div><div class="transcript-markdown" data-response data-response-variant="answer"><p>answer</p></div>')
++  expect(html.startsWith('<p title="a > b">one</p>')).toBe(true)
++  expect(html.endsWith('</div><p>end</p>')).toBe(true)
++
++  let source = ''
++  new HTMLRewriter().on('[data-live-response]', { element(live) { source = live.getAttribute('data-response-source')! } }).transform(html)
++  const decoded = source.replaceAll('&quot;', '"').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&')
++  expect(JSON.parse(decoded)).toBe('"a" & <b>&amp;')
++  expect(insertResponses(page, new Map(), String)).toBe(page)
++})
++
++describe('the compiled thread page', () => {
++  const componentStyle = /<style data-stx-scoped[^>]*>[\s\S]*?<\/style>/g
++
++  /** What a reader gets. Which shared files hold the client code, and spaces inside tags, may differ. */
++  const visible = (html: string): string => html
++    .replace(/<script\b[^>]*data-stx-csp[^>]*>[\s\S]*?<\/script>/g, '')
++    .replace(/<link data-css="generated"[^>]*>/g, '')
++    .replace(componentStyle, '')
++    .replace(/<script\b[^>]* data-stx-modules[^>]* src="[^"]*"[^>]*><\/script>/g, '')
++    .replace(/<[a-z][^>]*>/gi, tag => tag.replace(/\s+/g, ' ').replace(/ (\/?>)$/, '$1'))
++    .replace(/\s*\n\s*/g, '\n')
++
++  const tools = [
++    { callId: 'a', name: 'Bash', detail: 'grep "<b>" & \'x\'', ok: true },
++    { callId: 'b', name: 'Edit', detail: 'src/parser.ts', ok: false },
++    { callId: 'c', name: 'Read', ok: null },
++  ]
++  const threads: Record<string, Partial<SessionState>> = {
++    'a running turn with tools': { turns: [turn({ toolCalls: tools })] },
++    'finished, stopped and failed turns': {
++      state: 'failed',
++      lastError: 'The agent stopped <unexpectedly>',
++      turns: [
++        turn({ status: 'complete', response: '# Done\n\n- `one`\n- {{ two }}', finalResponse: 'Done', toolCalls: tools.slice(0, 2), tokensIn: 1200, tokensOut: 80 }),
++        turn({ id: 2, status: 'interrupted', prompt: 'and {{ then }} @if(x)' }),
++        turn({ id: 3, status: 'failed', prompt: '<script>alert(1)</script>', response: '' }),
++      ],
++    },
++    'a question and queued messages': {
++      state: 'awaiting-input',
++      pendingInputs: [{ requestId: 'q', turnId: 1, outcome: 'pending', questions: [{ id: 'one', header: 'Scope', question: 'Which "parser"?', options: [{ label: 'Old', value: 'old', description: 'Keep it' }, { label: 'New', value: 'new', description: '' }] }] }],
++      followUps: { entries: [{ id: 'f', text: 'then run the tests' }], held: true },
++    },
++    'an empty thread in a worktree': { state: 'idle', turns: [], isolate: true, worktreePath: '/tmp/tree', branch: 'fix/parser' },
++  }
++
++  it('is the page a full render gives, for every kind of thread', async () => {
++    const previousCwd = process.cwd()
++    const warned = spyOn(console, 'warn').mockImplementation(() => {})
++    try {
++      process.chdir(join(import.meta.dir, '../../..'))
++      const page = join(process.cwd(), 'resources/views/buddy.stx')
++      const pages: ViewProps[] = Object.values(threads).map((overrides) => {
++        const state = stateWith()
++        state.sessions.set(100, session(overrides))
++        return viewProps(state, { sessionId: 100, serverUrl: 'ws://localhost/ws' })
++      })
++      pages.push(viewProps(stateWith(), { workspaceId: 10, freshDraft: true, serverUrl: 'ws://localhost/ws' }))
++      // The build compiles the page for an install with nothing in it, and every other install fills that one in.
++      pages.unshift(viewProps(emptyState(), { serverUrl: 'ws://localhost/ws' }))
++      for (const props of pages) {
++        const values = props as unknown as Record<string, unknown>
++        const planned = await renderHarnessTemplate(page, values, { externalizePageSetup: true, pagePlans: true, debug: true })
++        const full = await renderHarnessTemplate(page, values, { externalizePageSetup: true, debug: true })
++        expect(visible(planned)).toBe(visible(full))
++        // A compiled page may keep the style of a component this one does not show. It has all the others, in order.
++        const styles: string[] = full.match(componentStyle) ?? []
++        expect((planned.match(componentStyle) ?? []).filter(style => styles.includes(style))).toEqual(styles)
++      }
++      // Falling back to a full render would pass the comparison and lose the speed.
++      expect(warned.mock.calls.filter(([message]) => /plan:/.test(String(message)))).toEqual([])
++    }
++    finally {
++      warned.mockRestore()
++      process.chdir(previousCwd)
++    }
++  }, 60_000)
++})
++
+ it('renders both handoff endpoints as text and retains the divider for old turns', async () => {
+   const state = stateWith()
+   const providerHandoff: NonNullable<TurnState['providerHandoff']> = {
+diff --git a/scripts/check-macos-installer.ts b/scripts/check-macos-installer.ts
+index 62d81ae9..421739ac 100644
+--- a/scripts/check-macos-installer.ts
++++ b/scripts/check-macos-installer.ts
+@@ -110,6 +110,10 @@ try {
+   }
+   if (!scripts.size) throw new Error('The app\'s pages load no scripts.')
+   await Promise.all([...scripts].map(load))
++  // The build compiled the workspace page. Compiling it again here would mean the app cannot use that copy.
++  const plansIn = (folder: string) => readdirSync(join(folder, 'page-plans')).filter(name => name.endsWith('.json')).sort().join()
++  const shipped = plansIn(join(app, 'Contents/Resources/app/storage/pages'))
++  if (plansIn(join(home, 'Library/Application Support/Buddy/storage/framework/stx')) !== shipped) throw new Error('The app compiled its pages again instead of using the ones it came with.')
+   const complaints = logs().flatMap(({ text }) => text.split('\n')).filter(line => /\[stx[^\]]*\] error|File not found/i.test(line))
+   if (complaints.length) throw new Error(`The app could not build its pages:\n${complaints.join('\n').slice(0, 2000)}`)
+ 
+diff --git a/scripts/stage-desktop-app.ts b/scripts/stage-desktop-app.ts
+index b6ab9d9c..acc0ce1e 100644
+--- a/scripts/stage-desktop-app.ts
++++ b/scripts/stage-desktop-app.ts
+@@ -71,7 +71,7 @@ for (const path of sourceFiles('packages', 'resources', 'config', 'package.json'
+   // The bundle holds the packages' code. The rest is their manifests and notices.
+   if (/^packages\/[^/]+\/(?:src|test|tests)\//.test(path)) continue
+   // The website this project started from and the phone app are not part of this app.
+-  if (/^resources\/(?:assets|emails|native|stores|views\/(?!harness))/.test(path)) continue
++  if (/^resources\/(?:assets|emails|native|stores|views\/(?!buddy))/.test(path)) continue
+   copy(path)
+ }
+ 
+@@ -130,10 +130,10 @@ function keepSource(path: string): void {
+   pageModules.add(path)
+   if (!existsSync(join(app, path))) copy(path)
+   const source = readFileSync(join(root, path), 'utf8')
+-  for (const match of source.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*(['"])(\.{1,2}\/[^'"\n]+|@harness\/[^'"\n]+)\1/g)) {
++  for (const match of source.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*(['"])(\.{1,2}\/[^'"\n]+|@buddy\/[^'"\n]+)\1/g)) {
+     const specifier = match[2]!
+     if (specifier.startsWith('@buddy/')) {
+-      const [, name, subpath] = /^@harness\/([^/]+)(\/.+)?$/.exec(specifier)!
++      const [, name, subpath] = /^@buddy\/([^/]+)(\/.+)?$/.exec(specifier)!
+       const entry = manifestOf(join(root, 'packages', name!)).exports?.[subpath ? `.${subpath}` : '.']
+       if (!entry || subpath) throw new Error(`${path} imports ${specifier}, which the installed app cannot find.`)
+       workspaces.add(name!)
+@@ -153,7 +153,7 @@ for (const path of sourceFiles('resources', 'config')) {
+ // Workspace packages are links in a checkout. A bundle cannot rely on links
+ // surviving the copy, so each one re-exports the real file.
+ for (const name of workspaces) {
+-  const target = join(app, 'node_modules/@harness', name)
++  const target = join(app, 'node_modules/@buddy', name)
+   const entry = join(app, 'packages', name, manifestOf(join(root, 'packages', name)).exports!['.']!)
+   mkdirSync(target, { recursive: true })
+   writeFileSync(join(target, 'index.ts'), `export * from ${JSON.stringify(relative(target, entry))}\n`)
+@@ -206,7 +206,7 @@ for (const directory of found) {
+ 
+ const bundle = join(app, 'packages/server/bundle')
+ const built = await Bun.build({
+-  entrypoints: ['app/Desktop/main.ts', 'app/Desktop/buddy.ts', 'packages/drivers/src/claude-history-worker.ts', 'packages/drivers/src/chatgpt/token-helper.ts']
++  entrypoints: ['app/Desktop/main.ts', 'app/Desktop/buddy.ts', 'app/Desktop/prepare-pages.ts', 'packages/drivers/src/claude-history-worker.ts', 'packages/drivers/src/chatgpt/token-helper.ts']
+     .map(path => join(root, path)),
+   outdir: bundle,
+   target: 'bun',
+@@ -236,6 +236,17 @@ for (const [name, contents] of [[CLIENT_CODEC, await bundleClientCodec()], [HIGH
+   writeFileSync(join(bundle, name), contents)
+ }
+ 
++// The first page a new install opens is as quick as the ones after it. Its data
++// folder is a scratch one, and the environment is what the launcher leaves the app.
++const pages = join(output, 'pages')
++const { HOME = '', PATH = '', TMPDIR = '' } = process.env
++const prepared = Bun.spawnSync([process.execPath, '--config=/dev/null', '--no-env-file', join(bundle, 'prepare-pages.js'), join(app, 'storage/pages')], {
++  cwd: app, env: { HOME, PATH, TMPDIR, BUDDY_DATA_DIR: pages, HARNESS_DATA_DIR: pages }, stderr: 'pipe',
++})
++if (prepared.exitCode !== 0) throw new Error(`The app's pages could not be compiled:\n${prepared.stderr.toString().slice(-2000)}`)
++rmSync(pages, { recursive: true, force: true })
++rmSync(join(bundle, 'prepare-pages.js'))
++
+ writeFileSync(join(output, 'bun'), `#!/bin/sh
+ # Run the app's own executable as Bun.
+ BUN_BE_BUN=1 exec "$(dirname "$0")/../MacOS/Buddy" --config=/dev/null --no-env-file "$@"
