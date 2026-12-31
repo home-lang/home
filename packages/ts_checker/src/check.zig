@@ -236632,6 +236632,11 @@ pub const Checker = struct {
 
     fn checkIntersectionExcessProperties(self: *Checker, init_node: NodeId, declared_t: TypeId) CheckError!void {
         if (!self.intersectionHasConstrainedNamedMembers(declared_t)) return;
+        // A type parameter may bring any property, so nothing is excess
+        // (tsgo `isExcessPropertyCheckTarget` needs every member to be one).
+        for (self.interner.intersectionMembers(declared_t)) |member| {
+            if (self.interner.isDirectTypeParameter(member)) return;
+        }
         const props = hir_mod.objectLiteralProps(self.hir, init_node);
         for (props) |p| {
             if (self.hir.kindOf(p) != .object_property) continue;
