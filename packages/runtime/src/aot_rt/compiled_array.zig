@@ -112,10 +112,58 @@ pub const ElementKind = packed struct(u16) {
         return kind;
     }
 
+    /// The element `raw` at `index` as a JavaScript value.
+    pub fn boxed(self: ElementKind, index: usize, raw: u64) nb.Value {
+        const p: *anyopaque = if (self.depth > 0)
+            @constCast(pointer(PackedArray, raw) orelse return emptyOr(raw))
+        else switch (self.leafAt(index, raw)) {
+            .int => return .fromNumber(@floatFromInt(@as(i64, @bitCast(raw)))),
+            .float => return .fromNumber(@bitCast(raw)),
+            .boolean => return .fromBool(raw != 0),
+            .boxed => return .fromBits(raw),
+            .string => return .fromStringPtr(@constCast(pointer(anyopaque, raw) orelse return emptyOr(raw))),
+            .object => return .fromObjectPtr(@constCast(pointer(anyopaque, raw) orelse return emptyOr(raw))),
+        };
+        const arr: *PackedArray = @ptrCast(@alignCast(p));
+        arr.info.describe(self.inner());
+        return .fromArrayPtr(arr);
+    }
+
+    fn emptyOr(raw: u64) nb.Value {
+        return if (raw == 0) .undefinedVal() else .fromBits(raw);
+    }
+
     /// What the element `raw` at `index` is. `null` and `undefined` are boxed, also among pointers.
     fn leafAt(self: ElementKind, index: usize, raw: u64) Leaf {
         const leaf = if (self.pair and index == 0) .string else self.leaf;
         return if ((leaf == .string or leaf == .object) and raw >> 48 != 0) .boxed else leaf;
+    }
+};
+
+/// What the runtime knows about an array. Compiled code only reads the fields before it.
+pub const Info = packed struct(u64) {
+    kind: ElementKind = .{},
+    /// Whether `kind` was set. The elements are boxed values otherwise.
+    is_described: bool = false,
+    /// The length never changes: this is a typed array.
+    fixed: bool = false,
+    reserved: u14 = 0,
+    mark: u32 = expected_mark,
+
+    const expected_mark: u32 = 0xA44A_7E1D;
+
+    /// Whether the memory this was read from really is the header of an array.
+    pub fn isValid(self: Info) bool {
+        return self.mark == expected_mark and self.reserved == 0;
+    }
+
+    pub fn describe(self: *Info, kind: ElementKind) void {
+        self.kind = kind;
+        self.is_described = true;
+    }
+
+    pub fn elements(self: Info) ElementKind {
+        return if (self.is_described) self.kind else .{ .leaf = .boxed };
     }
 };
 
@@ -139,21 +187,20 @@ fn appendFloat(allocator: Allocator, out: *Text, v: f64) !void {
     try out.appendSlice(allocator, cs.formatJsF64Into(&buf, v, false) orelse "0");
 }
 
-fn boxedText(allocator: Allocator, v: nb.Value) Allocator.Error![]u8 {
-    return abi.formatValueAlloc(allocator, v) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => allocator.dupe(u8, "[Circular]"),
-    };
-}
-
 // ---- join ----
 
 /// `Array.prototype.join`.
 pub fn join(allocator: Allocator, out: *Text, arr: *const PackedArray, kind: ElementKind, separator: []const u8) Allocator.Error!void {
+    return joinDepth(allocator, out, arr, kind, separator, 0);
+}
+
+fn joinDepth(allocator: Allocator, out: *Text, arr: *const PackedArray, kind: ElementKind, separator: []const u8, depth: usize) Allocator.Error!void {
+    // An array can contain itself, which JavaScript leaves out.
+    if (depth >= 32) return;
     for (slots(arr), 0..) |raw, i| {
         if (i > 0) try out.appendSlice(allocator, separator);
         if (kind.depth > 0) {
-            if (pointer(PackedArray, raw)) |nested| try join(allocator, out, nested, kind.inner(), ",");
+            if (pointer(PackedArray, raw)) |nested| try joinDepth(allocator, out, nested, kind.inner(), ",", depth + 1);
             continue;
         }
         switch (kind.leafAt(i, raw)) {
@@ -163,11 +210,19 @@ pub fn join(allocator: Allocator, out: *Text, arr: *const PackedArray, kind: Ele
             .boolean => try out.appendSlice(allocator, if (raw != 0) "true" else "false"),
             .object => if (raw != 0) try out.appendSlice(allocator, "[object Object]"),
             .boxed => {
-                const v = nb.Value.fromBits(raw);
-                if (v.tag() == .undefined or v.tag() == .null) continue;
-                const text = try boxedText(allocator, v);
-                defer allocator.free(text);
-                try out.appendSlice(allocator, text);
+                const v = abi.boxedValue(raw);
+                if (v.isNumber()) {
+                    try appendFloat(allocator, out, v.asNumber());
+                    continue;
+                }
+                switch (v.tag() orelse .undefined) {
+                    .undefined, .null => {},
+                    .array => {
+                        const nested = v.asPtr(PackedArray);
+                        try joinDepth(allocator, out, nested, nested.info.elements(), ",", depth + 1);
+                    },
+                    else => if (abi.__home_rt_nanbox_to_str(v.bits())) |s| try out.appendSlice(allocator, s.slice()),
+                }
             },
         }
     }
@@ -221,10 +276,22 @@ pub fn inspect(allocator: Allocator, out: *Text, arr: *const PackedArray, kind: 
     try out.appendSlice(allocator, try printer.array(arr, kind, 0));
 }
 
+/// The same for a boxed value. Strings are in quotes, as they are inside of objects.
+pub fn inspectValue(allocator: Allocator, out: *Text, v: nb.Value) Allocator.Error!void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var printer: Printer = .{ .arena = arena.allocator() };
+    try out.appendSlice(allocator, try printer.value(.{ .key = "", .value = v }, 0));
+}
+
 const Printer = struct {
     arena: Allocator,
-    /// One more than the level of the array that was laid out last.
+    /// One more than the level of the array or object that was laid out last.
     current_depth: usize = 0,
+    /// The arrays and objects that are being laid out.
+    seen: std.ArrayListUnmanaged(usize) = .empty,
+    /// Those of them that contain themselves, in the order that was found out.
+    circular: std.ArrayListUnmanaged(usize) = .empty,
 
     const break_length = 80;
     const compact = 3;
@@ -234,12 +301,14 @@ const Printer = struct {
     const group_from = 7;
 
     fn array(self: *Printer, arr: *const PackedArray, kind: ElementKind, level: usize) Allocator.Error![]const u8 {
+        if (try self.circularText(@intFromPtr(arr))) |text| return text;
         const all = slots(arr);
         const typed = if (kind.depth == 0) kind.typed else .none;
         const open = if (typed == .none) "[" else try std.fmt.allocPrint(self.arena, "{s}({d}) [", .{ typed.className(), all.len });
         if (all.len == 0) return std.mem.concat(self.arena, u8, &.{ open, "]" });
         if (level > max_level) return std.fmt.allocPrint(self.arena, "[{s}]", .{typed.className()});
 
+        try self.seen.append(self.arena, @intFromPtr(arr));
         self.current_depth = level + 1;
         const shown = @min(all.len, max_elements);
         var entries: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -254,14 +323,82 @@ const Printer = struct {
             try self.columns(entries.items, shown, indentation, kind.depth == 0 and allNumbers(all, kind))
         else
             entries.items;
-        if (self.current_depth - (level + 1) < compact and lines.len == entries.items.len) one_line: {
-            var total = 2 * lines.len + indentation + open.len + 10;
+        _ = self.seen.pop();
+        return self.layout(@intFromPtr(arr), open, "]", lines, lines.len == entries.items.len, level);
+    }
+
+    fn object(self: *Printer, obj: *const cs.AotObjectHeader, level: usize) Allocator.Error![]const u8 {
+        // Maps and other objects of the runtime have a layout of their own.
+        if (!abi.isCompiledObject(@intFromPtr(obj))) return "[Object]";
+        if (try self.circularText(@intFromPtr(obj))) |text| return text;
+        const name = abi.className(obj);
+        const open = if (name.len == 0) "{" else try std.fmt.allocPrint(self.arena, "{s} {{", .{name});
+        const properties = try abi.ownProperties(self.arena, obj);
+        if (properties.len == 0) return std.mem.concat(self.arena, u8, &.{ open, "}" });
+        if (level > max_level) return std.fmt.allocPrint(self.arena, "[{s}]", .{if (name.len == 0) "Object" else name});
+
+        try self.seen.append(self.arena, @intFromPtr(obj));
+        self.current_depth = level + 1;
+        const lines = try self.arena.alloc([]const u8, properties.len);
+        for (lines, properties) |*line, property| {
+            const key = if (isPlainKey(property.key)) property.key else try self.quote(property.key);
+            line.* = try std.mem.concat(self.arena, u8, &.{ key, ": ", try self.value(property, level + 1) });
+        }
+        _ = self.seen.pop();
+        return self.layout(@intFromPtr(obj), open, "}", lines, true, level);
+    }
+
+    fn isPlainKey(key: []const u8) bool {
+        for (key, 0..) |c, i| {
+            if (!std.ascii.isAlphabetic(c) and c != '_' and (i == 0 or !std.ascii.isDigit(c))) return false;
+        }
+        return key.len > 0;
+    }
+
+    fn value(self: *Printer, property: abi.Property, level: usize) Allocator.Error![]const u8 {
+        const v = abi.boxedValue(property.value.bits());
+        var text: Text = .empty;
+        if (v.isNumber()) {
+            try self.number(&text, v.asNumber());
+            return text.items;
+        }
+        return switch (v.tag() orelse .undefined) {
+            .undefined => "undefined",
+            .null => "null",
+            .boolean => if (v.asBool()) "true" else "false",
+            .string => self.string(if (abi.__home_rt_nanbox_to_str(v.bits())) |s| s.slice() else "", 2 * level),
+            .object => self.object(v.asPtr(cs.AotObjectHeader), level),
+            .array => self.array(v.asPtr(PackedArray), property.elements orelse v.asPtr(PackedArray).info.elements(), level),
+            .closure => if (property.key.len == 0) "[Function (anonymous)]" else std.fmt.allocPrint(self.arena, "[Function: {s}]", .{property.key}),
+        };
+    }
+
+    /// What stands for an array or object inside of itself.
+    fn circularText(self: *Printer, addr: usize) !?[]const u8 {
+        if (std.mem.indexOfScalar(usize, self.seen.items, addr) == null) return null;
+        const at = std.mem.indexOfScalar(usize, self.circular.items, addr) orelse blk: {
+            try self.circular.append(self.arena, addr);
+            break :blk self.circular.items.len - 1;
+        };
+        return try std.fmt.allocPrint(self.arena, "[Circular *{d}]", .{at + 1});
+    }
+
+    /// `reduceToSingleString`: put the entries on one line when that is short enough.
+    fn layout(self: *Printer, addr: usize, bare_open: []const u8, close: []const u8, lines: []const []const u8, may_join: bool, level: usize) ![]const u8 {
+        const indentation = 2 * level;
+        const open = if (std.mem.indexOfScalar(usize, self.circular.items, addr)) |at|
+            try std.fmt.allocPrint(self.arena, "<ref *{d}> {s}", .{ at + 1, bare_open })
+        else
+            bare_open;
+        if (self.current_depth - (level + 1) < compact and may_join) one_line: {
+            // The space after a reference is not counted.
+            var total = 2 * lines.len + indentation + open.len + 10 - @intFromBool(open.len != bare_open.len);
             for (lines) |line| {
                 if (std.mem.indexOfScalar(u8, line, '\n') != null) break :one_line;
                 total += width(line);
             }
             if (total > break_length) break :one_line;
-            return std.mem.concat(self.arena, u8, &.{ open, " ", try std.mem.join(self.arena, ", ", lines), " ]" });
+            return std.mem.concat(self.arena, u8, &.{ open, " ", try std.mem.join(self.arena, ", ", lines), " ", close });
         }
         var text: Text = .empty;
         try text.appendSlice(self.arena, open);
@@ -272,7 +409,7 @@ const Printer = struct {
         }
         try text.append(self.arena, '\n');
         try text.appendNTimes(self.arena, ' ', indentation);
-        try text.append(self.arena, ']');
+        try text.appendSlice(self.arena, close);
         return text.items;
     }
 
@@ -283,19 +420,12 @@ const Printer = struct {
         }
         var text: Text = .empty;
         switch (kind.leafAt(index, raw)) {
-            .int, .object => try appendInt(self.arena, &text, raw),
+            .int => try appendInt(self.arena, &text, raw),
+            .object => return if (pointer(cs.AotObjectHeader, raw)) |obj| self.object(obj, level) else "undefined",
             .float => try self.number(&text, @bitCast(raw)),
             .string => return if (pointer(SimpleStr, raw)) |s| self.string(s.slice(), 2 * level) else "undefined",
             .boolean => return if (raw != 0) "true" else "false",
-            .boxed => {
-                const v = nb.Value.fromBits(raw);
-                if (v.isNumber()) {
-                    try self.number(&text, v.asNumber());
-                } else {
-                    const plain = try boxedText(self.arena, v);
-                    return if (v.tag() == .string) self.string(plain, 2 * level) else plain;
-                }
-            },
+            .boxed => return self.value(.{ .key = "", .value = .fromBits(raw) }, level),
         }
         return text.items;
     }
@@ -475,4 +605,16 @@ test "nested arrays print, join and stringify like Node.js" {
         \\]
     );
     try testing.expectEqual(nested, ElementKind.fromCode(nested.code()));
+
+    // An array that nothing described holds boxed values.
+    var mixed_slots = [_]u64{ nb.Value.fromNumber(1.5).bits(), nb.Value.fromBool(true).bits(), nb.Value.nullVal().bits() };
+    const mixed: PackedArray = .{ .data = &mixed_slots, .len = 3, .cap = 3 };
+    try testing.expect(mixed.info.isValid());
+    try Check.run(inspect, .{ &mixed, mixed.info.elements() }, "[ 1.5, true, null ]");
+    try Check.run(join, .{ &mixed, mixed.info.elements(), "-" }, "1.5-true-");
+    try Check.run(json, .{ &mixed, mixed.info.elements(), 0 }, "[1.5,true,null]");
+    // One that contains itself is only printed once.
+    var loop: PackedArray = .{ .data = &mixed_slots, .len = 2, .cap = 3 };
+    mixed_slots[1] = nb.Value.fromArrayPtr(&loop).bits();
+    try Check.run(inspect, .{ &loop, loop.info.elements() }, "<ref *1> [ 1.5, [Circular *1] ]");
 }

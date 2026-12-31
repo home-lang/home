@@ -896,8 +896,13 @@ fn inferFieldKindFromHir(hir: *const Hir, sint: *const StringInterner, init_node
         },
         .literal_bool => .bool_val,
         .literal_string, .template_literal => .js_string,
-        .array_literal, .array_type => .js_array,
+        .array_literal, .array_type, .tuple_type => .js_array,
         .object_literal => .aot_obj,
+        .call_expr => blk: {
+            const callee = hir_mod.callOf(hir, init_node).callee;
+            if (callee == hir_mod.none_node_id or hir.kindOf(callee) != .identifier) break :blk .nanbox;
+            break :blk if (std.mem.eql(u8, sint.get(hir_mod.identifierOf(hir, callee).name), "Array")) .js_array else .nanbox;
+        },
         .new_expr => blk: {
             const callee = hir_mod.callOf(hir, init_node).callee;
             if (callee == hir_mod.none_node_id or hir.kindOf(callee) != .identifier) break :blk .aot_obj;

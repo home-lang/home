@@ -48,6 +48,13 @@ pub const Type = union(enum) {
     literal: []const Field,
     /// A function, by its result.
     function: *const Type,
+    /// An element of an array whose elements do not all have the same representation, such as
+    /// `(string | number)[]`. Such arrays hold boxed values.
+    mixed,
+    /// An array with a type for every element, which do not all have the same representation.
+    tuple: []const Type,
+    /// A `Map`, by its key and its value.
+    map: *const [2]Type,
 
     pub fn eql(a: Type, b: Type) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
@@ -57,6 +64,10 @@ pub const Type = union(enum) {
             .array => |elem| elem.eql(b.array.*),
             .maybe => |inner| inner.eql(b.maybe.*),
             .function => |result| result.eql(b.function.*),
+            .map => |types| types[0].eql(b.map[0]) and types[1].eql(b.map[1]),
+            .tuple => |types| types.len == b.tuple.len and for (types, b.tuple) |x, y| {
+                if (!x.eql(y)) break false;
+            } else true,
             .declared => |d| d.mod == b.declared.mod and d.node == b.declared.node,
             .literal => |fields| blk: {
                 if (fields.len != b.literal.len) break :blk false;
@@ -78,7 +89,53 @@ pub const Type = union(enum) {
     pub fn element(self: Type) Type {
         const t = self.present();
         if (t == .typed) return .number;
+        if (t == .tuple) return .mixed;
         return if (t == .array and t.array.* != .opaque_element) t.array.* else .unknown;
+    }
+
+    /// The type of the element at `index`, or `unknown`.
+    pub fn at(self: Type, index: usize) Type {
+        const t = self.present();
+        if (t != .tuple) return t.element();
+        return if (index < t.tuple.len) t.tuple[index] else .nothing;
+    }
+
+    /// Whether this is an array that holds boxed values.
+    pub fn holdsMixed(self: Type) bool {
+        return self.element() == .mixed;
+    }
+
+    /// What tells apart the representations of values. `null` for a type that is not known.
+    const Category = enum { empty, number, string, boolean, object, array, function, map, mixed };
+
+    fn category(self: Type) ?Category {
+        return switch (self) {
+            .nothing => .empty,
+            .number => .number,
+            .string => .string,
+            .boolean => .boolean,
+            .class, .declared, .literal => .object,
+            .array, .typed, .tuple => .array,
+            .function => .function,
+            .map => .map,
+            .mixed => .mixed,
+            .maybe => |inner| switch (inner.category() orelse return null) {
+                .number, .boolean => .mixed,
+                else => |c| c,
+            },
+            .unknown, .pending, .opaque_element => null,
+        };
+    }
+
+    /// Whether an array with elements of both types has to hold them boxed. `null` and `undefined`
+    /// are boxed anyway, so they go with pointers.
+    fn mixesWith(a: Type, b: Type) bool {
+        const x = a.category() orelse return false;
+        const y = b.category() orelse return false;
+        if (x == .mixed or y == .mixed) return true;
+        if (x == y) return x == .empty;
+        const other = if (x == .empty) y else if (y == .empty) x else return true;
+        return other == .number or other == .boolean;
     }
 
     /// Whether this is an array of numbers, or of arrays that end in numbers.
@@ -129,6 +186,8 @@ pub const StaticTypes = struct {
     expected_types: std.AutoHashMap(Key, TypeNode),
     /// The type of every parameter of a function literal given to an array method such as `sort`.
     expected_elements: std.AutoHashMap(Key, Type),
+    /// The type of an array literal, where its place needs one that holds boxed values.
+    expected_arrays: std.AutoHashMap(Key, Type),
 
     const DeclMap = std.StringHashMap(?TypeNode);
     const Key = struct { module: mg.ModuleId, node: NodeId };
@@ -146,6 +205,7 @@ pub const StaticTypes = struct {
             .variable_types = std.AutoHashMap(Key, Type).init(allocator),
             .expected_types = std.AutoHashMap(Key, TypeNode).init(allocator),
             .expected_elements = std.AutoHashMap(Key, Type).init(allocator),
+            .expected_arrays = std.AutoHashMap(Key, Type).init(allocator),
         };
         errdefer self.deinit();
         for (graph.init_order.items) |mod_id| {
@@ -196,6 +256,16 @@ pub const StaticTypes = struct {
                     const vp = hir_mod.varDeclOf(hir, id);
                     try self.expect(mod, vp.init, .{ .mod = mod, .node = vp.type_annotation });
                 },
+                .object_property => {
+                    const op = hir_mod.objectPropertyOf(hir, id);
+                    if (op.type_annotation != none and !op.is_method) try self.expect(mod, op.value, .{ .mod = mod, .node = op.type_annotation });
+                },
+                .fn_decl, .fn_expr, .arrow_fn => {
+                    const fp = hir_mod.fnDeclOf(hir, id);
+                    if (fp.return_type == none or fp.body == none) continue;
+                    const result: TypeNode = .{ .mod = mod, .node = fp.return_type };
+                    if (hir.kindOf(fp.body) == .block_stmt) try self.expectReturns(mod, fp.body, result, 0) else try self.expect(mod, fp.body, result);
+                },
                 .call_expr, .new_expr => {
                     const name = lower.identText(hir, &mod.sint, hir_mod.callOf(hir, id).callee) orelse continue;
                     const decl = (if (hir.kindOf(id) == .new_expr) self.constructorOf(name) else self.functions.get(name) orelse null) orelse continue;
@@ -212,7 +282,43 @@ pub const StaticTypes = struct {
         }
     }
 
+    /// `expect` for the values returned by the statement `id`.
+    fn expectReturns(self: *StaticTypes, mod: *const mg.LoadedModule, id: NodeId, result: TypeNode, depth: u8) Error!void {
+        const hir = &mod.hir;
+        if (id == none or depth > 64) return;
+        switch (hir.kindOf(id)) {
+            .return_stmt => try self.expect(mod, hir_mod.returnOf(hir, id).value, result),
+            .block_stmt => for (hir_mod.blockStmts(hir, id)) |s| try self.expectReturns(mod, s, result, depth + 1),
+            .if_stmt => {
+                const p = hir_mod.ifOf(hir, id);
+                try self.expectReturns(mod, p.then_branch, result, depth + 1);
+                try self.expectReturns(mod, p.else_branch, result, depth + 1);
+            },
+            .for_stmt => try self.expectReturns(mod, hir_mod.forStmtOf(hir, id).body, result, depth + 1),
+            .while_stmt, .do_while_stmt => try self.expectReturns(mod, hir_mod.whileOf(hir, id).body, result, depth + 1),
+            .for_of_stmt, .for_in_stmt => try self.expectReturns(mod, hir_mod.forInOf(hir, id).body, result, depth + 1),
+            .labeled_stmt => try self.expectReturns(mod, hir_mod.labeledStmtOf(hir, id).body, result, depth + 1),
+            .try_stmt => {
+                const p = hir_mod.tryOf(hir, id);
+                for ([_]NodeId{ p.block, p.catch_block, p.finally_block }) |b| try self.expectReturns(mod, b, result, depth + 1);
+            },
+            .switch_stmt => {
+                const p = hir_mod.switchOf(hir, id);
+                for (hir.childSlice(p.cases_start, p.cases_len)) |cid| {
+                    const cp = hir_mod.switchCaseOf(hir, cid);
+                    for (hir.childSlice(cp.stmts_start, cp.stmts_len)) |s| try self.expectReturns(mod, s, result, depth + 1);
+                }
+            },
+            else => {},
+        }
+    }
+
     fn expect(self: *StaticTypes, mod: *const mg.LoadedModule, value: NodeId, annotation: TypeNode) Error!void {
+        if (value == none or annotation.node == none) return;
+        switch (mod.hir.kindOf(value)) {
+            .array_literal, .object_literal => return self.expectLiteral(mod, value, try self.fromNode(annotation.mod, annotation.node), 0),
+            else => {},
+        }
         if (!isFunction(&mod.hir, value)) return;
         var t = annotation;
         var depth: u8 = 0;
@@ -227,6 +333,32 @@ pub const StaticTypes = struct {
                 },
                 else => return,
             }
+        }
+    }
+
+    /// Tell the array literals in `value` which of them are assigned to arrays of boxed values.
+    fn expectLiteral(self: *StaticTypes, mod: *const mg.LoadedModule, value: NodeId, given: Type, depth: u8) Error!void {
+        const hir = &mod.hir;
+        const t = given.present();
+        if (value == none or t == .unknown or depth > 32) return;
+        switch (hir.kindOf(value)) {
+            .array_literal => {
+                if (t != .array and t != .tuple) return;
+                if (t.holdsMixed()) try self.expected_arrays.put(.{ .module = mod.id, .node = value }, t);
+                const p = hir_mod.arrayLiteralOf(hir, value);
+                for (hir.childSlice(p.elements_start, p.elements_len), 0..) |e, i| try self.expectLiteral(mod, e, t.at(i), depth + 1);
+            },
+            .object_literal => {
+                const p = hir_mod.objectLiteralOf(hir, value);
+                for (hir.childSlice(p.props_start, p.props_len)) |prop| {
+                    if (hir.kindOf(prop) != .object_property) continue;
+                    const op = hir_mod.objectPropertyOf(hir, prop);
+                    if (op.is_computed or op.is_method) continue;
+                    const name = lower.identText(hir, &mod.sint, op.key) orelse continue;
+                    try self.expectLiteral(mod, op.value, try self.member(t, name), depth + 1);
+                }
+            },
+            else => {},
         }
     }
 
@@ -258,6 +390,7 @@ pub const StaticTypes = struct {
         self.variable_types.deinit();
         self.expected_types.deinit();
         self.expected_elements.deinit();
+        self.expected_arrays.deinit();
         self.arena.deinit();
     }
 
@@ -273,7 +406,7 @@ pub const StaticTypes = struct {
         return p;
     }
 
-    fn arrayOf(self: *StaticTypes, elem: Type) Error!Type {
+    pub fn arrayOf(self: *StaticTypes, elem: Type) Error!Type {
         return .{ .array = try self.box(elem) };
     }
 
@@ -298,8 +431,23 @@ pub const StaticTypes = struct {
             .tuple_type => {
                 const p = hir_mod.tupleTypeOf(hir, id);
                 const elements = hir.childSlice(p.elements_start, p.elements_len);
-                for (elements) |e| if (try self.fromNodeDepth(mod, e, depth + 1) != .number) return .unknown;
-                return if (elements.len > 0) self.arrayOf(.number) else .unknown;
+                if (elements.len == 0) return .unknown;
+                const types = try self.arena.allocator().alloc(Type, elements.len);
+                var mixes = false;
+                var same = true;
+                for (types, elements, 0..) |*t, e, i| {
+                    // Optional, named and rest elements are not modeled.
+                    t.* = try self.fromNodeDepth(mod, e, depth + 1);
+                    if (t.* == .unknown and self.isMixedUnion(mod, e, depth)) t.* = .mixed;
+                    if (t.category() == null) return .unknown;
+                    if (t.category().? == .mixed) mixes = true;
+                    for (types[0..i]) |other| if (t.mixesWith(other)) {
+                        mixes = true;
+                    };
+                    if (!t.eql(types[0])) same = false;
+                }
+                if (mixes) return .{ .tuple = types };
+                return if (same) self.arrayOf(types[0]) else .unknown;
             },
             .union_type => {
                 var inner: ?Type = null;
@@ -327,13 +475,56 @@ pub const StaticTypes = struct {
             return self.annotatedArray(mod, args[0], depth);
         }
         if (self.sema.class_to_shape.get(name)) |sid| return .{ .class = sid };
+        if (args.len == 2 and std.mem.eql(u8, name, "Map") and !self.type_decls.contains(name)) {
+            return self.mapOf(try self.annotatedElement(mod, args[0], depth), try self.annotatedElement(mod, args[1], depth));
+        }
         const decl = (self.type_decls.get(name) orelse return if (TypedKind.fromName(name)) |kind| .{ .typed = kind } else .unknown) orelse return .unknown;
         if (decl.mod.hir.kindOf(decl.node) == .interface_decl) return .{ .declared = decl };
         return self.fromNodeDepth(decl.mod, hir_mod.typeAliasOf(&decl.mod.hir, decl.node).aliased, depth + 1);
     }
 
+    pub fn mapOf(self: *StaticTypes, key: Type, value: Type) Error!Type {
+        const types = try self.arena.allocator().create([2]Type);
+        types.* = .{ key, value };
+        return .{ .map = types };
+    }
+
+    fn annotatedElement(self: *StaticTypes, mod: *const mg.LoadedModule, id: NodeId, depth: u8) Error!Type {
+        return self.fromNodeDepth(mod, id, depth + 1);
+    }
+
+    /// Whether `id` is a union of types that are represented differently.
+    pub fn isMixedUnion(self: *StaticTypes, mod: *const mg.LoadedModule, id: NodeId, depth: u8) bool {
+        if (id == none or depth > 32) return false;
+        const hir = &mod.hir;
+        if (hir.kindOf(id) == .type_ref) {
+            const name = mod.sint.get(hir_mod.typeRefOf(hir, id).name);
+            const decl = (self.type_decls.get(name) orelse return false) orelse return false;
+            if (decl.mod.hir.kindOf(decl.node) != .type_alias_decl) return false;
+            return self.isMixedUnion(decl.mod, hir_mod.typeAliasOf(&decl.mod.hir, decl.node).aliased, depth + 1);
+        }
+        if (hir.kindOf(id) != .union_type) return false;
+        const members = hir_mod.unionTypeMembers(hir, id);
+        var mixes = false;
+        for (members, 0..) |m, i| {
+            if (self.isMixedUnion(mod, m, depth + 1)) {
+                mixes = true;
+                continue;
+            }
+            const t = self.fromNodeDepth(mod, m, depth + 1) catch return false;
+            if (t.category() == null) return false;
+            for (members[0..i]) |other| {
+                const o = self.fromNodeDepth(mod, other, depth + 1) catch return false;
+                if (t.mixesWith(o) and !(t == .nothing and o == .nothing)) mixes = true;
+            }
+        }
+        return mixes;
+    }
+
     fn annotatedArray(self: *StaticTypes, mod: *const mg.LoadedModule, element: NodeId, depth: u8) Error!Type {
         const t = try self.fromNodeDepth(mod, element, depth + 1);
+        if (t == .unknown and self.isMixedUnion(mod, element, depth + 1)) return self.arrayOf(.mixed);
+        if (t.category()) |c| if (c == .mixed) return self.arrayOf(.mixed);
         return self.arrayOf(if (t == .unknown) .opaque_element else t);
     }
 
@@ -360,7 +551,8 @@ pub const StaticTypes = struct {
 
     pub fn member(self: *StaticTypes, object: Type, name: []const u8) Error!Type {
         return switch (object.present()) {
-            .string, .array, .typed => if (std.mem.eql(u8, name, "length")) .number else .unknown,
+            .string, .array, .typed, .tuple => if (std.mem.eql(u8, name, "length")) .number else .unknown,
+            .map => if (std.mem.eql(u8, name, "size")) .number else .unknown,
             .class => |sid| self.classMember(sid, name),
             .declared => |decl| self.declaredMember(decl, name, 0),
             .literal => |fields| literalField(fields, name) orelse .unknown,
@@ -656,10 +848,10 @@ pub const StaticTypes = struct {
             if (elems[i] == none or hir.kindOf(elems[i]) != .parameter) continue;
             var pp = hir_mod.parameterOf(hir, elems[i]);
             if (pp.flags.is_rest) {
-                try self.bind(scope, names, pp.name, if (kind == .array_pattern) t else .unknown);
+                try self.bind(scope, names, pp.name, if (kind == .array_pattern) try self.withoutPositions(t) else .unknown);
                 continue;
             }
-            var part: Type = if (kind == .array_pattern) t.element() else .unknown;
+            var part: Type = if (kind == .array_pattern) t.at(i) else .unknown;
             if (kind == .object_pattern) {
                 const is_key = pp.flags.is_rename_binding_key or pp.flags.is_computed_binding_key;
                 const key = if (pp.name != none) pp.name else pp.default_value;
@@ -680,6 +872,10 @@ pub const StaticTypes = struct {
     /// The type a variable declaration gives its name.
     pub fn variableType(self: *StaticTypes, scope: *const Scope, vp: hir_mod.VarDeclPayload) Error!Type {
         if (vp.type_annotation != none) return self.fromNode(scope.mod, vp.type_annotation);
+        if (vp.name != none and scope.mod.hir.kindOf(vp.name) == .array_pattern and vp.init != none and scope.mod.hir.kindOf(vp.init) == .array_literal) {
+            const t = try self.literalTuple(scope, vp.init);
+            if (t != .unknown) return t;
+        }
         const t = settle(try self.typeOf(scope, vp.init));
         // `let x = null` says nothing about what is assigned later.
         return if (t == .nothing) .unknown else t;
@@ -758,6 +954,8 @@ pub const StaticTypes = struct {
             .new_expr => blk: {
                 const name = lower.identText(hir, sint, hir_mod.callOf(hir, id).callee) orelse break :blk .unknown;
                 if (self.sema.class_to_shape.get(name)) |sid| break :blk .{ .class = sid };
+                if (std.mem.eql(u8, name, "Map") and self.isGlobal(scope, name)) break :blk self.newMap(scope, id);
+                if (std.mem.eql(u8, name, "Array") and self.isGlobal(scope, name)) break :blk self.arrayCall(scope, hir_mod.callArgs(hir, id));
                 const kind = TypedKind.fromName(name) orelse break :blk .unknown;
                 break :blk if (self.isGlobal(scope, name)) .{ .typed = kind } else .unknown;
             },
@@ -795,6 +993,7 @@ pub const StaticTypes = struct {
                 const l = try self.typeOf(scope, p.lhs);
                 const r = try self.typeOf(scope, p.rhs);
                 if (p.op == .add and (l == .string or r == .string)) break :blk .string;
+                if (p.op == .add and (l == .mixed or r == .mixed)) break :blk .mixed;
                 if (l == .number and r == .number) break :blk .number;
                 break :blk if (l == .pending or r == .pending) .pending else .unknown;
             },
@@ -810,7 +1009,12 @@ pub const StaticTypes = struct {
             .element_access => blk: {
                 const p = hir_mod.elementOf(hir, id);
                 if (p.optional) break :blk .unknown;
-                break :blk elementOf(try self.typeOf(scope, p.object));
+                const t = try self.typeOf(scope, p.object);
+                if (t.present() == .tuple and hir.kindOf(p.index) == .literal_number) {
+                    const index = hir_mod.literalNumberOf(hir, p.index);
+                    if (index >= 0 and index < 1000 and @floor(index) == index) break :blk t.at(@intFromFloat(index));
+                }
+                break :blk elementOf(t);
             },
             .call_expr => self.callType(scope, id),
             else => .unknown,
@@ -819,6 +1023,8 @@ pub const StaticTypes = struct {
 
     /// What indexing or iterating over `t` gives.
     fn elementOf(t: Type) Type {
+        // `[key, value]`, which the places that iterate over a map take apart themselves.
+        if (t.present() == .map) return if (t.present().map[0].mixesWith(t.present().map[1])) .{ .tuple = t.present().map } else .unknown;
         return if (t.present() == .string) .string else t.element();
     }
 
@@ -831,18 +1037,110 @@ pub const StaticTypes = struct {
     /// with any other array next to it.
     fn arrayLiteral(self: *StaticTypes, scope: *const Scope, id: NodeId) Error!Type {
         const hir = &scope.mod.hir;
+        if (self.expected_arrays.get(.{ .module = scope.mod.id, .node = id })) |t| return t;
         const p = hir_mod.arrayLiteralOf(hir, id);
+        const elements = hir.childSlice(p.elements_start, p.elements_len);
+        const types = try self.arena.allocator().alloc(Type, elements.len);
         var elem: Type = .pending;
-        for (hir.childSlice(p.elements_start, p.elements_len)) |e| {
+        for (elements, types) |e, *t| {
             if (e == none) return self.arrayOf(.unknown);
-            const t = switch (hir.kindOf(e)) {
-                .spread => elementOf(try self.typeOf(scope, hir_mod.spreadOf(hir, e).expression)),
+            t.* = switch (hir.kindOf(e)) {
+                .spread => blk: {
+                    const source = try self.typeOf(scope, hir_mod.spreadOf(hir, e).expression);
+                    break :blk if (source.present() == .map) .unknown else elementOf(source);
+                },
                 .array_literal => try self.arrayLiteral(scope, e),
                 else => try self.typeOf(scope, e),
             };
-            elem = try self.join(elem, t);
+            elem = try self.join(elem, t.*);
+        }
+        if (elem == .unknown and elementsMix(types)) return self.arrayOf(.mixed);
+        if (elem == .nothing) return self.arrayOf(.mixed);
+        if (elem == .maybe and elem.category() == .mixed) return self.arrayOf(.mixed);
+        if (elem == .array and elem.array.* == .unknown) {
+            // Rows of different kinds, such as `[[1, "a"], [2]]`, have to agree on boxed elements.
+            for (types) |t| if (t.holdsMixed()) {
+                const row = try self.arrayOf(.mixed);
+                for (elements) |e| if (hir.kindOf(e) == .array_literal) {
+                    try self.expected_arrays.put(.{ .module = scope.mod.id, .node = e }, row);
+                };
+                return self.arrayOf(row);
+            };
         }
         return self.arrayOf(elem);
+    }
+
+    /// Whether elements of the types `types` are represented differently, and all types are known.
+    fn elementsMix(types: []const Type) bool {
+        var mixes = false;
+        for (types, 0..) |t, i| {
+            if (t == .pending) continue;
+            if (t.category() == null) return false;
+            for (types[0..i]) |other| if (t.mixesWith(other)) {
+                mixes = true;
+            };
+        }
+        return mixes;
+    }
+
+    /// The type of an array literal that is taken apart right away.
+    fn literalTuple(self: *StaticTypes, scope: *const Scope, id: NodeId) Error!Type {
+        const t = settle(try self.typeOf(scope, id));
+        if (t != .array or t.array.* != .mixed) return .unknown;
+        const hir = &scope.mod.hir;
+        const p = hir_mod.arrayLiteralOf(hir, id);
+        const elements = hir.childSlice(p.elements_start, p.elements_len);
+        const types = try self.arena.allocator().alloc(Type, elements.len);
+        for (types, elements) |*part, e| {
+            if (hir.kindOf(e) == .spread) return .unknown;
+            part.* = settle(try self.typeOf(scope, e));
+        }
+        return .{ .tuple = types };
+    }
+
+    /// A tuple as the array that its methods return.
+    pub fn withoutPositions(self: *StaticTypes, t: Type) Error!Type {
+        return if (t.present() == .tuple) self.arrayOf(.mixed) else t;
+    }
+
+    fn newMap(self: *StaticTypes, scope: *const Scope, id: NodeId) Error!Type {
+        const hir = &scope.mod.hir;
+        const type_args = hir_mod.callTypeArgs(hir, id);
+        if (type_args.len == 2) return self.mapOf(try self.annotatedElement(scope.mod, type_args[0], 0), try self.annotatedElement(scope.mod, type_args[1], 0));
+        const args = hir_mod.callArgs(hir, id);
+        if (args.len != 1) return .unknown;
+        if (hir.kindOf(args[0]) != .array_literal) {
+            const t = try self.typeOf(scope, args[0]);
+            return if (t == .map) t else .unknown;
+        }
+        var key: Type = .pending;
+        var value: Type = .pending;
+        const p = hir_mod.arrayLiteralOf(hir, args[0]);
+        for (hir.childSlice(p.elements_start, p.elements_len)) |pair| {
+            if (pair == none or hir.kindOf(pair) != .array_literal) return .unknown;
+            const pp = hir_mod.arrayLiteralOf(hir, pair);
+            const parts = hir.childSlice(pp.elements_start, pp.elements_len);
+            if (parts.len != 2 or parts[0] == none or parts[1] == none) return .unknown;
+            key = try self.join(key, try self.typeOf(scope, parts[0]));
+            value = try self.join(value, if (hir.kindOf(parts[1]) == .array_literal) try self.arrayLiteral(scope, parts[1]) else try self.typeOf(scope, parts[1]));
+        }
+        if (key == .pending) return .unknown;
+        return self.mapOf(settle(key), try self.settleElements(value));
+    }
+
+    /// The type of `Array(...)` and `new Array(...)`.
+    fn arrayCall(self: *StaticTypes, scope: *const Scope, args: []const NodeId) Error!Type {
+        const hir = &scope.mod.hir;
+        const types = try self.arena.allocator().alloc(Type, args.len);
+        var elem: Type = .pending;
+        for (types, args) |*t, a| {
+            if (hir.kindOf(a) == .spread) return .unknown;
+            t.* = settle(try self.typeOf(scope, a));
+            elem = try self.join(elem, t.*);
+        }
+        if (args.len == 1 and (elem == .number or elem == .unknown)) return self.arrayOf(.opaque_element);
+        if (elem == .unknown and elementsMix(types)) return self.arrayOf(.mixed);
+        return self.arrayOf(settle(elem));
     }
 
     fn settleElements(self: *StaticTypes, t: Type) Error!Type {
@@ -892,6 +1190,8 @@ pub const StaticTypes = struct {
             }
             return .unknown;
         }
+        // An array of boxed values is not one of anything else.
+        if (a.holdsMixed() and b.holdsMixed()) return self.arrayOf(.mixed);
         if (a == .array and b == .array) return self.arrayOf(try self.join(a.array.*, b.array.*));
         if (a == .literal and b == .literal) {
             var fields: std.ArrayListUnmanaged(Field) = .empty;
@@ -973,6 +1273,7 @@ pub const StaticTypes = struct {
         if (hir.kindOf(call.callee) != .member_access) {
             const name = lower.identText(hir, sint, call.callee) orelse "";
             if (name.len > 0 and self.isGlobal(scope, name)) {
+                if (std.mem.eql(u8, name, "Array")) return self.arrayCall(scope, args);
                 return conversions.get(name) orelse .unknown;
             }
             const callee = try self.typeOf(scope, call.callee);
@@ -996,8 +1297,19 @@ pub const StaticTypes = struct {
                 }
             }
         }
-        const object = (try self.typeOf(scope, mp.object)).present();
+        const object = try self.withoutPositions((try self.typeOf(scope, mp.object)).present());
         switch (object) {
+            .map => |types| {
+                const holds_pointers = switch (types[1].present()) {
+                    .array, .typed, .tuple, .class, .declared, .literal => true,
+                    else => false,
+                };
+                if (std.mem.eql(u8, name, "get") and holds_pointers) return .{ .maybe = try self.box(types[1].present()) };
+                if (std.mem.eql(u8, name, "getOrInsert") and holds_pointers) return types[1];
+                if (std.mem.eql(u8, name, "values") and holds_pointers) return self.arrayOf(types[1]);
+                if (std.mem.eql(u8, name, "set")) return object;
+                return if (std.mem.eql(u8, name, "has") or std.mem.eql(u8, name, "delete")) .boolean else .unknown;
+            },
             .string => {
                 if (std.mem.eql(u8, name, "split")) return self.arrayOf(.string);
                 return string_methods.get(name) orelse .unknown;
@@ -1008,6 +1320,10 @@ pub const StaticTypes = struct {
             .boolean => return if (std.mem.eql(u8, name, "toString")) .string else .unknown,
             .array, .typed => {
                 if (array_methods.get(name)) |t| return t;
+                if (object == .array and object.array.* == .opaque_element and args.len == 1 and std.mem.eql(u8, name, "fill")) {
+                    const t = settle(try self.typeOf(scope, args[0]));
+                    return self.arrayOf(if (t == .unknown) .opaque_element else if (t.category() == .empty) .mixed else t);
+                }
                 if (object == .typed and typed_array_methods.has(name)) return object;
                 if (same_array_methods.has(name)) return object;
                 if (element_methods.has(name)) return object.element();
@@ -1092,6 +1408,15 @@ test "StaticTypes infers results from annotations and bodies" {
         \\function filled(a: string, b = "-", c = a + b) { return c; }
         \\class D { s: string = "d"; up() { return this.s.toUpperCase(); } }
         \\function upper() { return new D().up(); }
+        \\function mixes() { return [1, "a"]; }
+        \\function united(xs: (string | number)[]) { return xs; }
+        \\function numbered(xs: (number | null)[]) { return xs; }
+        \\function linked(xs: (P | null)[]) { return xs; }
+        \\function pair(): [string, number] { return ["a", 1]; }
+        \\function second() { return pair()[1]; }
+        \\function twins(): [number, number] { return [1, 2]; }
+        \\function rows(m: Map<string, number[]>) { return m.get("a"); }
+        \\function sized() { return Array(3); }
     ;
     var graph = try mg.ModuleGraph.loadFromMemory(testing.allocator, "types.ts", src);
     defer graph.deinit();
@@ -1107,6 +1432,9 @@ test "StaticTypes infers results from annotations and bodies" {
         .{ "made", .literal },  .{ "made_w", .number },  .{ "either", .class },
         .{ "tagged", .string }, .{ "any_of", .unknown }, .{ "opt", .unknown },
         .{ "later", .unknown }, .{ "upper", .string },   .{ "filled", .string },
+        .{ "mixes", .array },   .{ "united", .array },   .{ "numbered", .array },
+        .{ "linked", .array },  .{ "pair", .tuple },     .{ "second", .number },
+        .{ "twins", .array },   .{ "rows", .maybe },     .{ "sized", .array },
     });
     const mod = &graph.modules.items[graph.init_order.items[0]];
     var seen: usize = 0;
@@ -1119,6 +1447,10 @@ test "StaticTypes infers results from annotations and bodies" {
             std.debug.print("result of {s}\n", .{name});
             return err;
         };
+        const holds_mixed = for ([_][]const u8{ "mixes", "united", "numbered", "pair" }) |mixed| {
+            if (std.mem.eql(u8, name, mixed)) break true;
+        } else false;
+        try testing.expectEqual(holds_mixed, t.holdsMixed());
         if (std.mem.eql(u8, name, "names")) try testing.expect(t.array.* == .string);
         if (std.mem.eql(u8, name, "either")) try testing.expectEqual(sema.class_to_shape.get("A").?, t.class);
     }

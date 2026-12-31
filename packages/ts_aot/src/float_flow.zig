@@ -163,7 +163,23 @@ pub const FloatFlow = struct {
     /// Whether reading an element of something of this type gives an f64.
     fn holdsFloats(self: *const FloatFlow, mod: *const mg.LoadedModule, annotation: NodeId) !bool {
         const t = (try self.types.fromNode(mod, annotation)).present();
-        return if (t == .typed) t.typed.isFloat() else self.float_arrays and t.holdsNumbers();
+        if (t == .typed) return t.typed.isFloat();
+        if (!self.float_arrays) return false;
+        if (t == .map) return for (t.map) |part| {
+            if (part == .number or part.present().holdsNumbers()) break true;
+        } else false;
+        return t.holdsNumbers();
+    }
+
+    /// Whether `id` is a `new Map<K, V>()` that holds f64.
+    fn isNumberMap(self: *const FloatFlow, u: *const Unit, id: NodeId) !bool {
+        const hir = &u.mod.hir;
+        if (!self.float_arrays or id == none or hir.kindOf(id) != .new_expr) return false;
+        for (hir_mod.callTypeArgs(hir, id)) |arg| {
+            const t = try self.types.fromNode(u.mod, arg);
+            if (t == .number or t.holdsNumbers()) return true;
+        }
+        return false;
     }
 
     /// Reading an array that holds f64 gives an f64: note the members and results that are one.
@@ -467,7 +483,7 @@ pub const FloatFlow = struct {
                     return;
                 }
                 try self.walk(u, vp.init);
-                try self.bind(u, vp.name, self.mayBeFraction(u, vp.init) or try self.holdsFloats(u.mod, vp.type_annotation));
+                try self.bind(u, vp.name, self.mayBeFraction(u, vp.init) or try self.holdsFloats(u.mod, vp.type_annotation) or try self.isNumberMap(u, vp.init));
                 // A later assignment can be what adds the fraction; that starts another round.
                 const name = lower.identText(hir, sint, vp.name) orelse return;
                 if (u.locals.contains(name) or self.float_vars.contains(name)) try self.float_decls.put(.{ .module = u.mod.id, .node = id }, {});

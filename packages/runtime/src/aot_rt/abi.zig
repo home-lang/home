@@ -694,6 +694,63 @@ pub export fn __home_rt_shape_field(shape_id: u64, slot: u64, kind: u64, name: ?
     }) catch return;
 }
 
+/// Class names by shape id. Objects without a class are not in it.
+var g_shape_names: std.ArrayListUnmanaged([]const u8) = .empty;
+
+pub export fn __home_rt_shape_name(shape_id: u64, name: ?*const SimpleStr) callconv(.c) void {
+    const text = std.heap.c_allocator.dupe(u8, (name orelse return).slice()) catch return;
+    const id = std.math.cast(usize, shape_id) orelse return;
+    while (g_shape_names.items.len <= id) g_shape_names.append(std.heap.c_allocator, "") catch return;
+    g_shape_names.items[id] = text;
+}
+
+pub fn className(obj: *const AotObjectHeader) []const u8 {
+    const id: usize = @intCast(obj.gc.word >> 32);
+    return if (id < g_shape_names.items.len) g_shape_names.items[id] else "";
+}
+
+/// Whether the cell at `addr`, which is in the heap, starts like a compiled object.
+pub fn isCompiledObject(addr: usize) bool {
+    const header = @as(*const nb.GcHeader, @ptrFromInt(addr)).*;
+    if (header.kind() != .aot_object) return false;
+    const size = header.sizeBytes();
+    return size > AotObjectHeader.SLOTS_OFFSET and size % 8 == 0;
+}
+
+/// Compiled code also keeps pointers to objects and arrays unboxed. Box one that comes without its
+/// type, and return any other value as it is.
+pub fn boxedValue(bits: u64) Value {
+    const v = Value.fromBits(bits);
+    if (bits >> 48 != 0 or bits < 4096 or bits & 7 != 0) return v;
+    const addr: usize = @intCast(bits);
+    if (g_nursery.contains(addr)) {
+        if (isCompiledObject(addr)) return Value.fromObjectPtr(@ptrFromInt(addr));
+        if (!g_nursery.contains(addr + @sizeOf(PackedArray) - 1)) return v;
+        const arr: *PackedArray = @ptrFromInt(addr);
+        return if (arr.info.isValid()) Value.fromArrayPtr(arr) else v;
+    }
+    return if (resolveAotObjectPtr(bits)) |obj| Value.fromObjectPtr(obj) else v;
+}
+
+pub const Property = struct { key: []const u8, value: Value, elements: ?arrays.ElementKind = null };
+
+/// The own properties of a compiled object, in the order they were added.
+pub fn ownProperties(allocator: std.mem.Allocator, obj: *const AotObjectHeader) std.mem.Allocator.Error![]const Property {
+    var out: std.ArrayListUnmanaged(Property) = .empty;
+    const id: usize = @intCast(obj.gc.word >> 32);
+    if (id != 0 and id < g_shape_fields.items.len) {
+        for (g_shape_fields.items[id].items) |f| {
+            try out.append(allocator, .{ .key = f.name, .value = readShapeField(obj, f), .elements = if (f.kind == .js_array) f.elements else null });
+        }
+    } else if (obj.shape) |sh| {
+        for (sh.fieldSlice()) |fd| try out.append(allocator, .{ .key = fd.name.slice(), .value = obj.getProperty(fd.name.slice()) });
+    }
+    if (obj.overflow) |ov| {
+        for (ov.entries.items) |entry| try out.append(allocator, .{ .key = entry.key, .value = entry.value });
+    }
+    return out.items;
+}
+
 fn findShapeField(obj: *const AotObjectHeader, key: []const u8) ?ShapeField {
     const id: usize = @intCast(obj.gc.word >> 32);
     if (id >= g_shape_fields.items.len) return null;
@@ -712,9 +769,12 @@ fn readShapeField(obj: *const AotObjectHeader, f: ShapeField) Value {
         .i64_val => Value.fromI64(@bitCast(raw)),
         .f64_val => Value.fromNumber(@bitCast(raw)),
         .bool_val => Value.fromBool(raw != 0),
-        .aot_obj => if (ptr) |p| Value.fromObjectPtr(p) else Value.undefinedVal(),
-        .js_string => if (ptr) |p| Value.fromStringPtr(p) else Value.undefinedVal(),
-        .js_array => if (ptr) |p| Value.fromArrayPtr(p) else Value.undefinedVal(),
+        // `null` and `undefined` are boxed, also among pointers.
+        .aot_obj, .js_string, .js_array => if (ptr) |p| switch (f.kind) {
+            .aot_obj => Value.fromObjectPtr(p),
+            .js_string => Value.fromStringPtr(p),
+            else => Value.fromArrayPtr(p),
+        } else if (raw != 0) Value.fromBits(raw) else Value.undefinedVal(),
     };
 }
 
@@ -754,12 +814,47 @@ pub export fn __home_rt_unbox_ptr(bits: u64) callconv(.c) u64 {
 /// Box a pointer to a cell of the type `tag` says; a null pointer is `undefined`.
 pub export fn __home_rt_box_ptr(ptr: ?*anyopaque, tag: u64) callconv(.c) u64 {
     const p = ptr orelse return Value.undefinedVal().bits();
+    // The place of a pointer can also hold a boxed `null` or `undefined`.
+    if (@intFromPtr(p) >> 48 != 0) return @intFromPtr(p);
     return switch (@as(nb.Tag, @enumFromInt(@as(u3, @intCast(tag))))) {
         .string => Value.fromStringPtr(p),
         .array => Value.fromArrayPtr(p),
         .closure => Value.fromClosurePtr(p),
         else => Value.fromObjectPtr(p),
     }.bits();
+}
+
+/// Box an array whose elements are what `elem_kind`, an `ElementKind`, says.
+pub export fn __home_rt_box_arr(arr_opt: ?*PackedArray, elem_kind: i64) callconv(.c) u64 {
+    const arr = arr_opt orelse return Value.undefinedVal().bits();
+    // The place of an array can also hold a boxed `null` or `undefined`.
+    const bits = @intFromPtr(arr);
+    if (bits >> 48 != 0) return bits;
+    arr.info.describe(.fromCode(elem_kind));
+    return Value.fromArrayPtr(arr).bits();
+}
+
+/// Box an object or array whose type is only known when the program runs.
+pub export fn __home_rt_box_any(bits: u64) callconv(.c) u64 {
+    return boxedValue(bits).bits();
+}
+
+/// A copy of an array that holds its elements, which are what `elem_kind` says, as boxed values.
+pub export fn __home_rt_packed_arr_box(arr_opt: ?*const PackedArray, elem_kind: i64) callconv(.c) ?*PackedArray {
+    const arr = arr_opt orelse return null;
+    if (@intFromPtr(arr) >> 48 != 0) return @constCast(arr);
+    const out = __home_rt_packed_arr_clone(arr) orelse return null;
+    const data = out.data orelse return out;
+    const kind = arrays.ElementKind.fromCode(elem_kind);
+    for (data[0..@intCast(out.len)], 0..) |*slot, i| slot.* = kind.boxed(i, slot.*).bits();
+    return out;
+}
+
+/// Give a new typed array its fixed length.
+pub export fn __home_rt_packed_arr_seal(arr_opt: ?*PackedArray) callconv(.c) ?*PackedArray {
+    const arr = arr_opt orelse return null;
+    if (@intFromPtr(arr) >> 48 == 0) arr.info.fixed = true;
+    return arr;
 }
 
 /// Standalone dynamic property read for `get_prop_ic` (handles both shaped and unshaped AOT objects).
@@ -954,6 +1049,7 @@ pub const PackedArray = extern struct {
     data: ?[*]u64,
     len: u64,
     cap: u64,
+    info: arrays.Info = .{},
 };
 
 /// Compact closure pair (`fn_ptr` at +0, `env` at +8) for direct `blr`/`call` indirect invocation.
@@ -1145,7 +1241,7 @@ pub export fn __home_rt_console_write_str(s: ?*const SimpleStr) callconv(.c) voi
 }
 
 pub export fn __home_rt_console_write_val(val_bits: u64) callconv(.c) void {
-    const v = Value.fromBits(val_bits);
+    const v = boxedValue(val_bits);
     if (v.isNumber()) {
         __home_rt_console_write_f64(v.asNumber());
         return;
@@ -1172,11 +1268,24 @@ pub export fn __home_rt_console_write_val(val_bits: u64) callconv(.c) void {
             if (s.len > 0) writeAllFd(1, s);
             return;
         },
-        else => {},
+        .object, .array => {},
     }
-    const txt = formatValueAlloc(std.heap.c_allocator, v) catch return;
-    defer std.heap.c_allocator.free(txt);
-    if (txt.len > 0) writeAllFd(1, txt);
+    const allocator = std.heap.c_allocator;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(allocator);
+    arrays.inspectValue(allocator, &out, v) catch return;
+    writeAllFd(1, out.items);
+}
+
+/// What `console.log` prints for a value.
+pub export fn __home_rt_inspect(val_bits: u64) callconv(.c) ?*const SimpleStr {
+    const v = boxedValue(val_bits);
+    const allocator = std.heap.c_allocator;
+    if (v.isNumber() or v.tag() == .string) return __home_rt_nanbox_to_str(v.bits());
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(allocator);
+    arrays.inspectValue(allocator, &out, v) catch return null;
+    return strCopyNursery(out.items);
 }
 
 pub export fn __home_rt_console_write_space() callconv(.c) void {
@@ -1218,7 +1327,7 @@ pub export fn __home_rt_console_print_packed_arr(arr_opt: ?*const PackedArray, e
 }
 
 pub export fn __home_rt_console_log_val(val_bits: u64) callconv(.c) void {
-    const v = Value.fromBits(val_bits);
+    const v = boxedValue(val_bits);
     if (v.isNumber()) {
         __home_rt_console_log_f64(v.asNumber());
         return;
@@ -1250,20 +1359,14 @@ pub export fn __home_rt_console_log_val(val_bits: u64) callconv(.c) void {
             __home_rt_console_log_str(&ss);
             return;
         },
-        else => {},
+        .object, .array => {},
     }
-    const txt = formatValueAlloc(std.heap.c_allocator, v) catch return;
-    defer std.heap.c_allocator.free(txt);
-    if (txt.len < 4096) {
-        var stack_buf: [4096]u8 = undefined;
-        @memcpy(stack_buf[0..txt.len], txt);
-        stack_buf[txt.len] = '\n';
-        writeAllFd(1, stack_buf[0 .. txt.len + 1]);
-    } else {
-        writeAllFd(1, txt);
-        const nl = "\n";
-        writeAllFd(1, nl);
-    }
+    const allocator = std.heap.c_allocator;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(allocator);
+    arrays.inspectValue(allocator, &out, v) catch return;
+    out.append(allocator, '\n') catch return;
+    writeAllFd(1, out.items);
 }
 
 /// Fast bump-nursery zero-initialized AotObject allocator for closed-world fixed-offset classes.
@@ -1941,7 +2044,7 @@ pub export fn __home_rt_strict_eq_nanbox(a_bits: u64, b_bits: u64) callconv(.c) 
 
 /// Exact ECMA-262 runtime `ToString` on a NaN-boxed value.
 pub export fn __home_rt_nanbox_to_str(val_bits: u64) callconv(.c) ?*const SimpleStr {
-    const v = Value.fromBits(val_bits);
+    const v = boxedValue(val_bits);
     if (v.isNumber()) return __home_rt_f64_to_str(v.asNumber());
     return switch (v.tag() orelse .undefined) {
         .boolean => __home_rt_bool_to_str(if (v.asBool()) 1 else 0),
@@ -1949,8 +2052,27 @@ pub export fn __home_rt_nanbox_to_str(val_bits: u64) callconv(.c) ?*const Simple
         .null => __home_rt_str_from_lit("null", 4),
         .string => compiledStr(v),
         .closure => __home_rt_str_from_lit("[Function]", 10),
-        .object, .array => __home_rt_str_from_lit("[object Object]", 15),
+        .array => __home_rt_packed_arr_join(v.asPtr(PackedArray), null, v.asPtr(PackedArray).info.elements().code()),
+        .object => __home_rt_str_from_lit("[object Object]", 15),
     };
+}
+
+/// `+` on two boxed values.
+pub export fn __home_rt_add_nanbox(a_bits: u64, b_bits: u64) callconv(.c) u64 {
+    const a = boxedValue(a_bits);
+    const b = boxedValue(b_bits);
+    const is_text = struct {
+        fn call(v: Value) bool {
+            const t = v.tag() orelse return false;
+            return !v.isNumber() and (t == .string or t == .object or t == .array or t == .closure);
+        }
+    }.call;
+    if (!is_text(a) and !is_text(b)) {
+        return Value.fromNumber(__home_rt_unbox_f64(a.bits()) + __home_rt_unbox_f64(b.bits())).bits();
+    }
+    const text = __home_rt_str_concat_simple(__home_rt_nanbox_to_str(a.bits()), __home_rt_nanbox_to_str(b.bits())) orelse
+        return Value.undefinedVal().bits();
+    return Value.fromStringPtr(text).bits();
 }
 
 /// Exact ECMA-262 abstract equality `==` on two NaN-boxed values (returns 0 or 1).
@@ -2021,6 +2143,7 @@ pub export fn __home_rt_packed_arr_set(arr_opt: ?*PackedArray, idx: i64, bits: u
     const arr = arr_opt orelse return bits;
     if (idx < 0) return bits;
     const uidx: u64 = @intCast(idx);
+    if (arr.info.fixed and uidx >= arr.len) return bits;
     const needed = std.math.add(u64, uidx, 1) catch return bits;
     if (uidx >= arr.cap) {
         const old_cap = arr.cap;
@@ -2072,6 +2195,12 @@ pub export fn __home_rt_packed_arr_index_of(arr_opt: ?*const PackedArray, target
         for (0..n) |i| {
             const elem: f64 = @bitCast(ptr[i]);
             if (elem == needle) return @intCast(i);
+        }
+        return -1;
+    }
+    if (elem_kind == comptime (arrays.ElementKind{ .leaf = .boxed }).code()) {
+        for (ptr[0..n], 0..) |elem, i| {
+            if (__home_rt_strict_eq_nanbox(elem, target_bits) != 0) return @intCast(i);
         }
         return -1;
     }
@@ -2790,6 +2919,17 @@ pub export fn __home_rt_packed_arr_last_index_of_i64(arr_opt: ?*const PackedArra
     while (i > 0) {
         i -= 1;
         if (ptr[i] == bits) return @intCast(i);
+    }
+    return -1;
+}
+
+pub export fn __home_rt_packed_arr_last_index_of_boxed(arr_opt: ?*const PackedArray, target_bits: u64) callconv(.c) i64 {
+    const arr = arr_opt orelse return -1;
+    const ptr = arr.data orelse return -1;
+    var i: usize = @intCast(arr.len);
+    while (i > 0) {
+        i -= 1;
+        if (__home_rt_strict_eq_nanbox(ptr[i], target_bits) != 0) return @intCast(i);
     }
     return -1;
 }
@@ -5263,12 +5403,8 @@ pub fn appendJsonBoxed(out: *std.ArrayListUnmanaged(u8), bits: u64, depth: usize
         out.appendSlice(std.heap.c_allocator, "null") catch {};
         return;
     }
-    const v = Value.fromBits(bits);
+    const v = boxedValue(bits);
     if (v.isNumber()) {
-        if (bits != 0 and bits >> 48 == 0) {
-            out.appendSlice(std.heap.c_allocator, "null") catch {};
-            return;
-        }
         const fv = v.asNumber();
         if (!std.math.isFinite(fv)) {
             out.appendSlice(std.heap.c_allocator, "null") catch {};
@@ -5307,15 +5443,7 @@ pub fn appendJsonBoxed(out: *std.ArrayListUnmanaged(u8), bits: u64, depth: usize
         .object => appendJsonAotObj(out, v.asPtr(cs.AotObjectHeader), depth + 1),
         .array => {
             const arr: *const PackedArray = v.asPtr(PackedArray);
-            out.append(std.heap.c_allocator, '[') catch {};
-            if (arr.data) |ptr| {
-                const n: usize = @intCast(arr.len);
-                for (0..n) |i| {
-                    if (i > 0) out.append(std.heap.c_allocator, ',') catch {};
-                    appendJsonBoxed(out, @bitCast(ptr[i]), depth + 1);
-                }
-            }
-            out.append(std.heap.c_allocator, ']') catch {};
+            arrays.json(std.heap.c_allocator, out, arr, arr.info.elements(), depth + 1) catch {};
         },
         else => out.appendSlice(std.heap.c_allocator, "null") catch {},
     }
@@ -5324,12 +5452,10 @@ pub fn appendJsonBoxed(out: *std.ArrayListUnmanaged(u8), bits: u64, depth: usize
 var g_json_out_buf: std.ArrayListUnmanaged(u8) = .empty;
 
 /// JSON of a NaN-boxed number, string, boolean, object, array, `null` or `undefined`.
-pub export fn __home_rt_json_stringify_boxed(bits: u64) callconv(.c) ?*const SimpleStr {
-    const v = Value.fromBits(bits);
-    if (v.isNumber()) {
-        // A pointer that is not boxed looks like a tiny number.
-        return if (bits != 0 and bits >> 48 == 0) &JSON_NULL_STR else __home_rt_json_stringify_f64(v.asNumber());
-    }
+pub export fn __home_rt_json_stringify_boxed(raw: u64) callconv(.c) ?*const SimpleStr {
+    const v = boxedValue(raw);
+    const bits = v.bits();
+    if (v.isNumber()) return __home_rt_json_stringify_f64(v.asNumber());
     return switch (v.tag() orelse .null) {
         .string => __home_rt_json_stringify_str(compiledStr(v)),
         .boolean => __home_rt_nanbox_to_str(bits),
