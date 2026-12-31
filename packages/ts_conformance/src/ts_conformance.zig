@@ -2522,7 +2522,7 @@ test "conformance: unresolved extended configs remain failed cases" {
     });
     defer if (result.detail.len > 0) T.allocator.free(result.detail);
     try T.expectEqual(Outcome.failed, result.outcome);
-    try T.expect(std.mem.indexOf(u8, result.detail, "extended tsconfig is missing") != null);
+    try T.expect(std.mem.indexOf(u8, result.detail, "error TS5083: Cannot read file '/missing.json'.") != null);
 }
 
 test "conformance: missing configured roots remain retained failures" {
@@ -8942,7 +8942,7 @@ test "conformance: asOpEmitParens passes clean" {
     try T.expectEqual(Outcome.passed, result.outcome);
 }
 
-test "conformance: returnStatements passes clean" {
+test "conformance: returnStatements matches its strict baseline" {
     const result = try runOneEntry(T.allocator, .{
         .name = "returnStatements",
         .path = "returnStatements.ts",
@@ -8972,8 +8972,12 @@ test "conformance: returnStatements passes clean" {
         \\function fn12(): C { return new D(); }
         \\function fn13(): C { return null; }
         ,
-        .expects_error = false,
-        .expected_errors = "",
+        .expects_error = true,
+        .expected_errors =
+        \\returnStatements.ts(13,5): error TS2564: Property 'id' has no initializer and is not definitely assigned in the constructor.
+        \\returnStatements.ts(17,5): error TS2564: Property 'name' has no initializer and is not definitely assigned in the constructor.
+        \\returnStatements.ts(23,22): error TS2322: Type 'null' is not assignable to type 'C'.
+        ,
         .use_exact_errors = true,
     });
     defer {
@@ -26931,19 +26935,31 @@ test "conformance: esDecorators_preservesThis passes clean" {
     try T.expectEqual(Outcome.passed, result.outcome);
 }
 
-test "conformance: esDecorators_decoratorExpression_3 passes clean" {
+test "conformance: esDecorators_decoratorExpression_3 matches its baseline" {
     const result = try runOneEntry(T.allocator, .{
         .name = "esDecorators-decoratorExpression.3",
         .path = "esDecorators-decoratorExpression.3.ts",
         .source =
+        \\// @target: esnext
+        \\// @experimentalDecorators: *
+        \\// @noEmitHelpers: true
+        \\// @noTypesAndSymbols: true
+        \\
         \\declare let g: <T>(...args: any) => any;
+        \\
+        \\// existing errors
         \\
         \\{ @g<number> class C {} }
         \\
         \\{ @g()<number> class C {} }
         ,
-        .expects_error = false,
-        .expected_errors = "",
+        .expects_error = true,
+        .expected_errors =
+        \\esDecorators-decoratorExpression.3.ts(5,5): error TS1146: Declaration expected.
+        \\esDecorators-decoratorExpression.3.ts(5,5): error TS2352: Conversion of type 'typeof C' to type 'number' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.
+        \\esDecorators-decoratorExpression.3.ts(7,7): error TS1146: Declaration expected.
+        \\esDecorators-decoratorExpression.3.ts(7,7): error TS2352: Conversion of type 'typeof C' to type 'number' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.
+        ,
         .use_exact_errors = true,
     });
     defer {
@@ -26953,11 +26969,15 @@ test "conformance: esDecorators_decoratorExpression_3 passes clean" {
     try T.expectEqual(Outcome.passed, result.outcome);
 }
 
-test "conformance: esDecorators_decoratorExpression_1 passes clean" {
+test "conformance: esDecorators_decoratorExpression_1 matches TS1497 baseline" {
     const result = try runOneEntry(T.allocator, .{
         .name = "esDecorators-decoratorExpression.1",
         .path = "esDecorators-decoratorExpression.1.ts",
         .source =
+        \\// @target: esnext
+        \\// @experimentalDecorators: *
+        \\// @noEmitHelpers: true
+        \\// @noTypesAndSymbols: true
         \\declare let x: any;
         \\
         \\{ @x().y class C {} }
@@ -27004,8 +27024,31 @@ test "conformance: esDecorators_decoratorExpression_1 passes clean" {
         \\
         \\{ class C { @x.y``() m() {} } }
         ,
-        .expects_error = false,
-        .expected_errors = "",
+        .expects_error = true,
+        .expected_errors =
+        \\esDecorators-decoratorExpression.1.ts(3,4): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(5,4): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(7,4): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(9,4): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(11,4): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(13,4): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(15,4): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(17,4): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(19,4): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(21,4): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(23,4): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(25,14): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(27,14): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(29,14): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(31,14): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(33,14): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(35,14): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(37,14): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(39,14): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(41,14): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(43,14): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        \\esDecorators-decoratorExpression.1.ts(45,14): error TS1497: Expression must be enclosed in parentheses to be used as a decorator.
+        ,
         .use_exact_errors = true,
     });
     defer {
@@ -51234,7 +51277,7 @@ test "conformance: derivedClassIncludesInheritedMembers passes clean" {
     try T.expectEqual(Outcome.passed, result.outcome);
 }
 
-test "conformance: protectedClassPropertyAccessibleWithinSubclass passes clean" {
+test "conformance: protectedClassPropertyAccessibleWithinSubclass matches TS2564 baseline" {
     const result = try runOneEntry(T.allocator, .{
         .name = "protectedClassPropertyAccessibleWithinSubclass",
         .path = "protectedClassPropertyAccessibleWithinSubclass.ts",
@@ -51259,8 +51302,10 @@ test "conformance: protectedClassPropertyAccessibleWithinSubclass passes clean" 
         \\    protected static bar() { this.foo(); }
         \\}
         ,
-        .expects_error = false,
-        .expected_errors = "",
+        .expects_error = true,
+        .expected_errors =
+        \\protectedClassPropertyAccessibleWithinSubclass.ts(4,15): error TS2564: Property 'x' has no initializer and is not definitely assigned in the constructor.
+        ,
         .use_exact_errors = true,
     });
     defer {
@@ -54116,7 +54161,7 @@ test "conformance: catch-variable alias fixture matches TS18046 baseline" {
         // `e.toUpperCase()`) becomes baseline line 20.
         .expected_errors = "controlFlowAliasingCatchVariables.ts(20,9): error TS18046: 'e' is of type 'unknown'.",
         .use_exact_errors = true,
-        .strict_flags = .{ .use_unknown_in_catch_variables = true },
+        .strict_flags = .{ .strict_null_checks = true, .use_unknown_in_catch_variables = true },
         .syntax_target_es2015 = true,
     });
     defer {
