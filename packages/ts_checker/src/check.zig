@@ -37867,11 +37867,11 @@ pub const Checker = struct {
         const signature_params = self.interner.signatureParams(sig);
         if (signature_params.len == 0) return false;
         const callback_sig = self.firstSignatureType(signature_params[0]) orelse return false;
-        const parent = self.hir.parentOf(node);
-        const returns_from_async = parent != hir_mod.none_node_id and self.hir.kindOf(parent) == .return_stmt and
-            if (self.enclosingFunctionLike(parent)) |function| hir_mod.fnDeclOf(self.hir, function).flags.is_async else false;
-        const target_t = (if (returns_from_async)
-            self.enclosingReturnTargetType(node)
+        const target_t = (if (self.returningAsyncFunction(node)) |function|
+            if (try self.asyncFunctionPayload(function)) |payload_t|
+                try self.buildStructuralPromise(payload_t)
+            else
+                self.enclosingReturnTargetType(node)
         else
             try self.contextualTargetTypeForExpression(node)) orelse types.Primitive.none;
         const raw_return = self.interner.signatureReturn(sig) orelse types.Primitive.none;
@@ -39026,7 +39026,8 @@ pub const Checker = struct {
             const declared = try self.lowerReturnTypeAnnotationWithCircularityGuard(fn_node, function.return_type);
             return if (function.flags.is_async) self.evalAwaited(declared) else declared;
         }
-        return try self.contextualReturnTypeForFunctionKind(fn_node, function.flags.is_async);
+        const contextual = try self.contextualReturnTypeForFunctionKind(fn_node, function.flags.is_async) orelse return null;
+        return if (function.flags.is_async) self.evalAwaited(contextual) else contextual;
     }
 
     fn typeContainsPromisePayload(self: *Checker, t: TypeId) bool {
@@ -154397,6 +154398,7 @@ pub const Checker = struct {
     }
 
     fn contextualPromiseConstructorPayload(self: *Checker, node: NodeId) CheckError!?TypeId {
+        if (self.returningAsyncFunction(node)) |function| return self.asyncFunctionPayload(function);
         const target_t = try self.contextualTargetTypeForExpression(node) orelse
             self.enclosingReturnTargetType(node) orelse
             return null;
@@ -154404,6 +154406,58 @@ pub const Checker = struct {
             .promised => |payload| payload,
             .none, .malformed => null,
         };
+    }
+
+    /// What an async function is declared or expected to promise. That is
+    /// `void` where its caller expects a plain `() => void`.
+    fn asyncFunctionPayload(self: *Checker, function: NodeId) CheckError!?TypeId {
+        const declared = hir_mod.fnDeclOf(self.hir, function).return_type;
+        const return_t = if (declared != hir_mod.none_node_id)
+            try self.lowerReturnTypeAnnotationWithCircularityGuard(function, declared)
+        else
+            try self.contextualReturnTypeForFunction(function) orelse return null;
+        if (self.typeIsAnyLike(return_t) or return_t == types.Primitive.none or self.containsFreeTypeParameter(return_t)) return null;
+        const awaited_t = self.evalAwaited(return_t);
+        return if (self.typeIsAnyLike(awaited_t)) null else awaited_t;
+    }
+
+    /// The async function whose result `node` is.
+    fn returningAsyncFunction(self: *Checker, node: NodeId) ?NodeId {
+        const parent = self.hir.parentOf(node);
+        if (parent == hir_mod.none_node_id) return null;
+        const function = switch (self.hir.kindOf(parent)) {
+            .return_stmt => self.enclosingFunctionLike(parent) orelse return null,
+            .arrow_fn => if (hir_mod.fnDeclOf(self.hir, parent).body == node) parent else return null,
+            else => return null,
+        };
+        const flags = hir_mod.fnDeclOf(self.hir, function).flags;
+        return if (flags.is_async and !flags.is_generator) function else null;
+    }
+
+    /// The elements `Promise.all(<arg>)` awaits, read from the array its
+    /// result is assigned to: `[A, B][]` expects `([A, B] | PromiseLike<[A, B]>)[]`.
+    fn contextualPromiseAllArgument(self: *Checker, call_node: NodeId, callee: NodeId) CheckError!?TypeId {
+        if (self.hir.kindOf(callee) != .member_access) return null;
+        const member = hir_mod.memberOf(self.hir, callee);
+        if (self.hir.kindOf(member.object) != .identifier or
+            !std.mem.eql(u8, self.string_interner.get(member.name), "all")) return null;
+        const promise_name = hir_mod.identifierOf(self.hir, member.object).name;
+        if (!std.mem.eql(u8, self.string_interner.get(promise_name), "Promise") or
+            self.programGlobalThisNameIsShadowed(member.object, promise_name)) return null;
+        const receiver_t = self.hir.typeOf(member.object);
+        if (receiver_t != try self.promiseGlobalType() and receiver_t != self.programGlobalValueType(promise_name)) return null;
+        const target_t = try self.contextualTargetTypeForExpression(call_node) orelse return null;
+        if (target_t == types.Primitive.none or self.typeIsAnyLike(target_t) or self.containsFreeTypeParameter(target_t)) return null;
+        const list_t = self.evalAwaited(target_t);
+        if (!self.array_origin_types.contains(list_t)) return null;
+        const element_t = self.interner.objectNumberIndex(list_t);
+        if (element_t == types.Primitive.none or self.typeIsAnyLike(element_t)) return null;
+        return try self.internMutableArrayType(try self.orPromiseLike(element_t));
+    }
+
+    /// `T | PromiseLike<T>`, what `await` accepts where `T` is expected.
+    fn orPromiseLike(self: *Checker, t: TypeId) CheckError!TypeId {
+        return self.interner.internUnion(&.{ t, try self.buildStructuralPromiseLike(t) }) catch return error.OutOfMemory;
     }
 
     fn checkPromiseConstructorResolveCalls(
@@ -339279,4 +339333,17 @@ test "checker: a method named by a symbol is reached through any symbol key" {
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a promise returned from an async callback resolves to what the caller expects" {
+    const b = try newBoundSetup(
+        \\interface Run { (f: () => void): void; (title: string, f?: () => void): void; (title: string, f?: () => PromiseLike<any>): void } declare const run: Run;
+        \\run("a", async () => { return new Promise((resolve) => { resolve(); }); }); run("b", async () => new Promise((resolve) => { resolve(); }));
+        \\declare function load(f: () => Promise<number>): void; load(async () => { return new Promise((resolve) => { resolve(1); }); });
+        \\load(async () => { return new Promise((resolve) => { resolve(); }); });
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 4);
 }
