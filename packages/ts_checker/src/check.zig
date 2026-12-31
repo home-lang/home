@@ -16104,10 +16104,15 @@ pub const Checker = struct {
                 }
             }
         }
+        var renamed = false;
         for (elems) |elem| {
             if (self.hir.kindOf(elem) != .parameter) continue;
             const param = hir_mod.parameterOf(self.hir, elem);
-            if (param.flags.is_computed_binding_key or param.flags.is_rename_binding_key) continue;
+            if (param.flags.is_computed_binding_key or param.flags.is_rename_binding_key) {
+                renamed = true;
+                continue;
+            }
+            defer renamed = false;
             if (pk == .object_pattern and object_rest_used and !param.flags.is_rest) continue;
             if (param.name == hir_mod.none_node_id) continue;
             switch (self.hir.kindOf(param.name)) {
@@ -16116,7 +16121,7 @@ pub const Checker = struct {
                     try out.append(self.gpa, .{
                         .node = param.name,
                         .name = id.name,
-                        .exempt_underscore = pk == .array_pattern,
+                        .exempt_underscore = pk == .array_pattern or renamed,
                     });
                 },
                 .array_pattern, .object_pattern => {
@@ -16195,7 +16200,7 @@ pub const Checker = struct {
                     switch (self.hir.kindOf(v.name)) {
                         .identifier => {
                             const name = hir_mod.identifierOf(self.hir, v.name).name;
-                            if (!refs.contains(name)) try self.reportUnusedDeclName(v.name, name, false);
+                            if (!refs.contains(name) and !self.mayStayUnused(raw, name)) try self.reportUnusedDeclName(v.name, name, false);
                         },
                         .array_pattern, .object_pattern => try self.checkUnusedDestructuringPattern(v.name, &refs),
                         else => {},
@@ -25970,6 +25975,20 @@ pub const Checker = struct {
         try self.checkUnusedLocalsInStmt(body, &refs);
     }
 
+    /// A leading underscore excuses an unused variable that the syntax requires:
+    /// the one of a `using` declaration or of a `for-in` or `for-of` loop.
+    fn mayStayUnused(self: *Checker, declaration: NodeId, name: hir_mod.StringId) bool {
+        if (!std.mem.startsWith(u8, self.string_interner.get(name), "_")) return false;
+        const v = hir_mod.varDeclOf(self.hir, declaration);
+        if (v.is_using or v.is_await_using) return true;
+        const parent = self.hir.parentOf(declaration);
+        if (parent == hir_mod.none_node_id) return false;
+        return switch (self.hir.kindOf(parent)) {
+            .for_in_stmt, .for_of_stmt => hir_mod.forInOf(self.hir, parent).target == declaration,
+            else => false,
+        };
+    }
+
     fn checkUnusedLocalsInStmt(
         self: *Checker,
         stmt: NodeId,
@@ -25988,7 +26007,7 @@ pub const Checker = struct {
                 switch (self.hir.kindOf(v.name)) {
                     .identifier => {
                         const id = hir_mod.identifierOf(self.hir, v.name);
-                        if (!refs.contains(id.name)) try self.reportUnusedDeclName(v.name, id.name, false);
+                        if (!refs.contains(id.name) and !self.mayStayUnused(stmt, id.name)) try self.reportUnusedDeclName(v.name, id.name, false);
                     },
                     .array_pattern, .object_pattern => try self.checkUnusedDestructuringPattern(v.name, refs),
                     else => {},
@@ -339799,4 +339818,16 @@ test "checker: an intersection with string collapses when its other part is stri
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: an underscore excuses an unused using declaration or loop variable" {
+    const b = try newBoundSetup(
+        \\declare const xs: number[]; declare const r: any; export function f() { using _ = r; for (const _x of xs) { xs; } for (const _k in xs) { xs; } const [_a] = xs; const { length: _n } = xs; }
+        \\export function g() { const _c = 1; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .no_unused_locals = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+    try T.expectEqual(TsCodes.declared_but_not_read, b.base.checker.diagnostics.items[0].code);
 }
