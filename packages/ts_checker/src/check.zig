@@ -64054,6 +64054,11 @@ pub const Checker = struct {
                         break :blk null;
                     }
                 }
+                if (self.heritageNameIsParameter(extends_expr, id.name)) {
+                    const value_t = (try self.heritageValueType(extends_expr, id.name)) orelse break :blk null;
+                    const instance_t = (try self.constructReturnType(value_t)) orelse break :blk null;
+                    break :blk try self.resolveGenericType(instance_t);
+                }
                 if (self.findVisibleNamedClassDecl(extends_expr, id.name)) |decl| {
                     if (self.class_static_type_by_node.get(decl)) |static_t| {
                         const prototype_name = self.string_interner.intern("prototype") catch return error.OutOfMemory;
@@ -65407,11 +65412,40 @@ pub const Checker = struct {
         return self.interner.internObjectType(&class_members) catch return error.OutOfMemory;
     }
 
+    /// Whether `Base` in `(Base: B) => class extends Base {}` is the parameter,
+    /// even when the file also declares a class of that name.
+    fn heritageNameIsParameter(self: *Checker, extends_expr: NodeId, name: hir_mod.StringId) bool {
+        var cur = self.hir.parentOf(extends_expr);
+        while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+            switch (self.hir.kindOf(cur)) {
+                .fn_decl, .fn_expr, .arrow_fn => if (self.functionParametersDeclareName(cur, name)) return true,
+                .block_stmt, .namespace_decl => {
+                    const statements = if (self.hir.kindOf(cur) == .block_stmt)
+                        hir_mod.blockStmts(self.hir, cur)
+                    else
+                        hir_mod.namespaceBody(self.hir, cur);
+                    for (statements) |statement| {
+                        const decl = self.unwrapExportDecl(statement);
+                        if (self.hir.kindOf(decl) == .class_decl and self.declarationName(decl) == name) return false;
+                    }
+                },
+                else => {},
+            }
+        }
+        return false;
+    }
+
     fn classExtendsStaticType(self: *Checker, extends_expr: NodeId) CheckError!?TypeId {
         if (self.class_extends_static_type_cache.get(extends_expr)) |cached| return cached;
         var result: ?TypeId = switch (self.hir.kindOf(extends_expr)) {
             .identifier => blk: {
                 const id = hir_mod.identifierOf(self.hir, extends_expr);
+                if (self.heritageNameIsParameter(extends_expr, id.name)) {
+                    const value_t = (try self.heritageValueType(extends_expr, id.name)) orelse break :blk null;
+                    const static_t = self.typeParameterConstraint(value_t) orelse value_t;
+                    if (try self.constructReturnType(static_t)) |_| break :blk static_t;
+                    break :blk if (try self.constructReturnType(value_t)) |_| value_t else null;
+                }
                 if (self.findVisibleNamedClassDecl(extends_expr, id.name)) |decl| {
                     if (self.class_static_type_by_node.get(decl)) |t| {
                         if (try self.applyClassJsDocExtendsSubstitution(extends_expr, id.name, t)) |instantiated| {
@@ -340063,6 +340097,19 @@ test "checker: an annotated result types a callback through the type parameters 
     const b = try newBoundSetup(
         \\type P<T> = (s: string) => T; declare function map<A, B>(p: P<A>, f: (a: A) => B): P<B>; declare const ps: P<string>; const len: P<number> = map(ps, d => d.length); const back: P<string> = map(len, n => n.toFixed());
         \\const w: P<string> = map(len, n => n.zip);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a mixin parameter named like a class is the parameter" {
+    const b = try newBoundSetup(
+        \\type Ctor<T = {}> = new (...args: any[]) => T; function Stamped<B extends Ctor>(Base: B) { return class extends Base { at = 1; touch() { return this; } }; } class Base { id = 1; static create<T extends typeof Base>(this: T): InstanceType<T> { return new this() as InstanceType<T>; } } class Item extends Stamped(Base) { extra = true; } const it = Item.create(); it.at.toFixed(); it.id.toFixed();
+        \\new Item().nope;
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
