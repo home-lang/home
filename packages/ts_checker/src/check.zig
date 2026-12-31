@@ -113846,7 +113846,7 @@ pub const Checker = struct {
         const short_circuit_t = switch (l.op) {
             .@"and" => try self.logicalAndFalsyType(literal_lhs_t),
             .@"or" => try self.logicalOrTruthyType(literal_lhs_t),
-            .nullish => try self.subtractNullUndefined(literal_lhs_t),
+            .nullish => try self.presentValueType(literal_lhs_t),
         };
         const rhs_reachable = switch (l.op) {
             .@"and" => self.logicalTypeCanBeTruthy(literal_lhs_t),
@@ -141282,7 +141282,7 @@ pub const Checker = struct {
                 // through (we don't error on a redundant assert).
                 const a = hir_mod.asExpressionOf(self.hir, node);
                 const inner = try self.checkExpression(a.expr);
-                const non_null = (try self.presentLookupType(inner)) orelse self.subtractNullUndefined(inner) catch inner;
+                const non_null = (try self.presentLookupType(inner)) orelse self.presentValueType(inner) catch inner;
                 // `getFlowTypeOfReference`: under `!`, a variable narrowed
                 // to only `null` or `undefined` reads as its declared type,
                 // so `x = undefined; x!.slice()` is not an access on `never`.
@@ -157990,7 +157990,7 @@ pub const Checker = struct {
         op: hir_mod.LogicalOp,
     ) CheckError!TypeId {
         if (op != .nullish) return result_t;
-        const non_nullish = self.subtractNullUndefined(current) catch current;
+        const non_nullish = self.presentValueType(current) catch current;
         if (non_nullish == types.Primitive.none or non_nullish == types.Primitive.never) return result_t;
         const literal_ok = try self.literalExpressionAssignableToTarget(value_node, non_nullish);
         const array_ok = self.hir.kindOf(value_node) == .array_literal and
@@ -190927,7 +190927,7 @@ pub const Checker = struct {
             } else if (self.expressionNeverNullishForNullishDiag(l.lhs, lhs)) {
                 try self.report(l.lhs, TsCodes.nullish_rhs_unreachable, "Right operand of ?? is unreachable because the left operand is never nullish.");
             }
-            const lhs_non_null = (try self.presentLookupType(lhs)) orelse self.subtractNullUndefined(lhs) catch lhs;
+            const lhs_non_null = (try self.presentLookupType(lhs)) orelse self.presentValueType(lhs) catch lhs;
             // The fallback branch participates in the expression as a fresh
             // literal.  Keeping that literal is what lets an optional literal
             // union stay closed: `("a" | "b" | undefined) ?? "a"` is
@@ -232963,7 +232963,7 @@ pub const Checker = struct {
         const retained_lhs = if (op == .logical_or)
             try self.logicalOrTruthyType(target_t)
         else
-            self.subtractNullUndefined(target_t) catch target_t;
+            self.presentValueType(target_t) catch target_t;
         if (retained_lhs == types.Primitive.never) return rhs_t;
         if (retained_lhs == rhs_t) return rhs_t;
         return self.interner.internUnion(&.{ retained_lhs, rhs_t }) catch return error.OutOfMemory;
@@ -236184,6 +236184,20 @@ pub const Checker = struct {
     /// non-union types pass through unchanged. Used by the
     /// `non_null_expr` typing path to support TS's `expr!` postfix
     /// operator. An empty result collapses to `never`.
+    /// What `t` is once `??`, `??=` or `!` has ruled out a missing value. A
+    /// `void` result is `undefined` there: `f(d) ?? d` for `f: (d: T) => void | T`.
+    fn presentValueType(self: *Checker, t: TypeId) CheckError!TypeId {
+        if (t == types.Primitive.void_t) return types.Primitive.never;
+        if (t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(t).is_union) return self.subtractNullUndefined(t);
+        var kept: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer kept.deinit(self.gpa);
+        const members = self.interner.unionMembers(t);
+        for (members) |member| if (member != types.Primitive.void_t) try kept.append(self.gpa, member);
+        if (kept.items.len == members.len) return self.subtractNullUndefined(t);
+        if (kept.items.len == 1) return self.subtractNullUndefined(kept.items[0]);
+        return self.subtractNullUndefined(self.interner.internUnion(kept.items) catch return error.OutOfMemory);
+    }
+
     fn subtractNullUndefined(self: *Checker, t: TypeId) CheckError!TypeId {
         const flags = self.interner.pool.flagsOf(t);
         if (flags.is_intersection and !flags.is_union) {
@@ -340188,5 +340202,18 @@ test "checker: rest arguments decide the tuple a mapped rest parameter maps over
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a fallback after a call that may return nothing drops void" {
+    const b = try newBoundSetup(
+        \\const patch = <T extends object>(t: T, f: (d: T) => void | T): T => f(t) ?? t; declare function get(): number | void; const n: number = get() ?? 1; const m: number = get()!; patch({ a: 1 }, d => { d.a = 2; }).a.toFixed();
+        \\const s: string = get() ?? 1;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
