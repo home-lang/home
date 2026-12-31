@@ -37270,15 +37270,19 @@ pub const Checker = struct {
                 const ret = hir_mod.returnOf(self.hir, parent);
                 if (ret.value != expr_node) return null;
                 const outer = self.enclosingFunctionLike(parent) orelse return null;
+                const function = hir_mod.fnDeclOf(self.hir, outer);
+                if (function.flags.is_generator) return self.generatorReturnTypeFromAnnotation(function.return_type);
                 return try self.declaredOrContextualReturnTypeForFunction(outer);
             },
             .yield_expr => {
                 const yielded = hir_mod.yieldExprOf(self.hir, parent);
-                if (yielded.expr != expr_node or yielded.type_node != hir_mod.none_node_id) return null;
+                if (yielded.expr != expr_node) return null;
                 const outer = self.enclosingFunctionLike(parent) orelse return null;
-                const annotation = hir_mod.fnDeclOf(self.hir, outer).return_type;
-                if (annotation == hir_mod.none_node_id) return null;
-                return self.generatorYieldTypeFromAnnotation(annotation);
+                const yield_t = (try self.contextualYieldType(outer)) orelse return null;
+                if (!yielded.is_delegated) return yield_t;
+                // `yield* [...]` and `yield* function* () {}()` pass on each element they produce.
+                if (self.hir.kindOf(expr_node) != .array_literal and !self.callHasDirectFunctionCallee(expr_node)) return null;
+                return try self.synthesizeGeneratorTypeFull(yield_t, types.Primitive.any, types.Primitive.any, false);
             },
             .fn_decl, .fn_expr, .arrow_fn => {
                 const function = hir_mod.fnDeclOf(self.hir, parent);
@@ -39879,7 +39883,9 @@ pub const Checker = struct {
         const fn_node = self.enclosingFunctionForReturn(return_node) orelse return null;
         const f = hir_mod.fnDeclOf(self.hir, fn_node);
         const outer_sig = self.hir.typeOf(fn_node);
-        const return_t: TypeId = if (self.interner.isSignature(outer_sig))
+        const return_t: TypeId = if (f.flags.is_generator)
+            self.generatorReturnTypeFromAnnotation(f.return_type) orelse return null
+        else if (self.interner.isSignature(outer_sig))
             self.interner.signatureReturn(outer_sig) orelse return null
         else if (f.return_type != hir_mod.none_node_id)
             try self.lowererLowerWithTypeParams(f.return_type)
@@ -42783,6 +42789,30 @@ pub const Checker = struct {
     /// when `generator_type_info.get(ret_t)` misses because the
     /// lowerer materialized the annotation into an opaque empty-object
     /// shape rather than a registered generator type.
+    /// The type expected of each value a generator yields, from its annotation or from where the generator is used.
+    fn contextualYieldType(self: *Checker, fn_node: NodeId) CheckError!?TypeId {
+        const function = hir_mod.fnDeclOf(self.hir, fn_node);
+        if (!function.flags.is_generator) return null;
+        if (function.return_type != hir_mod.none_node_id) return self.generatorYieldTypeFromAnnotation(function.return_type);
+        const context_t = (try self.contextualReturnTypeForFunction(fn_node)) orelse return null;
+        if (context_t == types.Primitive.none or context_t >= self.interner.pool.typeCount() or self.typeIsAnyLike(context_t)) return null;
+        const iterable_t = try self.resolveGenericType(try self.nonNullishAccessType(context_t));
+        const yield_t = if (self.generator_type_info.get(iterable_t)) |iteration|
+            iteration.yield_type
+        else
+            (try self.iterableProtocolElementType(iterable_t)) orelse return null;
+        if (yield_t == types.Primitive.none or self.containsEscapingContextualTypeParameterAtNode(yield_t, fn_node)) return null;
+        return yield_t;
+    }
+
+    /// `R` of a generator annotated `Generator<Y, R>` or one of its iterator interfaces.
+    fn generatorReturnTypeFromAnnotation(self: *Checker, annotation: NodeId) ?TypeId {
+        if (self.generatorYieldTypeFromAnnotation(annotation) == null) return null;
+        const arguments = hir_mod.typeRefArgs(self.hir, annotation);
+        if (arguments.len < 2) return null;
+        return self.lowererLowerWithTypeParams(arguments[1]) catch null;
+    }
+
     fn generatorYieldTypeFromAnnotation(self: *Checker, annotation: NodeId) ?TypeId {
         return self.generatorYieldTypeFromAnnotationDepth(annotation, 0);
     }
