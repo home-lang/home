@@ -11413,7 +11413,7 @@ const HttpTest = struct {
             __home_rt_http_res_end(res, &body);
         } else if (std.mem.startsWith(u8, url, "/late")) {
             late[late_end] = .{ .res = res, .req = req };
-            late_end += 1;
+            @atomicStore(usize, &late_end, late_end + 1, .release);
             _ = __home_rt_set_timeout(&.{ .fn_ptr = @ptrCast(&onTimer), .env = null }, 100);
         } else if (std.mem.eql(u8, url, "/stop")) {
             __home_rt_http_res_end(res, __home_rt_str_from_lit("bye", 3));
@@ -11456,6 +11456,15 @@ const HttpTest = struct {
         defer std.testing.allocator.free(actual);
         // Not `expectEqualStrings`, which would print all of a big body.
         if (!std.mem.eql(u8, expected, actual)) return error.UnexpectedResponse;
+    }
+
+    /// Waits until the handler has seen `count` requests for a late response.
+    fn waitForLate(count: usize) !void {
+        for (0..10_000) |_| {
+            if (@atomicLoad(usize, &late_end, .acquire) >= count) return;
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.RequestNotHandled;
     }
 
     fn requests() !void {
@@ -11561,7 +11570,7 @@ const HttpTest = struct {
         // A client that is gone before its response, and one that only stopped sending.
         const gone = try connect();
         try send(gone, "GET /late3 HTTP/1.1\r\n\r\n");
-        try io.sleep(.fromMilliseconds(30), .awake);
+        try waitForLate(3);
         gone.close(io);
         const half = try connect();
         defer half.close(io);
@@ -11574,7 +11583,7 @@ const HttpTest = struct {
 
         // A closed server still sends the responses it owes.
         try send(second, "GET /late5 HTTP/1.1\r\n\r\n");
-        try io.sleep(.fromMilliseconds(30), .awake);
+        try waitForLate(5);
         try send(first, "GET /stop HTTP/1.1\r\n\r\n");
         try expect(&first_reader.interface, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbye");
         try expect(&second_reader.interface, "HTTP/1.1 201 Created\r\nContent-Length: 6\r\n\r\n/late5");
