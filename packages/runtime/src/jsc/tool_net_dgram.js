@@ -344,6 +344,111 @@ globalThis.__home_tool_install_net_dgram = function(builtins, isAppMode) {
   globalThis.__home_tool_net_pump = pumpOnceInternal;
   globalThis.__home_tool_net_sync_host_mode = syncTimerRef;
 
+  if (typeof native.fdRead === 'function') {
+    globalThis.__home_tool_create_fd_stream = function createFdReadStream(fd) {
+      let closed = false;
+      let pulling = false;
+      let registered = false;
+      let controller = null;
+      let resolvePull = null;
+
+      function settlePull() {
+        if (resolvePull) {
+          const resolve = resolvePull;
+          resolvePull = null;
+          resolve();
+        }
+      }
+
+      function cleanup() {
+        if (closed) return;
+        closed = true;
+        pulling = false;
+        if (registered) {
+          registered = false;
+          if (registry.get(fd) === entry) unregisterFd(fd);
+        }
+        settlePull();
+      }
+
+      function stepRead() {
+        if (closed || !controller) return true;
+        const r = native.fdRead(fd, 65536);
+        if (r instanceof Uint8Array) {
+          pulling = false;
+          if (registered) {
+            hostFdsDirty = true;
+            syncTimerRef();
+          }
+          controller.enqueue(r);
+          settlePull();
+          return true;
+        }
+        if (r === 0) {
+          const c = controller;
+          cleanup();
+          c.close();
+          return true;
+        }
+        if (r === null) {
+          return false;
+        }
+        const c = controller;
+        const err = makeSysError(r, 'read');
+        cleanup();
+        c.error(err);
+        return true;
+      }
+
+      const entry = {
+        fd,
+        kind: 'fd-stream',
+        get refd() { return !closed && pulling; },
+        wantIn() { return !closed && pulling; },
+        wantOut() { return false; },
+        onPoll(mask) {
+          if (closed || !pulling || !controller) return false;
+          if ((mask & 4) !== 0) {
+            if (!stepRead()) {
+              const c = controller;
+              const err = makeSysError(-9, 'read');
+              cleanup();
+              c.error(err);
+            }
+            return false;
+          }
+          stepRead();
+          return false;
+        },
+      };
+
+      return new globalThis.ReadableStream({
+        start(c) {
+          controller = c;
+        },
+        pull(c) {
+          controller = c;
+          if (closed) return;
+          if (stepRead()) return;
+          pulling = true;
+          if (!registered) {
+            registered = true;
+            registerFd(entry);
+          } else {
+            hostFdsDirty = true;
+            syncTimerRef();
+          }
+          return new Promise((resolve) => {
+            resolvePull = resolve;
+          });
+        },
+        cancel() {
+          cleanup();
+        },
+      }, { highWaterMark: 0 });
+    };
+  }
+
   // ---- node:net ----
   const sharedAutoSelect = globalThis.__home_net_autoselect || { family: true, timeout: 500, initialized: false };
   if (!sharedAutoSelect.initialized) {
