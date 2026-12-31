@@ -15,7 +15,8 @@ pub const GlobalInterfaceUses = struct {
     /// What each file publishes, by its path.
     roots: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(*const schema.Declaration)) = .empty,
     /// Filled as importers ask, by when the files they import are checked and
-    /// the types those left to inference are known.
+    /// the types those left to inference are known. Whoever asks earlier must
+    /// `forget` the answers.
     uses: std.AutoHashMapUnmanaged(*const schema.Declaration, Uses) = .empty,
     /// Declarations whose transitive closure is known to reference zero global
     /// interface names and zero global value names.
@@ -46,6 +47,12 @@ pub const GlobalInterfaceUses = struct {
         self.arena.deinit();
     }
 
+    /// Drop the answers so far, once more types are known.
+    pub fn forget(self: *GlobalInterfaceUses) void {
+        self.uses.clearRetainingCapacity();
+        self.empty_transitive.clearRetainingCapacity();
+    }
+
     fn addRoot(self: *GlobalInterfaceUses, path: []const u8, declaration: *const schema.Declaration) !void {
         const arena = self.arena.allocator();
         const entry = try self.roots.getOrPut(arena, path);
@@ -64,11 +71,10 @@ pub const GlobalInterfaceUses = struct {
         values: *Names,
     ) !void {
         const roots = self.roots.get(path) orelse return;
-        const names_before = names.count();
-        const values_before = values.count();
+        var found_none = true;
         var pending: std.ArrayListUnmanaged(*const schema.Declaration) = .empty;
         defer pending.deinit(self.gpa);
-        var newly_visited: std.ArrayListUnmanaged(*const schema.Declaration) = .empty;
+        var newly_visited: std.AutoArrayHashMapUnmanaged(*const schema.Declaration, void) = .empty;
         defer newly_visited.deinit(self.gpa);
         for (roots.items) |declaration| {
             if (!self.empty_transitive.contains(declaration)) {
@@ -78,9 +84,14 @@ pub const GlobalInterfaceUses = struct {
         if (pending.items.len == 0) return;
         while (pending.pop()) |declaration| {
             if (self.empty_transitive.contains(declaration)) continue;
-            if ((try visited.getOrPut(self.gpa, declaration)).found_existing) continue;
-            try newly_visited.append(self.gpa, declaration);
+            if ((try visited.getOrPut(self.gpa, declaration)).found_existing) {
+                // Seen through another import, whose names are already added.
+                if (!newly_visited.contains(declaration)) found_none = false;
+                continue;
+            }
+            try newly_visited.put(self.gpa, declaration, {});
             const found = try self.usesOf(declaration);
+            if (found.names.len != 0 or found.values.len != 0) found_none = false;
             for (found.names) |name| try names.put(self.gpa, name, {});
             for (found.values) |name| try values.put(self.gpa, name, {});
             for (found.declarations) |dep| {
@@ -89,9 +100,9 @@ pub const GlobalInterfaceUses = struct {
                 }
             }
         }
-        if (names.count() == names_before and values.count() == values_before and newly_visited.items.len > 0) {
+        if (found_none) {
             const arena = self.arena.allocator();
-            for (newly_visited.items) |declaration| {
+            for (newly_visited.keys()) |declaration| {
                 try self.empty_transitive.put(arena, declaration, {});
             }
         }

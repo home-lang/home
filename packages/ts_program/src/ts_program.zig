@@ -2534,6 +2534,10 @@ pub const Program = struct {
             .globals = globals,
         };
 
+        // No file is checked yet, so types left to inference are unknown and
+        // the answers given here do not hold for importers.
+        defer if (self.global_interface_uses) |uses| uses.forget();
+
         var cursor: usize = 0;
         while (cursor < queue.items.len) : (cursor += 1) {
             const idx = queue.items[cursor];
@@ -18067,6 +18071,74 @@ test "Program: the browser library replaces the built-in models" {
         try T.expectEqual(@as(usize, 1), diagnostics.len);
         try T.expectEqual(@as(u32, 2322), diagnostics[0].code);
     }
+}
+
+const InferredLibraryTypeSource = struct { path: []const u8, text: []const u8 };
+
+/// Check `files` against a small browser library. Each one has one wrong
+/// assignment if `wrong` lists it, and none otherwise.
+fn expectInferredLibraryTypes(files: []const InferredLibraryTypeSource, wrong: []const []const u8) !void {
+    for ([_]bool{ false, true }) |parallel| {
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"strict\":true,\"lib\":[\"dom\"]}}");
+        cfg.file_path = "/proj/tsconfig.json";
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        try vfs.addFile("/host/lib.dom.d.ts",
+            \\interface HTMLElement { title: string; }
+            \\interface HTMLDivElement extends HTMLElement { align: string; }
+            \\interface Document { createElement(tag: "div"): HTMLDivElement; }
+            \\declare var document: Document;
+        );
+        for (files) |file| try vfs.addFile(file.path, file.text);
+        var fs = vfs.fs();
+        fs.library_directory = "/host";
+        var resolver = ts_resolver.Resolver.init(T.allocator, fs, .{});
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        for (files) |file| _ = try program.add(file.path, file.text);
+        var external = SourceExportResolver{ .resolver = &resolver, .program = &program, .arena = std.heap.ArenaAllocator.init(T.allocator) };
+        defer external.arena.deinit();
+        var options = ts_driver.optionsFromConfig(&cfg);
+        options.no_emit = true;
+        options.external_resolver = .{ .ptr = &external, .vtable = &SourceExportResolver.vtable };
+        _ = try program.loadImportClosure(blk: {
+            var bind = options;
+            bind.bind_only = true;
+            break :blk bind;
+        });
+        if (parallel) try program.compileAllParallel(options, 2) else try program.compileAll(options);
+        for (files) |file| {
+            const diagnostics = program.fileById(program.lookupPath(file.path).?).compilation.?.diagnostics.items;
+            errdefer std.debug.print("{s} (parallel: {}): {d} errors\n", .{ file.path, parallel, diagnostics.len });
+            const is_wrong = for (wrong) |path| {
+                if (std.mem.eql(u8, path, file.path)) break true;
+            } else false;
+            try T.expectEqual(@as(usize, @intFromBool(is_wrong)), diagnostics.len);
+            if (is_wrong) try T.expectEqual(@as(u32, 2322), diagnostics[0].code);
+        }
+    }
+}
+
+test "Program: importers know the library type a property was left to infer" {
+    // What `root` is shows only once `store.ts` is checked.
+    try expectInferredLibraryTypes(&.{
+        .{ .path = "/proj/store.ts", .text = "export class Store { root = document.createElement('div'); }" },
+        .{ .path = "/proj/main.ts", .text = "import { Store } from './store'; declare const store: Store; export const wrong: number = store.root;" },
+    }, &.{"/proj/main.ts"});
+}
+
+test "Program: a class met through another import still leads to its library types" {
+    // `both.ts` meets `Store` before `Holder`, which then adds no name of its
+    // own. It still leads `one.ts` to the library.
+    try expectInferredLibraryTypes(&.{
+        .{ .path = "/proj/store.ts", .text = "export class Store { root = document.createElement('div'); }" },
+        .{ .path = "/proj/holder.ts", .text = "import { Store } from './store'; export class Holder { store: Store | null = null; }" },
+        .{ .path = "/proj/both.ts", .text = "import { Store } from './store'; import { Holder } from './holder'; declare const store: Store; export const wrong: number = store.root; export const held: Holder = { store };" },
+        .{ .path = "/proj/one.ts", .text = "import { Holder } from './holder'; declare const holder: Holder; export const wrong: number = holder.store!.root;" },
+    }, &.{ "/proj/both.ts", "/proj/one.ts" });
 }
 
 test "Program: checked modules can release their types before their importers are checked" {
