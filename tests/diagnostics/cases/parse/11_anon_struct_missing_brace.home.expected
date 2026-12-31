@@ -3,4 +3,4 @@
 1 parse error(s) found
 Checking: <repo>/tests/diagnostics/cases/parse/11_anon_struct_missing_brace.home
 
-Success: Type checking passed ✓
+parse error: Expected '}' after struct fields (<repo>/tests/diagnostics/cases/parse/11_anon_struct_missing_brace.home:7:1)

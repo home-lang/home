@@ -6,5 +6,5 @@ struct Bridge { ip: u32 }
 fn use_p(p: *u32) {}
 
 fn caller(b: *Bridge) {
-    use_p(&b.ip)
+    unsafe { use_p(&b.ip) }
 }

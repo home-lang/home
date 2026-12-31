@@ -3,4 +3,4 @@
 1 parse error(s) found
 Checking: <repo>/tests/diagnostics/cases/parse/02_unclosed_brace.home
 
-Success: Type checking passed ✓
+parse error: Expected '}' after block (<repo>/tests/diagnostics/cases/parse/02_unclosed_brace.home:4:1)

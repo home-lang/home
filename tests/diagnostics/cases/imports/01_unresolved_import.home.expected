@@ -5,4 +5,9 @@
 1 parse error(s) found
 Checking: <repo>/tests/diagnostics/cases/imports/01_unresolved_import.home
 
-Success: Type checking passed ✓
+parse error: Module 'nope' not found (<repo>/tests/diagnostics/cases/imports/01_unresolved_import.home:2:12)
+error: Cannot resolve import 'nope': FileNotFound
+  --> <repo>/tests/diagnostics/cases/imports/01_unresolved_import.home:2:1
+     |
+   2 | import nope::missing
+     | ^

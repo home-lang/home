@@ -8,13 +8,13 @@
 struct S { x: u32 }
 
 fn read_byte(p: *u8) {
-    let ch: u8 = *p
+    let ch: u8 = unsafe { *p }
 }
 
 fn read_field(s: *S) {
-    let v: u32 = (*s).x
+    let v: u32 = unsafe { (*s).x }
 }
 
 fn read_inferred(p: *u8) {
-    let ch = *p
+    let ch = unsafe { *p }
 }

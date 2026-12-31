@@ -5,4 +5,9 @@
 1 parse error(s) found
 Checking: <repo>/tests/diagnostics/cases/parse/41_anon_struct_missing_field_type.home
 
-Success: Type checking passed ✓
+parse error: Expected ':' after field name in anonymous struct type (<repo>/tests/diagnostics/cases/parse/41_anon_struct_missing_field_type.home:6:24)
+error: Return statement outside of a function
+  --> <repo>/tests/diagnostics/cases/parse/41_anon_struct_missing_field_type.home:7:5
+     |
+   7 |     return .{ .x = 0, .y = 0 }
+     |     ^

@@ -29,7 +29,7 @@ fn use_is(port: u32) -> u32 {
 
 // `test` as a let name — test-framework iterator.
 fn use_test() -> u32 {
-    let test = 0
+    let test: u32 = 0
     return test + 1
 }
 
@@ -41,8 +41,10 @@ struct VerificationTest {
 
 fn use_typed_test(t: *VerificationTest) {
     let test: *VerificationTest = t
-    test.category = 1
-    test.status = 0
+    unsafe {
+        test.category = 1
+        test.status = 0
+    }
 }
 
 // `as` and `guard` as contextual soft-keyword identifiers — kernel
@@ -58,8 +60,10 @@ struct NoGradGuard {
 
 fn use_as(addr: *UserAddressSpace) {
     var as: *UserAddressSpace = addr
-    as.vma_count = 0
-    as.resident = as.resident + 1
+    unsafe {
+        as.vma_count = 0
+        as.resident = as.resident + 1
+    }
 }
 
 fn use_guard(prev: bool) -> NoGradGuard {

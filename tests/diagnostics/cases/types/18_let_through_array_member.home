@@ -12,6 +12,8 @@ struct Controller {
 }
 
 fn read_block_size(ctrl: *Controller, ns_idx: u32, block_size: *u32) {
-  let ns = &ctrl.namespaces[ns_idx]
-  *block_size = ns.block_size
+  unsafe {
+    let ns = &ctrl.namespaces[ns_idx]
+    *block_size = ns.block_size
+  }
 }

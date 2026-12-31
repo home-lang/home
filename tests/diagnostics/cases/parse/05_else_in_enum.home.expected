@@ -5,4 +5,4 @@
 1 parse error(s) found
 Checking: <repo>/tests/diagnostics/cases/parse/05_else_in_enum.home
 
-Success: Type checking passed ✓
+parse error: Expected variant name (<repo>/tests/diagnostics/cases/parse/05_else_in_enum.home:4:24)

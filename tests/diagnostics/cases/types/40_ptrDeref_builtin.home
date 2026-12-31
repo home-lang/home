@@ -5,9 +5,9 @@
 // (`return @ptrDeref(p)`) and as an l-value
 // (`@ptrDeref(out) = value`).
 fn read_through(p: *u32): u32 {
-    return @ptrDeref(p)
+    return unsafe { @ptrDeref(p) }
 }
 
 fn write_through(out: *u32, value: u32) {
-    @ptrDeref(out) = value
+    unsafe { @ptrDeref(out) = value }
 }

@@ -17,6 +17,7 @@ pub const Problem = struct {
             .ERROR => "[ERROR] ",
             .CRITICAL => "[CRIT] ",
             .FATAL => "[FATAL] ",
+            else => "[????] ",
         };
         return pos
     }

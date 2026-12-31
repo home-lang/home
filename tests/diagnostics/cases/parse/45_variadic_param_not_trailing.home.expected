@@ -5,4 +5,4 @@
 1 parse error(s) found
 Checking: <repo>/tests/diagnostics/cases/parse/45_variadic_param_not_trailing.home
 
-Success: Type checking passed ✓
+parse error: Variadic parameter 'name: ...' must be the last parameter (<repo>/tests/diagnostics/cases/parse/45_variadic_param_not_trailing.home:4:19)

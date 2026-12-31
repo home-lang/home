@@ -5,4 +5,4 @@
 1 parse error(s) found
 Checking: <repo>/tests/diagnostics/cases/parse/03_keyword_as_variable.home
 
-Success: Type checking passed ✓
+parse error: Expected variable name (<repo>/tests/diagnostics/cases/parse/03_keyword_as_variable.home:3:9)

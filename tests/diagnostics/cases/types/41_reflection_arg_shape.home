@@ -18,11 +18,11 @@ fn cast_with_alias(): AudioFloat {
     return @intToFloat(AudioFloat, FFT_SIZE - 1)
 }
 
-fn three_arg_as(x: u64): u64 {
+fn three_arg_as(x: u64): *u64 {
     return @as(*u64, x, u64)
 }
 
-fn array_size(): u32 {
+fn array_size(): u64 {
     return @sizeOf([16]u8)
 }
 

@@ -16,7 +16,7 @@ fn classifyEvent() {
 
 // Single-expression and `return` arm bodies — mirrors how match
 // already lets you write `Pattern => expr,` without a block.
-fn handleSignal() {
+fn handleSignal(): int {
     let sig = 1;
     switch (sig) {
         1 => return 100,
@@ -26,7 +26,7 @@ fn handleSignal() {
 }
 
 // Multi-pattern arm: comma-separated patterns share one body.
-fn isVowel() {
+fn isVowel(): int {
     let ch = 97;
     switch (ch) {
         97, 101, 105, 111, 117 => return 1,
@@ -36,7 +36,7 @@ fn isVowel() {
 
 // C-style `case`/`default` form is preserved as a deprecated alias
 // so existing kernel/test code keeps parsing.
-fn legacy() {
+fn legacy(): int {
     let x = 1;
     switch (x) {
         case 1:
