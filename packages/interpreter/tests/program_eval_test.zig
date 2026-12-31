@@ -100,7 +100,7 @@ test "eval: runaway user recursion returns a runtime error" {
     ));
 }
 
-test "eval #805: 8-thread parallel sum via spawn/join achieves >= 4x speedup" {
+test "eval #805: 8-thread parallel sum via spawn/join reaches half the ideal speedup" {
     const seq_source =
         \\fn sum_range(start: i64, end: i64): i64 {
         \\  let mut acc = 0
@@ -155,9 +155,11 @@ test "eval #805: 8-thread parallel sum via spawn/join achieves >= 4x speedup" {
         @divTrunc(par_ns, 1_000_000),
         speedup,
     });
-    const cpus = std.Thread.getCpuCount() catch 1;
-    if (cpus >= 4) {
-        try testing.expect(speedup >= 4.0);
+    // Eight threads cannot run faster than the CPUs they share: 4x on eight
+    // CPUs, 2x on four. Fewer leave too little room to tell.
+    const usable: f64 = @floatFromInt(@min(std.Thread.getCpuCount() catch 1, 8));
+    if (usable >= 4) {
+        try testing.expect(speedup >= usable / 2);
     }
 }
 
