@@ -52,9 +52,22 @@ globalThis.__home_tool_string_decoder_factory = function(Buffer, isTestModeArg) 
     this.encoding = normalize(encoding);
     states.set(this, { encoding: this.encoding, need: 0, total: 0, last: Buffer.alloc(4) });
   }
+  const MAX_STRING_LENGTH = 0x1fffffe8;
+  function checkStringLength(encoding, byteLen) {
+    let charLen = byteLen;
+    if (encoding === 'hex') charLen = byteLen * 2;
+    else if (encoding === 'base64' || encoding === 'base64url') charLen = Math.ceil(byteLen / 3) * 4;
+    else if (encoding === 'utf16le') charLen = byteLen >>> 1;
+    if (charLen > MAX_STRING_LENGTH) {
+      const error = new Error(`Cannot create a string longer than 0x${MAX_STRING_LENGTH.toString(16)} characters`);
+      error.code = 'ERR_STRING_TOO_LONG';
+      throw error;
+    }
+  }
   function convert(state, input, start, end) {
     if (start >= end) return '';
     const encoding = state.encoding;
+    checkStringLength(encoding, end - start);
     if (encoding === 'utf8' || encoding === 'base64' || encoding === 'base64url' || encoding === 'hex') {
       return Buffer.from(input.buffer, input.byteOffset + start, end - start).toString(encoding);
     }

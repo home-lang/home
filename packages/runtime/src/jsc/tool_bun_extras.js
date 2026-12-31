@@ -1412,8 +1412,81 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   };
 
   // ---- Bun.Cookie & Bun.CookieMap (RFC 6265) ----
-  const COOKIE_NAME_RE = /^[^\x00-\x20\x7f()<>@,;:\\"\/\[\]?={}]+$/;
-  const COOKIE_VALUE_RE = /^[^\x00-\x1f\x7f";,\\]*$/;
+  const COOKIE_NAME_RE = /^[\x21-\x3a\x3c\x3e-\x7e]+$/;
+  const COOKIE_DOMAIN_RE = /^[\x21-\x3a\x3c-\x7e]+$/;
+  const COOKIE_DOMAIN_BAD_RE = /[\s;\/\\*!()]/;
+  const COOKIE_PATH_RE = /^[\x20-\x3a\x3c-\x7e]*$/;
+  function toCookieUSVString(str) {
+    const s = String(str);
+    let out = '';
+    let last = 0;
+    const len = s.length;
+    for (let i = 0; i < len; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        if (i + 1 < len) {
+          const n = s.charCodeAt(i + 1);
+          if (n >= 0xdc00 && n <= 0xdfff) { i++; continue; }
+        }
+        out += s.slice(last, i) + '\ufffd';
+        last = i + 1;
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        out += s.slice(last, i) + '\ufffd';
+        last = i + 1;
+      }
+    }
+    return last === 0 ? s : out + s.slice(last);
+  }
+  function validateCookieName(name) {
+    if (!name) throw new TypeError('name is required');
+    if (!COOKIE_NAME_RE.test(name)) throw new TypeError('Invalid cookie name: contains invalid characters');
+  }
+  function validateCookieDomain(domain) {
+    if (domain === null || domain === undefined || domain === '') return null;
+    const d = String(domain);
+    if (!COOKIE_DOMAIN_RE.test(d) || COOKIE_DOMAIN_BAD_RE.test(d)) {
+      throw new TypeError('Invalid cookie domain: contains invalid characters');
+    }
+    return d;
+  }
+  function validateCookiePath(path) {
+    if (path === null || path === undefined) return '/';
+    const p = String(path);
+    if (!COOKIE_PATH_RE.test(p)) {
+      throw new TypeError('Invalid cookie path: contains invalid characters');
+    }
+    return p;
+  }
+  function decodeCookieValue(raw) {
+    if (raw.indexOf('%') === -1) return raw;
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      // Decode valid %XX byte runs via UTF-8 replacement, leaving invalid % literals intact
+      const bytes = [];
+      let hasPct = false;
+      for (let i = 0; i < raw.length; i++) {
+        if (raw[i] === '%' && i + 2 < raw.length) {
+          const h1 = raw.charCodeAt(i + 1);
+          const h2 = raw.charCodeAt(i + 2);
+          const hex = (c) => (c >= 48 && c <= 57) ? c - 48 : (c >= 65 && c <= 70) ? c - 55 : (c >= 97 && c <= 102) ? c - 87 : -1;
+          const v1 = hex(h1);
+          const v2 = hex(h2);
+          if (v1 >= 0 && v2 >= 0) {
+            bytes.push((v1 << 4) | v2);
+            i += 2;
+            hasPct = true;
+            continue;
+          }
+        }
+        const cp = raw.codePointAt(i);
+        if (cp > 0xffff) i++;
+        const enc = Buffer.from(String.fromCodePoint(cp), 'utf8');
+        for (let b = 0; b < enc.length; b++) bytes.push(enc[b]);
+      }
+      return hasPct ? Buffer.from(bytes).toString('utf8') : raw;
+    }
+  }
   class Cookie {
     constructor(nameOrOpts, value, options) {
       let opts;
@@ -1430,13 +1503,11 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         opts = { ...(options || {}), name: nameOrOpts, value: value === undefined ? '' : value };
       }
       const name = String(opts.name ?? '');
-      if (!name || !COOKIE_NAME_RE.test(name)) throw new TypeError(`Invalid cookie name: ${JSON.stringify(name)}`);
-      const val = String(opts.value ?? '');
-      if (!COOKIE_VALUE_RE.test(val)) throw new TypeError(`Invalid cookie value`);
-      this.name = name;
-      this.value = val;
-      this.domain = opts.domain != null ? String(opts.domain) : null;
-      this.path = opts.path != null ? String(opts.path) : '/';
+      validateCookieName(name);
+      this._name = name;
+      this._value = toCookieUSVString(opts.value ?? '');
+      this._domain = validateCookieDomain(opts.domain);
+      this._path = validateCookiePath(opts.path);
       if (opts.expires !== undefined && opts.expires !== null) {
         const exp = opts.expires;
         if (exp instanceof Date) {
@@ -1466,15 +1537,23 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       if (ss !== 'strict' && ss !== 'lax' && ss !== 'none') throw new TypeError("Invalid sameSite value. Must be 'strict', 'lax', or 'none'");
       this.sameSite = ss;
     }
+    get name() { return this._name; }
+    set name(_v) { /* read-only after construction, matches Bun.Cookie */ }
+    get value() { return this._value; }
+    set value(v) { this._value = toCookieUSVString(v ?? ''); }
+    get domain() { return this._domain; }
+    set domain(v) { this._domain = validateCookieDomain(v); }
+    get path() { return this._path; }
+    set path(v) { this._path = validateCookiePath(v); }
     isExpired() {
       if (this.maxAge !== undefined && this.maxAge <= 0) return true;
       if (this.expires !== undefined && this.expires.getTime() <= Date.now()) return true;
       return false;
     }
     serialize() {
-      let s = `${this.name}=${this.value}`;
-      if (this.domain) s += `; Domain=${this.domain}`;
-      if (this.path) s += `; Path=${this.path}`;
+      let s = `${this._name}=${encodeURIComponent(this._value)}`;
+      if (this._domain) s += `; Domain=${this._domain}`;
+      if (this._path) s += `; Path=${this._path}`;
       if (this.expires) s += `; Expires=${this.expires.toUTCString()}`;
       if (this.maxAge !== undefined && Number.isFinite(this.maxAge)) s += `; Max-Age=${Math.floor(this.maxAge)}`;
       if (this.secure) s += '; Secure';
@@ -1485,8 +1564,8 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     }
     toString() { return this.serialize(); }
     toJSON() {
-      const out = { name: this.name, value: this.value, path: this.path, secure: this.secure, httpOnly: this.httpOnly, sameSite: this.sameSite, partitioned: this.partitioned };
-      if (this.domain !== null) out.domain = this.domain;
+      const out = { name: this._name, value: this._value, path: this._path, secure: this.secure, httpOnly: this.httpOnly, sameSite: this.sameSite, partitioned: this.partitioned };
+      if (this._domain !== null) out.domain = this._domain;
       if (this.expires !== undefined) out.expires = this.expires;
       if (this.maxAge !== undefined) out.maxAge = this.maxAge;
       return out;
@@ -1497,7 +1576,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       if (parts.length === 0) throw new TypeError('Empty cookie string');
       const eq = parts[0].indexOf('=');
       if (eq <= 0) throw new TypeError('Invalid cookie string');
-      const opts = { name: parts[0].slice(0, eq).trim(), value: parts[0].slice(eq + 1).trim() };
+      const opts = { name: parts[0].slice(0, eq).trim(), value: decodeCookieValue(parts[0].slice(eq + 1).trim()) };
       for (let i = 1; i < parts.length; i++) {
         const aEq = parts[i].indexOf('=');
         const k = (aEq >= 0 ? parts[i].slice(0, aEq) : parts[i]).trim().toLowerCase();
@@ -1525,7 +1604,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
           const t = pair.trim();
           if (!t) continue;
           const eq = t.indexOf('=');
-          if (eq > 0) this._map.set(t.slice(0, eq).trim(), t.slice(eq + 1).trim());
+          if (eq > 0) this._map.set(t.slice(0, eq).trim(), decodeCookieValue(t.slice(eq + 1).trim()));
         }
       } else if (Array.isArray(init)) {
         for (const [k, v] of init) this._map.set(String(k), String(v));
@@ -1554,7 +1633,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       const name = typeof nameOrOpts === 'object' && nameOrOpts ? String(nameOrOpts.name) : String(nameOrOpts);
       const opts = typeof nameOrOpts === 'object' && nameOrOpts ? nameOrOpts : (options || {});
       this._map.delete(name);
-      this._changes.set(name, new Cookie({ ...opts, name, value: '', maxAge: 0, expires: new Date(0) }));
+      this._changes.set(name, new Cookie({ ...opts, name, value: '', expires: new Date(0) }));
     }
     toJSON() {
       const out = {};

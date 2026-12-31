@@ -172,8 +172,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     isWeakMap(v) { try { WeakMap.prototype.has.call(v, {}); return true; } catch { return false; } },
     isWeakSet(v) { try { WeakSet.prototype.has.call(v, {}); return true; } catch { return false; } },
     isPromise(v) { return objToString.call(v) === '[object Promise]'; },
-    isAsyncFunction(v) { return typeof v === 'function' && objToString.call(v) === '[object AsyncFunction]'; },
-    isGeneratorFunction(v) { return typeof v === 'function' && objToString.call(v) === '[object GeneratorFunction]'; },
+    isAsyncFunction(v) {
+      if (typeof v !== 'function') return false;
+      const tag = objToString.call(v);
+      if (tag !== '[object AsyncFunction]' && tag !== '[object AsyncGeneratorFunction]') return false;
+      try { return Function.prototype.toString.call(v) !== 'function () { [native code] }'; } catch { return true; }
+    },
+    isGeneratorFunction(v) {
+      if (typeof v !== 'function') return false;
+      const tag = objToString.call(v);
+      if (tag !== '[object GeneratorFunction]' && tag !== '[object AsyncGeneratorFunction]') return false;
+      try { return Function.prototype.toString.call(v) !== 'function () { [native code] }'; } catch { return true; }
+    },
     isGeneratorObject(v) {
       if (typeof v !== 'object' || v === null) return false;
       const tag = objToString.call(v);
