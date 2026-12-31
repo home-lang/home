@@ -24905,8 +24905,15 @@ pub const Checker = struct {
                 // callback body.
                 const candidate_sig = if (try self.functionContextReturnDiagnosticOwnedByOuterExpression(node))
                     null
-                else
-                    try self.contextualReturnSignatureForFunction(node);
+                else if (try self.contextualReturnSignatureForFunction(node)) |sig| blk_sig: {
+                    // `<U>(x: U) => x` for `<T>(x: T) => T`: the two lists of
+                    // type parameters only relate once the whole signatures
+                    // are compared, so the body cannot be checked alone.
+                    const return_t = self.interner.signatureReturn(sig) orelse types.Primitive.none;
+                    break :blk_sig if (hir_mod.fnTypeParams(self.hir, node).len > 0 and
+                        self.generic_signature_params.contains(sig) and
+                        self.containsFreeTypeParameter(return_t)) null else sig;
+                } else null;
                 contextual_sig = if (candidate_sig) |sig|
                     if ((!f.flags.is_async or self.typeContainsPromisePayload(self.interner.signatureReturn(sig) orelse types.Primitive.none)) and
                         try self.functionExpressionParametersAssignableToTarget(self.hir.typeOf(node), sig))
