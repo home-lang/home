@@ -883,6 +883,11 @@ const GlobalReferenceNames = struct {
                         const name = hir_mod_ns.identifierOf(hir, node).name;
                         const mask = if (namesOneGlobal(compilation, node, name)) value_mask else value_mask | namespace_mask;
                         try result.add(gpa, name, mask);
+                        if (globalThisNamedObjectCheck(compilation, node, name)) |object_type| {
+                            for (hir_mod_ns.objectTypeMembers(hir, object_type)) |member| {
+                                try result.add(gpa, hir_mod_ns.interfaceMemberOf(hir, member).name, value_mask | namespace_mask);
+                            }
+                        }
                     },
                     .type_ref => {
                         try result.add(gpa, hir_mod_ns.typeRefOf(hir, node).name, type_mask | namespace_mask);
@@ -908,10 +913,42 @@ const GlobalReferenceNames = struct {
         return result;
     }
 
-    /// `globalThis.name` and `globalThis as any` do not look at the global
+    /// Returns the object type of `typeof globalThis extends { k1: T1, ... }`
+    /// when every member is a static named property (no index, computed, call,
+    /// or construct signatures). Such a conditional check can only observe
+    /// those named properties on `globalThis`, not the full global namespace.
+    fn globalThisNamedObjectCheck(
+        compilation: *const ts_driver.Compilation,
+        node: hir_mod_ns.NodeId,
+        name: hir_mod_ns.StringId,
+    ) ?hir_mod_ns.NodeId {
+        if (!std.mem.eql(u8, compilation.interner.get(name), "globalThis")) return null;
+        const hir = &compilation.hir;
+        const parent = hir.parentOf(node);
+        if (parent == hir_mod_ns.none_node_id or hir.kindOf(parent) != .typeof_type) return null;
+        if (hir_mod_ns.typeofTypeOf(hir, parent).operand != node) return null;
+        const grandparent = hir.parentOf(parent);
+        if (grandparent == hir_mod_ns.none_node_id or hir.kindOf(grandparent) != .conditional_type) return null;
+        const cond = hir_mod_ns.conditionalTypeOf(hir, grandparent);
+        if (cond.check != parent or cond.extends == hir_mod_ns.none_node_id) return null;
+        if (hir.kindOf(cond.extends) != .object_type) return null;
+        for (hir_mod_ns.objectTypeMembers(hir, cond.extends)) |member| {
+            if (hir.kindOf(member) != .interface_member) return null;
+            const payload = hir_mod_ns.interfaceMemberOf(hir, member);
+            if (payload.name == 0) return null;
+            if (hir_mod_ns.interfaceMemberKeyExpr(hir, member) != hir_mod_ns.none_node_id) return null;
+            const member_name = compilation.interner.get(payload.name);
+            if (std.mem.eql(u8, member_name, "__call") or std.mem.eql(u8, member_name, "__construct")) return null;
+        }
+        return cond.extends;
+    }
+
+    /// `globalThis.name`, `globalThis as any`, and
+    /// `typeof globalThis extends { k1: T1, ... }` do not look at the global
     /// object as a whole, so the file needs no other global for them.
     fn namesOneGlobal(compilation: *const ts_driver.Compilation, node: hir_mod_ns.NodeId, name: hir_mod_ns.StringId) bool {
         if (!std.mem.eql(u8, compilation.interner.get(name), "globalThis")) return false;
+        if (globalThisNamedObjectCheck(compilation, node, name) != null) return true;
         const hir = &compilation.hir;
         const parent = hir.parentOf(node);
         if (parent == hir_mod_ns.none_node_id) return false;
@@ -1826,7 +1863,7 @@ pub const Program = struct {
         if (!options.release_checked_types) return;
         const index = globals orelse return;
         const c = f.compilation orelse return;
-        if (!c.checked_types_ready or c.is_declaration_file or fileContributesGlobals(index, f)) return;
+        if (!c.checked_types_ready or fileContributesGlobals(index, f)) return;
         self.unregisterOwner(f);
         c.releaseCheckedTypes();
     }
@@ -1873,6 +1910,19 @@ pub const Program = struct {
         return false;
     }
 
+    /// String-named ambient modules (`declare module "pkg"`) and `declare global {}`
+    /// blocks are scope containers rather than global bindings. Declarations inside
+    /// `declare global {}` are bound in that augmentation scope and collected below.
+    fn symbolIsOnlyAmbientModuleOrGlobalWrapper(c: *const ts_driver.Compilation, symbol: *const binder.Symbol) bool {
+        if (symbol.decls.items.len == 0) return false;
+        for (symbol.decls.items) |decl| {
+            if (c.hir.kindOf(decl) != .namespace_decl) return false;
+            const ns = hir_mod_ns.namespaceOf(&c.hir, decl);
+            if (!ns.is_string_named and !namespaceDeclarationIsGlobalAugmentation(c, decl)) return false;
+        }
+        return true;
+    }
+
     fn collectBoundGlobals(self: *const Program) ProgramError!BoundGlobals {
         var index: BoundGlobals = .{};
         errdefer index.deinit(self.gpa);
@@ -1888,6 +1938,7 @@ pub const Program = struct {
                 const scope = symbol.parent_scope orelse continue;
                 if (scope == c.module.root) {
                     if (external_module) continue;
+                    if (symbolIsOnlyAmbientModuleOrGlobalWrapper(c, symbol)) continue;
                 } else if (!boundScopeIsGlobalAugmentation(c, scope)) continue;
                 for ([_]binder.Binder.Space{ .value, .type, .namespace }) |space| {
                     const map = switch (space) {
@@ -1977,10 +2028,15 @@ pub const Program = struct {
         var node: hir_mod_ns.NodeId = 1;
         while (node < compilation.hir.nodeCount()) : (node += 1) {
             switch (compilation.hir.kindOf(node)) {
-                .identifier => if (key.space != .type and
-                    hir_mod_ns.identifierOf(&compilation.hir, node).name == key.name and
-                    identifierIsValueReference(&compilation.hir, node) and
-                    !(key.space == .namespace and GlobalReferenceNames.namesOneGlobal(compilation, node, key.name))) return true,
+                .identifier => if (key.space != .type and identifierIsValueReference(&compilation.hir, node)) {
+                    const name = hir_mod_ns.identifierOf(&compilation.hir, node).name;
+                    if (name == key.name and !(key.space == .namespace and GlobalReferenceNames.namesOneGlobal(compilation, node, name))) return true;
+                    if (GlobalReferenceNames.globalThisNamedObjectCheck(compilation, node, name)) |object_type| {
+                        for (hir_mod_ns.objectTypeMembers(&compilation.hir, object_type)) |member| {
+                            if (hir_mod_ns.interfaceMemberOf(&compilation.hir, member).name == key.name) return true;
+                        }
+                    }
+                },
                 .type_ref => if (key.space != .value and
                     hir_mod_ns.typeRefOf(&compilation.hir, node).name == key.name) return true,
                 .member_access => if (key.space != .type) {
@@ -2603,6 +2659,8 @@ pub const Program = struct {
         errdefer result.deinit();
         const compilation = file.compilation orelse return result;
         if (globals.entries.count() == 0) return result;
+        if (compilation.root == hir_mod_ns.none_node_id or
+            hir_mod_ns.blockStmts(&compilation.hir, compilation.root).len == 0) return result;
         var references: ?GlobalReferenceNames = null;
         defer if (references) |*facts| facts.deinit(self.gpa);
         var external_global_keys: std.AutoHashMapUnmanaged(BoundGlobals.Key, void) = .empty;
@@ -2917,6 +2975,98 @@ pub const Program = struct {
     /// conflict with a completed foreign declaration. Importing every owner
     /// makes each newly checked script absorb all previous scripts' imported
     /// payloads, producing transitive growth for otherwise independent files.
+    /// Returns true only when `file` can synthesize a reference to the implicit
+    /// root `name` without spelling it in source (explicit references are
+    /// always caught by `GlobalReferenceNames`).
+    fn fileNeedsImplicitRootGlobal(file: *const File, name: []const u8) bool {
+        if (std.mem.eql(u8, name, "Array") or
+            std.mem.eql(u8, name, "ReadonlyArray") or
+            std.mem.eql(u8, name, "Object") or
+            std.mem.eql(u8, name, "Function") or
+            std.mem.eql(u8, name, "CallableFunction") or
+            std.mem.eql(u8, name, "NewableFunction") or
+            std.mem.eql(u8, name, "String") or
+            std.mem.eql(u8, name, "Number") or
+            std.mem.eql(u8, name, "Boolean") or
+            std.mem.eql(u8, name, "Symbol"))
+        {
+            return true;
+        }
+        // Declaration files have no runtime expressions (no import.meta, JSX,
+        // async/generator bodies, for..of, using, tagged templates, or
+        // arguments). Any named reference to the remaining roots in a `.d.ts`
+        // file is already captured by `GlobalReferenceNames`.
+        if (file.is_declaration) {
+            if (std.mem.eql(u8, name, "BigInt")) return std.mem.indexOfScalar(u8, file.source, 'n') != null;
+            return false;
+        }
+        if (std.mem.eql(u8, name, "ImportMeta")) {
+            if (std.mem.indexOf(u8, file.source, "meta") == null) return false;
+            const c = file.compilation orelse return false;
+            const hir = &c.hir;
+            var node: hir_mod_ns.NodeId = 1;
+            while (node < hir.nodeCount()) : (node += 1) {
+                switch (hir.kindOf(node)) {
+                    .import_meta => return true,
+                    .member_access => {
+                        const m = hir_mod_ns.memberOf(hir, node);
+                        if (hir.kindOf(m.object) == .identifier and
+                            std.mem.eql(u8, c.interner.get(m.name), "meta") and
+                            std.mem.eql(u8, c.interner.get(hir_mod_ns.identifierOf(hir, m.object).name), "import"))
+                            return true;
+                    },
+                    else => {},
+                }
+            }
+            return false;
+        }
+        if (std.mem.eql(u8, name, "JSX") or std.mem.eql(u8, name, "React")) {
+            return file.is_tsx;
+        }
+        if (std.mem.eql(u8, name, "BigInt")) return std.mem.indexOfScalar(u8, file.source, 'n') != null;
+        if (std.mem.eql(u8, name, "RegExp")) return std.mem.indexOfScalar(u8, file.source, '/') != null;
+        if (std.mem.eql(u8, name, "TemplateStringsArray")) return std.mem.indexOfScalar(u8, file.source, '`') != null;
+        if (std.mem.eql(u8, name, "IArguments")) return std.mem.indexOf(u8, file.source, "arguments") != null;
+        if (std.mem.eql(u8, name, "Promise") or std.mem.eql(u8, name, "PromiseLike") or std.mem.eql(u8, name, "Awaited")) {
+            return std.mem.indexOf(u8, file.source, "async") != null or
+                std.mem.indexOf(u8, file.source, "await") != null or
+                std.mem.indexOf(u8, file.source, "import") != null;
+        }
+        if (std.mem.eql(u8, name, "AsyncIterator") or
+            std.mem.eql(u8, name, "AsyncIterable") or
+            std.mem.eql(u8, name, "AsyncIterableIterator") or
+            std.mem.eql(u8, name, "AsyncIteratorObject") or
+            std.mem.eql(u8, name, "AsyncGenerator"))
+        {
+            return std.mem.indexOf(u8, file.source, "async") != null or
+                std.mem.indexOf(u8, file.source, "await") != null;
+        }
+        if (std.mem.eql(u8, name, "Disposable") or
+            std.mem.eql(u8, name, "AsyncDisposable") or
+            std.mem.eql(u8, name, "DisposableStack") or
+            std.mem.eql(u8, name, "AsyncDisposableStack"))
+        {
+            return std.mem.indexOf(u8, file.source, "using") != null;
+        }
+        if (std.mem.eql(u8, name, "DecoratorMetadata") or
+            std.mem.eql(u8, name, "DecoratorMetadataObject") or
+            std.mem.eql(u8, name, "TypedPropertyDescriptor") or
+            std.mem.eql(u8, name, "PropertyDescriptor") or
+            std.mem.eql(u8, name, "ClassDecoratorContext") or
+            std.mem.eql(u8, name, "ClassMemberDecoratorContext") or
+            std.mem.eql(u8, name, "ClassMethodDecoratorContext") or
+            std.mem.eql(u8, name, "ClassGetterDecoratorContext") or
+            std.mem.eql(u8, name, "ClassSetterDecoratorContext") or
+            std.mem.eql(u8, name, "ClassFieldDecoratorContext") or
+            std.mem.eql(u8, name, "ClassAccessorDecoratorContext") or
+            std.mem.eql(u8, name, "ClassAccessorDecoratorTarget") or
+            std.mem.eql(u8, name, "ClassAccessorDecoratorResult"))
+        {
+            return std.mem.indexOfScalar(u8, file.source, '@') != null;
+        }
+        return true;
+    }
+
     fn fileNeedsImportedGlobal(
         file: *const File,
         globals: *const BoundGlobals,
@@ -2930,9 +3080,10 @@ pub const Program = struct {
         // The language can reference these roots without a written type name:
         // literals/tuples use boxed and array interfaces, async/generators use
         // promise/iterator interfaces, and resource management uses disposables.
-        // Preserve every augmentation owner of those roots, while ordinary
-        // declaration globals follow the same reference filter as script globals.
-        if (globals.implicit_root_keys.contains(key)) {
+        // Preserve every augmentation owner of those roots only when the file
+        // can actually synthesize that root, while ordinary declaration globals
+        // follow the same reference filter as script globals.
+        if (globals.implicit_root_keys.contains(key) and fileNeedsImplicitRootGlobal(file, compilation.interner.get(key.name))) {
             for (owners) |owner| {
                 if (owner.file != file and owner.file.owner != .none and owner.file.is_declaration) return true;
             }
@@ -4514,6 +4665,34 @@ pub const Program = struct {
         const typ = compilation.hir.typeOf(node);
         return typ >= ts_driver.Primitive.first_dynamic and typ < compilation.type_interner.pool.typeCount() and
             compilation.type_interner.pool.flagsOf(typ).is_object_type and insideNamespace(&compilation.hir, node);
+    }
+
+    /// Returns true if checking `file` can still populate inferred,
+    /// expression-origin, projection-only, or JS/CommonJS export schemas for
+    /// downstream importers.
+    fn fileNeedsCheckedExportSchema(
+        self: *Program,
+        file: *const File,
+        declarations: *declaration_graph.Graph,
+        exported_classes: []const ts_driver.ProgramExportedClass,
+        commonjs_exports: []const ts_driver.ProgramCommonJsExport,
+    ) ProgramError!bool {
+        if (jsdoc_types.isJavaScriptPath(file.path)) return true;
+        if (fileIsCommonJsExportProvider(file, commonjs_exports)) return true;
+        if (inferredSitesOf(exported_classes)) |inferred| {
+            if (inferred.get(file.path) != null) return true;
+        }
+        if (declarations.inferred.get(file.path) != null) return true;
+        if (declarations.values.len > 0) {
+            const by_path = try self.ensureCheckedValuesByPath(declarations);
+            if (by_path.get(file.path)) |route_indices| {
+                for (route_indices) |route_idx| {
+                    const route = declarations.values[route_idx];
+                    if (route.expression_origin or route.projection_only) return true;
+                }
+            }
+        }
+        return false;
     }
 
     fn populateCheckedExportSchemas(
@@ -6139,10 +6318,21 @@ pub const Program = struct {
             for (provider_order) |file_index| {
                 const f = self.files.items[file_index];
                 if (!needsCompilation(f, shared_options)) continue;
+                if (self.skipDeclarationDiagnostics(f, shared_options) and
+                    !fileContributesGlobals(&globals, f) and
+                    !f.compiler_library_root and
+                    !(try self.fileNeedsCheckedExportSchema(f, &declarations, program_exported_classes, program_commonjs_exports)))
+                {
+                    if (f.compilation) |c| c.check_state = .checked;
+                    continue;
+                }
                 try self.compileFileWithTypedGlobals(f, shared_options, &globals);
                 try self.populateProgramCommonJsExportSchemas(f, @constCast(program_commonjs_exports));
                 try self.populateCheckedExportSchemas(f, &declarations, program_exported_classes);
                 try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
+                if (!f.compiler_library_root and !fileContributesGlobals(&globals, f)) {
+                    self.releaseCheckedFile(f, shared_options, &globals);
+                }
             }
         }
         if (self.programCommonJsExportsNeedDependencyChecking(program_commonjs_exports) or
@@ -6181,7 +6371,19 @@ pub const Program = struct {
         @memset(completed, true);
         for (provider_order) |idx| {
             in_provider[idx] = true;
-            completed[idx] = !needsCompilation(self.files.items[idx], options);
+            const f = self.files.items[idx];
+            if (!needsCompilation(f, options)) {
+                completed[idx] = true;
+            } else if (self.skipDeclarationDiagnostics(f, options) and
+                !fileContributesGlobals(globals, f) and
+                !f.compiler_library_root and
+                !(try self.fileNeedsCheckedExportSchema(f, declarations, program_exported_classes, program_commonjs_exports)))
+            {
+                if (f.compilation) |c| c.check_state = .checked;
+                completed[idx] = true;
+            } else {
+                completed[idx] = false;
+            }
         }
         var ready: std.ArrayListUnmanaged(usize) = .empty;
         defer ready.deinit(self.gpa);
@@ -6238,6 +6440,7 @@ pub const Program = struct {
                 try self.populateProgramCommonJsExportSchemas(f, program_commonjs_exports);
                 try self.populateCheckedExportSchemas(f, declarations, program_exported_classes);
                 try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
+                self.releaseCheckedFile(f, options, globals);
             }
         }
     }
@@ -6252,10 +6455,30 @@ pub const Program = struct {
     ) ProgramError!void {
         const completed = try self.gpa.alloc(bool, self.files.items.len);
         defer self.gpa.free(completed);
+        const imported_by_other = try self.gpa.alloc(bool, self.files.items.len);
+        defer self.gpa.free(imported_by_other);
+        @memset(imported_by_other, false);
+        for (self.files.items) |consumer| {
+            if (!consumer.present or consumer.redirect_target != null) continue;
+            for (consumer.imports.items) |dependency| {
+                if (dependency < imported_by_other.len) imported_by_other[dependency] = true;
+            }
+        }
         var remaining: usize = 0;
-        for (self.files.items, completed) |file, *done| {
-            done.* = file.redirect_target != null or !needsCompilation(file, options);
-            if (!done.*) remaining += 1;
+        for (self.files.items, completed, 0..) |file, *done, idx| {
+            if (file.redirect_target != null or !needsCompilation(file, options)) {
+                done.* = true;
+            } else if (self.skipDeclarationDiagnostics(file, options) and
+                !fileContributesGlobals(globals, file) and
+                !file.compiler_library_root and
+                !imported_by_other[idx])
+            {
+                if (file.compilation) |c| c.check_state = .checked;
+                done.* = true;
+            } else {
+                done.* = false;
+                remaining += 1;
+            }
         }
 
         const dependency_order = try self.dependencyOrder();
@@ -6320,7 +6543,19 @@ pub const Program = struct {
         var pending: std.ArrayListUnmanaged(usize) = .empty;
         defer pending.deinit(self.gpa);
         for (self.files.items, 0..) |f, idx| {
-            if (needsCompilation(f, options)) try pending.append(self.gpa, idx);
+            if (!needsCompilation(f, options)) continue;
+            // Nothing reads checked exports from this final pass afterwards.
+            // A non-global declaration file with suppressed diagnostics
+            // (`skipLibCheck` or host library) produces neither diagnostics
+            // nor output, so skip checking it.
+            if (self.skipDeclarationDiagnostics(f, options) and
+                !fileContributesGlobals(globals, f) and
+                !f.compiler_library_root)
+            {
+                if (f.compilation) |c| c.check_state = .checked;
+                continue;
+            }
+            try pending.append(self.gpa, idx);
         }
         try self.compileFileIndicesParallelReleasing(options, workers, pending.items, globals, true);
     }
@@ -34029,4 +34264,187 @@ test "Program: a global type's default argument resolves an alias over a merged 
         },
         &.{"a.ts(5,7): TS2322"},
     );
+}
+
+test "Program: typeof globalThis extends named object narrows global references" {
+    const narrow_source =
+        \\type OnlyDom = typeof globalThis extends { onmessage: any; ReadableStream: infer T } ? T : {};
+        \\type EmptyCheck = typeof globalThis extends {} ? true : false;
+    ;
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    const id = try p.add("/narrow.d.ts", narrow_source);
+    const mapped_id = try p.add("/mapped.d.ts", "type M<K extends string> = typeof globalThis extends { [P in K]: infer T } ? T : never;");
+    const indexed_id = try p.add("/indexed.d.ts", "type I = typeof globalThis extends { [k: string]: any } ? true : false;");
+    const callable_id = try p.add("/callable.d.ts", "type C = typeof globalThis extends { (): void } ? true : false;");
+    const bare_id = try p.add("/bare.d.ts", "declare var g: typeof globalThis;");
+    try p.prepareNameStore();
+    try p.prepareFiles(.{ .bind_only = true, .continue_on_error = true, .no_emit = true });
+
+    const narrow_file = p.fileById(id);
+    const narrow_comp = narrow_file.compilation.?;
+    var narrow_refs = GlobalReferenceNames.init(T.allocator, narrow_file);
+    defer narrow_refs.deinit(T.allocator);
+    try T.expect(narrow_refs.complete);
+    for (0..narrow_comp.interner.count()) |name| {
+        for ([_]binder.Binder.Space{ .value, .type, .namespace }) |space| {
+            const key: BoundGlobals.Key = .{ .name = @intCast(name), .space = space };
+            try T.expectEqual(Program.fileReferencesGlobalName(narrow_file, key), narrow_refs.contains(narrow_file, key));
+        }
+    }
+    const gt = narrow_comp.interner.lookup("globalThis") orelse return error.TestUnexpectedResult;
+    const onmessage = narrow_comp.interner.lookup("onmessage") orelse return error.TestUnexpectedResult;
+    const readable = narrow_comp.interner.lookup("ReadableStream") orelse return error.TestUnexpectedResult;
+    try T.expectEqual(@as(u3, 0b001), narrow_refs.names.get(gt) orelse 0);
+    try T.expectEqual(@as(u3, 0b101), narrow_refs.names.get(onmessage) orelse 0);
+    try T.expectEqual(@as(u3, 0b101), narrow_refs.names.get(readable) orelse 0);
+
+    // Mapped, indexed, callable, and bare typeof globalThis still observe the whole namespace.
+    for ([_]FileId{ mapped_id, indexed_id, callable_id, bare_id }) |wide_id| {
+        const wide_file = p.fileById(wide_id);
+        const wide_comp = wide_file.compilation.?;
+        var wide_refs = GlobalReferenceNames.init(T.allocator, wide_file);
+        defer wide_refs.deinit(T.allocator);
+        try T.expect(wide_refs.complete);
+        const wide_gt = wide_comp.interner.lookup("globalThis") orelse return error.TestUnexpectedResult;
+        try T.expectEqual(@as(u3, 0b101), wide_refs.names.get(wide_gt) orelse 0);
+        try T.expect(Program.fileReferencesGlobalName(wide_file, .{ .name = wide_gt, .space = .namespace }));
+    }
+}
+
+test "Program: typeof globalThis extends named object avoids importing unrelated global owners" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/proj/dom.d.ts", "declare var onmessage: ((ev: number) => void) | null;");
+    try vfs.addFile("/proj/unrelated.d.ts", "declare var unrelatedGlobal: { marker: string };");
+    try vfs.addFile("/proj/node-shim.d.ts", "type _HasDom = typeof globalThis extends { onmessage: any } ? { dom: true } : { dom: false };");
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    const dom_id = try p.add("/proj/dom.d.ts", "declare var onmessage: ((ev: number) => void) | null;");
+    const unrelated_id = try p.add("/proj/unrelated.d.ts", "declare var unrelatedGlobal: { marker: string };");
+    const shim_id = try p.add("/proj/node-shim.d.ts", "type _HasDom = typeof globalThis extends { onmessage: any } ? { dom: true } : { dom: false };");
+    try p.prepareNameStore();
+    try p.prepareFiles(.{ .bind_only = true, .no_emit = true });
+    var globals = try p.collectBoundGlobals();
+    defer globals.deinit(T.allocator);
+    try p.compileFileWithTypedGlobals(p.fileById(dom_id), .{ .no_emit = true }, &globals);
+    try p.compileFileWithTypedGlobals(p.fileById(unrelated_id), .{ .no_emit = true }, &globals);
+
+    var imported = try p.importProgramGlobals(p.fileById(shim_id), &globals);
+    defer imported.deinit();
+    try T.expect(imported.importedFor(p.fileById(dom_id).owner) != null);
+    try T.expect(imported.importedFor(p.fileById(unrelated_id).owner) == null);
+}
+
+test "Program: ImportMeta and JSX implicit roots are only imported by files that use them" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    const meta_lib = try p.add("/proj/meta.d.ts", "interface ImportMeta { readonly dir: string; }");
+    const jsx_lib = try p.add("/proj/jsx.d.ts", "declare namespace JSX { interface Element { tag: string; } }");
+    const plain_dts = try p.add("/proj/plain.d.ts", "declare const plainValue: number;");
+    const plain_ts = try p.add("/proj/plain.ts", "export const x: number = 1;");
+    const uses_meta = try p.add("/proj/uses_meta.ts", "export const d = import.meta.dir;");
+    const uses_tsx = try p.add("/proj/uses_tsx.tsx", "export const el = <div />;");
+    try p.prepareNameStore();
+    try p.prepareFiles(.{ .bind_only = true, .no_emit = true });
+    var globals = try p.collectBoundGlobals();
+    defer globals.deinit(T.allocator);
+    try p.compileFileWithTypedGlobals(p.fileById(meta_lib), .{ .no_emit = true }, &globals);
+    try p.compileFileWithTypedGlobals(p.fileById(jsx_lib), .{ .no_emit = true }, &globals);
+
+    var dts_imported = try p.importProgramGlobals(p.fileById(plain_dts), &globals);
+    defer dts_imported.deinit();
+    try T.expect(dts_imported.importedFor(p.fileById(meta_lib).owner) == null);
+    try T.expect(dts_imported.importedFor(p.fileById(jsx_lib).owner) == null);
+
+    var ts_imported = try p.importProgramGlobals(p.fileById(plain_ts), &globals);
+    defer ts_imported.deinit();
+    try T.expect(ts_imported.importedFor(p.fileById(meta_lib).owner) == null);
+    try T.expect(ts_imported.importedFor(p.fileById(jsx_lib).owner) == null);
+
+    var meta_imported = try p.importProgramGlobals(p.fileById(uses_meta), &globals);
+    defer meta_imported.deinit();
+    try T.expect(meta_imported.importedFor(p.fileById(meta_lib).owner) != null);
+    try T.expect(meta_imported.importedFor(p.fileById(jsx_lib).owner) == null);
+
+    var tsx_imported = try p.importProgramGlobals(p.fileById(uses_tsx), &globals);
+    defer tsx_imported.deinit();
+    try T.expect(tsx_imported.importedFor(p.fileById(meta_lib).owner) == null);
+    try T.expect(tsx_imported.importedFor(p.fileById(jsx_lib).owner) != null);
+}
+
+test "Program: ambient-module-only d.ts files are not global providers and skip checking under skipLibCheck" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    const ambient_only = try p.add("/proj/unused-mod.d.ts", "declare module \"unused:mod\" { export interface Widget { id: number; } }");
+    const global_inside = try p.add("/proj/with-global.d.ts", "declare module \"with:global\" { global { declare var sharedFlag: boolean; } }");
+    const barrel = try p.add("/proj/barrel.d.ts", "/// <reference path=\"./with-global.d.ts\" />\n");
+    const app = try p.add("/proj/app.ts", "export const ok: boolean = sharedFlag; export const bad: number = sharedFlag;");
+    try p.compileAllParallel(.{ .no_emit = true, .skip_lib_check = true, .strict = true }, 2);
+
+    var globals = try p.collectBoundGlobals();
+    defer globals.deinit(T.allocator);
+    try T.expect(!Program.fileContributesGlobals(&globals, p.fileById(ambient_only)));
+    try T.expect(Program.fileContributesGlobals(&globals, p.fileById(global_inside)));
+
+    // Unused ambient-module-only declaration file skipped checking under skipLibCheck.
+    try T.expectEqual(.checked, p.fileById(ambient_only).compilation.?.check_state);
+    try T.expect(!p.fileById(ambient_only).compilation.?.checked_types_ready);
+    try T.expectEqual(source_owners.OwnerId.none, p.fileById(ambient_only).owner);
+    // Empty reference barrel imported no global types.
+    try T.expectEqual(@as(usize, ts_driver.Primitive.first_dynamic), p.fileById(barrel).compilation.?.type_interner.pool.headers.items.len);
+    // User file still sees `sharedFlag` from inside `declare global {}` and reports TS2322.
+    const diags = p.fileById(app).compilation.?.diagnostics.items;
+    try T.expectEqual(@as(usize, 1), diags.len);
+    try T.expectEqual(@as(u32, 2322), diags[0].code);
+}
+
+test "Program: non-global d.ts dependency of a global provider skips checking under skipLibCheck" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    const dep_src = "export interface Payload { readonly count: number; }";
+    const global_src =
+        \\import type { Payload } from "./dep";
+        \\declare global {
+        \\    var globalPayload: Payload;
+        \\}
+    ;
+    const app_src =
+        \\export const ok: number = globalPayload.count;
+        \\export const bad: string = globalPayload.count;
+    ;
+    try vfs.addFile("/proj/dep.d.ts", dep_src);
+    try vfs.addFile("/proj/global.d.ts", global_src);
+    try vfs.addFile("/proj/app.ts", app_src);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    const dep_id = try p.add("/proj/dep.d.ts", dep_src);
+    _ = try p.add("/proj/global.d.ts", global_src);
+    const app_id = try p.add("/proj/app.ts", app_src);
+    try p.compileAllParallel(.{ .no_emit = true, .skip_lib_check = true, .strict = true, .release_checked_types = true }, 2);
+
+    // The non-global `.d.ts` dependency already published its bound schema and skipped checking.
+    try T.expectEqual(.checked, p.fileById(dep_id).compilation.?.check_state);
+    try T.expect(!p.fileById(dep_id).compilation.?.checked_types_ready);
+    try T.expectEqual(source_owners.OwnerId.none, p.fileById(dep_id).owner);
+    // Downstream user file still checks against `globalPayload.count` and catches TS2322.
+    const diags = p.fileById(app_id).compilation.?.diagnostics.items;
+    try T.expectEqual(@as(usize, 1), diags.len);
+    try T.expectEqual(@as(u32, 2322), diags[0].code);
 }

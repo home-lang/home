@@ -7271,7 +7271,12 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
     defer {
         if (builtin.mode == debug_mode) _ = gpa_state.deinit();
     }
-    const gpa = if (builtin.mode == debug_mode) gpa_state.allocator() else std.heap.smp_allocator;
+    const gpa = if (builtin.mode == debug_mode)
+        gpa_state.allocator()
+    else if (builtin.link_libc)
+        std.heap.c_allocator
+    else
+        std.heap.smp_allocator;
 
     var args_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer args_arena.deinit();
@@ -8256,12 +8261,15 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
         const check_start_ns = monotonicNowNanos();
         if (!opts.watch) {
             var check_opts = compile_opts;
-            // Declaration files, the `--diagnostics` counts and the type list of
-            // `--generateTrace` read types later.
+            // Declaration emission, `--diagnostics` counts, and the type list of
+            // `--generateTrace` read checked types after checking completes.
+            // When `--noEmit` is active, declaration files are not emitted so
+            // checked types can still be released per file.
+            const will_emit_declarations = !compile_opts.no_emit and (compile_opts.declaration_emit or opts.declaration == true or
+                (if (loaded_cfg) |c| c.compiler_options.declaration == true or c.compiler_options.composite == true else false));
             check_opts.release_checked_types = !show_diagnostics and !show_extended_diagnostics and
                 resolveOrdinaryTraceDir(cfg_arena.allocator(), opts, loaded_cfg) == null and
-                !compile_opts.declaration_emit and opts.declaration != true and
-                (if (loaded_cfg) |c| c.compiler_options.declaration != true and c.compiler_options.composite != true else true);
+                !will_emit_declarations;
             program.compileAllParallel(check_opts, null) catch |err| {
                 std.debug.print("compile error: {s}\n", .{@errorName(err)});
                 std.process.exit(1);
