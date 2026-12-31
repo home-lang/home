@@ -5208,6 +5208,9 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
         &actual_lines,
     );
     actual_count += try appendTsconfigPathsValidationDiagnostics(gpa, virtual_files.items, &actual_lines);
+    if (directiveValue(directive_source, "module") == null and directiveValue(directive_source, "moduleResolution") == null) {
+        actual_count += try appendTsconfigModuleResolutionDiagnostics(gpa, virtual_files.items, &actual_lines);
+    }
     actual_count += try appendJsonModuleValidationDiagnostics(gpa, virtual_files.items, &actual_lines);
     actual_count += try appendOutDirRootDirDiagnostics(gpa, virtual_files.items, &resolver, tsconfig_options, &actual_lines);
     actual_count += try appendRootFileExtensionDiagnostics(gpa, directive_source, virtual_files.items, &actual_lines);
@@ -6466,6 +6469,58 @@ fn appendTsconfigPathsValidationDiagnostics(
     for (virtual_files) |file| {
         if (!isTsConfigVirtualPath(file.path)) continue;
         count += try appendOneTsconfigPathsValidationDiagnostics(gpa, file, actual_lines);
+    }
+    return count;
+}
+
+/// `module` and `moduleResolution` values of the config that do not go together.
+/// The driver checks the ones a fixture sets through directives.
+fn appendTsconfigModuleResolutionDiagnostics(
+    gpa: std.mem.Allocator,
+    virtual_files: []const VirtualFile,
+    actual_lines: *std.ArrayListUnmanaged(ActualDiagnosticLine),
+) !u32 {
+    const root = for (virtual_files) |file| {
+        if (std.ascii.eqlIgnoreCase(std.fs.path.basename(file.path), "tsconfig.json")) break file;
+    } else return 0;
+    const config_files = try virtualTsconfigFiles(gpa, virtual_files);
+    defer gpa.free(config_files);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const resolved = try virtual_tsconfig.resolveRoot(gpa, arena.allocator(), config_files);
+    const config = resolved.config orelse return 0;
+    const diagnostics = try config.validate(gpa);
+    defer tsconfig_mod.freeValidationDiagnostics(gpa, diagnostics);
+    var count: u32 = 0;
+    for (diagnostics) |diagnostic| {
+        switch (diagnostic.code) {
+            5095, 5109, 5110 => {},
+            else => continue,
+        }
+        const location = diagnostic.location orelse continue;
+        const path = if (std.mem.startsWith(u8, root.path, "./")) root.path[2..] else root.path;
+        const line = location.line;
+        const col = location.column + 1;
+        const formatted = try ts_diagnostics.formatDefault(gpa, .{
+            .file = path,
+            .line = line,
+            .col = col,
+            .code = diagnostic.code,
+            .code_prefix = .TS,
+            .severity = .err,
+            .message = diagnostic.message,
+            .span_len = 0,
+        });
+        errdefer gpa.free(formatted);
+        try actual_lines.append(gpa, .{
+            .file = path,
+            .line = line,
+            .col = col,
+            .code = diagnostic.code,
+            .order = actual_lines.items.len,
+            .text = formatted,
+        });
+        count += 1;
     }
     return count;
 }
@@ -55147,15 +55202,33 @@ test "conformance: program path sees script-global type-only virtual declaration
 }
 
 test "conformance: option compatibility diagnostics count as expected errors" {
+    const source =
+    \\// @target: es2015
+    \\// @noTypesAndSymbols: true
+    \\
+    \\// @Filename: /tsconfig.json
+    \\{
+    \\  "compilerOptions": {
+    \\    "module": "nodenext",
+    \\    "moduleResolution": "bundler",
+    \\    "noEmit": true
+    \\  }
+    \\}
+    \\
+    \\// @Filename: /index.ts
+    \\export {};
+    ;
     const r = try runOneEntry(T.allocator, .{
         .name = "bundlerOptionsCompat",
-        .source =
-        \\// @filename: /tsconfig.json
-        \\// { "compilerOptions": { "module": "nodenext", "moduleResolution": "bundler" } }
-        \\// @filename: /index.ts
-        \\export {};
-        ,
+        .path = "/tsconfig.json",
+        .source = source,
+        .raw_source = source,
         .expects_error = true,
+        .expected_errors =
+        \\/tsconfig.json(4,25): error TS5095: Option 'bundler' can only be used when 'module' is set to 'preserve', 'commonjs', or 'es2015' or later.
+        \\/tsconfig.json(4,25): error TS5109: Option 'moduleResolution' must be set to 'NodeNext' (or left unspecified) when option 'module' is set to 'NodeNext'.
+        ,
+        .use_exact_errors = true,
     });
     defer {
         T.allocator.free(r.name);
