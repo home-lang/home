@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-31 20:44 UTC",
-  "git_sha": "373b86c0c",
+  "generated_at": "2026-12-31 22:18 UTC",
+  "git_sha": "e042ab438",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1033,20 +1033,20 @@
     "web": {
       "name": "web",
       "total": 151,
-      "passed": 33,
+      "passed": 62,
       "skipped": 6,
-      "failed": 112,
-      "pass_rate_pct": 22.76,
-      "coverage_pct": 21.85,
-      "elapsed_sec": 56.1,
+      "failed": 83,
+      "pass_rate_pct": 42.76,
+      "coverage_pct": 41.06,
+      "elapsed_sec": 130.5,
       "categories": {
         "(root)": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 6,
-          "pass_rate_pct": 16.7,
-          "coverage_pct": 16.7
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
         },
         "abort": {
           "passed": 2,
@@ -1073,36 +1073,36 @@
           "coverage_pct": 50.0
         },
         "crypto": {
-          "passed": 0,
+          "passed": 2,
           "skipped": 0,
-          "failed": 2,
+          "failed": 0,
           "total": 2,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "encoding": {
-          "passed": 3,
+          "passed": 6,
           "skipped": 0,
-          "failed": 5,
+          "failed": 2,
           "total": 8,
-          "pass_rate_pct": 37.5,
-          "coverage_pct": 37.5
+          "pass_rate_pct": 75.0,
+          "coverage_pct": 75.0
         },
         "fetch": {
-          "passed": 13,
+          "passed": 23,
           "skipped": 2,
-          "failed": 46,
+          "failed": 36,
           "total": 61,
-          "pass_rate_pct": 22.0,
-          "coverage_pct": 21.3
+          "pass_rate_pct": 39.0,
+          "coverage_pct": 37.7
         },
         "html": {
-          "passed": 0,
+          "passed": 2,
           "skipped": 0,
-          "failed": 5,
+          "failed": 3,
           "total": 5,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 40.0,
+          "coverage_pct": 40.0
         },
         "intl": {
           "passed": 0,
@@ -1121,20 +1121,20 @@
           "coverage_pct": 25.0
         },
         "streams": {
-          "passed": 2,
+          "passed": 5,
           "skipped": 0,
-          "failed": 5,
+          "failed": 2,
           "total": 7,
-          "pass_rate_pct": 28.6,
-          "coverage_pct": 28.6
+          "pass_rate_pct": 71.4,
+          "coverage_pct": 71.4
         },
         "timers": {
-          "passed": 4,
+          "passed": 5,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 8,
-          "pass_rate_pct": 50.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 62.5,
+          "coverage_pct": 62.5
         },
         "url": {
           "passed": 0,
@@ -1161,41 +1161,33 @@
           "coverage_pct": 0.0
         },
         "websocket": {
-          "passed": 2,
+          "passed": 6,
           "skipped": 3,
-          "failed": 18,
+          "failed": 14,
           "total": 23,
-          "pass_rate_pct": 10.0,
-          "coverage_pct": 8.7
+          "pass_rate_pct": 30.0,
+          "coverage_pct": 26.1
         },
         "workers": {
-          "passed": 0,
+          "passed": 3,
           "skipped": 0,
-          "failed": 12,
+          "failed": 9,
           "total": 12,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 25.0,
+          "coverage_pct": 25.0
         }
       },
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 39
+          "count": 26
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
-          "count": 7
-        },
-        {
-          "error": "RangeError: The encoding label provided is invalid.",
-          "count": 3
+          "count": 4
         },
         {
           "error": "Error: Inline snapshot mismatch:",
-          "count": 2
-        },
-        {
-          "error": "Uncaught unhandledRejection: Error: Expected promise to reject, but it resolved",
           "count": 2
         },
         {
@@ -1203,7 +1195,7 @@
           "count": 2
         },
         {
-          "error": "Uncaught uncaughtException: Error: cannot resolve module ws from /root/home-compat/packages/runtime/test/test/js/web/web",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '<path>'",
           "count": 2
         },
         {
@@ -1211,23 +1203,15 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: Module evaluation is still pending: /root/home-compat/[eval].ts\\n' t",
+          "error": "Error: Expected 'Uncaught uncaughtException: Error: Module evaluation is still pending: <path>' +",
           "count": 2
         },
         {
-          "error": "Error: Native PBKDF2 failed",
+          "error": "TypeError: The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received an ins",
           "count": 1
         },
         {
-          "error": "Error: Expected '' to be 'label\\nlabel Hello World!\\nlabel a %s b c d\\nlabel 0 -0 123 -123 123.567 -123.567 Infinity -In",
-          "count": 1
-        },
-        {
-          "error": "TypeError: crypto.subtle.generateKey is not a function. (In 'crypto.subtle.generateKey(\"Ed25519\", true, [\"sign\", \"verify",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected 'none' to be 'disposed'",
+          "error": "Error: Expected '' to be 'label\\n' +",
           "count": 1
         },
         {
@@ -1235,11 +1219,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error\\n' to be ''",
+          "error": "Error: Expected thrown error (\"blob.write is not a function. (In 'blob.write(\\\"test.txt\\\")', 'blob.write' is undefined)\"",
           "count": 1
         },
         {
-          "error": "TypeError: blob.stat is not a function. (In 'blob.stat()', 'blob.stat' is undefined)",
+          "error": "Error: Expected '' to be '{\"oddText\":\"hi\",\"oddJson\":42,\"alignedText\":\"hi\"}'",
           "count": 1
         },
         {
@@ -1247,15 +1231,31 @@
           "count": 1
         },
         {
+          "error": "Error: Expected thrown error (fetch failed: ConnectionRefused) to match /UnexpectedRedirect/",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected property 'bodyUsed' to equal false, got true",
+          "count": 1
+        },
+        {
           "error": "TypeError: Mock implementation must be a function",
           "count": 1
         },
         {
-          "error": "Error: Expected 'close' to be 'keep-alive'",
+          "error": "Error: Expected '' to be 'zstd'",
           "count": 1
         },
         {
-          "error": "Error: Failed to start server on 0.0.0.0:0",
+          "error": "Error: Expected 'HPE_INVALID_CONSTANT' to be 'HTTP2HeaderListTooLarge'",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected \"Uncaught uncaughtException: TypeError: Cannot destructure property 'liveCounts' from null or undefined ",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: server accepted TCP; http1:false not honoured \u2014 suite would not prove HTTP/3",
           "count": 1
         }
       ],

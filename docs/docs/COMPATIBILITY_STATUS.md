@@ -5,7 +5,7 @@ description: Live per-category pass counts across the complete upstream TypeScri
 
 # Compatibility & 100% Coverage Roadmap
 
-_Generated on 2026-12-31 20:44 UTC against commit `373b86c0c` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
+_Generated on 2026-12-31 22:18 UTC against commit `e042ab438` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
 
 > **100% honest accounting:** Every upstream test suite required for true 100% compatibility is included in the denominator — including suites we have not wired yet (such as TypeScript `fourslash/`, Bun `napi/`, or Node.js `http2`/`tls`/`dgram`/`cluster`). Platform or environment skips (`1..0 # Skipped:`, Windows/Linux-only guards, or Bun `*.test.*` files with `0 pass`) are reported strictly under **Skipped** and are **never** counted as passing.
 
@@ -16,7 +16,7 @@ _Generated on 2026-12-31 20:44 UTC against commit `373b86c0c` (`zig-js@0.2.4`) d
 | **TypeScript** (`tsc` / `tsgo` + LSP) | 5,522 | 354 | 5,241 | 10,763 | **53.1%** (wired) | `█████░░░░░` **51.3%** |
 | **Node.js** (`nodejs/node` + Bun `js/node`) | 2,925 | 126 | 208 | 3,133 | **97.3%** | `█████████░` **93.4%** |
 | **Bun** (all 17 Bun suites) | 177 | 65 | 1,207 | 1,384 | **13.4%** | `█░░░░░░░░░` **12.8%** |
-| **Web Platform** (`js/web`) | 33 | 6 | 118 | 151 | **22.8%** | `██░░░░░░░░` **21.9%** |
+| **Web Platform** (`js/web`) | 62 | 6 | 89 | 151 | **42.8%** | `████░░░░░░` **41.1%** |
 
 ## 1. TypeScript Compatibility Roadmap
 
@@ -261,7 +261,7 @@ _Generated on 2026-12-31 20:44 UTC against commit `373b86c0c` (`zig-js@0.2.4`) d
 | **Bun Regressions (regression/)** | `packages/runtime/test/test/regression/**` | 62 | 18 | 316 | 396 | **16.4%** | `██░░░░░░░░` 15.7% |
 | **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 196 | 16 | 53 | 265 | **78.7%** | `███████░░░` 74.0% |
 | **Bun CLI (cli/)** | `packages/runtime/test/test/cli/**` | 7 | 3 | 142 | 152 | **4.7%** | `░░░░░░░░░░` 4.6% |
-| **Web Platform APIs (js/web)** | `packages/runtime/test/test/js/web/**` | 33 | 6 | 112 | 151 | **22.8%** | `██░░░░░░░░` 21.9% |
+| **Web Platform APIs (js/web)** | `packages/runtime/test/test/js/web/**` | 62 | 6 | 83 | 151 | **42.8%** | `████░░░░░░` 41.1% |
 | **Bun Third-Party Ecosystem (js/third_party/)** | `packages/runtime/test/test/js/third_party/**` | 0 | 2 | 118 | 120 | **0.0%** | `░░░░░░░░░░` 0.0% |
 | **Bun Bundler (bundler/)** | `packages/runtime/test/test/bundler/**` | 4 | 0 | 88 | 92 | **4.3%** | `░░░░░░░░░░` 4.3% |
 | **Bun N-API (napi/)** | `packages/runtime/test/test/napi/**` | 0 | 0 | 60 | 60 | **0.0%** | `░░░░░░░░░░` 0.0% |
@@ -334,19 +334,19 @@ _Generated on 2026-12-31 20:44 UTC against commit `373b86c0c` (`zig-js@0.2.4`) d
 
 | Category | Genuine Passed | Skipped / 0-pass | Failed | Total | Runnable Pass Rate | Progress |
 |---|---:|---:|---:|---:|---:|---|
-| `fetch` | 13 | 2 | 46 | 61 | **22.0%** | `██░░░░░░░░` |
-| `websocket` | 2 | 3 | 18 | 23 | **10.0%** | `█░░░░░░░░░` |
-| `workers` | 0 | 0 | 12 | 12 | **0.0%** | `░░░░░░░░░░` |
-| `encoding` | 3 | 0 | 5 | 8 | **37.5%** | `████░░░░░░` |
-| `timers` | 4 | 0 | 4 | 8 | **50.0%** | `█████░░░░░` |
-| `streams` | 2 | 0 | 5 | 7 | **28.6%** | `███░░░░░░░` |
-| `(root)` | 1 | 0 | 5 | 6 | **16.7%** | `██░░░░░░░░` |
-| `html` | 0 | 0 | 5 | 5 | **0.0%** | `░░░░░░░░░░` |
+| `fetch` | 23 | 2 | 36 | 61 | **39.0%** | `████░░░░░░` |
+| `websocket` | 6 | 3 | 14 | 23 | **30.0%** | `███░░░░░░░` |
+| `workers` | 3 | 0 | 9 | 12 | **25.0%** | `██░░░░░░░░` |
+| `encoding` | 6 | 0 | 2 | 8 | **75.0%** | `████████░░` |
+| `timers` | 5 | 0 | 3 | 8 | **62.5%** | `██████░░░░` |
+| `streams` | 5 | 0 | 2 | 7 | **71.4%** | `███████░░░` |
+| `(root)` | 2 | 0 | 4 | 6 | **33.3%** | `███░░░░░░░` |
+| `html` | 2 | 0 | 3 | 5 | **40.0%** | `████░░░░░░` |
 | `console` | 2 | 0 | 2 | 4 | **50.0%** | `█████░░░░░` |
 | `request` | 1 | 0 | 3 | 4 | **25.0%** | `██░░░░░░░░` |
 | `abort` | 2 | 0 | 1 | 3 | **66.7%** | `███████░░░` |
 | `broadcastchannel` | 3 | 0 | 0 | 3 | **100.0%** | `██████████` |
-| `crypto` | 0 | 0 | 2 | 2 | **0.0%** | `░░░░░░░░░░` |
+| `crypto` | 2 | 0 | 0 | 2 | **100.0%** | `██████████` |
 | `url` | 0 | 1 | 1 | 2 | **0.0%** | `░░░░░░░░░░` |
 | `intl` | 0 | 0 | 1 | 1 | **0.0%** | `░░░░░░░░░░` |
 | `urlpattern` | 0 | 0 | 1 | 1 | **0.0%** | `░░░░░░░░░░` |
@@ -384,14 +384,14 @@ _Generated on 2026-12-31 20:44 UTC against commit `373b86c0c` (`zig-js@0.2.4`) d
 
 | Count | Top Error |
 |---:|---|
-| 39 | `TIMEOUT (6.0s)` |
-| 7 | `Uncaught uncaughtException: Error: Test runner did not settle before exit` |
-| 3 | `RangeError: The encoding label provided is invalid.` |
+| 26 | `TIMEOUT (6.0s)` |
+| 4 | `Uncaught uncaughtException: Error: Test runner did not settle before exit` |
 | 2 | `Error: Inline snapshot mismatch:` |
-| 2 | `Uncaught unhandledRejection: Error: Expected promise to reject, but it resolved` |
 | 2 | `Error: Expected false to be true` |
-| 2 | `Uncaught uncaughtException: Error: cannot resolve module ws from /root/home-compat/packages/runtime/test/test/js/web/web` |
+| 2 | `Uncaught uncaughtException: Error: Cannot find package 'ws' from '<path>'` |
 | 2 | `Error: Expected '' to contain 'permessage-deflate'` |
+| 2 | `Error: Expected 'Uncaught uncaughtException: Error: Module evaluation is still pending: <path>' +` |
+| 1 | `TypeError: The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received an ins` |
 
 ### Bun Node.js Compat (js/node)
 
