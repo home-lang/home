@@ -3656,14 +3656,39 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
     try {
+      const archName = proc.arch || 'x64';
+      const isLittleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+      const cfgVars = {
+        v8_enable_i18n_support: typeof Intl === 'object' ? 1 : 0,
+        v8_enable_temporal_support: typeof globalThis.Temporal !== 'undefined' ? 1 : 0,
+        node_module_version: 131,
+        napi_build_version: 10,
+        enable_lto: false,
+        enable_thin_lto: false,
+        lto_jobs: '',
+        node_builtin_shareable_builtins: Object.freeze([]),
+        node_byteorder: isLittleEndian ? 'little' : 'big',
+        node_without_node_options: true,
+        clang: proc.platform === 'win32' ? 0 : 1,
+        control_flow_guard: false,
+        coverage: false,
+        dcheck_always_on: 0,
+        debug_nghttp2: false,
+        debug_node: false,
+        enable_pgo_generate: false,
+        enable_pgo_use: false,
+        error_on_warn: false,
+        force_dynamic_crt: 0,
+        host_arch: archName,
+        target_arch: archName,
+        asan: 0,
+      };
+      if (archName === 'arm64' || archName === 'arm') {
+        cfgVars.arm_fpu = 'neon';
+      }
       const cfg = Object.freeze({
         target_defaults: Object.freeze({ default_configuration: 'Release' }),
-        variables: Object.freeze({
-          v8_enable_i18n_support: typeof Intl === 'object' ? 1 : 0,
-          v8_enable_temporal_support: typeof globalThis.Temporal !== 'undefined' ? 1 : 0,
-          node_module_version: 131,
-          asan: 0,
-        }),
+        variables: Object.freeze(cfgVars),
       });
       Object.defineProperty(proc, 'config', { value: cfg, writable: false, enumerable: true, configurable: false });
     } catch {}
