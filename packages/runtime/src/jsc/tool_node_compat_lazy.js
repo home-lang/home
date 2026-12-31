@@ -11181,6 +11181,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
 
       let pendingFormData = null;
       let pendingBodyAsync = null;
+      let pendingBodyStream = null;
       if (input && typeof input === 'object' && typeof input.url === 'string') {
         url = input.url;
         if (input.method) method = String(input.method).toUpperCase();
@@ -11198,6 +11199,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
           pendingBodyAsync = async () => new Uint8Array(await blob.arrayBuffer());
         } else if (bodyStream) {
           const stream = bodyStream;
+          pendingBodyStream = stream;
           pendingBodyAsync = async () => drainStreamToBytes(stream);
         } else if (bodyBytes) {
           reqBody = bodyBytes;
@@ -11234,6 +11236,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
             pendingBodyAsync = null;
           } else if (typeof init.body === 'object' && (typeof init.body.getReader === 'function' || typeof init.body[Symbol.asyncIterator] === 'function')) {
             const stream = init.body;
+            pendingBodyStream = stream;
             pendingBodyAsync = async () => drainStreamToBytes(stream);
             pendingFormData = null;
           } else {
@@ -11301,7 +11304,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
           const { statusCode: status, headers } = response;
           if (redirect !== 'manual' && headers.location && [301, 302, 303, 307, 308].includes(status)) {
             response.resume();
-            if (redirect === 'error') return fail(new TypeError(`Unexpected redirect from ${target.href}`));
+            if (redirect === 'error') return fail(new TypeError(`UnexpectedRedirect from ${target.href}`));
             redirects += 1;
             if (redirects > 20) return fail(new TypeError('Too many redirects'));
             let next;
@@ -11413,7 +11416,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         const resolveWrapped = redirect === 'error'
           ? (resp) => {
               if (resp && resp.status >= 300 && resp.status < 400) {
-                reject(new TypeError('fetch failed: redirect not allowed (redirect: error)'));
+                reject(new TypeError('fetch failed: UnexpectedRedirect (redirect: error)'));
               } else {
                 resolve(resp);
               }
@@ -11444,10 +11447,43 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         return;
       }
       if (pendingBodyAsync) {
+        if (signal && signal.aborted) {
+          const reason = signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+          if (pendingBodyStream && typeof pendingBodyStream.cancel === 'function') {
+            try { Promise.resolve(pendingBodyStream.cancel(reason)).catch(() => {}); } catch {}
+          }
+          reject(reason);
+          return;
+        }
+        let settled = false;
+        const onPreAbort = () => {
+          if (settled) return;
+          settled = true;
+          const reason = signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+          if (pendingBodyStream && typeof pendingBodyStream.cancel === 'function') {
+            try { Promise.resolve(pendingBodyStream.cancel(reason)).catch(() => {}); } catch {}
+          }
+          reject(reason);
+        };
+        if (signal && typeof signal.addEventListener === 'function') {
+          signal.addEventListener('abort', onPreAbort, { once: true });
+        }
         pendingBodyAsync().then((bytes) => {
+          if (settled) return;
+          settled = true;
+          if (signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onPreAbort);
+          }
           reqBody = bytes;
           startNativeFetch();
-        }).catch(reject);
+        }).catch((err) => {
+          if (settled) return;
+          settled = true;
+          if (signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onPreAbort);
+          }
+          reject(err);
+        });
         return;
       }
 
@@ -11663,15 +11699,18 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
       }
 
       function handleFailure(err) {
-        if (!finishPending(reqId)) return;
+        const rec = pendingReqs.get(reqId);
+        if (!rec || rec.settled) return;
         if (errorHandler) {
           try {
             Promise.resolve(errorHandler(err)).then(sendResponse, () => {
+              if (!finishPending(reqId)) return;
               httpFinish(reqId, 500, '[["content-type","text/plain"]]', encodeUtf8('Internal Server Error'), null);
             });
             return;
           } catch {}
         }
+        if (!finishPending(reqId)) return;
         const msg = (err && err.message) ? String(err.message) : 'Internal Server Error';
         httpFinish(reqId, 500, '[["content-type","text/plain"]]', encodeUtf8(msg), null);
       }
@@ -13403,23 +13442,63 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
     get method() { return getReqState(this).method; }
     get headers() { return getReqState(this).headers; }
     get signal() { return getReqState(this).signal; }
-    get bodyUsed() { return getReqState(this).bodyUsed; }
+    get bodyUsed() {
+      const s = getReqState(this);
+      if (s.bodyUsed) return true;
+      if (s.bodyStream && (s.bodyStream.locked || s.bodyStream._disturbed || s.bodyStream._homeDisturbed)) {
+        s.bodyUsed = true;
+        return true;
+      }
+      return false;
+    }
     get body() {
       const s = getReqState(this);
-      if (s.bodyStream) return s.bodyStream;
+      const watchStream = (st) => {
+        if (st && typeof st === 'object' && !st.__homeBodyWatched) {
+          try {
+            Object.defineProperty(st, '__homeBodyWatched', { value: true, configurable: true });
+            if (typeof st.getReader === 'function') {
+              const origGetReader = st.getReader;
+              Object.defineProperty(st, 'getReader', {
+                value: function getReader() {
+                  s.bodyUsed = true;
+                  try { st._homeDisturbed = true; } catch {}
+                  return origGetReader.apply(this, arguments);
+                },
+                configurable: true,
+                writable: true,
+              });
+            }
+            if (typeof st[Symbol.asyncIterator] === 'function') {
+              const origAsyncIter = st[Symbol.asyncIterator];
+              Object.defineProperty(st, Symbol.asyncIterator, {
+                value: function() {
+                  s.bodyUsed = true;
+                  try { st._homeDisturbed = true; } catch {}
+                  return origAsyncIter.apply(this, arguments);
+                },
+                configurable: true,
+                writable: true,
+              });
+            }
+          } catch {}
+        }
+        return st;
+      };
+      if (s.bodyStream) return watchStream(s.bodyStream);
       if (s.bodyFormData) {
         const fdInfo = s.bodyFormData;
         s.bodyStream = makeAsyncBytesStream(async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes);
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
       if (s.bodyBlob) {
         const blob = s.bodyBlob;
         s.bodyStream = makeAsyncBytesStream(async () => new Uint8Array(await blob.arrayBuffer()));
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
       if (s.bodyBytes) {
         s.bodyStream = makeByteStream(s.bodyBytes);
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
       return null;
     }
@@ -13664,22 +13743,26 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
       if (s.bodyFormData) {
         const fdInfo = s.bodyFormData;
         s.bodyStream = makeAsyncBytesStream(async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes);
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
       if (s.bodyBlob) {
         const blob = s.bodyBlob;
         s.bodyStream = makeAsyncBytesStream(async () => new Uint8Array(await blob.arrayBuffer()));
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
       if (s.bodyFileTemp) {
         s.bodyStream = makeFileBackingStream(s.bodyFileTemp, true);
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
       if (s.homeFilePath) {
         s.bodyStream = makeFileBackingStream(s.homeFilePath, false);
-        return s.bodyStream;
+        return watchStream(s.bodyStream);
       }
-      return makeByteStream(s.bodyBytes);
+      if (s.bodyBytes) {
+        s.bodyStream = makeByteStream(s.bodyBytes);
+        return watchStream(s.bodyStream);
+      }
+      return null;
     }
     async _consumeBytes() {
       const s = getRespState(this);
