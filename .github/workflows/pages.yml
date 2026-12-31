@@ -26,9 +26,10 @@ jobs:
           sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; ls "$RUNNER_TEMP/Buddy.app/Contents/Resources" "$RUNNER_TEMP/Buddy.app/Contents/MacOS"
       - name: Pages
         run: |
-          export HOME_BE_TOOL=1
-          t/pages.sh bun 4911 cold "$(which bun)"
-          t/pages.sh home 4912 cold "$NEW" --config=/dev/null --no-env-file
-          for n in 1 2 3; do t/pages.sh bun 4911 warm "$(which bun)"; t/pages.sh home 4912 warm "$NEW" --config=/dev/null --no-env-file; done
-      - if: always()
-        run: tail -n 30 "$RUNNER_TEMP"/*-warm.log | cut -c1-160
+          export HOME_BE_TOOL=1 TURNS=1; mkdir -p "$RUNNER_TEMP/out"
+          SAVE="$RUNNER_TEMP/out/bun" t/pages.sh bun 4911 cold "$(which bun)"
+          SAVE="$RUNNER_TEMP/out/home" t/pages.sh home 4912 cold "$NEW" --config=/dev/null --no-env-file
+          SAVE="$RUNNER_TEMP/out/nojit" t/pages.sh nojit 4913 cold env ZIG_JS_JIT=0 "$NEW" --config=/dev/null --no-env-file
+          cp "$RUNNER_TEMP"/*-cold.log "$RUNNER_TEMP/out/"; ls -la "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v4
+        with: { name: pages, path: '${{ runner.temp }}/out', retention-days: 5 }
