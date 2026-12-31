@@ -27519,8 +27519,11 @@ pub const Checker = struct {
             .fn_expr,
             .arrow_fn,
             => try self.scanFunctionCapturesForUsedBeforeAssign(node, pending),
-            .class_decl,
-            => return,
+            // A static block runs where the class stands, so its assignments
+            // count. Other member bodies are flow containers of their own.
+            .class_decl => for (hir_mod.classMembers(self.hir, node)) |member| {
+                if (self.hir.kindOf(member) == .block_stmt) try self.scanForUsedBeforeAssign(member, pending);
+            },
             else => {
                 if (hir_mod.NodeKind.isExpression(k)) {
                     try self.scanExprForUsedBeforeAssign(node, pending);
