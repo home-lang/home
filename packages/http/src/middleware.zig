@@ -465,6 +465,13 @@ test "Auth middleware allows authorized requests" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
+    setAuthVerifier(struct {
+        fn verify(token: []const u8) bool {
+            return std.mem.eql(u8, token, "token123");
+        }
+    }.verify);
+    defer setAuthVerifier(null);
+
     var req = try Request.init(allocator, .GET, "/protected");
     defer req.deinit();
 
@@ -476,4 +483,33 @@ test "Auth middleware allows authorized requests" {
     const should_continue = try authMiddleware(req, res);
 
     try testing.expect(should_continue); // Should continue
+}
+
+test "Auth middleware rejects tokens nobody verified" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var req = try Request.init(allocator, .GET, "/protected");
+    defer req.deinit();
+    try req.headers.set("Authorization", "Bearer token123");
+
+    {
+        // Without a verifier every token is refused.
+        var res = try Response.init(allocator);
+        defer res.deinit();
+        try testing.expect(!try authMiddleware(req, res));
+        try testing.expectEqual(@as(u16, 401), @intFromEnum(res.status));
+    }
+
+    setAuthVerifier(struct {
+        fn verify(token: []const u8) bool {
+            return std.mem.eql(u8, token, "another");
+        }
+    }.verify);
+    defer setAuthVerifier(null);
+
+    var res = try Response.init(allocator);
+    defer res.deinit();
+    try testing.expect(!try authMiddleware(req, res));
+    try testing.expectEqual(@as(u16, 401), @intFromEnum(res.status));
 }
