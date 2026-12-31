@@ -138576,7 +138576,12 @@ pub const Checker = struct {
                                         try call_subs.put(self.gpa, rest_arr_t, rest_tuple_t);
                                     }
                                 }
-                            } else {
+                            } else if (!try self.inferFromMappedRestArguments(
+                                rest_arr_t,
+                                args[@min(fixed_count, arg_types.items.len)..arg_types.items.len],
+                                arg_types.items[@min(fixed_count, arg_types.items.len)..],
+                                &call_subs,
+                            )) {
                                 const rest_elem_t = self.interner.objectNumberIndex(rest_arr_t);
                                 const rest_target_t = if (rest_elem_t != types.Primitive.none) rest_elem_t else rest_arr_t;
                                 if (rest_target_t < self.interner.pool.typeCount()) {
@@ -196009,8 +196014,6 @@ pub const Checker = struct {
         {
             return false;
         }
-        const mapped = self.interner.mappedPayload(mapped_rest_t);
-        const indexed = self.mappedTemplateIndexedAccess(mapped.template) orelse return false;
         const prefix = self.tupleFixedPrefixCount(param_t);
         const elements: ?[]const NodeId = if (arg_node != hir_mod.none_node_id and
             self.hir.kindOf(arg_node) == .array_literal)
@@ -196025,22 +196028,38 @@ pub const Checker = struct {
             return false;
         if (source_len < prefix) return false;
 
-        var relative_index: usize = 0;
-        while (prefix + relative_index < source_len) : (relative_index += 1) {
-            const source_pos = prefix + relative_index;
-            const key = try self.numericStringIdForIndex(relative_index);
-            const key_t = self.interner.internStringLiteral(key) catch return error.OutOfMemory;
-            var key_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
-            defer key_subs.deinit(self.gpa);
-            try key_subs.put(self.gpa, indexed.key_tp, key_t);
-            const member_target = try self.substituteType(mapped.template, &key_subs);
-            const member_source = if (elements) |items| blk: {
+        var sources: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer sources.deinit(self.gpa);
+        for (prefix..source_len) |source_pos| {
+            const source_t = if (elements) |items| blk: {
                 const element = items[source_pos];
                 if (element == hir_mod.none_node_id or self.hir.kindOf(element) == .spread) return false;
                 const existing = self.hir.typeOf(element);
                 break :blk if (existing != types.Primitive.none) existing else try self.checkExpression(element);
             } else self.tupleElementType(arg_t, source_pos);
-            if (member_source == types.Primitive.none) return false;
+            if (source_t == types.Primitive.none) return false;
+            try sources.append(self.gpa, source_t);
+        }
+        return self.inferMappedTupleElements(mapped_rest_t, sources.items, subs);
+    }
+
+    /// Infers `T` as a tuple from one source for each element of
+    /// `{ [K in keyof T]: Box<T[K]> }`.
+    fn inferMappedTupleElements(
+        self: *Checker,
+        mapped_t: TypeId,
+        sources: []const TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        const mapped = self.interner.mappedPayload(mapped_t);
+        const indexed = self.mappedTemplateIndexedAccess(mapped.template) orelse return false;
+        for (sources, 0..) |member_source, index| {
+            const key = try self.numericStringIdForIndex(index);
+            const key_t = self.interner.internStringLiteral(key) catch return error.OutOfMemory;
+            var key_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+            defer key_subs.deinit(self.gpa);
+            try key_subs.put(self.gpa, indexed.key_tp, key_t);
+            const member_target = try self.substituteType(mapped.template, &key_subs);
             const target_index = self.interner.objectNumberIndex(member_target);
             const source_index = self.interner.objectNumberIndex(member_source);
             if (target_index != types.Primitive.none and source_index != types.Primitive.none) {
@@ -196067,7 +196086,7 @@ pub const Checker = struct {
         }
         var inferred_elements: std.ArrayListUnmanaged(TypeId) = .empty;
         defer inferred_elements.deinit(self.gpa);
-        for (0..relative_index) |i| {
+        for (0..sources.len) |i| {
             const key = try self.numericStringIdForIndex(i);
             const element_t = self.interner.objectMember(inferred, key) orelse return false;
             try inferred_elements.append(self.gpa, element_t);
@@ -196075,6 +196094,25 @@ pub const Checker = struct {
         const inferred_tuple = try self.internTupleFromTypes(inferred_elements.items, false);
         try subs.put(self.gpa, indexed.object_tp, inferred_tuple);
         return true;
+    }
+
+    /// Infers `T` from the arguments of `...boxes: { [K in keyof T]: Box<T[K]> }`.
+    fn inferFromMappedRestArguments(
+        self: *Checker,
+        rest_t: TypeId,
+        args: []const NodeId,
+        arg_types: []const TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        if (args.len == 0 or !self.typeIsMappedPayloadType(rest_t)) return false;
+        const source = self.homomorphicMappedTypeParameter(rest_t) orelse return false;
+        if (self.interner.mappedPayload(rest_t).name_type != types.Primitive.none or subs.contains(source)) return false;
+        const constraint = self.typeParameterConstraint(source) orelse return false;
+        if (!self.everyTypeIsArrayOrTuple(constraint)) return false;
+        for (args) |arg| if (self.hir.kindOf(arg) == .spread) return false;
+        if (try self.inferMappedTupleElements(rest_t, arg_types, subs)) return true;
+        _ = subs.remove(source);
+        return false;
     }
 
     fn inferReverseMappedIndexedAccessAtKey(
@@ -196105,6 +196143,22 @@ pub const Checker = struct {
                 if (try self.inferReverseMappedIndexedAccessAtKey(member, source_t, object_tp, key_tp, key, subs, depth + 1)) {
                     return true;
                 }
+            }
+            return false;
+        }
+        // `(s: string) => T[K]` takes the element from the source's result.
+        if (self.interner.isSignature(target_t)) {
+            if (!self.interner.isSignature(source_t)) return false;
+            const target_params = self.interner.signatureParams(target_t);
+            const source_params = self.interner.signatureParams(source_t);
+            const target_return = self.interner.signatureReturn(target_t) orelse types.Primitive.none;
+            const source_return = self.interner.signatureReturn(source_t) orelse types.Primitive.none;
+            if (try self.inferReverseMappedIndexedAccessAtKey(target_return, source_return, object_tp, key_tp, key, subs, depth + 1)) return true;
+            if (self.rest_signatures.contains(target_t) or self.rest_signatures.contains(source_t)) return false;
+            for (0..@min(target_params.len, source_params.len)) |index| {
+                const target_param = self.interner.signatureParams(target_t)[index];
+                const source_param = self.interner.signatureParams(source_t)[index];
+                if (try self.inferReverseMappedIndexedAccessAtKey(target_param, source_param, object_tp, key_tp, key, subs, depth + 1)) return true;
             }
             return false;
         }
@@ -197037,7 +197091,12 @@ pub const Checker = struct {
                         try subs.put(self.gpa, rest_arr_t, rest_tuple_t);
                     }
                 }
-            } else {
+            } else if (!try self.inferFromMappedRestArguments(
+                rest_arr_t,
+                args[@min(fixed_count, arg_types.len)..arg_types.len],
+                arg_types[@min(fixed_count, arg_types.len)..],
+                subs,
+            )) {
                 const rest_elem_t = self.interner.objectNumberIndex(rest_arr_t);
                 const rest_target_t = if (rest_elem_t != types.Primitive.none) rest_elem_t else rest_arr_t;
                 if (rest_target_t < self.interner.pool.typeCount()) {
@@ -340110,6 +340169,19 @@ test "checker: a mixin parameter named like a class is the parameter" {
     const b = try newBoundSetup(
         \\type Ctor<T = {}> = new (...args: any[]) => T; function Stamped<B extends Ctor>(Base: B) { return class extends Base { at = 1; touch() { return this; } }; } class Base { id = 1; static create<T extends typeof Base>(this: T): InstanceType<T> { return new this() as InstanceType<T>; } } class Item extends Stamped(Base) { extra = true; } const it = Item.create(); it.at.toFixed(); it.id.toFixed();
         \\new Item().nope;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: rest arguments decide the tuple a mapped rest parameter maps over" {
+    const b = try newBoundSetup(
+        \\type Q<T> = (s: string) => T; declare function seq<T extends unknown[]>(...ps: { [K in keyof T]: Q<T[K]> }): Q<T>; declare const n: Q<number>; declare const c: Q<",">; const r = seq(n, c, n)("a"); r[0].toFixed(); const k: "," = r[1]; r[2].toFixed();
+        \\r[0].trim();
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
