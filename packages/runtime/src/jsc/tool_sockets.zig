@@ -611,6 +611,57 @@ fn sockRead(
     return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(err)));
 }
 
+fn fdRead(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0) return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.BADF))));
+    const max_bytes_i = argInt(cx, count, args, 1, 65536);
+    const max_bytes: usize = @intCast(@min(@max(max_bytes_i, 1), 1024 * 1024));
+
+    // Check readiness with poll(0) before read() so blocking pipes/FIFOs/sockets
+    // never block the JS event loop and caller-owned O_NONBLOCK flags stay intact.
+    var pfd = [1]PollFd{.{ .fd = fd, .events = POLLIN, .revents = 0 }};
+    const pr = poll(&pfd, 1, 0);
+    if (pr == 0) return api.JSValueMakeNull(cx);
+    if (pr < 0) {
+        const err = getErrno();
+        if (err == @intFromEnum(c.E.INTR)) return api.JSValueMakeNull(cx);
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(err)));
+    }
+    if ((pfd[0].revents & POLLNVAL) != 0) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.BADF))));
+    }
+
+    const allocator = std.heap.smp_allocator;
+    const heap_buf: ?[]u8 = if (max_bytes > sock_read_scratch.len)
+        (allocator.alloc(u8, max_bytes) catch return api.JSValueMakeNull(cx))
+    else
+        null;
+    defer if (heap_buf) |owned| allocator.free(owned);
+    const buf: []u8 = heap_buf orelse sock_read_scratch[0..max_bytes];
+
+    const n = c.read(fd, buf.ptr, buf.len);
+    if (n > 0) {
+        const un: usize = @intCast(n);
+        const ta = api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, un, null) orelse return api.JSValueMakeNull(cx);
+        if (api.JSObjectGetTypedArrayBytesPtr(cx, ta, null)) |dst| {
+            @memcpy(@as([*]u8, @ptrCast(dst))[0..un], buf[0..un]);
+        }
+        return @ptrCast(ta);
+    }
+    if (n == 0) return api.JSValueMakeNumber(cx, 0);
+    const err = getErrno();
+    if (isWouldBlock(err)) return api.JSValueMakeNull(cx);
+    return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(err)));
+}
+
 fn sockDiscard(
     ctx: ?*JSContextRef,
     _: ?*JSObject,
@@ -1523,6 +1574,7 @@ pub fn install(ctx: *JSContextRef, global: *opaques.JSGlobalObject) void {
     setFn(ctx, host_obj, "ipcConnect", ipcConnect);
     setFn(ctx, host_obj, "checkConnect", checkConnect);
     setFn(ctx, host_obj, "read", sockRead);
+    setFn(ctx, host_obj, "fdRead", fdRead);
     setFn(ctx, host_obj, "discard", sockDiscard);
     setFn(ctx, host_obj, "write", sockWrite);
     setFn(ctx, host_obj, "writev", sockWritev);

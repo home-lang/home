@@ -5058,6 +5058,14 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
           const fd = path;
           const fsApi = builtins.fs;
           const customType = (opts && typeof opts === 'object' && typeof opts.type === 'string') ? opts.type : 'application/octet-stream';
+          const getFdStreamFactory = () => {
+            if (typeof globalThis.__home_tool_create_fd_stream !== 'function' && builtins.net) {
+              void builtins.net.Socket;
+            }
+            return typeof globalThis.__home_tool_create_fd_stream === 'function'
+              ? globalThis.__home_tool_create_fd_stream
+              : null;
+          };
           const readAllFd = () => {
             const chunks = [];
             let total = 0;
@@ -5074,22 +5082,49 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
             for (const c of chunks) { out.set(c, off); off += c.byteLength; }
             return out;
           };
+          const readAllFdAsync = async () => {
+            const createFdStream = getFdStreamFactory();
+            if (!createFdStream) return readAllFd();
+            const reader = createFdStream(fd).getReader();
+            const chunks = [];
+            let total = 0;
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength > 0) {
+                  chunks.push(value);
+                  total += value.byteLength;
+                }
+              }
+            } finally {
+              reader.releaseLock();
+            }
+            const out = new Uint8Array(total);
+            let off = 0;
+            for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+            return out;
+          };
           const fdFile = {
             get size() {
-              try { return Number(fsApi.fstatSync(fd).size) || 0; } catch { return 0; }
+              try {
+                const st = fsApi.fstatSync(fd);
+                if (st && typeof st.isFile === 'function' && !st.isFile()) return Infinity;
+                return Number(st.size) || 0;
+              } catch { return 0; }
             },
             type: customType,
-            name: '',
+            name: undefined,
             async exists() {
               try { fsApi.fstatSync(fd); return true; } catch { return false; }
             },
-            async bytes() { return readAllFd(); },
+            async bytes() { return readAllFdAsync(); },
             async arrayBuffer() {
-              const b = readAllFd();
+              const b = await readAllFdAsync();
               return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
             },
             async text() {
-              return Buffer.from(readAllFd()).toString('utf8');
+              return Buffer.from(await readAllFdAsync()).toString('utf8');
             },
             async json() {
               return JSON.parse(await this.text());
@@ -5098,6 +5133,8 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
               return makeSlicedBlob(fdFile, start, end, type);
             },
             stream() {
+              const createFdStream = getFdStreamFactory();
+              if (createFdStream) return createFdStream(fd);
               return new globalThis.ReadableStream({
                 async start(c) {
                   const b = readAllFd();
