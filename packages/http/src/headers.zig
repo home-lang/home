@@ -28,13 +28,27 @@ pub const Headers = struct {
         if (std.mem.indexOfAny(u8, name, "\r\n") != null) return error.InvalidHeaderName;
         if (std.mem.indexOfAny(u8, value, "\r\n") != null) return error.InvalidHeaderValue;
 
-        const lower_name = try self.toLower(name);
-        errdefer self.allocator.free(lower_name);
-
         const owned_value = try self.allocator.dupe(u8, value);
         errdefer self.allocator.free(owned_value);
 
-        // Remove old entry if it exists
+        var stack_buf: [128]u8 = undefined;
+        if (name.len <= stack_buf.len) {
+            for (name, 0..) |c, i| stack_buf[i] = std.ascii.toLower(c);
+            const lower_slice = stack_buf[0..name.len];
+            if (self.map.getPtr(lower_slice)) |existing_val| {
+                self.allocator.free(existing_val.*);
+                existing_val.* = owned_value;
+                return;
+            }
+            const lower_name = try self.allocator.dupe(u8, lower_slice);
+            errdefer self.allocator.free(lower_name);
+            try self.map.put(lower_name, owned_value);
+            return;
+        }
+
+        const lower_name = try self.toLower(name);
+        errdefer self.allocator.free(lower_name);
+
         if (self.map.fetchRemove(lower_name)) |old| {
             self.allocator.free(old.key);
             self.allocator.free(old.value);

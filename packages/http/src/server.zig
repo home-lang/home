@@ -760,7 +760,7 @@ pub const Server = struct {
                 .revents = 0,
             }) catch break;
 
-            const now_ms = monotonicMillis();
+            const now_ms: i64 = if (self.idle_timeout_ms > 0) monotonicMillis() else 0;
             for (conns.items) |*conn| {
                 // Apply backpressure: pause reading when write_buf exceeds ceiling.
                 var ev: i16 = if (conn.write_buf.items.len < self.max_write_buf_bytes) c_sock.POLLIN else 0;
@@ -880,6 +880,7 @@ pub const Server = struct {
                                 should_close = true;
                                 break;
                             };
+                            if (chunk_len < read_chunk.len) break;
                         } else if (n == 0) {
                             if (conn.read_buf.items.len == 0 and conn.write_pos >= conn.write_buf.items.len) {
                                 should_close = true;
@@ -1033,8 +1034,10 @@ pub const Server = struct {
         body: []const u8,
         out_buf: *std.ArrayListUnmanaged(u8),
     ) !void {
+        // `req_alloc` is backed by the per-worker `req_arena` which is reset
+        // via `.retain_capacity` immediately after each request, so per-object
+        // `deinit()` teardown walks are redundant here.
         var req = try Request.init(req_alloc, parsed.method, parsed.uri);
-        defer req.deinit();
 
         var lines = std.mem.splitSequence(u8, parsed.headers_block, "\r\n");
         _ = lines.next(); // request line
@@ -1051,8 +1054,7 @@ pub const Server = struct {
         }
 
         var res = try Response.init(req_alloc);
-        defer res.deinit();
-        _ = try res.setHeader("Connection", if (parsed.keep_alive) "keep-alive" else "close");
+        _ = try res.setHeader("connection", if (parsed.keep_alive) "keep-alive" else "close");
 
         const should_continue = try self.middleware.execute(req, res);
         if (should_continue) {
