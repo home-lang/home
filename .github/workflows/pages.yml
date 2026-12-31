@@ -10,7 +10,7 @@ jobs:
   pages:
     strategy:
       fail-fast: false
-      matrix: { part: [time, script, native] }
+      matrix: { deps: [released, newest], part: [time, script] }
     runs-on: macos-latest
     timeout-minutes: 30
     env: { GH_TOKEN: '${{ github.token }}' }
@@ -21,17 +21,25 @@ jobs:
       - name: Get Home and Buddy
         run: |
           gh run download 53022493550 -R home-lang/home -n home-macos-latest -D "$RUNNER_TEMP/new"
-          curl -fsSL -o "$RUNNER_TEMP/buddy.dmg" "$(gh api repos/stacksjs/harness/releases/tags/v0.1.1 -q '.assets[]|select(.name|endswith(".dmg"))|.browser_download_url')"
+          curl -fsSL -o "$RUNNER_TEMP/buddy.dmg" "$(gh api repos/stacksjs/harness/releases/tags/v0.1.2 -q '.assets[]|select(.name|endswith(".dmg"))|.browser_download_url')"
           hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/dmg" "$RUNNER_TEMP/buddy.dmg"
           cp -R "$RUNNER_TEMP/dmg/Buddy.app" "$RUNNER_TEMP/Buddy.app"; hdiutil detach -quiet "$RUNNER_TEMP/dmg"
           chmod +x "$RUNNER_TEMP/new/home"; echo "APP=$RUNNER_TEMP/Buddy.app" >> "$GITHUB_ENV"; echo "NEW=$RUNNER_TEMP/new/home" >> "$GITHUB_ENV"
           mkdir -p /private/tmp/claude-501/s/029791756348/scratchpad/seed/project
           sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; ls "$RUNNER_TEMP/Buddy.app/Contents/Resources" "$RUNNER_TEMP/Buddy.app/Contents/MacOS"
       - run: HOME_BE_TOOL=1 "$NEW" --config=/dev/null --no-env-file t/tail.mjs
+      - name: Newest stx and ts-css
+        if: matrix.deps == 'newest'
+        run: |
+          M=$APP/Contents/Resources/app/node_modules/@stacksjs
+          mkdir "$RUNNER_TEMP/n"; cd "$RUNNER_TEMP/n"; echo '{}' > package.json; bun add --ignore-scripts @stacksjs/stx@0.2.1111 @stacksjs/components@0.2.1111 @stacksjs/desktop@0.2.1111 @stacksjs/sanitizer@0.2.1111
+          for p in stx components desktop sanitizer; do [ -d "$M/$p" ] || { echo "app has no $p"; continue; }; rm -rf "$M/$p"; cp -RL "node_modules/@stacksjs/$p" "$M/$p"; rm -rf "$M/$p/node_modules"; done
+          git clone -q --depth 1 https://github.com/stacksjs/ts-css.git "$RUNNER_TEMP/tc"; cd "$RUNNER_TEMP/tc"; bun install --ignore-scripts > /dev/null; bun run build | tail -3
+          rm -rf "$M/ts-css/dist"; cp -R packages/toolkit/dist "$M/ts-css/dist"; ls "$M/ts-css/dist" | head; ls "$M"
       - name: Time
         if: matrix.part == 'time'
         run: |
-          export HOME_BE_TOOL=1 TURNS=3; mkdir -p "$RUNNER_TEMP/out"
+          export HOME_BE_TOOL=1 TURNS=2; mkdir -p "$RUNNER_TEMP/out"
           for n in 1 2; do
             SAVE="$RUNNER_TEMP/out/bun$n" t/pages.sh bun$n 491$n cold "$(which bun)"
             SAVE="$RUNNER_TEMP/out/home$n" t/pages.sh home$n 492$n cold "$NEW" --config=/dev/null --no-env-file
@@ -40,7 +48,7 @@ jobs:
         if: matrix.part != 'time'
         run: |
           export HOME_BE_TOOL=1; mkdir -p "$RUNNER_TEMP/out"; T=$PWD/t; O=$RUNNER_TEMP/out
-          for from in 0 1; do
+          for from in 1; do
             D=$RUNNER_TEMP/data-$from; mkdir -p "$D/database"; gunzip -c "$T/seed.sqlite.gz" > "$D/database/stacks.sqlite"
             cd "$APP/Contents/Resources/app"
             export HARNESS_DATA_DIR=$D HARNESS_PORT=494$from MAIN=$PWD/packages/server/bundle/main.js OUT=$O/p$from.json IV=5000 FROM=$from HARNESS_DESKTOP_QUIET=1 CRAFT_BIN=$APP/Contents/MacOS/craft-runtime
@@ -55,4 +63,4 @@ jobs:
         run: cp "$RUNNER_TEMP"/*-cold.log "$RUNNER_TEMP/out/" 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: 'pages-${{ matrix.part }}', path: '${{ runner.temp }}/out', retention-days: 5 }
+        with: { name: 'pages-${{ matrix.deps }}-${{ matrix.part }}', path: '${{ runner.temp }}/out', retention-days: 5 }
