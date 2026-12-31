@@ -1546,6 +1546,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           (value && typeof value === 'object' && (
             typeof value.__homeFilePath === 'string' ||
             typeof value[Symbol.for('home.cloneBlockList')] === 'function' ||
+            typeof value[Symbol.for('home.structuredClone')] === 'function' ||
             value === globalThis.process?.env ||
             value[kFileHandleBrand]
           )) ||

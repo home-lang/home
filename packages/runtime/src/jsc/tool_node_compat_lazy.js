@@ -6921,6 +6921,9 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
         if (value && typeof value === 'object' && typeof value[Symbol.for('home.cloneBlockList')] === 'function') {
           return value[Symbol.for('home.cloneBlockList')]();
         }
+        if (value && typeof value === 'object' && typeof value[Symbol.for('home.structuredClone')] === 'function') {
+          return value[Symbol.for('home.structuredClone')]();
+        }
         // The environment turns what is assigned to it into text, so it is a proxy.
         if (value !== undefined && value === globalThis.process?.env) value = { ...value };
         const transfer = options && typeof options === 'object' ? options.transfer : undefined;
@@ -9996,7 +9999,7 @@ globalThis.__home_tool_init_bc_mc = function(builtins, argError) {
             throw makeDataCloneErr('MessageChannel could not be cloned.');
           }
           if (val instanceof ArrayBuffer || ArrayBuffer.isView(val) || val instanceof Date || val instanceof RegExp || val instanceof Error) return;
-          if (typeof val[Symbol.for('home.cloneBlockList')] === 'function') return;
+          if (typeof val[Symbol.for('home.cloneBlockList')] === 'function' || typeof val[Symbol.for('home.structuredClone')] === 'function') return;
           if (typeof val.__homeFilePath === 'string' || (typeof globalThis.Blob === 'function' && val instanceof globalThis.Blob)) return;
           if (Array.isArray(val)) {
             for (let i = 0; i < val.length; i++) checkCloneable(val[i], seen);
@@ -10025,6 +10028,7 @@ globalThis.__home_tool_init_bc_mc = function(builtins, argError) {
           if (portMap.has(val)) return portMap.get(val);
           if (seen.has(val)) return seen.get(val);
           if (typeof val[Symbol.for('home.cloneBlockList')] === 'function') return val[Symbol.for('home.cloneBlockList')]();
+          if (typeof val[Symbol.for('home.structuredClone')] === 'function') return val[Symbol.for('home.structuredClone')]();
           if (val instanceof Date) return new Date(val.getTime());
           if (val instanceof RegExp) return new RegExp(val.source, val.flags);
           if (val instanceof Error) {

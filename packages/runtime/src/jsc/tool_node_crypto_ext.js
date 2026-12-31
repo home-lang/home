@@ -3693,6 +3693,9 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
 
   const x509PemCache = new Map();
   class X509Certificate {
+    [Symbol.for('home.structuredClone')]() {
+      return new X509Certificate(this.raw);
+    }
     constructor(buffer) {
       const cacheKey = typeof buffer === 'string' ? buffer : null;
       if (cacheKey !== null) {
