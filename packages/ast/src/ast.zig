@@ -396,6 +396,51 @@ pub const CharLiteral = struct {
             .value = value,
         };
     }
+
+    /// Decode a character literal lexeme (including single-char escapes, `\xNN`, `\u{...}`, and UTF-8).
+    pub fn decode(lexeme: []const u8) i64 {
+        const inner = if (lexeme.len >= 2 and lexeme[0] == '\'' and lexeme[lexeme.len - 1] == '\'')
+            lexeme[1 .. lexeme.len - 1]
+        else
+            lexeme;
+        if (inner.len == 0) return 0;
+        if (inner[0] == '\\' and inner.len >= 2) {
+            return switch (inner[1]) {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'b' => 0x08,
+                '\\' => '\\',
+                '\'' => '\'',
+                '"' => '"',
+                '0' => 0,
+                'x' => if (inner.len >= 4)
+                    @as(i64, std.fmt.parseInt(u8, inner[2..4], 16) catch inner[1])
+                else
+                    inner[1],
+                'u' => blk: {
+                    if (inner.len >= 4 and inner[2] == '{') {
+                        if (std.mem.indexOfScalarPos(u8, inner, 3, '}')) |close_idx| {
+                            if (close_idx > 3) {
+                                const cp = std.fmt.parseInt(u21, inner[3..close_idx], 16) catch break :blk inner[1];
+                                break :blk @as(i64, cp);
+                            }
+                        }
+                    }
+                    break :blk inner[1];
+                },
+                else => inner[1],
+            };
+        }
+        if (std.unicode.utf8ByteSequenceLength(inner[0])) |seq_len| {
+            if (seq_len <= inner.len) {
+                if (std.unicode.utf8Decode(inner[0..seq_len])) |cp| {
+                    return @as(i64, cp);
+                } else |_| {}
+            }
+        } else |_| {}
+        return inner[0];
+    }
 };
 
 /// Interpolated string expression.

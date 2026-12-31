@@ -1063,3 +1063,41 @@ test "atomics #807: Atomic<T> and user-space atomic intrinsics type-check" {
         \\fn bad(x: Atomic<string>) {}
     ));
 }
+
+test "literals take the integer type they are used as, and only when they fit" {
+    for ([_][]const u8{
+        "const NEWLINE: u8 = '\\n'",
+        "const WIDE: u32 = '\\u{1F600}'",
+        "fn digit(c: u8): u8 { return c - '0' }",
+        "fn step(c: bool, x: i32): i32 { return x + (if (c) 1 else 0) }",
+        "fn pick(c: bool): u8 { return if (c) 1 else 0 }",
+        "fn pick(c: bool, x: u8, y: u32): u32 { return if (c) x else y }",
+    }) |valid| {
+        errdefer std.debug.print("{s}\n", .{valid});
+        try std.testing.expect(try checkSource(valid));
+    }
+    for ([_][]const u8{
+        "const WIDE: u8 = '\\u{1F600}'",
+        "fn step(c: bool, x: u8): u8 { return x + (if (c) 1000 else 0) }",
+        "fn pick(c: bool): u8 { return if (c) 1000 else 0 }",
+        "fn pick(c: bool, x: i64, y: i64): u8 { return if (c) x else y }",
+        "fn pick(c: bool, x: u8, y: i64): u8 { return if (c) x else y }",
+        "fn pick(c: bool, x: i64) { let y: u8 = if (c) x else x }",
+    }) |invalid| {
+        errdefer std.debug.print("{s}\n", .{invalid});
+        try std.testing.expect(!try checkSource(invalid));
+    }
+}
+
+test "size builtins return u64 and type tests return bool" {
+    for ([_][]const u8{
+        "fn size(): u64 { return @sizeOf(i32) }",
+        "fn size(): u64 { return @sizeOf([16]u8) }",
+        "struct Foo { x: u32 }\nfn is_foo(f: Foo): bool { return f is Foo }",
+        "struct Foo { x: u32 }\nfn is_foo(f: Foo): bool { if f is Foo { return true }\n return false }",
+    }) |valid| {
+        errdefer std.debug.print("{s}\n", .{valid});
+        try std.testing.expect(try checkSource(valid));
+    }
+    try std.testing.expect(!try checkSource("fn size(): u8 { return @sizeOf([16]u8) }"));
+}

@@ -4414,7 +4414,9 @@ pub const TypeChecker = struct {
             }
         }
 
-        const operand_type = if ((is_type_only and reflect.target_type != null) or
+        const names_primitive = reflect.target.* == .Identifier and
+            isPrimitiveTypeName(reflect.target.Identifier.name);
+        const operand_type = if ((is_type_only and (reflect.target_type != null or names_primitive)) or
             reflect.kind == .OpaqueBuiltin or
             (reflect.kind == .VaStart and reflect.target.* == .NullLiteral))
             Type.Unknown
@@ -4425,7 +4427,9 @@ pub const TypeChecker = struct {
 
         return switch (reflect.kind) {
             .TargetIs => Type.Bool,
-            .SizeOf, .AlignOf, .OffsetOf, .IntFromPtr, .PtrToInt, .EnumToInt => explicit_type orelse Type.U64,
+            // Here the explicit type is what is measured, not what comes back.
+            .SizeOf, .AlignOf, .OffsetOf => Type.U64,
+            .IntFromPtr, .PtrToInt, .EnumToInt => explicit_type orelse Type.U64,
             .FieldName => Type.String,
             .MemSet, .MemCpy, .VaEnd, .VaCopy => Type.Void,
             .VaStart => Type{ .Struct = .{ .name = "va_list", .fields = &.{} } },
@@ -4498,6 +4502,10 @@ pub const TypeChecker = struct {
                 }
                 break :blk Type.Float;
             },
+            .CharLiteral => if (eff_hint) |dest|
+                (if (literalFits(expr, dest)) dest else Type.Int)
+            else
+                Type.Int,
             .NullLiteral => |literal| switch (literal.kind) {
                 .null_value => Type.Void,
                 .undefined_value => eff_hint orelse Type.Unknown,
@@ -4659,6 +4667,12 @@ pub const TypeChecker = struct {
                 !self.canCoerce(then_t, else_t) and !self.canCoerce(else_t, then_t))
             {
                 try self.addError("if-expression branches have different types", ie.node.loc);
+            }
+            // A number that does not fit the wanted type keeps its own type, so
+            // the caller reports it exactly as it would without the `if`.
+            for ([_]Type{ then_t, else_t }) |branch| {
+                if (isNumericType(branch) and isNumericType(dest) and
+                    !branch.equals(dest) and !self.canCoerce(branch, dest)) return branch;
             }
             return dest;
         }
@@ -5095,7 +5109,7 @@ pub const TypeChecker = struct {
     /// a more specific numeric type.
     fn isDefaultLiteralType(expr: *const ast.Expr, expr_type: Type) bool {
         return switch (expr.*) {
-            .IntegerLiteral => expr_type == .Int,
+            .IntegerLiteral, .CharLiteral => expr_type == .Int,
             .FloatLiteral => expr_type == .Float,
             // Allow `-1` etc. — a UnaryExpr wrapping a literal is
             // morally the same default-typed literal.
@@ -5106,6 +5120,24 @@ pub const TypeChecker = struct {
             },
             else => false,
         };
+    }
+
+    /// Is `expr` a constant made of literals, all of which `dest` can hold?
+    fn literalFits(expr: *const ast.Expr, dest: Type) bool {
+        if (!isIntegerType(dest)) return false;
+        return switch (expr.*) {
+            .IntegerLiteral => |lit| integerLiteralFits(lit.value, dest),
+            .CharLiteral => |lit| integerLiteralFits(ast.CharLiteral.decode(lit.value), dest),
+            .UnaryExpr => |unary| unary.op == .Neg and unary.operand.* == .IntegerLiteral and
+                integerLiteralFits(-unary.operand.IntegerLiteral.value, dest),
+            .IfExpr => |ie| literalFits(ie.then_branch, dest) and literalFits(ie.else_branch, dest),
+            else => false,
+        };
+    }
+
+    /// Literal operands take the type of the other operand: `x + 1`, `c - '0'`.
+    fn takesOperandType(expr: *const ast.Expr, other: Type) bool {
+        return expr.* == .IntegerLiteral or literalFits(expr, other);
     }
 
     /// Legacy inference method (will gradually migrate to synthesizeExpression)
@@ -5224,6 +5256,10 @@ pub const TypeChecker = struct {
             // Expression types whose inference is known but was previously
             // falling through to Void.
             .CharLiteral => Type.Int,
+            .IsExpr => |is_expr| blk: {
+                _ = try self.inferExpression(is_expr.value);
+                break :blk Type.Bool;
+            },
             .InterpolatedString => Type.String,
             .MatchExpr => |me| try self.inferMatchExprWithHint(me, null),
             .IfExpr => |ie| try self.inferIfExprWithHint(ie, null),
@@ -5471,8 +5507,8 @@ pub const TypeChecker = struct {
                 // Numeric addition
                 if (isIntegerType(left_type) and isIntegerType(right_type)) {
                     if (left_type.equals(right_type)) return left_type;
-                    if (left_type == .Int and binary.left.* == .IntegerLiteral) return right_type;
-                    if (right_type == .Int and binary.right.* == .IntegerLiteral) return left_type;
+                    if (left_type == .Int and takesOperandType(binary.left, right_type)) return right_type;
+                    if (right_type == .Int and takesOperandType(binary.right, left_type)) return left_type;
                     return Type.Int;
                 } else if ((isFloatType(left_type) or isIntegerType(left_type)) and
                     (isFloatType(right_type) or isIntegerType(right_type)))
@@ -5509,8 +5545,8 @@ pub const TypeChecker = struct {
 
                 if (isIntegerType(left_type) and isIntegerType(right_type)) {
                     if (left_type.equals(right_type)) return left_type;
-                    if (left_type == .Int and binary.left.* == .IntegerLiteral) return right_type;
-                    if (right_type == .Int and binary.right.* == .IntegerLiteral) return left_type;
+                    if (left_type == .Int and takesOperandType(binary.left, right_type)) return right_type;
+                    if (right_type == .Int and takesOperandType(binary.right, left_type)) return left_type;
                     return Type.Int;
                 } else if ((isFloatType(left_type) or isIntegerType(left_type)) and
                     (isFloatType(right_type) or isIntegerType(right_type)))
