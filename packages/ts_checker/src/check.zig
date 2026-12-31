@@ -79033,6 +79033,9 @@ pub const Checker = struct {
         const parent_name = self.unqualifiedTypeRefName(extends_node) orelse return false;
         var child_t = child_member.type;
         var parent_t = parent_member.type;
+        if (self.generic_signature_params.contains(child_t) and self.generic_signature_params.contains(parent_t)) {
+            return self.interfaceSelfGenericMethodOverride(interface, extends_node, parent_name, child_t, parent_t);
+        }
         if (self.interner.isSignature(child_t) or self.interner.isSignature(parent_t)) {
             child_t = (try self.zeroArgSignatureReturnType(child_t)) orelse return false;
             parent_t = (try self.zeroArgSignatureReturnType(parent_t)) orelse return false;
@@ -79057,6 +79060,56 @@ pub const Checker = struct {
             if (written == argument) continue;
             if (!self.interner.isDirectTypeParameter(written) or !self.interner.isDirectTypeParameter(argument) or
                 self.typeParameterName(written) != self.typeParameterName(argument)) return false;
+        }
+        return true;
+    }
+
+    /// `interface List<T> extends Seq<T> { zip<S>(s: Seq<S>): List<Pair<T, S>> }`
+    /// where `Seq<T>.zip` returns `Seq<Pair<T, S>>`. Expanding both results
+    /// never ends, but `List<X>` extends `Seq<X>` for every `X`, so equal
+    /// arguments relate them.
+    fn interfaceSelfGenericMethodOverride(
+        self: *Checker,
+        interface: hir_mod.InterfacePayload,
+        extends_node: NodeId,
+        parent_name: hir_mod.StringId,
+        child_sig: TypeId,
+        parent_sig: TypeId,
+    ) CheckError!bool {
+        const child_ret = self.interner.signatureReturn(child_sig) orelse return false;
+        const parent_ret = self.interner.signatureReturn(parent_sig) orelse return false;
+        const child = self.genericInstanceNameAndArgs(child_ret) orelse return false;
+        const parent = self.genericInstanceNameAndArgs(parent_ret) orelse return false;
+        if (child.name != hir_mod.identifierOf(self.hir, interface.name).name or parent.name != parent_name) return false;
+        const child_args = try self.gpa.dupe(TypeId, child.args);
+        defer self.gpa.free(child_args);
+        const parent_args = try self.gpa.dupe(TypeId, parent.args);
+        defer self.gpa.free(parent_args);
+        const parameters = self.hir.childSlice(interface.type_params_start, interface.type_params_len);
+        const base_arguments = hir_mod.typeRefArgs(self.hir, extends_node);
+        if (parameters.len != child_args.len or base_arguments.len != parent_args.len) return false;
+
+        if (!try self.genericSignaturesAlphaAssignable(child_sig, parent_sig, false, false, true)) return false;
+        const pairs = try self.engine.inferSignatureTypeParameterPairs(
+            self.gpa,
+            child_sig,
+            parent_sig,
+            self.generic_signature_params.get(child_sig).?,
+            self.generic_signature_params.get(parent_sig).?,
+        ) orelse return false;
+        defer self.gpa.free(pairs);
+        var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer subs.deinit(self.gpa);
+        for (pairs) |pair| try subs.put(self.gpa, pair.to, pair.from);
+
+        for (base_arguments, parent_args) |node, parent_arg| {
+            const name = self.unqualifiedTypeRefName(node) orelse return false;
+            const child_arg = for (parameters, child_args) |parameter, argument| {
+                if (self.hir.kindOf(parameter) == .type_parameter and
+                    hir_mod.typeParameterOf(self.hir, parameter).name == name) break argument;
+            } else return false;
+            const substituted = try self.substituteType(child_arg, &subs);
+            if (substituted != parent_arg and !(self.engine.isIdenticalTo(substituted, parent_arg) catch false)) return false;
         }
         return true;
     }
@@ -339423,4 +339476,15 @@ test "checker: Promise.all passes an expected pair on to async callbacks" {
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: an interface may narrow a generic method that returns itself" {
+    const b = try newBoundSetup(
+        \\interface Seq<T> { pop(): T; zip<S>(seq: Seq<S>): Seq<[T, S]> } interface List<T> extends Seq<T> { size(): number; zip<S>(seq: Seq<S>): List<[T, S]> }
+        \\interface Swap<T> extends Seq<T> { size(): number; zip<S>(seq: Seq<S>): Swap<[S, T]> }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
