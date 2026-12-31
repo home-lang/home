@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-31 22:18 UTC",
-  "git_sha": "e042ab438",
+  "generated_at": "2026-12-31 22:20 UTC",
+  "git_sha": "0af11fd4e",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -553,12 +553,12 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 94,
+      "passed": 110,
       "skipped": 15,
-      "failed": 319,
-      "pass_rate_pct": 22.76,
-      "coverage_pct": 21.96,
-      "elapsed_sec": 117.8,
+      "failed": 303,
+      "pass_rate_pct": 26.63,
+      "coverage_pct": 25.7,
+      "elapsed_sec": 301.6,
       "categories": {
         "(root)": {
           "passed": 2,
@@ -665,12 +665,12 @@
           "coverage_pct": 33.3
         },
         "http": {
-          "passed": 5,
+          "passed": 6,
           "skipped": 2,
-          "failed": 41,
+          "failed": 40,
           "total": 48,
-          "pass_rate_pct": 10.9,
-          "coverage_pct": 10.4
+          "pass_rate_pct": 13.0,
+          "coverage_pct": 12.5
         },
         "image": {
           "passed": 0,
@@ -697,12 +697,12 @@
           "coverage_pct": 0.0
         },
         "io": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 33.3,
-          "coverage_pct": 33.3
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "jsc": {
           "passed": 3,
@@ -801,12 +801,12 @@
           "coverage_pct": 0.0
         },
         "resolve": {
-          "passed": 6,
+          "passed": 7,
           "skipped": 1,
-          "failed": 29,
+          "failed": 28,
           "total": 36,
-          "pass_rate_pct": 17.1,
-          "coverage_pct": 16.7
+          "pass_rate_pct": 20.0,
+          "coverage_pct": 19.4
         },
         "s3": {
           "passed": 0,
@@ -817,12 +817,12 @@
           "coverage_pct": 0.0
         },
         "shell": {
-          "passed": 8,
+          "passed": 9,
           "skipped": 0,
-          "failed": 30,
+          "failed": 29,
           "total": 38,
-          "pass_rate_pct": 21.1,
-          "coverage_pct": 21.1
+          "pass_rate_pct": 23.7,
+          "coverage_pct": 23.7
         },
         "sourcemap": {
           "passed": 0,
@@ -833,12 +833,12 @@
           "coverage_pct": 0.0
         },
         "spawn": {
-          "passed": 11,
+          "passed": 15,
           "skipped": 1,
-          "failed": 28,
+          "failed": 24,
           "total": 40,
-          "pass_rate_pct": 28.2,
-          "coverage_pct": 27.5
+          "pass_rate_pct": 38.5,
+          "coverage_pct": 37.5
         },
         "sqlite": {
           "passed": 0,
@@ -873,20 +873,20 @@
           "coverage_pct": 0.0
         },
         "test": {
-          "passed": 29,
+          "passed": 30,
           "skipped": 4,
-          "failed": 42,
+          "failed": 41,
           "total": 75,
-          "pass_rate_pct": 40.8,
-          "coverage_pct": 38.7
+          "pass_rate_pct": 42.3,
+          "coverage_pct": 40.0
         },
         "transpiler": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 5,
-          "pass_rate_pct": 20.0,
-          "coverage_pct": 20.0
+          "pass_rate_pct": 40.0,
+          "coverage_pct": 40.0
         },
         "typescript": {
           "passed": 0,
@@ -905,12 +905,12 @@
           "coverage_pct": 0.0
         },
         "util": {
-          "passed": 16,
+          "passed": 22,
           "skipped": 1,
-          "failed": 39,
+          "failed": 33,
           "total": 56,
-          "pass_rate_pct": 29.1,
-          "coverage_pct": 28.6
+          "pass_rate_pct": 40.0,
+          "coverage_pct": 39.3
         },
         "wasm": {
           "passed": 0,
@@ -948,14 +948,18 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 66
+          "count": 64
         },
         {
           "error": "Error: Expected function to throw",
-          "count": 13
+          "count": 15
         },
         {
           "error": "Uncaught uncaughtException: TypeError: Cannot destructure property 'minifyTest' from null or undefined value",
+          "count": 6
+        },
+        {
+          "error": "Error: Expected 1 to be 0",
           "count": 6
         },
         {
@@ -963,7 +967,7 @@
           "count": 6
         },
         {
-          "error": "Error: Expected 1 to be 0",
+          "error": "Uncaught uncaughtException: Error: cannot emit module <path>",
           "count": 4
         },
         {
@@ -971,15 +975,15 @@
           "count": 4
         },
         {
+          "error": "Error: Failed with exit code 1",
+          "count": 4
+        },
+        {
           "error": "Uncaught uncaughtException: TypeError: Cannot destructure property 'parse' from null or undefined value",
           "count": 3
         },
         {
-          "error": "Uncaught uncaughtException: Error: cannot resolve module react-dom/server from /root/home-compat/packages/runtime/test/t",
-          "count": 3
-        },
-        {
-          "error": "Error: Failed with exit code 1",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'react-dom/server' from '<path>'",
           "count": 3
         },
         {
@@ -991,7 +995,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected [",
+          "error": "TypeError: Object not disposable",
           "count": 2
         },
         {
@@ -999,7 +1003,19 @@
           "count": 2
         },
         {
+          "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected NOT: Expected 0 to be 0",
+          "count": 2
+        },
+        {
           "error": "Error: Expected 'usage: home [--conditions <name>]... [--check] [--sound] eval <typescript> [--print] | home-tool run [-",
+          "count": 2
+        },
+        {
+          "error": "TypeError: The argument 'args[1]' must be a string without null bytes.",
           "count": 2
         },
         {
@@ -1007,24 +1023,8 @@
           "count": 2
         },
         {
-          "error": "Uncaught unhandledRejection: ShellError: Failed with exit code 1",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'strip-ansi' from '<path>'",
           "count": 2
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: cannot resolve module strip-ansi from /root/home-compat/packages/runtime/test/test/js",
-          "count": 2
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: cannot resolve module lodash from /root/home-compat/packages/runtime/test/test/js/bun",
-          "count": 2
-        },
-        {
-          "error": "Error: Snapshot \"inspect.table (with colors in 2nd position) { a: 1, b: 2 } 2\" mismatch:",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected 1182452 < 196608",
-          "count": 1
         }
       ],
       "title": "Bun Core Runtime (js/bun)",
@@ -2833,81 +2833,57 @@
     "bun_regression": {
       "name": "bun_regression",
       "total": 396,
-      "passed": 62,
+      "passed": 164,
       "skipped": 18,
-      "failed": 316,
-      "pass_rate_pct": 16.4,
-      "coverage_pct": 15.66,
-      "elapsed_sec": 29.1,
+      "failed": 214,
+      "pass_rate_pct": 43.39,
+      "coverage_pct": 41.41,
+      "elapsed_sec": 117.5,
       "categories": {
         "(root)": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 2,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "issue": {
-          "passed": 62,
+          "passed": 163,
           "skipped": 18,
-          "failed": 314,
+          "failed": 213,
           "total": 394,
-          "pass_rate_pct": 16.5,
-          "coverage_pct": 15.7
+          "pass_rate_pct": 43.4,
+          "coverage_pct": 41.4
         }
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (3.5s)",
-          "count": 35
+          "error": "Error: Expected 1 to be 0",
+          "count": 21
         },
         {
-          "error": "Error: Expected 1 to be 0",
-          "count": 26
+          "error": "TIMEOUT (6.0s)",
+          "count": 13
         },
         {
           "error": "Error: Inline snapshot mismatch:",
           "count": 12
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
-          "count": 9
-        },
-        {
-          "error": "TypeError: net.createServer is not a function. (In 'net.createServer((socket) => {",
-          "count": 8
-        },
-        {
-          "error": "home-tool (zig-js): Error: cannot resolve module node:tls from <path>",
-          "count": 5
-        },
-        {
           "error": "Error: Expected function to throw",
           "count": 4
         },
         {
-          "error": "ReferenceError: Can't find variable: HTMLRewriter",
-          "count": 4
-        },
-        {
-          "error": "Error: Expected false to be true",
-          "count": 4
-        },
-        {
-          "error": "home-tool (zig-js): Error: cannot resolve module node:http2 from <path>",
-          "count": 4
-        },
-        {
-          "error": "home-tool (zig-js): Error: cannot resolve module ws from <path>",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '<path>'",
           "count": 3
         },
         {
-          "error": "TypeError: Expected a native file URL object",
+          "error": "TypeError: The \"path\" argument must be of type string or an instance of Buffer or URL. Received an instance of Disposabl",
           "count": 3
         },
         {
-          "error": "SyntaxError: JSON Parse error: Unexpected EOF",
+          "error": "Error: Expected NOT: Expected 0 to be 0",
           "count": 3
         },
         {
@@ -2915,28 +2891,52 @@
           "count": 3
         },
         {
-          "error": "TypeError: Path must be a string",
+          "error": "Error: Expected false to be true",
           "count": 3
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module node-fetch from <path>",
+          "error": "TypeError: The \"path\" argument must be of type string.",
+          "count": 3
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'node-fetch' from '<path>'",
           "count": 2
         },
         {
-          "error": "Error: Expected NOT: Expected 0 to be 0",
+          "error": "Uncaught uncaughtException: Error: Cannot find package '@grpc/grpc-js' from '<path>'",
           "count": 2
         },
         {
-          "error": "Error: Failed with exit code 1",
+          "error": "Error: Expected NOT: Expected 'error: Script not found \"install\"\\n' to contain 'error:'",
           "count": 2
         },
         {
-          "error": "TypeError: Transpiler requires an options object",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'esbuild' from '<path>'",
           "count": 2
         },
         {
-          "error": "Error: Command <path> failed:",
+          "error": "Error: Expected NOT: Expected function not to throw",
           "count": 2
+        },
+        {
+          "error": "Error: Expected [",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected 93.12109375 < 50",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 'error: Script not found \"install\"\\n' to contain 'registry.npmjs.org'",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected NOT: Expected 'error: Script not found \"completions\"\\n' to contain 'error'",
+          "count": 1
+        },
+        {
+          "error": "AggregateError: Cannot resolve \"ws\" from \"<path>\"",
+          "count": 1
         }
       ],
       "title": "Bun Regressions (regression/)",
