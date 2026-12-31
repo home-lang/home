@@ -9,14 +9,14 @@ jobs:
   build:
     strategy:
       fail-fast: false
-      matrix: { machine: [macos-latest, macos-15-intel] }
+      matrix: { machine: [macos-latest] }
     runs-on: ${{ matrix.machine }}
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v6
-        with: { ref: 9df70fbc54f267e30875f695f79a2c41f1c93c24 }
+        with: { ref: 7a37bdde1f22d4115773d0c61a8dea6ca5391881 }
       - uses: actions/checkout@v6
-        with: { repository: zig-utils/zig-js, ref: eed1d4009d6799a6c6d1a80e1a02fd5aeceb5e33, path: deps/zig-js }
+        with: { repository: zig-utils/zig-js, ref: 083d2eaa3bc2c0a47a624e7cc1496484c4abd045, path: deps/zig-js }
       - uses: actions/checkout@v6
         with: { repository: zig-utils/zig-tls, ref: v0.2.0, path: pantry/zig-tls }
       - uses: oven-sh/setup-bun@v2
@@ -28,3 +28,4 @@ jobs:
       - run: zig build home -Dtarget=aarch64-macos.13.0 -Doptimize=ReleaseFast -Denable_jsc=false -Dtool-js-engine=zig-js -Dzig-js-root=deps/zig-js --search-prefix "$(xcrun --show-sdk-path)/usr" && ls -la zig-out/bin
       - uses: actions/upload-artifact@v4
         with: { name: 'home-${{ matrix.machine }}', path: zig-out/bin/home, retention-days: 7 }
+      - run: (cd packages/runtime/test/tool_modules && HOME_BE_TOOL=1 ../../../../zig-out/bin/home run emit_cache.mjs)
