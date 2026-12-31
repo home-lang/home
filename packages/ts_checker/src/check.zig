@@ -16891,6 +16891,12 @@ pub const Checker = struct {
     /// of the same namespace, or of an outer one named in its dotted header,
     /// exports it. The innermost namespace wins.
     fn findMergedNamespaceTypeDecl(self: *Checker, ns_node: NodeId, name: hir_mod.StringId) ?NodeId {
+        return self.findTypeDeclInOtherNamespaceBlocks(ns_node, name, self.namespaceHeaderSegments(ns_node));
+    }
+
+    /// The type `name` exported by another block of the namespace of `ns_node`
+    /// or of the namespaces around it, `levels` in all from the inside out.
+    fn findTypeDeclInOtherNamespaceBlocks(self: *Checker, ns_node: NodeId, name: hir_mod.StringId, levels: usize) ?NodeId {
         var own_path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
         defer own_path.deinit(self.gpa);
         self.collectNamespaceOwnPath(ns_node, &own_path) catch return null;
@@ -16899,7 +16905,7 @@ pub const Checker = struct {
         defer blocks.deinit(self.gpa);
         self.collectNamespaceBlocksOnPath(own_path.items, &blocks) catch return null;
         if (blocks.items.len < 2) return null;
-        const outer_len = own_path.items.len - @min(own_path.items.len, self.namespaceHeaderSegments(ns_node));
+        const outer_len = own_path.items.len - @min(own_path.items.len, levels);
         const section = self.virtualSectionStartForNode(ns_node);
 
         var cand_path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
@@ -16922,6 +16928,7 @@ pub const Checker = struct {
                     else => continue,
                 }
                 if ((self.declarationName(decl) orelse continue) != name) continue;
+                if (!self.namespaceBlockExports(decl)) continue;
                 found = decl;
                 found_len = cand.len;
                 break;
@@ -95377,7 +95384,8 @@ pub const Checker = struct {
                 .enum_decl,
                 => {
                     const decl_name = self.declarationName(node) orelse continue;
-                    if (decl_name == name) return node;
+                    if (decl_name != name) continue;
+                    if (self.namespaceBlockExports(node) or self.exportListNames(ns_node, name)) return node;
                 },
                 else => {},
             }
@@ -95391,10 +95399,11 @@ pub const Checker = struct {
         name: hir_mod.StringId,
         anchor: NodeId,
     ) ?NodeId {
-        if (self.nodeHasAncestor(anchor, ns_node)) {
-            return self.findNamedTypeDeclInNamespace(ns_node, name);
-        }
-        return self.findExportedTypeDeclInNamespace(ns_node, name);
+        const own = if (self.nodeHasAncestor(anchor, ns_node))
+            self.findNamedTypeDeclInNamespace(ns_node, name)
+        else
+            self.findExportedTypeDeclInNamespace(ns_node, name);
+        return own orelse self.findTypeDeclInOtherNamespaceBlocks(ns_node, name, 1);
     }
 
     fn exportedImportEqualsTypeInNamespace(
@@ -339942,6 +339951,19 @@ test "checker: interfaces of a reopened namespace merge past a namesake elsewher
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 3);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+}
+
+test "checker: ambient namespace blocks export and merge every interface" {
+    const b = try newBoundSetup(
+        \\declare namespace A { interface P { x: number } } declare namespace A { interface P { y: string } } declare const p: A.P; p.x; p.y;
+        \\declare namespace B { interface P { x: number } export {}; } declare namespace B { export interface P { y: string } } declare const q: B.P; q.y;
+        \\declare namespace C { interface P { x: number } export { P }; } declare const r: C.P; r.x; q.x;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
 }
 
 test "checker: an underscore excuses an unused using declaration or loop variable" {
