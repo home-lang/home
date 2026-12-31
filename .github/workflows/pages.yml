@@ -1,0 +1,38 @@
+name: Buddy pages
+# Scratch branch: time the released Buddy app on a trial Home build and on Bun. Never merged.
+on:
+  push:
+    branches: [try/buddy-pages]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  pages:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env: { GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - name: Get Home and Buddy
+        run: |
+          gh run download 52696793521 -R home-lang/home -n home-macos-latest -D "$RUNNER_TEMP/new"
+          curl -fsSL -o "$RUNNER_TEMP/buddy.dmg" "$(gh api repos/stacksjs/harness/releases/tags/v0.1.1 -q '.assets[]|select(.name|endswith(".dmg"))|.browser_download_url')"
+          hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/dmg" "$RUNNER_TEMP/buddy.dmg"
+          cp -R "$RUNNER_TEMP/dmg/Buddy.app" "$RUNNER_TEMP/Buddy.app"; hdiutil detach -quiet "$RUNNER_TEMP/dmg"
+          chmod +x "$RUNNER_TEMP/new/home"; echo "APP=$RUNNER_TEMP/Buddy.app" >> "$GITHUB_ENV"; echo "NEW=$RUNNER_TEMP/new/home" >> "$GITHUB_ENV"
+          mkdir -p /private/tmp/claude-501/s/029791756348/scratchpad/seed/project
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; ls "$RUNNER_TEMP/Buddy.app/Contents/Resources" "$RUNNER_TEMP/Buddy.app/Contents/MacOS"
+      - name: Text
+        run: |
+          export HOME_BE_TOOL=1
+          for f in emoji rb rb2; do for r in home bun; do echo "== $f $r"; if [ $r = bun ]; then bun t/$f.mjs; else perl -e 'alarm shift; exec @ARGV' 120 "$NEW" --config=/dev/null --no-env-file t/$f.mjs; fi; done; done
+      - name: Pages
+        run: |
+          export HOME_BE_TOOL=1
+          t/pages.sh bun 4911 cold "$(which bun)"
+          t/pages.sh home 4912 cold "$NEW" --config=/dev/null --no-env-file
+          for n in 1 2; do t/pages.sh bun 4911 warm "$(which bun)"; t/pages.sh home 4912 warm "$NEW" --config=/dev/null --no-env-file; done
+      - if: always()
+        run: tail -n 30 "$RUNNER_TEMP"/*-warm.log | cut -c1-160
