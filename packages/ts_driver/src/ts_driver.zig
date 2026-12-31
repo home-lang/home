@@ -10768,3 +10768,27 @@ test "driver: noResolve skips TS6053 path diagnostics and no-default-lib is not 
         try T.expect(d.code != 2726);
     }
 }
+
+test "driver: TSX sanitizer preserves template backslashes after braces, generics, and self-closing tags" {
+    const source =
+        \\function useBox<T>(v: T) { return v; }
+        \\const id = <T,>(x: T) => `a\\b`;
+        \\export function DetailsView({ code }: { code: string }) {
+        \\  const s = useBox<string>("hello\\n");
+        \\  const re = /<[^>]+>\\}/g;
+        \\  const icon = <Icon name="foo\" alt='bar\' />;
+        \\  const md = `\`\`\`sh\n${code}\n\`\`\``;
+        \\  return <div>{icon}{s}{String(re)}{id(md)} \ tail</div>;
+        \\}
+    ;
+    var prepared = try prepareSource(T.allocator, source, .{ .is_tsx = true });
+    defer {
+        prepared.deinit();
+        T.allocator.destroy(prepared);
+    }
+    try T.expect(!prepared.has_syntactic_parse_diagnostics);
+    const js = try emitPreparedSource(prepared, .{});
+    defer T.allocator.free(js);
+    try T.expect(std.mem.indexOf(u8, js, "\\`\\`\\`sh\\n${code}\\n\\`\\`\\`") != null);
+    try T.expect(std.mem.indexOf(u8, js, "tail") != null);
+}

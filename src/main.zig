@@ -7068,7 +7068,13 @@ pub fn main(init: std.process.Init) !void {
             std.mem.eql(u8, command, "-c") or
             std.mem.eql(u8, command, "--config") or
             std.mem.startsWith(u8, command, "--config=") or
-            std.mem.eql(u8, command, "--no-config");
+            std.mem.eql(u8, command, "--no-config") or
+            std.mem.eql(u8, command, "--preload") or
+            std.mem.startsWith(u8, command, "--preload=") or
+            std.mem.eql(u8, command, "-r") or
+            std.mem.startsWith(u8, command, "-r=") or
+            std.mem.eql(u8, command, "--require") or
+            std.mem.startsWith(u8, command, "--require=");
 
         if (is_js_ts_file or is_runtime_flag) {
             try tool_runner.runUnifiedCli(init);
