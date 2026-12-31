@@ -11161,24 +11161,19 @@ const HttpTest = struct {
         try expect(&third_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\n\r\n/e");
         try std.testing.expectError(error.EndOfStream, third_reader.interface.takeByte());
 
-        if (big_responses) {
-            // The second response starts while the first is still unread, so the socket is full.
-            try send(second, "GET /big HTTP/1.1\r\n\r\n");
-            try io.sleep(.fromMilliseconds(200), .awake);
-            try send(second, "GET /big HTTP/1.1\r\n\r\n");
-            try io.sleep(.fromMilliseconds(200), .awake);
-            for (0..2) |_| {
-                try expect(&second_reader.interface, "HTTP/1.1 200 OK\r\n\r\n");
-                try expect(&second_reader.interface, big);
-            }
+        // The second response starts while the first is still unread, so the socket is full.
+        try send(second, "GET /big HTTP/1.1\r\n\r\n");
+        try io.sleep(.fromMilliseconds(200), .awake);
+        try send(second, "GET /big HTTP/1.1\r\n\r\n");
+        try io.sleep(.fromMilliseconds(200), .awake);
+        for (0..2) |_| {
+            try expect(&second_reader.interface, "HTTP/1.1 200 OK\r\n\r\n");
+            try expect(&second_reader.interface, big);
         }
 
         try send(first, "GET /stop HTTP/1.1\r\n\r\n");
         try expect(&first_reader.interface, "HTTP/1.1 200 OK\r\n\r\nbye");
     }
-
-    /// `sockets_posix.zig` drops what does not fit in the socket's buffer, so not there.
-    const big_responses = is_windows;
 };
 
 test "AOT runtime http: a server answers requests until it is closed" {

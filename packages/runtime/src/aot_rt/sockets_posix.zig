@@ -14,6 +14,9 @@ pub const Listener = struct {
     port: u16,
 };
 
+/// How long a client may leave a response unread before it loses the connection.
+const send_timeout_ms = 5000;
+
 /// Listens on 127.0.0.1. Port 0 takes any free port.
 pub fn listenLoopback(port: u16, backlog: c_uint) ?Listener {
     // Ignore SIGPIPE so client disconnects never terminate the server process.
@@ -75,8 +78,28 @@ pub fn receive(fd: Socket, buf: []u8) error{ WouldBlock, Failed }!usize {
     return error.Failed;
 }
 
+/// Sends all of `bytes`, waiting while the socket's buffer is full. When that
+/// fails the connection is shut down, so the client sees it end instead of
+/// taking the next response for the missing part.
 pub fn send(fd: Socket, bytes: []const u8) void {
-    _ = std.c.write(fd, bytes.ptr, bytes.len);
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = std.c.write(fd, bytes.ptr + off, bytes.len - off);
+        if (n >= 0) {
+            off += @intCast(n);
+            continue;
+        }
+        const code = std.c._errno().*;
+        if (code == @intFromEnum(std.c.E.INTR)) continue;
+        if (code == @intFromEnum(std.c.E.AGAIN)) {
+            var fds = [1]PollFd{.{ .fd = fd, .events = POLL.OUT, .revents = 0 }};
+            const ready = poll(&fds, send_timeout_ms);
+            if (ready > 0 and (fds[0].revents & POLL.OUT) != 0) continue;
+            if (ready < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+        }
+        _ = std.c.shutdown(fd, std.posix.SHUT.RDWR);
+        return;
+    }
 }
 
 pub fn close(fd: Socket) void {
