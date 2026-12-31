@@ -225,9 +225,22 @@ pub const Parser = struct {
         };
     }
 
-    pub fn isAtEnd(self: *Parser) bool {
-        if (self.tokens.len == 0 or self.current >= self.tokens.len) return true;
-        return self.peek().type == .Eof;
+    pub inline fn isAtEnd(self: *const Parser) bool {
+        return self.current >= self.tokens.len or self.tokens[self.current].type == .Eof;
+    }
+
+    inline fn peekType(self: *const Parser) TokenType {
+        if (self.current >= self.tokens.len) {
+            return if (self.tokens.len == 0) .Eof else self.tokens[self.tokens.len - 1].type;
+        }
+        return self.tokens[self.current].type;
+    }
+
+    inline fn peekNextType(self: *const Parser) TokenType {
+        if (self.current + 1 >= self.tokens.len) {
+            return if (self.tokens.len == 0) .Eof else self.tokens[self.tokens.len - 1].type;
+        }
+        return self.tokens[self.current + 1].type;
     }
 
     /// Return true if `s` contains any lowercase letter. Used to tell
@@ -594,10 +607,10 @@ pub const Parser = struct {
     /// Get current token without advancing the parser.
     ///
     /// Returns: The token at the current position, or synthetic EOF if out of bounds
-    pub fn peek(self: *Parser) Token {
+    pub inline fn peek(self: *const Parser) Token {
+        if (self.current < self.tokens.len) return self.tokens[self.current];
         if (self.tokens.len == 0) return syntheticEofToken();
-        if (self.current >= self.tokens.len) return self.tokens[self.tokens.len - 1];
-        return self.tokens[self.current];
+        return self.tokens[self.tokens.len - 1];
     }
 
     /// Look ahead one token without advancing the parser.
@@ -605,12 +618,10 @@ pub const Parser = struct {
     /// Used for one-token lookahead to disambiguate grammar rules.
     ///
     /// Returns: The token after the current position, or EOF if at end
-    fn peekNext(self: *Parser) Token {
+    inline fn peekNext(self: *const Parser) Token {
+        if (self.current + 1 < self.tokens.len) return self.tokens[self.current + 1];
         if (self.tokens.len == 0) return syntheticEofToken();
-        if (self.current + 1 >= self.tokens.len) {
-            return self.tokens[self.tokens.len - 1]; // Return EOF token
-        }
-        return self.tokens[self.current + 1];
+        return self.tokens[self.tokens.len - 1];
     }
 
     /// Check if a token type can start an expression.
@@ -653,18 +664,21 @@ pub const Parser = struct {
     /// Get the most recently consumed token.
     ///
     /// Returns: The token just before the current position
-    pub fn previous(self: *Parser) Token {
+    pub inline fn previous(self: *const Parser) Token {
+        if (self.current > 0 and self.current <= self.tokens.len) return self.tokens[self.current - 1];
         if (self.tokens.len == 0) return syntheticEofToken();
-        if (self.current == 0) return self.tokens[0];
-        if (self.current > self.tokens.len) return self.tokens[self.tokens.len - 1];
-        return self.tokens[self.current - 1];
+        return if (self.current == 0) self.tokens[0] else self.tokens[self.tokens.len - 1];
     }
 
     /// Consume and return the current token, advancing to the next.
     ///
     /// Returns: The token that was current before advancing
-    pub fn advance(self: *Parser) Token {
-        if (!self.isAtEnd()) self.current += 1;
+    pub inline fn advance(self: *Parser) Token {
+        if (self.current < self.tokens.len and self.tokens[self.current].type != .Eof) {
+            const tok = self.tokens[self.current];
+            self.current += 1;
+            return tok;
+        }
         return self.previous();
     }
 
@@ -674,9 +688,10 @@ pub const Parser = struct {
     ///   - token_type: The type to check for
     ///
     /// Returns: true if current token matches, false otherwise
-    pub fn check(self: *Parser, token_type: TokenType) bool {
-        if (self.isAtEnd()) return false;
-        return self.peek().type == token_type;
+    pub inline fn check(self: *const Parser, token_type: TokenType) bool {
+        if (self.current >= self.tokens.len) return false;
+        const cur = self.tokens[self.current].type;
+        return cur != .Eof and cur == token_type;
     }
 
     /// Try to match and consume current token against multiple types.
@@ -689,10 +704,13 @@ pub const Parser = struct {
     ///   - types: Slice of token types to check against
     ///
     /// Returns: true and advances if match found, false otherwise
-    pub fn match(self: *Parser, types: []const TokenType) bool {
+    pub inline fn match(self: *Parser, types: []const TokenType) bool {
+        if (self.current >= self.tokens.len) return false;
+        const cur = self.tokens[self.current].type;
+        if (cur == .Eof) return false;
         for (types) |t| {
-            if (self.check(t)) {
-                _ = self.advance();
+            if (cur == t) {
+                self.current += 1;
                 return true;
             }
         }
@@ -983,6 +1001,7 @@ pub const Parser = struct {
 
     /// Parse attributes (@test, @inline, @deprecated, etc.)
     fn parseAttributes(self: *Parser) ![]const ast.Attribute {
+        if (self.peekType() != .At) return &.{};
         var attrs = std.ArrayList(ast.Attribute).empty;
         defer attrs.deinit(self.allocator);
 
@@ -5975,127 +5994,121 @@ pub const Parser = struct {
                 self.current = checkpoint;
             }
 
-            const peek_prec = Precedence.fromToken(self.peek().type);
+            const cur_tok_type = self.peekType();
+            const peek_prec = Precedence.fromToken(cur_tok_type);
             if (@backingInt(precedence) > @backingInt(peek_prec)) break;
-            // Newline-sensitive break: if the next token both starts a
-            // new line AND could begin a fresh statement as a prefix
-            // operator (`*x`, `&x`, `-x`, `+x`) or a parenthesized
-            // expression (`(*p)[i] = ...`), treat the newline as a
-            // statement terminator instead of continuing the current
-            // expression. Without this:
-            //   * `let x = 5\n(*p)[i] = ch` parses as `5(...)`, a
-            //     function call, swallowing the next statement.
-            //   * `let ns = &arr[i]\n*x = ns.field` parses as
-            //     `&arr[i] * x = ns.field` — losing the binding.
-            //   * `let v = denominator\n*p = block_num / v` similarly
-            //     parses as multiplication.
-            // We restrict this to operator tokens that have a
-            // meaningful prefix form so ordinary infix continuation
-            // (e.g. `a +\nb` or `cond &&\nrest`) still works.
             if (self.isAtNewLine()) {
-                const t = self.peek().type;
-                if (t == .Star or t == .Ampersand or t == .Minus or t == .Plus or
-                    t == .LeftParen)
-                {
-                    break;
-                }
-                // Contextual soft keywords (`as`, `is`, `test`) at the
-                // start of a new line are treated as the head of a fresh
-                // statement, not as postfix operators on the prior
-                // expression. Without this, `let x = null\n    as.foo = 1`
-                // parses the second line as a type cast (`null as .foo`)
-                // and emits a confusing "Expected type name" error.
-                if (t == .As or t == .Is or t == .Test) {
-                    break;
+                switch (cur_tok_type) {
+                    .Star, .Ampersand, .Minus, .Plus, .LeftParen, .As, .Is, .Test => break,
+                    else => {},
                 }
             }
-            if (self.match(&.{ .Plus, .Minus, .Star, .Slash, .Percent, .StarStar, .TildeSlash, .PlusBang, .MinusBang, .StarBang, .SlashBang, .PlusQuestion, .MinusQuestion, .StarQuestion, .SlashQuestion, .PlusPipe, .MinusPipe, .StarPipe })) {
-                expr = try self.binary(expr);
-            } else if (self.match(&.{ .EqualEqual, .BangEqual, .Less, .LessEqual, .Greater, .GreaterEqual })) {
-                expr = try self.binary(expr);
-            } else if (self.match(&.{.Is})) {
-                expr = try self.isExpr(expr);
-            } else if (self.match(&.{ .AmpersandAmpersand, .PipePipe, .And, .Or })) {
-                expr = try self.binary(expr);
-            } else if (self.check(.Pipe) and self.suppress_pipe_or == 0 and self.match(&.{.Pipe})) {
-                expr = try self.binary(expr);
-            } else if (self.match(&.{ .Ampersand, .Caret, .LeftShift, .RightShift })) {
-                expr = try self.binary(expr);
-            } else if (self.match(&.{.As})) {
-                expr = try self.typeCast(expr);
-            } else if (self.match(&.{ .DotDot, .DotDotEqual })) {
-                expr = try self.rangeExpr(expr);
-            } else if (self.match(&.{.PipeGreater})) {
-                expr = try self.pipeExpr(expr);
-            } else if (self.match(&.{.Catch})) {
-                // Zig-style `expr catch fallback` and
-                // `expr catch |err| body` — the fallback expression
-                // (or block) provides the value when expr is an error.
-                // Optional `|err|` payload binds the error name; consumed
-                // and discarded here since codegen reads the catch shape
-                // off TryExpr.
-                if (self.match(&.{.Pipe})) {
-                    const tok = self.advance();
-                    if (tok.type != .Identifier) {
-                        try self.reportError("Expected error name in catch payload");
-                        return error.UnexpectedToken;
+            switch (cur_tok_type) {
+                .Plus, .Minus, .Star, .Slash, .Percent, .StarStar, .TildeSlash, .PlusBang, .MinusBang, .StarBang, .SlashBang, .PlusQuestion, .MinusQuestion, .StarQuestion, .SlashQuestion, .PlusPipe, .MinusPipe, .StarPipe, .EqualEqual, .BangEqual, .Less, .LessEqual, .Greater, .GreaterEqual, .AmpersandAmpersand, .PipePipe, .And, .Or, .Ampersand, .Caret, .LeftShift, .RightShift => {
+                    self.current += 1;
+                    expr = try self.binary(expr);
+                },
+                .Pipe => {
+                    if (self.suppress_pipe_or != 0) break;
+                    self.current += 1;
+                    expr = try self.binary(expr);
+                },
+                .Is => {
+                    self.current += 1;
+                    expr = try self.isExpr(expr);
+                },
+                .As => {
+                    self.current += 1;
+                    expr = try self.typeCast(expr);
+                },
+                .DotDot, .DotDotEqual => {
+                    self.current += 1;
+                    expr = try self.rangeExpr(expr);
+                },
+                .PipeGreater => {
+                    self.current += 1;
+                    expr = try self.pipeExpr(expr);
+                },
+                .Catch => {
+                    self.current += 1;
+                    if (self.match(&.{.Pipe})) {
+                        const tok = self.advance();
+                        if (tok.type != .Identifier) {
+                            try self.reportError("Expected error name in catch payload");
+                            return error.UnexpectedToken;
+                        }
+                        _ = try self.expect(.Pipe, "Expected '|' after catch payload");
                     }
-                    _ = try self.expect(.Pipe, "Expected '|' after catch payload");
-                }
-                const catch_token = self.previous();
-                const fallback = if (self.check(.LeftBrace)) blk: {
-                    _ = self.advance();
-                    break :blk try self.blockExprParse();
-                } else try self.parsePrecedence(.Assignment);
-                const try_expr = try ast.TryExpr.initWithElse(
-                    self.allocator,
-                    expr,
-                    fallback,
-                    ast.SourceLocation.fromToken(catch_token),
-                );
-                const result = try self.allocator.create(ast.Expr);
-                result.* = ast.Expr{ .TryExpr = try_expr };
-                expr = result;
-            } else if (self.match(&.{.QuestionQuestion})) {
-                expr = try self.nullCoalesceExpr(expr);
-            } else if (self.match(&.{.QuestionColon})) {
-                expr = try self.elvisExpr(expr);
-            } else if (self.match(&.{.QuestionBracket})) {
-                expr = try self.safeIndexExpr(expr);
-            } else if (self.check(.Question) and self.canStartExpression(self.peekNext().type)) {
-                // Ternary: cond ? true_val : false_val
-                _ = self.advance(); // consume '?'
-                expr = try self.ternaryExpr(expr);
-            } else if (self.match(&.{.Equal})) {
-                expr = try self.assignment(expr);
-            } else if (self.match(&.{ .PlusEqual, .MinusEqual, .StarEqual, .SlashEqual, .PercentEqual, .PipeEqual, .AmpersandEqual, .CaretEqual, .LeftShiftEqual, .RightShiftEqual })) {
-                expr = try self.compoundAssignment(expr);
-            } else if (self.match(&.{.LeftParen})) {
-                expr = try self.call(expr);
-            } else if (self.match(&.{.LeftBracket})) {
-                expr = try self.indexExpr(expr);
-            } else if (self.match(&.{ .Dot, .ColonColon })) {
-                // `::` is parsed identically to `.` (Rust-style path operator).
-                expr = try self.memberExpr(expr);
-            } else if (self.match(&.{.QuestionDot})) {
-                expr = try self.safeNavExpr(expr);
-            } else if (self.match(&.{.Question})) {
-                expr = try self.tryExpr(expr);
-            } else if (self.suppress_else_in_expr == 0 and self.match(&.{.Else})) {
-                // expr else default - unwrap Result/Option with fallback.
-                // Suppressed inside the body of a brace-less `if (cond) <stmt>`
-                // so the `else` token is left for the surrounding `if`'s
-                // dangling-else handling rather than being absorbed here.
-                expr = try self.elseExpr(expr);
-            } else if (self.match(&.{.OrElse})) {
-                // expr orelse default - unwrap Optional with fallback
-                // (semantically identical to `expr ?? default`). The
-                // right-hand side accepts a control-flow expression
-                // (`return`, `break`, `continue`) in addition to the
-                // usual expression grammar.
-                expr = try self.orelseExpr(expr);
-            } else {
-                break;
+                    const catch_token = self.previous();
+                    const fallback = if (self.check(.LeftBrace)) blk: {
+                        _ = self.advance();
+                        break :blk try self.blockExprParse();
+                    } else try self.parsePrecedence(.Assignment);
+                    const try_expr = try ast.TryExpr.initWithElse(
+                        self.allocator,
+                        expr,
+                        fallback,
+                        ast.SourceLocation.fromToken(catch_token),
+                    );
+                    const result = try self.allocator.create(ast.Expr);
+                    result.* = ast.Expr{ .TryExpr = try_expr };
+                    expr = result;
+                },
+                .QuestionQuestion => {
+                    self.current += 1;
+                    expr = try self.nullCoalesceExpr(expr);
+                },
+                .QuestionColon => {
+                    self.current += 1;
+                    expr = try self.elvisExpr(expr);
+                },
+                .QuestionBracket => {
+                    self.current += 1;
+                    expr = try self.safeIndexExpr(expr);
+                },
+                .Question => {
+                    if (self.canStartExpression(self.peekNextType())) {
+                        self.current += 1;
+                        expr = try self.ternaryExpr(expr);
+                    } else {
+                        self.current += 1;
+                        expr = try self.tryExpr(expr);
+                    }
+                },
+                .Equal => {
+                    self.current += 1;
+                    expr = try self.assignment(expr);
+                },
+                .PlusEqual, .MinusEqual, .StarEqual, .SlashEqual, .PercentEqual, .PipeEqual, .AmpersandEqual, .CaretEqual, .LeftShiftEqual, .RightShiftEqual => {
+                    self.current += 1;
+                    expr = try self.compoundAssignment(expr);
+                },
+                .LeftParen => {
+                    self.current += 1;
+                    expr = try self.call(expr);
+                },
+                .LeftBracket => {
+                    self.current += 1;
+                    expr = try self.indexExpr(expr);
+                },
+                .Dot, .ColonColon => {
+                    self.current += 1;
+                    expr = try self.memberExpr(expr);
+                },
+                .QuestionDot => {
+                    self.current += 1;
+                    expr = try self.safeNavExpr(expr);
+                },
+                .Else => {
+                    if (self.suppress_else_in_expr != 0) break;
+                    self.current += 1;
+                    expr = try self.elseExpr(expr);
+                },
+                .OrElse => {
+                    self.current += 1;
+                    expr = try self.orelseExpr(expr);
+                },
+                else => break,
             }
         }
 
@@ -8020,6 +8033,59 @@ pub const Parser = struct {
 
     /// Parse a primary expression (literals, identifiers, grouping)
     fn primary(self: *Parser) ParseError!*ast.Expr {
+        // Fast jump-table dispatch for the most common primary tokens (avoids 30+ cold prefix checks).
+        switch (self.peekType()) {
+            .Integer => {
+                const token = self.tokens[self.current];
+                self.current += 1;
+                const literal = try self.parseIntegerToken(token);
+                const expr = try self.allocator.create(ast.Expr);
+                expr.* = .{ .IntegerLiteral = literal };
+                return expr;
+            },
+            .Float => {
+                const token = self.tokens[self.current];
+                self.current += 1;
+                const literal = try self.parseFloatToken(token);
+                const expr = try self.allocator.create(ast.Expr);
+                expr.* = .{ .FloatLiteral = literal };
+                return expr;
+            },
+            .True => {
+                const token = self.tokens[self.current];
+                self.current += 1;
+                const expr = try self.allocator.create(ast.Expr);
+                expr.* = .{ .BooleanLiteral = ast.BooleanLiteral.init(true, ast.SourceLocation.fromToken(token)) };
+                return expr;
+            },
+            .False => {
+                const token = self.tokens[self.current];
+                self.current += 1;
+                const expr = try self.allocator.create(ast.Expr);
+                expr.* = .{ .BooleanLiteral = ast.BooleanLiteral.init(false, ast.SourceLocation.fromToken(token)) };
+                return expr;
+            },
+            .Null => {
+                const token = self.tokens[self.current];
+                self.current += 1;
+                const expr = try self.allocator.create(ast.Expr);
+                expr.* = .{ .NullLiteral = ast.NullLiteral.init(ast.SourceLocation.fromToken(token)) };
+                return expr;
+            },
+            .Identifier => {
+                const tok = self.tokens[self.current];
+                const nt = self.peekNextType();
+                if (nt != .Bang and nt != .LeftBrace and nt != .Less and nt != .Pipe and nt != .PipePipe and
+                    !(tok.lexeme.len == 9 and std.mem.eql(u8, tok.lexeme, "undefined")))
+                {
+                    self.current += 1;
+                    const expr = try self.allocator.create(ast.Expr);
+                    expr.* = .{ .Identifier = ast.Identifier.init(tok.lexeme, ast.SourceLocation.fromToken(tok)) };
+                    return expr;
+                }
+            },
+            else => {},
+        }
         // Inline assembly. Forms supported:
         //   1. asm("string")                          — simple literal form
         //   2. asm volatile ( ... )                    — Zig-style operand

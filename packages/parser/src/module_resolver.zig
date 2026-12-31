@@ -34,6 +34,7 @@ pub const ModuleResolver = struct {
     module_cache: std.StringHashMap(ResolvedModule),
     /// Home packages root directory
     packages_root: []const u8,
+    packages_root_owned: bool = false,
     /// Source file root directory (for resolving relative imports)
     source_root: ?[]const u8,
     /// Directory of the file currently being parsed. Used by the
@@ -44,22 +45,25 @@ pub const ModuleResolver = struct {
     io: ?Io,
 
     pub fn init(allocator: std.mem.Allocator, io: ?Io) !ModuleResolver {
-        // Auto-detect Home packages directory
-        const packages_root = if (io) |io_val| blk: {
-            const home_root = getHomeRoot(allocator, io_val) catch {
-                break :blk try allocator.dupe(u8, "packages");
-            };
-            defer allocator.free(home_root);
-            var packages_path = std.ArrayList(u8).empty;
-            try packages_path.appendSlice(allocator, home_root);
-            try packages_path.appendSlice(allocator, "/packages");
-            break :blk try packages_path.toOwnedSlice(allocator);
-        } else try allocator.dupe(u8, "packages");
+        // Auto-detect Home packages directory; avoid heap allocation when io == null.
+        var packages_root: []const u8 = "packages";
+        var packages_root_owned = false;
+        if (io) |io_val| {
+            if (getHomeRoot(allocator, io_val)) |home_root| {
+                defer allocator.free(home_root);
+                var packages_path = std.ArrayList(u8).empty;
+                try packages_path.appendSlice(allocator, home_root);
+                try packages_path.appendSlice(allocator, "/packages");
+                packages_root = try packages_path.toOwnedSlice(allocator);
+                packages_root_owned = true;
+            } else |_| {}
+        }
 
         return .{
             .allocator = allocator,
             .module_cache = std.StringHashMap(ResolvedModule).init(allocator),
             .packages_root = packages_root,
+            .packages_root_owned = packages_root_owned,
             .source_root = null,
             .current_file_dir = null,
             .io = io,
@@ -136,7 +140,7 @@ pub const ModuleResolver = struct {
         }
 
         self.module_cache.deinit();
-        self.allocator.free(self.packages_root);
+        if (self.packages_root_owned) self.allocator.free(self.packages_root);
         if (self.source_root) |root| self.allocator.free(root);
         if (self.current_file_dir) |dir| self.allocator.free(dir);
     }
