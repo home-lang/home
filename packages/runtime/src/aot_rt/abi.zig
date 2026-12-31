@@ -7714,7 +7714,10 @@ fn serveHttp(timeout_ms: c_int) void {
     for (polled.items[servers..], slots.items) |polled_conn, slot| {
         if (polled_conn.revents == 0) continue;
         const conn = g_http_conns.items[slot].?;
-        if (polled_conn.revents & sockets.POLL.IN == 0 or !readHttp(conn, slot)) conn.end(slot);
+        // Windows says only that a client hung up when it stopped sending, which reading tells
+        // from one that is gone.
+        const readable = polled_conn.revents & (sockets.POLL.IN | sockets.POLL.HUP) != 0;
+        if (!readable or !readHttp(conn, slot)) conn.end(slot);
     }
     // Handlers can open and close servers, so this goes by socket.
     for (polled.items[0..servers]) |polled_server| {
