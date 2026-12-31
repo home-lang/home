@@ -191377,6 +191377,8 @@ pub const Checker = struct {
             var names: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
             defer names.deinit(self.gpa);
             const pair = self.interner.internIntersection(members) catch return error.OutOfMemory;
+            // `T & string` is plain `string` where `T` is.
+            if (!self.interner.pool.flagsOf(pair).is_intersection) return pair;
             if (!try self.collectFilteredKeyofKeys(pair, &names)) return null;
             for (names.items) |name| {
                 try kept.append(self.gpa, self.interner.internStringLiteral(name) catch return error.OutOfMemory);
@@ -339780,4 +339782,16 @@ test "checker: an empty object default takes the type of an optional property" {
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an intersection with string collapses when its other part is string" {
+    const b = try newBoundSetup(
+        \\declare function pick<T>(value: T, use: (x: T & string) => void): T; declare const s: string;
+        \\const a: string = pick(s, (x) => { x.length; }); const b: number = pick(1, (x) => {});
+        \\const c: number = pick(s, (x) => {});
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
