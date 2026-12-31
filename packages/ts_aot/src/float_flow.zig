@@ -96,6 +96,7 @@ pub const FloatFlow = struct {
             if (mod.kind == .json or mod.root == none or mod.hir.kindOf(mod.root) != .block_stmt) continue;
             try self.collectUnits(mod);
             try self.collectDeclaredFields(mod);
+            try self.nameNumberArrays(mod);
         }
         self.changed = true;
         while (self.changed) {
@@ -159,11 +160,13 @@ pub const FloatFlow = struct {
 
     // ---- program structure ----
 
-    fn holdsNumbers(self: *const FloatFlow, mod: *const mg.LoadedModule, annotation: NodeId) !bool {
-        return (try self.types.fromNode(mod, annotation)).holdsNumbers();
+    /// Whether reading an element of something of this type gives an f64.
+    fn holdsFloats(self: *const FloatFlow, mod: *const mg.LoadedModule, annotation: NodeId) !bool {
+        const t = (try self.types.fromNode(mod, annotation)).present();
+        return if (t == .typed) t.typed.isFloat() else self.float_arrays and t.holdsNumbers();
     }
 
-    /// Once number arrays hold f64, reading one gives an f64: note the members and results that are one.
+    /// Reading an array that holds f64 gives an f64: note the members and results that are one.
     fn nameNumberArrays(self: *FloatFlow, mod: *const mg.LoadedModule) !void {
         const hir = &mod.hir;
         var id: NodeId = 1;
@@ -173,7 +176,7 @@ pub const FloatFlow = struct {
             switch (hir.kindOf(id)) {
                 .interface_member => {
                     const p = hir_mod.interfaceMemberOf(hir, id);
-                    if (try self.holdsNumbers(mod, p.type_node)) try self.add(&self.names, mod.sint.get(p.name));
+                    if (try self.holdsFloats(mod, p.type_node)) try self.add(&self.names, mod.sint.get(p.name));
                     continue;
                 },
                 .object_property => {
@@ -194,7 +197,7 @@ pub const FloatFlow = struct {
                 },
                 else => continue,
             }
-            if (annotation == none or !try self.holdsNumbers(mod, annotation)) continue;
+            if (annotation == none or !try self.holdsFloats(mod, annotation)) continue;
             if (lower.identText(hir, &mod.sint, name_node)) |name| try self.add(&self.names, name);
         }
     }
@@ -320,7 +323,7 @@ pub const FloatFlow = struct {
             }
             const mask = if (masks) |m| (if (name) |n| m.get(n) orelse 0 else 0) else 0;
             if (pp.flags.is_rest and i < 64 and mask >> @intCast(i) != 0) self.raise(&self.float_arrays);
-            const is_float_array = self.float_arrays and try self.holdsNumbers(u.mod, pp.type_annotation);
+            const is_float_array = try self.holdsFloats(u.mod, pp.type_annotation);
             const pname = lower.identText(hir, &u.mod.sint, pp.name) orelse {
                 try self.bind(u, pp.name, is_float_array);
                 continue;
@@ -464,7 +467,7 @@ pub const FloatFlow = struct {
                     return;
                 }
                 try self.walk(u, vp.init);
-                try self.bind(u, vp.name, self.mayBeFraction(u, vp.init) or (self.float_arrays and try self.holdsNumbers(u.mod, vp.type_annotation)));
+                try self.bind(u, vp.name, self.mayBeFraction(u, vp.init) or try self.holdsFloats(u.mod, vp.type_annotation));
                 // A later assignment can be what adds the fraction; that starts another round.
                 const name = lower.identText(hir, sint, vp.name) orelse return;
                 if (u.locals.contains(name) or self.float_vars.contains(name)) try self.float_decls.put(.{ .module = u.mod.id, .node = id }, {});

@@ -2,6 +2,7 @@
 
 pub const nanbox = @import("nanbox.zig");
 pub const compiled_shape = @import("compiled_shape.zig");
+pub const compiled_array = @import("compiled_array.zig");
 pub const stackmap = @import("stackmap.zig");
 pub const feature_mask = @import("feature_mask.zig");
 pub const abi = @import("abi.zig");
@@ -22,6 +23,7 @@ comptime {
 test {
     _ = nanbox;
     _ = compiled_shape;
+    _ = compiled_array;
     _ = stackmap;
     _ = feature_mask;
     _ = abi;

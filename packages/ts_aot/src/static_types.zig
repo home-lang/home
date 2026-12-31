@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const hir_mod = @import("hir");
+const TypedKind = @import("aot_rt").compiled_array.TypedKind;
 const mg = @import("module_graph.zig");
 const sema_mod = @import("sema.zig");
 const lower = @import("lower.zig");
@@ -39,6 +40,8 @@ pub const Type = union(enum) {
     maybe: *const Type,
     class: sema_mod.ShapeId,
     array: *const Type,
+    /// A typed array such as `Uint8Array`.
+    typed: TypedKind,
     /// An object type written in the source: an object type node or an interface declaration.
     declared: TypeNode,
     /// The fields of an object literal.
@@ -50,6 +53,7 @@ pub const Type = union(enum) {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         return switch (a) {
             .class => |sid| sid == b.class,
+            .typed => |kind| kind == b.typed,
             .array => |elem| elem.eql(b.array.*),
             .maybe => |inner| inner.eql(b.maybe.*),
             .function => |result| result.eql(b.function.*),
@@ -73,6 +77,7 @@ pub const Type = union(enum) {
     /// The element type of an array, or `unknown`.
     pub fn element(self: Type) Type {
         const t = self.present();
+        if (t == .typed) return .number;
         return if (t == .array and t.array.* != .opaque_element) t.array.* else .unknown;
     }
 
@@ -322,7 +327,7 @@ pub const StaticTypes = struct {
             return self.annotatedArray(mod, args[0], depth);
         }
         if (self.sema.class_to_shape.get(name)) |sid| return .{ .class = sid };
-        const decl = (self.type_decls.get(name) orelse return .unknown) orelse return .unknown;
+        const decl = (self.type_decls.get(name) orelse return if (TypedKind.fromName(name)) |kind| .{ .typed = kind } else .unknown) orelse return .unknown;
         if (decl.mod.hir.kindOf(decl.node) == .interface_decl) return .{ .declared = decl };
         return self.fromNodeDepth(decl.mod, hir_mod.typeAliasOf(&decl.mod.hir, decl.node).aliased, depth + 1);
     }
@@ -355,7 +360,7 @@ pub const StaticTypes = struct {
 
     pub fn member(self: *StaticTypes, object: Type, name: []const u8) Error!Type {
         return switch (object.present()) {
-            .string, .array => if (std.mem.eql(u8, name, "length")) .number else .unknown,
+            .string, .array, .typed => if (std.mem.eql(u8, name, "length")) .number else .unknown,
             .class => |sid| self.classMember(sid, name),
             .declared => |decl| self.declaredMember(decl, name, 0),
             .literal => |fields| literalField(fields, name) orelse .unknown,
@@ -747,24 +752,14 @@ pub const StaticTypes = struct {
                 const t = try self.fromNode(scope.mod, p.type_node);
                 break :blk if (t == .unknown and isConstAssertion(hir, sint, p.type_node)) try self.typeOf(scope, p.expr) else t;
             },
-            .array_literal => blk: {
-                const p = hir_mod.arrayLiteralOf(hir, id);
-                var elem: Type = .pending;
-                for (hir.childSlice(p.elements_start, p.elements_len)) |e| {
-                    if (e == none) break :blk self.arrayOf(.unknown);
-                    const t = if (hir.kindOf(e) == .spread)
-                        elementOf(try self.typeOf(scope, hir_mod.spreadOf(hir, e).expression))
-                    else
-                        try self.typeOf(scope, e);
-                    elem = try self.join(elem, t);
-                }
-                break :blk self.arrayOf(settle(elem));
-            },
+            .array_literal => self.settleElements(try self.arrayLiteral(scope, id)),
             .object_literal => self.objectLiteral(scope, id),
             .fn_decl, .fn_expr, .arrow_fn => .{ .function = try self.box(settle(try self.inferResult(scope.mod, id, scope, 0))) },
             .new_expr => blk: {
                 const name = lower.identText(hir, sint, hir_mod.callOf(hir, id).callee) orelse break :blk .unknown;
-                break :blk if (self.sema.class_to_shape.get(name)) |sid| .{ .class = sid } else .unknown;
+                if (self.sema.class_to_shape.get(name)) |sid| break :blk .{ .class = sid };
+                const kind = TypedKind.fromName(name) orelse break :blk .unknown;
+                break :blk if (self.isGlobal(scope, name)) .{ .typed = kind } else .unknown;
             },
             .conditional => blk: {
                 const p = hir_mod.conditionalOf(hir, id);
@@ -830,6 +825,28 @@ pub const StaticTypes = struct {
     fn isConstAssertion(hir: *const Hir, sint: anytype, node: NodeId) bool {
         if (node == none or hir.kindOf(node) != .type_ref) return false;
         return std.mem.eql(u8, sint.get(hir_mod.typeRefOf(hir, node).name), "const");
+    }
+
+    /// The type of an array literal. The elements of an empty one are `pending`, so that it goes
+    /// with any other array next to it.
+    fn arrayLiteral(self: *StaticTypes, scope: *const Scope, id: NodeId) Error!Type {
+        const hir = &scope.mod.hir;
+        const p = hir_mod.arrayLiteralOf(hir, id);
+        var elem: Type = .pending;
+        for (hir.childSlice(p.elements_start, p.elements_len)) |e| {
+            if (e == none) return self.arrayOf(.unknown);
+            const t = switch (hir.kindOf(e)) {
+                .spread => elementOf(try self.typeOf(scope, hir_mod.spreadOf(hir, e).expression)),
+                .array_literal => try self.arrayLiteral(scope, e),
+                else => try self.typeOf(scope, e),
+            };
+            elem = try self.join(elem, t);
+        }
+        return self.arrayOf(elem);
+    }
+
+    fn settleElements(self: *StaticTypes, t: Type) Error!Type {
+        return if (t == .array) self.arrayOf(try self.settleElements(t.array.*)) else settle(t);
     }
 
     fn objectLiteral(self: *StaticTypes, scope: *const Scope, id: NodeId) Error!Type {
@@ -941,6 +958,8 @@ pub const StaticTypes = struct {
         .{"filter"},   .{"slice"},      .{"reverse"}, .{"sort"},
         .{"toSorted"}, .{"toReversed"}, .{"splice"},  .{"fill"},
     });
+    const typed_array_methods = std.StaticStringMap(void).initComptime(.{ .{"subarray"}, .{"copyWithin"}, .{"with"} });
+    const typed_array_makers = std.StaticStringMap(void).initComptime(.{ .{"from"}, .{"of"}, .{"fromHex"}, .{"fromBase64"} });
     const element_methods = std.StaticStringMap(void).initComptime(.{
         .{"find"}, .{"findLast"}, .{"at"}, .{"pop"}, .{"shift"},
     });
@@ -967,6 +986,7 @@ pub const StaticTypes = struct {
             if (scope.local(oname) == null) {
                 if (self.sema.class_to_shape.contains(oname)) return self.staticResult(oname, name);
                 if (self.isGlobal(scope, oname)) {
+                    if (TypedKind.fromName(oname)) |kind| return if (typed_array_makers.has(name)) .{ .typed = kind } else .unknown;
                     if (std.mem.eql(u8, oname, "Math")) return .number;
                     if (std.mem.eql(u8, oname, "JSON") and std.mem.eql(u8, name, "stringify")) return .string;
                     if (std.mem.eql(u8, oname, "Object") and std.mem.eql(u8, name, "keys")) return self.arrayOf(.string);
@@ -986,11 +1006,20 @@ pub const StaticTypes = struct {
                 return if (std.mem.startsWith(u8, name, "to")) .string else .unknown;
             },
             .boolean => return if (std.mem.eql(u8, name, "toString")) .string else .unknown,
-            .array => {
+            .array, .typed => {
                 if (array_methods.get(name)) |t| return t;
+                if (object == .typed and typed_array_methods.has(name)) return object;
                 if (same_array_methods.has(name)) return object;
                 if (element_methods.has(name)) return object.element();
                 if (args.len == 0) return .unknown;
+                if (std.mem.eql(u8, name, "concat")) {
+                    for (args) |arg| {
+                        const t = if (hir.kindOf(arg) == .spread) .unknown else try self.typeOf(scope, arg);
+                        if (!t.eql(object) and !t.eql(object.element())) return .unknown;
+                    }
+                    return object;
+                }
+                if (object == .typed and std.mem.eql(u8, name, "map")) return object;
                 if (std.mem.eql(u8, name, "map")) return self.arrayOf(try self.callbackResult(scope, args[0], &.{ object.element(), .number, object }));
                 if (std.mem.eql(u8, name, "reduce") or std.mem.eql(u8, name, "reduceRight")) {
                     const start = if (args.len > 1) try self.typeOf(scope, args[1]) else object.element();

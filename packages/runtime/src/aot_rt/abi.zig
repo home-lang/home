@@ -6,6 +6,7 @@
 const std = @import("std");
 const nb = @import("nanbox.zig");
 const cs = @import("compiled_shape.zig");
+const arrays = @import("compiled_array.zig");
 const sm = @import("stackmap.zig");
 const fm = @import("feature_mask.zig");
 const windows = @import("windows.zig");
@@ -677,7 +678,7 @@ fn resolveAotObjectPtr(obj_bits: u64) ?*AotObjectHeader {
 
 /// Names, slots and representations of the fields of a compiled object, by the shape id in its
 /// header. The program fills this in before anything else runs, when it reads properties by name.
-const ShapeField = struct { name: []const u8, slot: u16, kind: cs.FieldKind, arr_elem_kind: u8 = 0 };
+const ShapeField = struct { name: []const u8, slot: u16, kind: cs.FieldKind, elements: arrays.ElementKind };
 var g_shape_fields: std.ArrayListUnmanaged(std.ArrayListUnmanaged(ShapeField)) = .empty;
 
 pub export fn __home_rt_shape_field(shape_id: u64, slot: u64, kind: u64, name: ?*const SimpleStr) callconv(.c) void {
@@ -688,7 +689,7 @@ pub export fn __home_rt_shape_field(shape_id: u64, slot: u64, kind: u64, name: ?
         .name = key,
         .slot = @intCast(slot),
         .kind = @enumFromInt(@as(u8, @truncate(kind & 0xFF))),
-        .arr_elem_kind = @truncate((kind >> 8) & 0xFF),
+        .elements = .fromCode(@intCast((kind >> 8) & 0xFFFF)),
     }) catch return;
 }
 
@@ -1203,59 +1204,15 @@ pub export fn __home_rt_console_log_str(s: ?*const SimpleStr) callconv(.c) void 
     writeAllFd(1, "\n");
 }
 
-/// Format and print a packed array (`elem_kind`: 0=i64, 1=f64, 2=js_string, 3=bool) matching Node.js `[ 1, 2, 3 ]`.
+/// Print an array like Node.js. `elem_kind` is an `ElementKind`.
 pub export fn __home_rt_console_print_packed_arr(arr_opt: ?*const PackedArray, elem_kind: i64, with_nl: i64) callconv(.c) void {
-    const arr = arr_opt orelse {
-        writeAllFd(1, if (with_nl != 0) "undefined\n" else "undefined");
-        return;
-    };
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(std.heap.c_allocator);
-    if (arr.len == 0 or arr.data == null) {
-        out.appendSlice(std.heap.c_allocator, "[]") catch return;
-    } else {
-        const data = arr.data.?;
-        out.appendSlice(std.heap.c_allocator, "[ ") catch return;
-        const limit: usize = @min(@as(usize, @intCast(arr.len)), 100);
-        var i: usize = 0;
-        while (i < limit) : (i += 1) {
-            if (i > 0) out.appendSlice(std.heap.c_allocator, ", ") catch return;
-            const raw = data[i];
-            switch (elem_kind) {
-                1 => {
-                    var fbuf: [64]u8 = undefined;
-                    const s = formatF64Into(&fbuf, @bitCast(raw), false) orelse "0";
-                    out.appendSlice(std.heap.c_allocator, s) catch return;
-                },
-                2 => {
-                    if (raw == 0) {
-                        out.appendSlice(std.heap.c_allocator, "undefined") catch return;
-                    } else {
-                        const sp: *const SimpleStr = @ptrFromInt(@as(usize, @intCast(raw)));
-                        out.append(std.heap.c_allocator, '\'') catch return;
-                        out.appendSlice(std.heap.c_allocator, sp.slice()) catch return;
-                        out.append(std.heap.c_allocator, '\'') catch return;
-                    }
-                },
-                3 => {
-                    out.appendSlice(std.heap.c_allocator, if (raw != 0) "true" else "false") catch return;
-                },
-                else => {
-                    var ibuf: [32]u8 = undefined;
-                    const iv: i64 = @bitCast(raw);
-                    const s = std.fmt.bufPrint(&ibuf, "{d}", .{iv}) catch "0";
-                    out.appendSlice(std.heap.c_allocator, s) catch return;
-                },
-            }
-        }
-        if (arr.len > limit) {
-            var mbuf: [48]u8 = undefined;
-            const more = std.fmt.bufPrint(&mbuf, ", ... {d} more items", .{arr.len - limit}) catch "";
-            out.appendSlice(std.heap.c_allocator, more) catch return;
-        }
-        out.appendSlice(std.heap.c_allocator, " ]") catch return;
-    }
-    if (with_nl != 0) out.append(std.heap.c_allocator, '\n') catch return;
+    const allocator = std.heap.c_allocator;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(allocator);
+    if (arr_opt) |arr| {
+        arrays.inspect(allocator, &out, arr, .fromCode(elem_kind)) catch return;
+    } else out.appendSlice(allocator, "undefined") catch return;
+    if (with_nl != 0) out.append(allocator, '\n') catch return;
     writeAllFd(1, out.items);
 }
 
@@ -2169,16 +2126,21 @@ pub export fn __home_rt_packed_arr_join(arr_opt: ?*const PackedArray, sep_opt: ?
     if (n == 0) return __home_rt_str_from_lit("", 0);
     const ptr = arr.data orelse return __home_rt_str_from_lit("", 0);
     const sep = if (sep_opt) |s| s.slice() else ",";
+    const elements: arrays.ElementKind = .fromCode(elem_kind);
+    if (!elements.isFlat()) {
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        defer text.deinit(std.heap.c_allocator);
+        arrays.join(std.heap.c_allocator, &text, arr, elements, sep) catch return null;
+        return strCopyNursery(text.items);
+    }
 
     var total: usize = std.math.mul(usize, sep.len, n - 1) catch return null;
     var tmp: [64]u8 = undefined;
     for (0..n) |i| {
         const piece: []const u8 = if (elem_kind == 2)
-            (if (ptr[i] != 0) @as(*const SimpleStr, @ptrFromInt(@as(usize, @intCast(ptr[i])))).slice() else "")
+            (if (arrays.pointer(SimpleStr, ptr[i])) |s| s.slice() else "")
         else if (elem_kind == 1)
             (formatF64Into(&tmp, @as(f64, @bitCast(ptr[i])), false) orelse "")
-        else if (elem_kind == 3)
-            (if (ptr[i] != 0) "true" else "false")
         else
             (std.fmt.bufPrint(&tmp, "{d}", .{@as(i64, @bitCast(ptr[i]))}) catch "");
         total = std.math.add(usize, total, piece.len) catch return null;
@@ -2194,11 +2156,9 @@ pub export fn __home_rt_packed_arr_join(arr_opt: ?*const PackedArray, sep_opt: ?
             off += sep.len;
         }
         const piece: []const u8 = if (elem_kind == 2)
-            (if (ptr[i] != 0) @as(*const SimpleStr, @ptrFromInt(@as(usize, @intCast(ptr[i])))).slice() else "")
+            (if (arrays.pointer(SimpleStr, ptr[i])) |s| s.slice() else "")
         else if (elem_kind == 1)
             (formatF64Into(&tmp, @as(f64, @bitCast(ptr[i])), false) orelse "")
-        else if (elem_kind == 3)
-            (if (ptr[i] != 0) "true" else "false")
         else
             (std.fmt.bufPrint(&tmp, "{d}", .{@as(i64, @bitCast(ptr[i]))}) catch "");
         @memcpy(dst[off .. off + piece.len], piece);
@@ -2473,6 +2433,56 @@ pub export fn __home_rt_packed_arr_ints_to_f64(arr_opt: ?*PackedArray) callconv(
     const data = arr.data orelse return arr;
     for (data[0..@intCast(arr.len)]) |*slot| slot.* = @bitCast(@as(f64, @floatFromInt(@as(i64, @bitCast(slot.*)))));
     return arr;
+}
+
+/// How to turn the elements of an array into those of a typed array.
+pub const TypedConversion = packed struct(u8) {
+    to: arrays.TypedKind,
+    from: arrays.ElementKind.Leaf,
+
+    fn fromCode(code: i64) TypedConversion {
+        return @bitCast(@as(u8, @intCast(code)));
+    }
+
+    fn convert(self: TypedConversion, raw: u64) u64 {
+        return self.to.slot(switch (self.from) {
+            .int, .boolean => @floatFromInt(@as(i64, @bitCast(raw))),
+            .float => @bitCast(raw),
+            .string => __home_rt_str_to_f64(@ptrFromInt(@as(usize, @intCast(raw)))),
+            .boxed => __home_rt_unbox_f64(raw),
+            .object => std.math.nan(f64),
+        });
+    }
+};
+
+/// What the number `v` becomes in a typed array of integers.
+pub export fn __home_rt_typed_slot(kind: i64, v: f64) callconv(.c) i64 {
+    return @bitCast(@as(arrays.TypedKind, @fromBackingInt(@intCast(@as(u4, @intCast(kind))))).slot(v));
+}
+
+/// A new typed array with the elements of `src`.
+pub export fn __home_rt_typed_arr_from(src_opt: ?*const PackedArray, conversion: i64) callconv(.c) ?*PackedArray {
+    const arr = __home_rt_packed_arr_clone(src_opt) orelse return null;
+    const data = arr.data orelse return arr;
+    const how: TypedConversion = .fromCode(conversion);
+    for (data[0..@intCast(arr.len)]) |*slot| slot.* = how.convert(slot.*);
+    return arr;
+}
+
+/// `TypedArray.prototype.set` with an array. Elements that do not fit are left out.
+pub export fn __home_rt_typed_arr_set(dst_opt: ?*PackedArray, src_opt: ?*const PackedArray, offset: i64, conversion: i64) callconv(.c) void {
+    const dst = dst_opt orelse return;
+    const src = src_opt orelse return;
+    if (offset < 0 or offset >= dst.len) return;
+    const to = (dst.data orelse return)[@intCast(offset)..@intCast(dst.len)];
+    const from = (src.data orelse return)[0..@min(@as(usize, @intCast(src.len)), to.len)];
+    const how: TypedConversion = .fromCode(conversion);
+    // Backwards, because an array may be copied to a later place in itself.
+    var i = from.len;
+    while (i > 0) {
+        i -= 1;
+        to[i] = how.convert(from[i]);
+    }
 }
 
 /// A copy of an array of doubles with its elements as integers.
@@ -5170,7 +5180,7 @@ pub export fn __home_rt_json_parse_any(s_opt: ?*const SimpleStr) callconv(.c) u6
     return jsonParseValue(s, &pos, 0);
 }
 
-fn appendJsonEscaped(out: *std.ArrayListUnmanaged(u8), s: []const u8) void {
+pub fn appendJsonEscaped(out: *std.ArrayListUnmanaged(u8), s: []const u8) void {
     out.ensureUnusedCapacity(std.heap.c_allocator, s.len + 2) catch return;
     out.appendAssumeCapacity('"');
     var chunk_start: usize = 0;
@@ -5201,50 +5211,7 @@ fn appendJsonEscaped(out: *std.ArrayListUnmanaged(u8), s: []const u8) void {
     out.append(std.heap.c_allocator, '"') catch return;
 }
 
-fn appendJsonTypedArray(out: *std.ArrayListUnmanaged(u8), arr: *const PackedArray, arr_elem_kind: u8, depth: usize) void {
-    if (depth >= 32) {
-        out.appendSlice(std.heap.c_allocator, "null") catch {};
-        return;
-    }
-    out.append(std.heap.c_allocator, '[') catch {};
-    if (arr.data) |ptr| {
-        const n: usize = @intCast(arr.len);
-        var tmp: [64]u8 = undefined;
-        for (0..n) |i| {
-            if (i > 0) out.append(std.heap.c_allocator, ',') catch {};
-            switch (arr_elem_kind) {
-                1 => {
-                    const piece = std.fmt.bufPrint(&tmp, "{d}", .{@as(i64, @bitCast(ptr[i]))}) catch "0";
-                    out.appendSlice(std.heap.c_allocator, piece) catch {};
-                },
-                2 => {
-                    const fv: f64 = @bitCast(ptr[i]);
-                    if (!std.math.isFinite(fv)) {
-                        out.appendSlice(std.heap.c_allocator, "null") catch {};
-                    } else {
-                        const piece = formatF64Into(&tmp, fv, false) orelse "0";
-                        out.appendSlice(std.heap.c_allocator, piece) catch {};
-                    }
-                },
-                3 => {
-                    const s = if (ptr[i] != 0) @as(*const SimpleStr, @ptrFromInt(@as(usize, @intCast(ptr[i])))).slice() else "";
-                    appendJsonEscaped(out, s);
-                },
-                4 => {
-                    if (ptr[i] == 0) {
-                        out.appendSlice(std.heap.c_allocator, "null") catch {};
-                    } else {
-                        appendJsonAotObj(out, @ptrFromInt(@as(usize, @intCast(ptr[i]))), depth + 1);
-                    }
-                },
-                else => appendJsonBoxed(out, @bitCast(ptr[i]), depth + 1),
-            }
-        }
-    }
-    out.append(std.heap.c_allocator, ']') catch {};
-}
-
-fn appendJsonAotObj(out: *std.ArrayListUnmanaged(u8), obj: *const cs.AotObjectHeader, depth: usize) void {
+pub fn appendJsonAotObj(out: *std.ArrayListUnmanaged(u8), obj: *const cs.AotObjectHeader, depth: usize) void {
     if (depth >= 32) {
         out.appendSlice(std.heap.c_allocator, "null") catch {};
         return;
@@ -5260,8 +5227,8 @@ fn appendJsonAotObj(out: *std.ArrayListUnmanaged(u8), obj: *const cs.AotObjectHe
             first = false;
             appendJsonEscaped(out, f.name);
             out.append(std.heap.c_allocator, ':') catch {};
-            if (f.kind == .js_array and f.arr_elem_kind != 0 and val.tag() == .array) {
-                appendJsonTypedArray(out, val.asPtr(PackedArray), f.arr_elem_kind, depth + 1);
+            if (f.kind == .js_array and val.tag() == .array) {
+                arrays.json(std.heap.c_allocator, out, val.asPtr(PackedArray), f.elements, depth + 1) catch {};
             } else {
                 appendJsonBoxed(out, val.bits(), depth + 1);
             }
@@ -5290,7 +5257,7 @@ fn appendJsonAotObj(out: *std.ArrayListUnmanaged(u8), obj: *const cs.AotObjectHe
     out.append(std.heap.c_allocator, '}') catch {};
 }
 
-fn appendJsonBoxed(out: *std.ArrayListUnmanaged(u8), bits: u64, depth: usize) void {
+pub fn appendJsonBoxed(out: *std.ArrayListUnmanaged(u8), bits: u64, depth: usize) void {
     if (depth >= 32) {
         out.appendSlice(std.heap.c_allocator, "null") catch {};
         return;
@@ -5381,37 +5348,22 @@ pub export fn __home_rt_json_stringify_f64(v: f64) callconv(.c) ?*const SimpleSt
 
 pub export fn __home_rt_json_stringify_arr(arr_opt: ?*const PackedArray, elem_kind: i64) callconv(.c) ?*SimpleStr {
     const arr = arr_opt orelse return __home_rt_str_from_lit("[]", 2);
+    const elements: arrays.ElementKind = .fromCode(elem_kind);
+    if (!elements.isFlat()) {
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        defer text.deinit(std.heap.c_allocator);
+        arrays.json(std.heap.c_allocator, &text, arr, elements, 0) catch return null;
+        return strCopyNursery(text.items);
+    }
     const n: usize = @intCast(arr.len);
     if (n == 0) return __home_rt_str_from_lit("[]", 2);
     const ptr = arr.data orelse return __home_rt_str_from_lit("[]", 2);
-
-    if (elem_kind == 3 or elem_kind == 4) {
-        var out: std.ArrayListUnmanaged(u8) = .empty;
-        defer out.deinit(std.heap.c_allocator);
-        out.append(std.heap.c_allocator, '[') catch return null;
-        for (0..n) |i| {
-            if (i > 0) out.append(std.heap.c_allocator, ',') catch return null;
-            if (elem_kind == 3) {
-                if (ptr[i] == 0) {
-                    out.appendSlice(std.heap.c_allocator, "null") catch return null;
-                } else {
-                    const obj: *const cs.AotObjectHeader = @ptrFromInt(@as(usize, @intCast(ptr[i])));
-                    appendJsonAotObj(&out, obj, 1);
-                }
-            } else {
-                appendJsonBoxed(&out, @bitCast(ptr[i]), 1);
-            }
-        }
-        out.append(std.heap.c_allocator, ']') catch return null;
-        return strCopyNursery(out.items);
-    }
 
     var total: usize = 2 + (n - 1); // '[' + ']' + commas
     var tmp: [64]u8 = undefined;
     for (0..n) |i| {
         if (elem_kind == 2) {
-            const s = if (ptr[i] != 0) @as(*const SimpleStr, @ptrFromInt(@as(usize, @intCast(ptr[i])))).slice() else "";
-            total += jsonEscapedLen(s);
+            total += if (arrays.pointer(SimpleStr, ptr[i])) |s| jsonEscapedLen(s.slice()) else "null".len;
         } else if (elem_kind == 1) {
             const fv: f64 = @bitCast(ptr[i]);
             if (!std.math.isFinite(fv)) {
@@ -5437,8 +5389,12 @@ pub export fn __home_rt_json_stringify_arr(arr_opt: ?*const PackedArray, elem_ki
             off += 1;
         }
         if (elem_kind == 2) {
-            const s = if (ptr[i] != 0) @as(*const SimpleStr, @ptrFromInt(@as(usize, @intCast(ptr[i])))).slice() else "";
-            off += writeJsonEscaped(dst + off, s);
+            if (arrays.pointer(SimpleStr, ptr[i])) |s| {
+                off += writeJsonEscaped(dst + off, s.slice());
+            } else {
+                @memcpy(dst[off..][0..4], "null");
+                off += 4;
+            }
         } else if (elem_kind == 1) {
             const fv: f64 = @bitCast(ptr[i]);
             const piece: []const u8 = if (!std.math.isFinite(fv)) "null" else (formatF64Into(&tmp, fv, false) orelse "0");

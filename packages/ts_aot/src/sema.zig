@@ -897,7 +897,13 @@ fn inferFieldKindFromHir(hir: *const Hir, sint: *const StringInterner, init_node
         .literal_bool => .bool_val,
         .literal_string, .template_literal => .js_string,
         .array_literal, .array_type => .js_array,
-        .object_literal, .new_expr => .aot_obj,
+        .object_literal => .aot_obj,
+        .new_expr => blk: {
+            const callee = hir_mod.callOf(hir, init_node).callee;
+            if (callee == hir_mod.none_node_id or hir.kindOf(callee) != .identifier) break :blk .aot_obj;
+            const name = sint.get(hir_mod.identifierOf(hir, callee).name);
+            break :blk if (std.mem.eql(u8, name, "Array") or aot_rt.compiled_array.TypedKind.fromName(name) != null) .js_array else .aot_obj;
+        },
         .type_ref => blk: {
             const tn = sint.get(hir_mod.typeRefOf(hir, init_node).name);
             if (std.mem.eql(u8, tn, "i32") or std.mem.eql(u8, tn, "u32")) break :blk .i32_val;
@@ -905,7 +911,7 @@ fn inferFieldKindFromHir(hir: *const Hir, sint: *const StringInterner, init_node
             if (std.mem.eql(u8, tn, "f64") or std.mem.eql(u8, tn, "f32") or std.mem.eql(u8, tn, "number")) break :blk .f64_val;
             if (std.mem.eql(u8, tn, "boolean")) break :blk .bool_val;
             if (std.mem.eql(u8, tn, "string")) break :blk .js_string;
-            if (std.mem.eql(u8, tn, "Array")) break :blk .js_array;
+            if (std.mem.eql(u8, tn, "Array") or aot_rt.compiled_array.TypedKind.fromName(tn) != null) break :blk .js_array;
             break :blk .nanbox;
         },
         else => .nanbox,
