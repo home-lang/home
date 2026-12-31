@@ -353,7 +353,7 @@ fn tokenize(allocator: std.mem.Allocator, src: []const u8) ![]Token {
                 while (i < src.len and (isAsciiIdentPart(src[i]) or src[i] == '_')) : (i += 1) {}
             } else {
                 while (i < src.len and ((src[i] >= '0' and src[i] <= '9') or src[i] == '_')) : (i += 1) {}
-                if (i < src.len and src[i] == '.' and !(i + 1 < src.len and src[i + 1] == '.')) {
+                if (i < src.len and src[i] == '.') {
                     i += 1;
                     while (i < src.len and ((src[i] >= '0' and src[i] <= '9') or src[i] == '_')) : (i += 1) {}
                 }
@@ -1741,9 +1741,10 @@ pub fn minifyJs(allocator: std.mem.Allocator, src: []const u8, opts: Options) ![
             idx + 1 < tokens.len and tokens[idx + 1].kind == .punct and std.mem.eql(u8, tokens[idx + 1].slice(body), "}"))
         {
             // Keep `;` if immediately after `)` of control-statement or `do`/`else` or empty `for(;;)`
+            // or a label, whose statement it is
             if (idx > 0 and tokens[idx - 1].kind == .punct) {
                 const ps = tokens[idx - 1].slice(body);
-                if (std.mem.eql(u8, ps, ")") or std.mem.eql(u8, ps, ";")) {
+                if (std.mem.eql(u8, ps, ")") or std.mem.eql(u8, ps, ";") or std.mem.eql(u8, ps, ":")) {
                     // keep conservatively
                 } else {
                     continue;
@@ -1798,6 +1799,9 @@ pub fn minifyJs(allocator: std.mem.Allocator, src: []const u8, opts: Options) ![
                     emit_nl = true;
                 } else {
                     const prev_raw = prev_tok.slice(body);
+                    // `m.default` ends an expression, whatever the word means elsewhere.
+                    const prev_is_property = prev_tok.kind == .ident and idx > 1 and tokens[idx - 2].kind == .punct and
+                        (std.mem.eql(u8, tokens[idx - 2].slice(body), ".") or std.mem.eql(u8, tokens[idx - 2].slice(body), "?."));
                     const restricted_prev = prev_tok.kind == .ident and isRestrictedProductionKw(prev_raw);
                     const risky_next = (tok.kind == .punct and (std.mem.eql(u8, raw, "++") or std.mem.eql(u8, raw, "--") or std.mem.eql(u8, raw, "=>"))) or
                         (prev_tok.kind == .punct and std.mem.eql(u8, prev_raw, "}") and
@@ -1810,7 +1814,7 @@ pub fn minifyJs(allocator: std.mem.Allocator, src: []const u8, opts: Options) ![
                         emit_nl = !(tok.kind == .punct and (std.mem.eql(u8, raw, "}") or std.mem.eql(u8, raw, ";")));
                     } else if (risky_next) {
                         emit_nl = true;
-                    } else if (safe_block_continuation or canDropNewlineAfter(prev_tok, prev_raw) or canDropNewlineBefore(tok, raw)) {
+                    } else if (safe_block_continuation or (!prev_is_property and canDropNewlineAfter(prev_tok, prev_raw)) or canDropNewlineBefore(tok, raw)) {
                         emit_nl = false;
                     } else {
                         emit_nl = true;
@@ -1968,4 +1972,19 @@ test "minifyJs renames 1-char inner loop binding when outer mangled name collide
     // Outer `longName` is mangled to `e`, so inner `for (let e = 0; ...)` MUST be renamed away from `e`!
     try std.testing.expect(std.mem.indexOf(u8, out, "for(let e=0") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "e.endsWith(") != null);
+}
+
+test "minifyJs keeps number receivers, labelled empty statements, and lines ending in a property" {
+    const alloc = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "x = 1..toString() + 1.0.toFixed(1) + 1.5.toFixed();", "x=1..toString()+1.0.toFixed(1)+1.5.toFixed();" },
+        .{ "x = 1 .toString();", "x=1 .toString();" },
+        .{ "function f() { a: ; }", "function f(){a:;}" },
+        .{ "x = m.default\nfoo()\ny = m?.in\nbar()", "x=m.default\nfoo()\ny=m?.in\nbar()" },
+    };
+    for (cases) |case| {
+        const out = try minifyJs(alloc, case[0], .{ .identifiers = false });
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case[1], out);
+    }
 }
