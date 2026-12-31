@@ -2202,6 +2202,360 @@ test "AOT native binary matches Node.js on fractions in callbacks and arrays, nu
     for (programs) |program| try expectNativeOutput(program.name, program.src, program.expected);
 }
 
+test "AOT native binary matches Node.js on typed arrays and nested arrays" {
+    if (!can_run_compiled_programs) return error.SkipZigTest;
+    Io.Dir.cwd().access(std.testing.io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+    const programs = [_]struct { name: []const u8, src: []const u8, expected: []const u8 }{
+        .{
+            .name = "typed-arrays",
+            .src =
+            \\const a = new Uint8Array([1, 2, 300]); console.log(a[2], a.length); a[0] = 257; a[1] = -1; console.log(a[0], a[1]);
+            \\const b = new Int8Array([127, 128, 255, -129]); console.log(b[0], b[1], b[2], b[3]);
+            \\const c = new Uint16Array([65536, 65537, -1]); console.log(c[0], c[1], c[2]); const d = new Int16Array([32768, 40000]); console.log(d[0], d[1]);
+            \\const e = new Int32Array([2147483648, 4294967297]); console.log(e[0], e[1]); const f = new Uint32Array([-1, 4294967296]); console.log(f[0], f[1]);
+            \\const g = new Uint8ClampedArray([300, -5, 1.5, 2.5, 0.4]); console.log(g[0], g[1], g[2], g[3], g[4]);
+            \\const h = new Float32Array([0.1, 1.5]); console.log(h[0], h[1]); const i = new Float64Array([0.1]); console.log(i[0]);
+            \\const j = new Uint8Array(4); j[0] = 1.9; j[1] = 255; j[1]++; j[2] += 513; j[3] = 256.7; console.log(j[0], j[1], j[2], j[3]);
+            \\j.fill(260); console.log(j[0], j[3]); j.set([1000, 7], 1); console.log(j[1], j[2]); const k = j.map((x) => x * 100); console.log(k[0], k[1], k[2]);
+            \\const l = Uint8Array.from([256, 511]); console.log(l[0], l[1]); const m = Uint8Array.of(258, 3); console.log(m[0], m[1]);
+            \\function put(buf: Uint8Array, at: number, v: number): void { buf[at] = v; } put(a, 2, 1023); console.log(a[2]);
+            \\class Box { data: Uint8Array; constructor(n: number) { this.data = new Uint8Array(n); } add(v: number): void { this.data[0] += v; } } const x = new Box(2); x.add(200); x.add(100); console.log(x.data[0]);
+            \\let sum = 0; for (const v of new Uint8Array([255, 256, 257])) sum += v; console.log(sum); const n = new Uint8Array(a); console.log(n[2]); const o = new Uint8Array(new Int32Array([700])); console.log(o[0]);
+            \\console.log((j[0] = 999), j[0], NaN); j[0] = NaN; j[1] = Infinity; console.log(j[0], j[1]);
+            ,
+            .expected =
+            \\44 3
+            \\1 255
+            \\127 -128 -1 127
+            \\0 1 65535
+            \\-32768 -25536
+            \\-2147483648 1
+            \\4294967295 0
+            \\255 0 2 2 0
+            \\0.10000000149011612 1.5
+            \\0.1
+            \\1 0 1 0
+            \\4 4
+            \\232 7
+            \\144 160 188
+            \\0 255
+            \\2 3
+            \\255
+            \\44
+            \\256
+            \\255
+            \\188
+            \\999 231 NaN
+            \\0 0
+            \\
+            ,
+        },
+        .{
+            .name = "typed-arrays-everywhere",
+            .src =
+            \\function first(a: Float64Array): number { return a[0]; } console.log(first(new Float64Array([1.5, 2])));
+            \\function total(a: Float32Array): number { let t = 0; for (const v of a) t += v; return t; } console.log(total(new Float32Array([0.5, 0.25])));
+            \\function sumOf(a: Uint8Array) { let t = 0; for (let i = 0; i < a.length; i++) t += a[i]; return t; } console.log(sumOf(new Uint8Array([250, 260])));
+            \\function make(n: number): Uint16Array { const r = new Uint16Array(n); for (let i = 0; i < n; i++) r[i] = 65530 + i * 3; return r; } console.log(make(4)); const mk = make(3); mk[0] -= 65531; console.log(mk[0]);
+            \\const G = new Uint8Array(4); function setG(i: number, v: number) { G[i] = v; } setG(1, 256 + 7); setG(2, 3.99); console.log(G); G[3] = -1; console.log(G[3], G);
+            \\let maybe: Uint8Array | null = null; maybe = new Uint8Array([1, 2]); maybe[0] = 511; console.log(maybe[0], maybe.length);
+            \\const s = new Uint8Array([10, 9, 1]); s.sort(); console.log(s); console.log(s.reverse(), s.indexOf(9), s.includes(10)); console.log(s.join("-"), String(s), `${s}`, JSON.stringify(s));
+            \\const spread = [...new Uint8Array([1, 257])]; console.log(spread, spread.length); const w = s.with(0, 300); console.log(w, s);
+            \\const f32 = new Float32Array(3); f32[0] = 0.1; f32[1] += 0.2; f32.fill(1.1, 2); console.log(f32); f32.set([9.9], 1); console.log(f32[1]);
+            \\const i8 = Int8Array.from([1, 2, 3], (x) => x * 100); console.log(i8); const c = Uint8ClampedArray.from([1, 2, 3], (x) => x * 100.5); console.log(c); c[0] += 1000; c[1] -= 5000; console.log(c[0], c[1]);
+            \\console.log(Uint8Array.from("123"), Uint8Array.from(new Set([1, 300])), new Uint8Array(new Set([5]))); console.log(Array.isArray(s), Array.from(s)); [s[0], s[1]] = [1000, 2000]; console.log(s);
+            \\const u32 = new Uint32Array(2); u32[0] = 4294967295; u32[0]++; u32[1]--; console.log(u32); u32[0] = 5; u32[0] <<= 31; console.log(u32[0]); const x32 = new Int32Array(1); x32[0] = 2147483647; x32[0]++; console.log(x32[0], ++x32[0]);
+            \\class Img { px = new Uint8ClampedArray(4); w: Uint8Array = new Uint8Array(2); set(i: number, v: number) { this.px[i] = v; this.w[i] = v; } } const im = new Img(); im.set(0, 300); im.set(1, -20); console.log(im.px, im.w);
+            \\const t2: Uint8Array[] = [new Uint8Array([1]), new Uint8Array([2, 3])]; t2[1][0] = 260; console.log(t2, t2[1][0]); console.log(s.map((v, i) => v + i).filter((v) => v > 1), s.reduce((a, b) => a + b, 0)); console.log(new TextEncoder().encode("hi"));
+            ,
+            .expected =
+            \\1.5
+            \\0.75
+            \\254
+            \\Uint16Array(4) [ 65530, 65533, 0, 3 ]
+            \\65535
+            \\Uint8Array(4) [ 0, 7, 3, 0 ]
+            \\255 Uint8Array(4) [ 0, 7, 3, 255 ]
+            \\255 2
+            \\Uint8Array(3) [ 1, 9, 10 ]
+            \\Uint8Array(3) [ 10, 9, 1 ] 1 true
+            \\10-9-1 10,9,1 10,9,1 {"0":10,"1":9,"2":1}
+            \\[ 1, 1 ] 2
+            \\Uint8Array(3) [ 44, 9, 1 ] Uint8Array(3) [ 10, 9, 1 ]
+            \\Float32Array(3) [
+            \\  0.10000000149011612,
+            \\  0.20000000298023224,
+            \\  1.100000023841858
+            \\]
+            \\9.899999618530273
+            \\Int8Array(3) [ 100, -56, 44 ]
+            \\Uint8ClampedArray(3) [ 100, 201, 255 ]
+            \\255 0
+            \\Uint8Array(3) [ 1, 2, 3 ] Uint8Array(2) [ 1, 44 ] Uint8Array(1) [ 5 ]
+            \\false [ 10, 9, 1 ]
+            \\Uint8Array(3) [ 232, 208, 1 ]
+            \\Uint32Array(2) [ 0, 4294967295 ]
+            \\2147483648
+            \\-2147483648 -2147483647
+            \\Uint8ClampedArray(4) [ 255, 0, 0, 0 ] Uint8Array(2) [ 44, 236 ]
+            \\[ Uint8Array(1) [ 1 ], Uint8Array(2) [ 4, 3 ] ] 4
+            \\Uint8Array(3) [ 232, 209, 3 ] 441
+            \\Uint8Array(2) [ 104, 105 ]
+            \\
+            ,
+        },
+        .{
+            .name = "typed-arrays-printed",
+            .src =
+            \\console.log(new Uint8Array([1, 2, 300])); console.log(new Float64Array([0.5])); console.log(new Uint8Array(0)); console.log([new Uint8Array([1])]); console.log(new Uint8Array(3).map((x) => x + 257)); const u = new Uint8Array([5, 6, 7]); console.log(u.slice(1), u.subarray(0, 2), u.filter((x) => x > 5));
+            ,
+            .expected =
+            \\Uint8Array(3) [ 1, 2, 44 ]
+            \\Float64Array(1) [ 0.5 ]
+            \\Uint8Array(0) []
+            \\[ Uint8Array(1) [ 1 ] ]
+            \\Uint8Array(3) [ 1, 1, 1 ]
+            \\Uint8Array(2) [ 6, 7 ] Uint8Array(2) [ 5, 6 ] Uint8Array(2) [ 6, 7 ]
+            \\
+            ,
+        },
+        .{
+            .name = "nested-arrays-printed",
+            .src =
+            \\console.log([[1, 2], [3, 4]]); console.log([["a"], ["b", "c"]]); console.log([[1.5, 2], [3]]); console.log([[true], [false, true]]);
+            \\console.log([[], [1]]); console.log([[[1, 2]], [[3], [4]]]); console.log([[[[1]]]]); const g: number[][] = []; console.log(g); g.push([1, 2]); g.push([]); console.log(g, g.length);
+            \\const r = [1, 2, 3].map((x) => [x, x * 2]); console.log(r); function show(m: number[][]): void { console.log("m", m, "end"); } show([[1], [2, 3]]);
+            \\console.log([[1, 2, 3, 4, 5, 6, 7], [8]]); console.log([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]); console.log(["it's", 'say "hi"', "a\nb"]);
+            \\const big: number[][] = []; for (let i = 0; i < 10; i++) big.push([i, i * 10, i * 100]); console.log(big);
+            \\const words = [["alpha", "beta", "gamma"], ["delta", "epsilon", "zeta"], ["eta", "theta", "iota"], ["kappa", "lambda", "mu"]]; console.log(words);
+            \\const long: number[] = []; for (let i = 0; i < 120; i++) long.push(i); console.log(long); console.log([long]);
+            \\console.log(Object.entries({ a: 1, b: 2 })); class M { rows: string[][] = [["x"]]; } console.log(new M().rows);
+            ,
+            .expected =
+            \\[ [ 1, 2 ], [ 3, 4 ] ]
+            \\[ [ 'a' ], [ 'b', 'c' ] ]
+            \\[ [ 1.5, 2 ], [ 3 ] ]
+            \\[ [ true ], [ false, true ] ]
+            \\[ [], [ 1 ] ]
+            \\[ [ [ 1, 2 ] ], [ [ 3 ], [ 4 ] ] ]
+            \\[ [ [ [Array] ] ] ]
+            \\[]
+            \\[ [ 1, 2 ], [] ] 2
+            \\[ [ 1, 2 ], [ 2, 4 ], [ 3, 6 ] ]
+            \\m [ [ 1 ], [ 2, 3 ] ] end
+            \\[
+            \\  [
+            \\    1, 2, 3, 4,
+            \\    5, 6, 7
+            \\  ],
+            \\  [ 8 ]
+            \\]
+            \\[
+            \\  1, 2, 3, 4,  5,
+            \\  6, 7, 8, 9, 10
+            \\]
+            \\[ "it's", 'say "hi"', 'a\nb' ]
+            \\[
+            \\  [ 0, 0, 0 ],
+            \\  [ 1, 10, 100 ],
+            \\  [ 2, 20, 200 ],
+            \\  [ 3, 30, 300 ],
+            \\  [ 4, 40, 400 ],
+            \\  [ 5, 50, 500 ],
+            \\  [ 6, 60, 600 ],
+            \\  [ 7, 70, 700 ],
+            \\  [ 8, 80, 800 ],
+            \\  [ 9, 90, 900 ]
+            \\]
+            \\[
+            \\  [ 'alpha', 'beta', 'gamma' ],
+            \\  [ 'delta', 'epsilon', 'zeta' ],
+            \\  [ 'eta', 'theta', 'iota' ],
+            \\  [ 'kappa', 'lambda', 'mu' ]
+            \\]
+            \\[
+            \\   0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11,
+            \\  12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            \\  24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+            \\  36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+            \\  48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+            \\  60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
+            \\  72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+            \\  84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+            \\  96, 97, 98, 99,
+            \\  ... 20 more items
+            \\]
+            \\[
+            \\  [
+            \\     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11,
+            \\    12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            \\    24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+            \\    36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+            \\    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+            \\    60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
+            \\    72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+            \\    84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+            \\    96, 97, 98, 99,
+            \\    ... 20 more items
+            \\  ]
+            \\]
+            \\[ [ 'a', 1 ], [ 'b', 2 ] ]
+            \\[ [ 'x' ] ]
+            \\
+            ,
+        },
+        .{
+            .name = "nested-arrays-as-text",
+            .src =
+            \\const m = [[1, 2], [3]]; console.log(JSON.stringify(m)); console.log(String(m)); console.log(`${m}`); console.log(m.join(";")); console.log(JSON.stringify([["a"], []])); console.log(m.toString());
+            \\console.log(JSON.stringify([[[1.5]], [[2]]])); console.log(JSON.stringify([true, false])); console.log(JSON.stringify({ m }));
+            ,
+            .expected =
+            \\[[1,2],[3]]
+            \\1,2,3
+            \\1,2,3
+            \\1,2;3
+            \\[["a"],[]]
+            \\1,2,3
+            \\[[[1.5]],[[2]]]
+            \\[true,false]
+            \\{"m":[[1,2],[3]]}
+            \\
+            ,
+        },
+        .{
+            .name = "nested-arrays-everywhere",
+            .src =
+            \\const e: string[][] = []; e.push(["a", "b"]); e.push([]); console.log(e, JSON.stringify(e), String(e)); console.log([[], []], [[[]]], [[["a"]], []]);
+            \\const three: string[][][] = [[["x", "y"], ["z"]], [[]]]; console.log(three); console.log(JSON.stringify(three)); console.log(three[0], three[0][1], three.length); const deep = [[[["q"]]]]; console.log(deep); console.log(JSON.stringify(deep)); console.log(String(deep));
+            \\class T { cells: number[][] = [[1, 2], [3, 4]]; names: string[][]; constructor() { this.names = [["n"]]; } show() { console.log(this.cells, this.names); return JSON.stringify(this.cells); } } const t = new T(); console.log(t.show()); console.log(JSON.stringify(t)); t.cells[0][1] = 9; t.cells.push([5]); console.log(t.cells);
+            \\function grid(w: number, h: number): number[][] { const g: number[][] = []; for (let y = 0; y < h; y++) { const row: number[] = []; for (let x = 0; x < w; x++) row.push(x * y); g.push(row); } return g; } console.log(grid(3, 3)); console.log(grid(8, 4)); console.log(grid(2, 12));
+            \\console.log(Array.from({ length: 2 }, () => [0, 0])); console.log(Array.from({ length: 2 }, (_, i) => ["r" + i])); const z = new Array(2).fill(0).map(() => new Array(3).fill(0)); z[0][1] = 5; console.log(z);
+            \\function dump(o: { rows: string[][]; id: number }): void { console.log(o.rows, JSON.stringify(o.rows)); } dump({ rows: [["a"], ["b"]], id: 1 }); dump({ rows: [], id: 2 }); console.log(JSON.stringify({ a: [[1.5]], b: { c: [["s"]] }, d: [true] }));
+            \\const a1 = [[1], [2]]; const b1 = a1.concat([[3]]); console.log(b1, a1.slice(1), [...a1, [7]], a1.flat(), a1.filter((r) => r[0] > 1)); console.log("" + a1, a1 + "!", [1, 2] + "", "x" + ["p", "q"]); let acc = "s:"; acc += [1, 2]; console.log(acc);
+            \\console.log(["a".repeat(30), "b".repeat(30), "c".repeat(30), "d".repeat(30)]); console.log(["é", "日本", "😀", "tab\t", "back\\slash", "null\0", "\x1b[0m"]); console.log(["it's \"both\"", "`all` ' \""]); console.log([["line one that is fairly long and has\na break in it ".repeat(3)]]);
+            \\console.log([0.1, -0, 1e21, NaN, Infinity]); console.log([1.5, 2.25, 3, 4, 5, 6, 7.125]); console.log([true, false, true, true, false, true, true, false]); console.log(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]); console.log(["apple", "fig", "banana", "kiwi", "cherry", "date", "elderberry", "grape"]);
+            \\const pairs: [string, number][] = [["a", 1], ["b", 2]]; console.log(pairs.length); console.log("ab cd".split(" ").map((s) => s.split(""))); console.log(Object.entries({ x: "1", y: "2" }), JSON.stringify(Object.entries({ x: 1.5 })));
+            \\const words = ["one", null, "two"]; console.log(words.length); const cp = structuredClone(a1); cp[0][0] = 50; console.log(cp, a1); const cond = a1.length > 1 ? [[1]] : [[2]]; console.log(cond); for (const row of a1) console.log(row, `${row}`); const [r0, r1] = a1; console.log(r0, r1); const { rows } = { rows: [["d"]] }; console.log(rows);
+            ,
+            .expected =
+            \\[ [ 'a', 'b' ], [] ] [["a","b"],[]] a,b,
+            \\[ [], [] ] [ [ [] ] ] [ [ [ 'a' ] ], [] ]
+            \\[ [ [ 'x', 'y' ], [ 'z' ] ], [ [] ] ]
+            \\[[["x","y"],["z"]],[[]]]
+            \\[ [ 'x', 'y' ], [ 'z' ] ] [ 'z' ] 2
+            \\[ [ [ [Array] ] ] ]
+            \\[[[["q"]]]]
+            \\q
+            \\[ [ 1, 2 ], [ 3, 4 ] ] [ [ 'n' ] ]
+            \\[[1,2],[3,4]]
+            \\{"cells":[[1,2],[3,4]],"names":[["n"]]}
+            \\[ [ 1, 9 ], [ 3, 4 ], [ 5 ] ]
+            \\[ [ 0, 0, 0 ], [ 0, 1, 2 ], [ 0, 2, 4 ] ]
+            \\[
+            \\  [
+            \\    0, 0, 0, 0,
+            \\    0, 0, 0, 0
+            \\  ],
+            \\  [
+            \\    0, 1, 2, 3,
+            \\    4, 5, 6, 7
+            \\  ],
+            \\  [
+            \\    0,  2,  4,  6,
+            \\    8, 10, 12, 14
+            \\  ],
+            \\  [
+            \\     0,  3,  6,  9,
+            \\    12, 15, 18, 21
+            \\  ]
+            \\]
+            \\[
+            \\  [ 0, 0 ],  [ 0, 1 ],
+            \\  [ 0, 2 ],  [ 0, 3 ],
+            \\  [ 0, 4 ],  [ 0, 5 ],
+            \\  [ 0, 6 ],  [ 0, 7 ],
+            \\  [ 0, 8 ],  [ 0, 9 ],
+            \\  [ 0, 10 ], [ 0, 11 ]
+            \\]
+            \\[ [ 0, 0 ], [ 0, 0 ] ]
+            \\[ [ 'r0' ], [ 'r1' ] ]
+            \\[ [ 0, 5, 0 ], [ 0, 0, 0 ] ]
+            \\[ [ 'a' ], [ 'b' ] ] [["a"],["b"]]
+            \\[] []
+            \\{"a":[[1.5]],"b":{"c":[["s"]]},"d":[true]}
+            \\[ [ 1 ], [ 2 ], [ 3 ] ] [ [ 2 ] ] [ [ 1 ], [ 2 ], [ 7 ] ] [ 1, 2 ] [ [ 2 ] ]
+            \\1,2 1,2! 1,2 xp,q
+            \\s:1,2
+            \\[
+            \\  'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            \\  'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            \\  'cccccccccccccccccccccccccccccc',
+            \\  'dddddddddddddddddddddddddddddd'
+            \\]
+            \\[ 'é', '日本', '😀', 'tab\t', 'back\\slash', 'null\x00', '\x1B[0m' ]
+            \\[ `it's "both"`, '`all` \' "' ]
+            \\[
+            \\  [
+            \\    'line one that is fairly long and has\n' +
+            \\      'a break in it line one that is fairly long and has\n' +
+            \\      'a break in it line one that is fairly long and has\n' +
+            \\      'a break in it '
+            \\  ]
+            \\]
+            \\[ 0.1, -0, 1e+21, NaN, Infinity ]
+            \\[
+            \\    1.5, 2.25, 3,
+            \\      4,    5, 6,
+            \\  7.125
+            \\]
+            \\[
+            \\  true,  false,
+            \\  true,  true,
+            \\  false, true,
+            \\  true,  false
+            \\]
+            \\[
+            \\  'a', 'b', 'c', 'd',
+            \\  'e', 'f', 'g', 'h',
+            \\  'i', 'j'
+            \\]
+            \\[
+            \\  'apple',      'fig',
+            \\  'banana',     'kiwi',
+            \\  'cherry',     'date',
+            \\  'elderberry', 'grape'
+            \\]
+            \\2
+            \\[ [ 'a', 'b' ], [ 'c', 'd' ] ]
+            \\[ [ 'x', '1' ], [ 'y', '2' ] ] [["x",1.5]]
+            \\3
+            \\[ [ 50 ], [ 2 ] ] [ [ 1 ], [ 2 ] ]
+            \\[ [ 1 ] ]
+            \\[ 1 ] 1
+            \\[ 2 ] 2
+            \\[ 1 ] [ 2 ]
+            \\[ [ 'd' ] ]
+            \\
+            ,
+        },
+        .{
+            .name = "null-among-strings",
+            .src =
+            \\const y = ["a", undefined, null]; console.log(y, y.join("|")); console.log(JSON.stringify(y), String(y));
+            \\const x = [["a", null], ["b"]]; console.log(x, JSON.stringify(x), `${x}`);
+            ,
+            .expected =
+            \\[ 'a', undefined, null ] a||
+            \\["a",null,null] a,,
+            \\[ [ 'a', null ], [ 'b' ] ] [["a",null],["b"]] a,,b
+            \\
+            ,
+        },
+    };
+    for (programs) |program| try expectNativeOutput(program.name, program.src, program.expected);
+}
+
 test "linker_driver Wave 12A: cache_salt invalidation, Windows /OPT:REF /SUBSYSTEM:WINDOWS, and Mach-O LC_CODE_SIGNATURE detection" {
     const testing = std.testing;
     const h1 = computeModuleHashWithSalt(.aarch64_macos, .O2, "t=0;e=0;", "console.log(1);");
