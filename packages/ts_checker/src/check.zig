@@ -167252,9 +167252,33 @@ pub const Checker = struct {
                 => return true,
                 .namespace_decl => if (self.namespaceHasRuntimeValueDepth(s, depth + 1)) return true,
                 .import_decl => if (self.importEqualsTargetHasRuntimeValue(s, depth + 1)) return true,
+                .export_decl => if (self.localExportHasRuntimeValue(node, s, depth + 1)) return true,
                 // Any other statement runs, so it instantiates the namespace
                 // (tsgo `getModuleInstanceStateWorker`).
                 else => |kind| if (kind.isStatement() or kind.isExpression()) return true,
+            }
+        }
+        return false;
+    }
+
+    /// Whether `export { a }` in a namespace may export a value. An import
+    /// alias counts as one, since its target may be a value (tsgo
+    /// `getModuleInstanceStateForAliasTarget`).
+    fn localExportHasRuntimeValue(self: *Checker, namespace: NodeId, export_node: NodeId, depth: u8) bool {
+        const specifiers = hir_mod.exportNamed(self.hir, export_node);
+        for (specifiers) |specifier| {
+            if (self.hir.kindOf(specifier) != .import_specifier) continue;
+            const name = hir_mod.importSpecifierOf(self.hir, specifier).imported;
+            for (hir_mod.namespaceBody(self.hir, namespace)) |raw| {
+                const decl = self.unwrapExportDecl(raw);
+                if (self.hir.kindOf(decl) == .import_decl) {
+                    if (self.importEqualsAliasName(decl)) |alias| {
+                        if (alias == name) return true;
+                    }
+                    continue;
+                }
+                if (self.declarationName(decl) != name) continue;
+                if (self.declCreatesRuntimeValue(decl, depth + 1)) return true;
             }
         }
         return false;
