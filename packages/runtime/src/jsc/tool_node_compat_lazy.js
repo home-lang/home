@@ -646,11 +646,34 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
                 }
               : BaseBC;
 
-            const workerPostMessage = (msg) => {
+            const workerPostMessage = (msg, transfer) => {
               if (workerInstance._terminated) return;
+              const transferList = Array.isArray(transfer)
+                ? transfer
+                : (transfer && typeof transfer === 'object' && Array.isArray(transfer.transfer) ? transfer.transfer : null);
+              const transferredPorts = [];
+              const nonPortTransfers = [];
+              if (transferList) {
+                for (let i = 0; i < transferList.length; i++) {
+                  const item = transferList[i];
+                  if (typeof globalThis.MessagePort === 'function' && item instanceof globalThis.MessagePort) {
+                    transferredPorts.push(item);
+                  } else {
+                    nonPortTransfers.push(item);
+                  }
+                }
+              }
+              let cloned = msg;
+              if (typeof globalThis.structuredClone === 'function') {
+                if (nonPortTransfers.length > 0) {
+                  cloned = globalThis.structuredClone(msg, { transfer: nonPortTransfers });
+                } else if (transferredPorts.length === 0) {
+                  try { cloned = globalThis.structuredClone(msg); } catch { cloned = msg; }
+                }
+              }
               queueMicrotask(() => {
                 if (workerInstance._terminated) return;
-                const ev = new globalThis.MessageEvent('message', { data: msg });
+                const ev = new globalThis.MessageEvent('message', { data: cloned, ports: transferredPorts });
                 try { Object.defineProperty(ev, 'target', { value: workerInstance, configurable: true }); } catch {}
                 if (typeof workerInstance.onmessage === 'function') workerInstance.onmessage(ev);
                 if (!workerInstance._terminated) workerInstance.dispatchEvent(ev);
@@ -1125,14 +1148,12 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
       const n = Number(maxSize);
       resourceTimingBufferSize = Number.isFinite(n) && n > 0 ? (n >>> 0) : 0;
     };
-    if (!('onresourcetimingbufferfull' in perfProto)) {
-      Object.defineProperty(perfProto, 'onresourcetimingbufferfull', {
-        get() { return resourceTimingBufferFullHandler; },
-        set(fn) { resourceTimingBufferFullHandler = typeof fn === 'function' ? fn : null; },
-        configurable: true,
-        enumerable: true,
-      });
-    }
+    Object.defineProperty(perfProto, 'onresourcetimingbufferfull', {
+      get() { return resourceTimingBufferFullHandler; },
+      set(fn) { resourceTimingBufferFullHandler = typeof fn === 'function' ? fn : null; },
+      configurable: true,
+      enumerable: true,
+    });
 
     perfProto.markResourceTiming = function markResourceTiming(timingInfo, requestedUrl, initiatorType, _global, _cacheMode, bodyInfo, responseStatus) {
       const ti = timingInfo && typeof timingInfo === 'object' ? timingInfo : {};
@@ -9153,6 +9174,86 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
     return outStr;
   };
 
+  async function readWasmStreamingBytes(source) {
+    const res = await Promise.resolve(source);
+    const isResp = res && typeof res === 'object' && (
+      (typeof globalThis.Response === 'function' && res instanceof globalThis.Response) ||
+      (typeof res.arrayBuffer === 'function' && typeof res.status === 'number' && res.headers && typeof res.headers.get === 'function')
+    );
+    if (!isResp) {
+      let desc;
+      if (res === null) desc = 'null';
+      else if (res === undefined) desc = 'undefined';
+      else if (typeof res === 'object') {
+        const cname = res.constructor && res.constructor.name ? res.constructor.name : 'Object';
+        desc = `an instance of ${cname}`;
+      } else {
+        desc = `type ${typeof res} (${JSON.stringify(res)})`;
+      }
+      throw new TypeError(`The "source" argument must be an instance of Response or an Promise resolving to Response. Received ${desc}`);
+    }
+    if (res.status < 200 || res.status >= 300) {
+      throw new TypeError(`WebAssembly response has status code ${res.status}`);
+    }
+    const ct = res.headers && typeof res.headers.get === 'function' ? (res.headers.get('content-type') || '') : '';
+    const mime = String(ct).split(';')[0].trim().toLowerCase();
+    if (mime !== 'application/wasm') {
+      throw new TypeError(`WebAssembly response has unsupported MIME type '${mime}'`);
+    }
+    if (res.bodyUsed || (res.body && res.body.locked)) {
+      throw new TypeError('WebAssembly response body has already been used');
+    }
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value instanceof ArrayBuffer) {
+            if (value.detached) {
+              throw new TypeError('Underlying ArrayBuffer has been detached from the view or out-of-bounds');
+            }
+            const u8 = new Uint8Array(value);
+            chunks.push(u8);
+            total += u8.byteLength;
+          } else if (ArrayBuffer.isView(value)) {
+            if (value.buffer && value.buffer.detached) {
+              throw new TypeError('Underlying ArrayBuffer has been detached from the view or out-of-bounds');
+            }
+            const u8 = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+            chunks.push(u8);
+            total += u8.byteLength;
+          } else {
+            throw new TypeError('chunk must be an ArrayBufferView or an ArrayBuffer');
+          }
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+      const outBytes = new Uint8Array(total);
+      let off = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        outBytes.set(chunks[i], off);
+        off += chunks[i].byteLength;
+      }
+      return outBytes;
+    }
+    const ab = await res.arrayBuffer();
+    return new Uint8Array(ab);
+  }
+  out.wasmCompileStreaming = function wasmCompileStreaming(source) {
+    return readWasmStreamingBytes(source).then((bytes) => globalThis.WebAssembly.compile(bytes));
+  };
+  out.wasmInstantiateStreaming = function wasmInstantiateStreaming(source, importObject) {
+    return readWasmStreamingBytes(source).then((bytes) => (
+      importObject !== undefined
+        ? globalThis.WebAssembly.instantiate(bytes, importObject)
+        : globalThis.WebAssembly.instantiate(bytes)
+    ));
+  };
+
   out.captureStackTraceImpl = function captureStackTraceImpl(targetObject, constructorOpt) {
       if (targetObject === null || (typeof targetObject !== 'object' && typeof targetObject !== 'function')) {
         throw new TypeError('targetObject must be an object');
@@ -9178,9 +9279,9 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
       if (capturedSites) {
         let startIdx = 0;
         for (let i = 0; i < capturedSites.length; i++) {
-          if (capturedSites[i] && typeof capturedSites[i].getFunctionName === 'function' && capturedSites[i].getFunctionName() === 'captureStackTrace') {
+          const fnName = capturedSites[i] && typeof capturedSites[i].getFunctionName === 'function' ? capturedSites[i].getFunctionName() : '';
+          if (fnName === 'captureStackTrace' || fnName === 'captureStackTraceImpl') {
             startIdx = i + 1;
-            break;
           }
         }
         let frames = capturedSites.slice(startIdx);
@@ -10998,11 +11099,13 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         let redirects = 0;
         let request;
         let body;
+        let streamEnd = null;
         const abort = () => {
           const reason = signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+          if (streamEnd) streamEnd(reason);
           reject(reason);
           if (body) body.destroy(reason);
-          request.destroy(reason);
+          if (request) request.destroy(reason);
         };
         const finished = () => { if (signal) signal.removeEventListener('abort', abort); };
         const fail = (error) => { finished(); reject(error); };
@@ -11075,10 +11178,16 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
               const end = (error) => {
                 if (!open) return;
                 open = false;
+                streamEnd = null;
                 finished();
                 if (error) controller.error(error);
                 else controller.close();
               };
+              streamEnd = end;
+              if (signal && signal.aborted) {
+                end(signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+                return;
+              }
               incoming.on('data', (chunk) => {
                 if (!open) return;
                 received += chunk.length;
@@ -13565,7 +13674,11 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
       return new Response(JSON.stringify(data), opts);
     }
     static redirect(url, status) {
-      return new Response(null, { status: status || 302, headers: { location: String(url) } });
+      const code = status === undefined ? 302 : Number(status);
+      if (code !== 301 && code !== 302 && code !== 303 && code !== 307 && code !== 308) {
+        throw new RangeError(`Invalid redirect status code: ${status}`);
+      }
+      return new Response(null, { status: code, headers: { location: String(url) } });
     }
     static error() {
       const r = new Response(null, { status: 0 });

@@ -7323,17 +7323,32 @@ fn invokeSimpleClosure2(clo: *const SimpleClosure, a0: usize, a1: usize) void {
 
 // ---- Minimal `node:http` Server Runtime for Zero-JIT AOT Binaries ----
 
-pub const AotHttpReq = extern struct {
-    method: SimpleStr,
-    url: SimpleStr,
+const http_req_shape = CompiledShape{
+    .shape_id = 0,
+    .flags = 0,
+    .slot_count = 2,
+    .unboxed_bitmap = 0,
+    .fields = &[_]cs.FieldDesc{
+        .{ .name = cs.StaticAtom.fromLit("method"), .slot_index = 0, .kind = .nanbox },
+        .{ .name = cs.StaticAtom.fromLit("url"), .slot_index = 1, .kind = .nanbox },
+    },
 };
 
+/// The `req` of a handler: an object like those of the program, which can keep it.
+fn httpReqObject(method: []const u8, url: []const u8) ?u64 {
+    const method_str = strCopyNursery(method) orelse return null;
+    const url_str = strCopyNursery(url) orelse return null;
+    const obj: *cs.AotObjectHeader = @ptrCast(@alignCast(__home_rt_obj_alloc_shaped(http_req_shape.slot_count, 0) orelse return null));
+    obj.shape = &http_req_shape;
+    _ = obj.setProperty(std.heap.c_allocator, "method", Value.fromStringPtr(method_str)) catch return null;
+    _ = obj.setProperty(std.heap.c_allocator, "url", Value.fromStringPtr(url_str)) catch return null;
+    return Value.fromObjectPtr(obj).bits();
+}
+
 pub const AotHttpRes = struct {
-    fd: sockets.Socket,
     status: i64 = 200,
     headers_buf: [2048]u8 = undefined,
     headers_len: usize = 0,
-    ended: bool = false,
     /// The request is a `HEAD` request, whose response has no body.
     head_only: bool = false,
     /// The client needs `Connection: keep-alive` to keep the connection open.
@@ -7351,9 +7366,58 @@ pub const AotHttpServer = struct {
     port: i64 = 0,
     handler: SimpleClosure,
     running: bool = false,
+    /// Open connections.
+    conns: usize = 0,
+    /// Runs once the server is closed and its last connection has ended.
+    on_close: ?SimpleClosure = null,
 };
 
+/// What programs hold for a response. A program can keep it for as long as it
+/// likes, for example in a timer, so it is not a pointer: the number of the
+/// request, then the index of its connection in `g_http_conns`. Once the response
+/// has ended it finds nothing, even when the connection has gone on to another.
+/// It is below 2^48, like the pointers it is kept in place of.
+pub const AotHttpResHandle = u64;
+
+const HttpConn = struct {
+    server: *AotHttpServer,
+    fd: sockets.Socket,
+    input: http_request.Input,
+    res: AotHttpRes,
+    request_id: u32 = 0,
+    /// The handler was called and the response has not ended.
+    pending: bool = false,
+    /// The response ended after the handler returned. What came in since then is next.
+    resumed: bool = false,
+    in_handler: bool = false,
+    /// The client sends nothing more. It can still wait for a response.
+    input_ended: bool = false,
+
+    fn end(self: *HttpConn, slot: usize) void {
+        sockets.close(self.fd);
+        self.server.conns -= 1;
+        g_http_conns.items[slot] = null;
+        std.heap.c_allocator.destroy(self);
+    }
+
+    /// The connection of a response that has not ended yet.
+    fn of(handle: AotHttpResHandle) ?*HttpConn {
+        const slot: usize = @intCast(handle & 0xffff);
+        if (slot >= g_http_conns.items.len) return null;
+        const conn = g_http_conns.items[slot] orelse return null;
+        return if (conn.pending and conn.request_id == handle >> 16) conn else null;
+    }
+};
+
+const max_http_clients = 128;
+
+/// Servers that are open or still have connections.
 var g_http_servers: std.ArrayListUnmanaged(*AotHttpServer) = .empty;
+var g_http_conns: std.ArrayListUnmanaged(?*HttpConn) = .empty;
+var g_http_polled: std.ArrayListUnmanaged(sockets.PollFd) = .empty;
+/// The index in `g_http_conns` for each socket in `g_http_polled` after those of the servers.
+var g_http_polled_slots: std.ArrayListUnmanaged(usize) = .empty;
+var g_http_request_id: u32 = 0;
 
 extern "c" fn fflush(stream: ?*anyopaque) c_int;
 
@@ -7429,7 +7493,15 @@ pub export fn __home_rt_http_server_listen(
     srv.port = listener.port;
     srv.fd = listener.socket;
     srv.running = true;
-    g_http_servers.append(std.heap.c_allocator, srv) catch {};
+    if (std.mem.indexOfScalar(*AotHttpServer, g_http_servers.items, srv) == null) {
+        g_http_servers.append(std.heap.c_allocator, srv) catch {
+            sockets.close(srv.fd);
+            srv.fd = sockets.invalid;
+            srv.running = false;
+            return srv;
+        };
+    }
+    sockets.setNonBlocking(srv.fd);
     if (cb_opt) |cb| {
         invokeSimpleClosure0(cb);
         _ = fflush(null);
@@ -7444,16 +7516,18 @@ pub export fn __home_rt_http_server_address_port(srv_opt: ?*const AotHttpServer)
 
 pub export fn __home_rt_http_server_close(srv_opt: ?*AotHttpServer, cb_opt: ?*const SimpleClosure) callconv(.c) void {
     const srv = srv_opt orelse return;
+    if (std.mem.indexOfScalar(*AotHttpServer, g_http_servers.items, srv) == null) return __home_rt_queue_microtask(cb_opt);
     srv.running = false;
     if (srv.fd != sockets.invalid) {
         sockets.close(srv.fd);
         srv.fd = sockets.invalid;
     }
-    if (cb_opt) |cb| invokeSimpleClosure0(cb);
+    if (cb_opt) |cb| srv.on_close = cb.*;
 }
 
-pub export fn __home_rt_http_res_write_head(res_opt: ?*AotHttpRes, status: i64, headers_bits: u64) callconv(.c) ?*AotHttpRes {
-    const res = res_opt orelse return null;
+pub export fn __home_rt_http_res_write_head(handle: AotHttpResHandle, status: i64, headers_bits: u64) callconv(.c) AotHttpResHandle {
+    const conn = HttpConn.of(handle) orelse return handle;
+    const res = &conn.res;
     res.status = status;
     res.headers_len = 0;
     res.has_connection = false;
@@ -7474,13 +7548,14 @@ pub export fn __home_rt_http_res_write_head(res_opt: ?*AotHttpRes, status: i64, 
             }
         }
     }
-    return res;
+    return handle;
 }
 
-pub export fn __home_rt_http_res_end(res_opt: ?*AotHttpRes, body_opt: ?*const SimpleStr) callconv(.c) void {
-    const res = res_opt orelse return;
-    if (res.ended) return;
-    res.ended = true;
+pub export fn __home_rt_http_res_end(handle: AotHttpResHandle, body_opt: ?*const SimpleStr) callconv(.c) void {
+    const conn = HttpConn.of(handle) orelse return;
+    const res = &conn.res;
+    conn.pending = false;
+    conn.resumed = !conn.in_handler;
     // Clients take these to end after the headers.
     const no_body = res.head_only or res.status == 204 or res.status == 304 or (res.status >= 100 and res.status < 200);
     const body = if (no_body) "" else if (body_opt) |b| b.slice() else "";
@@ -7498,111 +7573,156 @@ pub export fn __home_rt_http_res_end(res_opt: ?*AotHttpRes, body_opt: ?*const Si
     if (body.len + tail.len <= out.unusedCapacityLen()) {
         out.writeAll(body) catch return;
         out.writeAll(tail) catch return;
-        sockets.send(res.fd, out.buffered());
+        sockets.send(conn.fd, out.buffered());
     } else {
-        sockets.send(res.fd, out.buffered());
-        sockets.send(res.fd, body);
-        sockets.send(res.fd, tail);
+        sockets.send(conn.fd, out.buffered());
+        sockets.send(conn.fd, body);
+        sockets.send(conn.fd, tail);
     }
 }
 
-fn handleHttpRead(srv: *AotHttpServer, cfd: sockets.Socket, input: *http_request.Input) enum { keep_open, close_conn } {
-    const n = sockets.receive(cfd, input.freeSpace()) catch |err| return switch (err) {
-        error.WouldBlock => .keep_open,
-        error.Failed => .close_conn,
-    };
-    if (n == 0) return .close_conn;
-    input.added(n);
-    while (srv.running) switch (input.next()) {
-        .request => |request| {
-            var req = AotHttpReq{
-                .method = .{ .ptr = request.method.ptr, .len = request.method.len },
-                .url = .{ .ptr = request.url.ptr, .len = request.url.len },
-            };
-            var res = AotHttpRes{
-                .fd = cfd,
-                .head_only = std.mem.eql(u8, request.method, "HEAD"),
-                .confirm_keep_alive = request.confirm_keep_alive,
-            };
-            invokeSimpleClosure2(&srv.handler, @intFromPtr(&req), @intFromPtr(&res));
-        },
-        .incomplete => return .keep_open,
-        .finished, .invalid_body => return .close_conn,
-        .invalid_head => {
-            sockets.send(cfd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-            return .close_conn;
-        },
-        .head_too_large => {
-            sockets.send(cfd, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n");
-            return .close_conn;
-        },
-    };
-    return .keep_open;
+/// Reads what the client sent and handles it. Returns whether the connection goes on.
+fn readHttp(conn: *HttpConn, slot: usize) bool {
+    const n = sockets.receive(conn.fd, conn.input.freeSpace()) catch |err| return err == error.WouldBlock;
+    if (n == 0) conn.input_ended = true;
+    conn.input.added(n);
+    return handleHttp(conn, slot);
 }
 
-fn runHttpServerLoop(srv: *AotHttpServer) void {
-    sockets.setNonBlocking(srv.fd);
-    const MAX_CLIENTS = 128;
-    var pfds: [1 + MAX_CLIENTS]sockets.PollFd = undefined;
-    var n_fds: usize = 1;
-    pfds[0] = .{ .fd = srv.fd, .events = sockets.POLL.IN, .revents = 0 };
-    // The input of the client at the same index of `pfds`. The first is not used.
-    var inputs: [1 + MAX_CLIENTS]*http_request.Input = undefined;
-
-    while (srv.running and srv.fd != sockets.invalid) {
-        const ready = sockets.poll(pfds[0..n_fds], 1000);
-        if (ready <= 0) continue;
-
-        // 1. Service all readable client sockets first.
-        var i: usize = 1;
-        while (i < n_fds) {
-            const rev = pfds[i].revents;
-            if (rev == 0) {
-                i += 1;
-                continue;
-            }
-            const cfd = pfds[i].fd;
-            var close_conn = (rev & (sockets.POLL.HUP | sockets.POLL.ERR | sockets.POLL.NVAL)) != 0 and (rev & sockets.POLL.IN) == 0;
-            if (!close_conn and (rev & sockets.POLL.IN) != 0) {
-                if (handleHttpRead(srv, cfd, inputs[i]) == .close_conn) close_conn = true;
-            }
-            if (close_conn) {
-                sockets.close(cfd);
-                std.heap.c_allocator.destroy(inputs[i]);
-                n_fds -= 1;
-                pfds[i] = pfds[n_fds];
-                inputs[i] = inputs[n_fds];
-            } else {
-                i += 1;
-            }
-        }
-
-        // 2. Drain ALL pending accepts in one pass and immediately try non-blocking read!
-        if ((pfds[0].revents & sockets.POLL.IN) != 0) {
-            while (n_fds < 1 + MAX_CLIENTS) {
-                const cfd = sockets.accept(srv.fd) orelse break;
-                sockets.setNoDelay(cfd);
-                sockets.setNonBlocking(cfd);
-                const input = std.heap.c_allocator.create(http_request.Input) catch {
-                    sockets.close(cfd);
-                    continue;
+/// Calls the handler for the requests that are complete, one after the other: the
+/// next waits for the response to the last. Returns whether the connection goes on.
+fn handleHttp(conn: *HttpConn, slot: usize) bool {
+    const srv = conn.server;
+    while (!conn.pending) {
+        if (!srv.running) return false;
+        switch (conn.input.next()) {
+            .request => |request| {
+                const req = httpReqObject(request.method, request.url) orelse return false;
+                conn.res = .{
+                    .head_only = std.mem.eql(u8, request.method, "HEAD"),
+                    .confirm_keep_alive = request.confirm_keep_alive,
                 };
-                input.init();
-                if (handleHttpRead(srv, cfd, input) == .close_conn) {
-                    sockets.close(cfd);
-                    std.heap.c_allocator.destroy(input);
-                } else {
-                    inputs[n_fds] = input;
-                    pfds[n_fds] = .{ .fd = cfd, .events = sockets.POLL.IN, .revents = 0 };
-                    n_fds += 1;
-                }
-            }
+                g_http_request_id = @max(g_http_request_id +% 1, 1);
+                conn.request_id = g_http_request_id;
+                conn.pending = true;
+                conn.in_handler = true;
+                invokeSimpleClosure2(&srv.handler, @intCast(req), @intCast(@as(u64, conn.request_id) << 16 | slot));
+                conn.in_handler = false;
+            },
+            .incomplete => return !conn.input_ended,
+            .finished, .invalid_body => return false,
+            .invalid_head => {
+                sockets.send(conn.fd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+                return false;
+            },
+            .head_too_large => {
+                sockets.send(conn.fd, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n");
+                return false;
+            },
         }
     }
-    var ci: usize = 1;
-    while (ci < n_fds) : (ci += 1) {
-        sockets.close(pfds[ci].fd);
-        std.heap.c_allocator.destroy(inputs[ci]);
+    return true;
+}
+
+fn acceptHttp(srv: *AotHttpServer) void {
+    // Drain all pending accepts in one pass and read right away.
+    while (srv.running and srv.conns < max_http_clients) {
+        const fd = sockets.accept(srv.fd) orelse return;
+        sockets.setNoDelay(fd);
+        sockets.setNonBlocking(fd);
+        const slot = std.mem.indexOfScalar(?*HttpConn, g_http_conns.items, null) orelse g_http_conns.items.len;
+        const conn = std.heap.c_allocator.create(HttpConn) catch {
+            sockets.close(fd);
+            continue;
+        };
+        if (slot > std.math.maxInt(u16) or (slot == g_http_conns.items.len and !appended(g_http_conns.append(std.heap.c_allocator, conn)))) {
+            sockets.close(fd);
+            std.heap.c_allocator.destroy(conn);
+            continue;
+        }
+        g_http_conns.items[slot] = conn;
+        conn.server = srv;
+        conn.fd = fd;
+        conn.input.init();
+        conn.request_id = 0;
+        conn.pending = false;
+        conn.resumed = false;
+        conn.in_handler = false;
+        conn.input_ended = false;
+        srv.conns += 1;
+        if (!readHttp(conn, slot)) conn.end(slot);
+    }
+}
+
+fn appended(result: std.mem.Allocator.Error!void) bool {
+    result catch return false;
+    return true;
+}
+
+/// Does what HTTP servers have to do now, or waits up to `timeout_ms` for something.
+fn serveHttp(timeout_ms: c_int) void {
+    var worked = false;
+    for (g_http_conns.items, 0..) |conn_opt, slot| {
+        const conn = conn_opt orelse continue;
+        if (conn.pending) continue;
+        // A closed server lets go of clients that wait for nothing.
+        if (conn.server.running and !conn.resumed) continue;
+        conn.resumed = false;
+        worked = true;
+        if (!handleHttp(conn, slot)) conn.end(slot);
+    }
+    var i: usize = 0;
+    while (i < g_http_servers.items.len) {
+        const srv = g_http_servers.items[i];
+        if (srv.running or srv.conns > 0) {
+            i += 1;
+            continue;
+        }
+        _ = g_http_servers.orderedRemove(i);
+        if (srv.fd != sockets.invalid) sockets.close(srv.fd);
+        srv.fd = sockets.invalid;
+        worked = true;
+        const on_close = srv.on_close orelse continue;
+        srv.on_close = null;
+        invokeSimpleClosure0(&on_close);
+    }
+    if (worked) return;
+
+    const polled = &g_http_polled;
+    const slots = &g_http_polled_slots;
+    polled.clearRetainingCapacity();
+    slots.clearRetainingCapacity();
+    polled.ensureTotalCapacity(std.heap.c_allocator, g_http_servers.items.len + g_http_conns.items.len) catch return;
+    slots.ensureTotalCapacity(std.heap.c_allocator, g_http_conns.items.len) catch return;
+    // A full server leaves new clients to the system until one of its own is done.
+    for (g_http_servers.items) |srv| {
+        if (srv.running and srv.conns < max_http_clients) polled.appendAssumeCapacity(.{ .fd = srv.fd, .events = sockets.POLL.IN, .revents = 0 });
+    }
+    const servers = polled.items.len;
+    for (g_http_conns.items, 0..) |conn_opt, slot| {
+        const conn = conn_opt orelse continue;
+        // Nothing to read until the response has ended.
+        if (conn.input_ended or (conn.pending and conn.input.freeSpace().len == 0)) continue;
+        polled.appendAssumeCapacity(.{ .fd = conn.fd, .events = sockets.POLL.IN, .revents = 0 });
+        slots.appendAssumeCapacity(slot);
+    }
+    // Windows does not wait when there is nothing to poll.
+    if (polled.items.len == 0) return sleepNs(@as(u64, @intCast(timeout_ms)) * 1_000_000);
+    if (sockets.poll(polled.items, timeout_ms) <= 0) return;
+
+    // Clients that are here go before new ones.
+    for (polled.items[servers..], slots.items) |polled_conn, slot| {
+        if (polled_conn.revents == 0) continue;
+        const conn = g_http_conns.items[slot].?;
+        if (polled_conn.revents & sockets.POLL.IN == 0 or !readHttp(conn, slot)) conn.end(slot);
+    }
+    // Handlers can open and close servers, so this goes by socket.
+    for (polled.items[0..servers]) |polled_server| {
+        if (polled_server.revents & sockets.POLL.IN == 0) continue;
+        for (g_http_servers.items) |srv| if (srv.fd == polled_server.fd) {
+            acceptHttp(srv);
+            break;
+        };
     }
 }
 
@@ -7615,7 +7735,6 @@ const AotTimer = struct {
     id: i64,
     due_ns: i64,
     clo: SimpleClosure,
-    cancelled: bool = false,
 };
 
 threadlocal var g_next_timer_id: i64 = 1;
@@ -7647,7 +7766,8 @@ pub export fn __home_rt_set_timeout(clo_opt: ?*const SimpleClosure, delay_ms: i6
     const clo = clo_opt orelse return 0;
     const id = g_next_timer_id;
     g_next_timer_id += 1;
-    const clamped_ms: i64 = if (delay_ms > 0) @min(delay_ms, 2_147_483_647) else 0;
+    // As in Node, where the shortest delay is 1 ms and one that is too long counts as that.
+    const clamped_ms: i64 = if (delay_ms >= 1 and delay_ms <= std.math.maxInt(i32)) delay_ms else 1;
     const due = monotonicNowNs() + clamped_ms * 1_000_000;
     g_timers.append(std.heap.c_allocator, .{ .id = id, .due_ns = due, .clo = clo.* }) catch return 0;
     return id;
@@ -7662,70 +7782,81 @@ pub export fn __home_rt_clear_timeout(timer_id: i64) callconv(.c) void {
     }
 }
 
+/// Runs queued microtasks until both the simple and the promise queue are empty
+/// (a promise callback may enqueue further simple microtasks and vice versa).
+fn drainMicrotasks() void {
+    while (true) {
+        var did_work = false;
+        if (g_simple_microtasks.items.len > 0) {
+            did_work = true;
+            var mt_idx: usize = 0;
+            while (mt_idx < g_simple_microtasks.items.len) : (mt_idx += 1) {
+                const clo = g_simple_microtasks.items[mt_idx];
+                invokeSimpleClosure0(&clo);
+            }
+            g_simple_microtasks.clearRetainingCapacity();
+        }
+        if (g_default_rt) |rt| {
+            if (rt.microtask_head < rt.microtasks.items.len) {
+                did_work = true;
+                __home_rt_run_microtasks(rt);
+            }
+        }
+        if (!did_work) return;
+    }
+}
+
+/// The timer that is due first, or the older one when two are due together.
+fn nextTimer() ?usize {
+    var best: ?usize = null;
+    for (g_timers.items, 0..) |t, i| {
+        if (best == null or t.due_ns < g_timers.items[best.?].due_ns) best = i;
+    }
+    return best;
+}
+
+fn sleepNs(ns: u64) void {
+    if (comptime is_windows) {
+        win32.Sleep(@intCast(@min(@max(ns / 1_000_000, 1), std.math.maxInt(u32))));
+        return;
+    }
+    var req = std.c.timespec{
+        .sec = @intCast(ns / 1_000_000_000),
+        .nsec = @intCast(ns % 1_000_000_000),
+    };
+    var rem: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    while (std.c.nanosleep(&req, &rem) != 0) {
+        if (std.c._errno().* != @intFromEnum(std.c.E.INTR)) return;
+        req = rem;
+    }
+}
+
+/// Runs the program after its first pass: until no microtask, timer, open server or
+/// connection is left.
 pub export fn __home_rt_drain_event_loop() callconv(.c) void {
     while (true) {
-        // 1. Drain all queued microtasks until both simple and promise queues are empty
-        //    (a promise callback may enqueue further simple microtasks and vice versa).
-        while (true) {
-            var did_work = false;
-            if (g_simple_microtasks.items.len > 0) {
-                did_work = true;
-                var mt_idx: usize = 0;
-                while (mt_idx < g_simple_microtasks.items.len) : (mt_idx += 1) {
-                    const clo = g_simple_microtasks.items[mt_idx];
-                    invokeSimpleClosure0(&clo);
-                }
-                g_simple_microtasks.clearRetainingCapacity();
-            }
-            if (g_default_rt) |rt| {
-                if (rt.microtask_head < rt.microtasks.items.len) {
-                    did_work = true;
-                    __home_rt_run_microtasks(rt);
-                }
-            }
-            if (!did_work) break;
+        drainMicrotasks();
+
+        // Timers that are due now. Those they start are due 1 ms later at the earliest,
+        // so servers get their turn.
+        const now = monotonicNowNs();
+        while (nextTimer()) |idx| {
+            const timer = g_timers.items[idx];
+            if (timer.due_ns > now) break;
+            _ = g_timers.orderedRemove(idx);
+            const undef: usize = @intCast(Value.undefinedVal().bits());
+            invokeSimpleClosure2(&timer.clo, undef, undef);
+            drainMicrotasks();
         }
 
-        // 2. Find earliest non-cancelled timer.
-        var best_idx: ?usize = null;
-        var best_due: i64 = std.math.maxInt(i64);
-        for (g_timers.items, 0..) |t, i| {
-            if (!t.cancelled and t.due_ns < best_due) {
-                best_due = t.due_ns;
-                best_idx = i;
-            }
-        }
-        const idx = best_idx orelse {
-            g_timers.clearRetainingCapacity();
-            for (g_http_servers.items) |srv| {
-                if (srv.running) runHttpServerLoop(srv);
-            }
-            g_http_servers.clearRetainingCapacity();
-            return;
-        };
-        const now = monotonicNowNs();
-        if (best_due > now) {
-            const rem_ns: u64 = @intCast(best_due - now);
-            if (comptime is_windows) {
-                const ms: u32 = @intCast(@min(@max(rem_ns / 1_000_000, 1), std.math.maxInt(u32)));
-                win32.Sleep(ms);
-            } else {
-                var req = std.c.timespec{
-                    .sec = @intCast(rem_ns / 1_000_000_000),
-                    .nsec = @intCast(rem_ns % 1_000_000_000),
-                };
-                var rem: std.c.timespec = .{ .sec = 0, .nsec = 0 };
-                while (std.c.nanosleep(&req, &rem) != 0) {
-                    if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) {
-                        req = rem;
-                        continue;
-                    }
-                    break;
-                }
-            }
-        }
-        const timer = g_timers.orderedRemove(idx);
-        if (!timer.cancelled) invokeSimpleClosure0(&timer.clo);
+        const wait_ns: ?u64 = if (nextTimer()) |idx| @intCast(@max(g_timers.items[idx].due_ns - monotonicNowNs(), 0)) else null;
+        if (g_http_servers.items.len > 0) {
+            // Rounded up, so that the timer is due afterwards.
+            const wait_ms = if (wait_ns) |ns| std.math.divCeil(u64, ns, 1_000_000) catch unreachable else 1000;
+            serveHttp(@intCast(@min(wait_ms, 1000)));
+        } else if (wait_ns) |ns| {
+            if (ns > 0) sleepNs(ns);
+        } else return;
     }
 }
 
@@ -11238,6 +11369,23 @@ const HttpTest = struct {
     var listening = false;
     var closed = false;
     var big: []u8 = &.{};
+    /// Responses that end in a timer, and the last one that did.
+    var late: [8]struct { res: AotHttpResHandle, req: u64 } = undefined;
+    var late_first: usize = 0;
+    var late_end: usize = 0;
+    var ended: AotHttpResHandle = 0;
+    var closed_before_last_response = false;
+
+    fn onTimer() callconv(.c) void {
+        const next = late[late_first];
+        const url = reqField(next.req, "url");
+        late_first += 1;
+        closed_before_last_response = closed;
+        _ = __home_rt_http_res_write_head(next.res, 201, Value.undefinedVal().bits());
+        __home_rt_http_res_end(next.res, url);
+        __home_rt_http_res_end(next.res, url);
+        ended = next.res;
+    }
 
     fn onListening() callconv(.c) void {
         listening = true;
@@ -11247,28 +11395,40 @@ const HttpTest = struct {
         closed = true;
     }
 
-    fn onRequest(req: *const AotHttpReq, res: *AotHttpRes) callconv(.c) void {
-        const url = req.url.slice();
+    fn reqField(req: u64, name: []const u8) *const SimpleStr {
+        return compiledStr(Value.fromBits(__home_rt_get_prop_dyn(req, name.ptr, name.len))).?;
+    }
+
+    fn onRequest(req: u64, res: AotHttpResHandle) callconv(.c) void {
+        const method = reqField(req, "method");
+        const url_str = reqField(req, "url");
+        const url = url_str.slice();
+        // The response of an earlier request on this connection must not be mixed up with this one.
+        __home_rt_http_res_end(ended, __home_rt_str_from_lit("stale", 5));
         if (std.mem.eql(u8, url, "/big")) {
             const body: SimpleStr = .{ .ptr = big.ptr, .len = big.len };
             __home_rt_http_res_end(res, &body);
+        } else if (std.mem.startsWith(u8, url, "/late")) {
+            late[late_end] = .{ .res = res, .req = req };
+            late_end += 1;
+            _ = __home_rt_set_timeout(&.{ .fn_ptr = @ptrCast(&onTimer), .env = null }, 100);
         } else if (std.mem.eql(u8, url, "/stop")) {
             __home_rt_http_res_end(res, __home_rt_str_from_lit("bye", 3));
             __home_rt_http_server_close(server, &.{ .fn_ptr = @ptrCast(&onClosed), .env = null });
         } else if (std.mem.eql(u8, url, "/own-length")) {
-            httpHeaderAppend(res, "content-length", Value.fromI64(3));
+            httpHeaderAppend(&HttpConn.of(res).?.res, "content-length", Value.fromI64(3));
             __home_rt_http_res_end(res, __home_rt_str_from_lit("own", 3));
         } else if (std.mem.eql(u8, url, "/own-chunks")) {
-            httpHeaderAppend(res, "Transfer-Encoding", Value.fromBits(__home_rt_str_new(getDefaultRuntime().?, "chunked", 7)));
-            const body: SimpleStr = .{ .ptr = big.ptr, .len = if (req.method.len == 3) 5000 else 0 };
+            httpHeaderAppend(&HttpConn.of(res).?.res, "Transfer-Encoding", Value.fromBits(__home_rt_str_new(getDefaultRuntime().?, "chunked", 7)));
+            const body: SimpleStr = .{ .ptr = big.ptr, .len = if (method.len == 3) 5000 else 0 };
             __home_rt_http_res_end(res, &body);
         } else if (std.mem.eql(u8, url, "/none")) {
             _ = __home_rt_http_res_write_head(res, 204, Value.undefinedVal().bits());
             __home_rt_http_res_end(res, __home_rt_str_from_lit("none", 4));
         } else {
             _ = __home_rt_http_res_write_head(res, 404, Value.undefinedVal().bits());
-            httpHeaderAppend(res, "X-Method", Value.fromBits(__home_rt_str_new(getDefaultRuntime().?, req.method.ptr, @intCast(req.method.len))));
-            __home_rt_http_res_end(res, &req.url);
+            httpHeaderAppend(&HttpConn.of(res).?.res, "X-Method", Value.fromBits(__home_rt_str_new(getDefaultRuntime().?, method.ptr, @intCast(method.len))));
+            __home_rt_http_res_end(res, url_str);
         }
     }
 
@@ -11385,8 +11545,36 @@ const HttpTest = struct {
             try std.testing.expectError(error.EndOfStream, reader.interface.takeByte());
         }
 
+        // Responses that end after the handler returned: they do not hold up other
+        // clients, and requests behind them on the same connection wait.
+        try send(first, "GET /late1 HTTP/1.1\r\n\r\nGET /i HTTP/1.1\r\n\r\nGET /late2 HTTP/1.1\r\n\r\nGET /j HTTP/1.1\r\n\r\n");
+        try send(second, "GET /k HTTP/1.1\r\n\r\n");
+        try expect(&second_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\nContent-Length: 2\r\n\r\n/k");
+        try expect(&first_reader.interface, "HTTP/1.1 201 Created\r\nContent-Length: 6\r\n\r\n/late1" ++
+            "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\nContent-Length: 2\r\n\r\n/i" ++
+            "HTTP/1.1 201 Created\r\nContent-Length: 6\r\n\r\n/late2" ++
+            "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\nContent-Length: 2\r\n\r\n/j");
+
+        // A client that is gone before its response, and one that only stopped sending.
+        const gone = try connect();
+        try send(gone, "GET /late3 HTTP/1.1\r\n\r\n");
+        try io.sleep(.fromMilliseconds(30), .awake);
+        gone.close(io);
+        const half = try connect();
+        defer half.close(io);
+        var half_buf: [64]u8 = undefined;
+        var half_reader = half.reader(io, &half_buf);
+        try send(half, "GET /late4 HTTP/1.1\r\n\r\n");
+        try half.shutdown(io, .send);
+        try expect(&half_reader.interface, "HTTP/1.1 201 Created\r\nContent-Length: 6\r\n\r\n/late4");
+        try std.testing.expectError(error.EndOfStream, half_reader.interface.takeByte());
+
+        // A closed server still sends the responses it owes.
+        try send(second, "GET /late5 HTTP/1.1\r\n\r\n");
+        try io.sleep(.fromMilliseconds(30), .awake);
         try send(first, "GET /stop HTTP/1.1\r\n\r\n");
         try expect(&first_reader.interface, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbye");
+        try expect(&second_reader.interface, "HTTP/1.1 201 Created\r\nContent-Length: 6\r\n\r\n/late5");
     }
 };
 
@@ -11416,4 +11604,10 @@ test "AOT runtime http: a server answers requests until it is closed" {
     thread.join();
     try result;
     try testing.expect(T.closed and !T.server.running);
+    try testing.expect(!T.closed_before_last_response);
+    // `req` outlives its connection.
+    for (T.late[0..T.late_first], 1..) |late, n| {
+        try testing.expectEqual('0' + n, T.reqField(late.req, "url").slice()["/late".len]);
+    }
+    try testing.expectEqual(@as(usize, 5), T.late_first);
 }
