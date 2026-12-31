@@ -12734,9 +12734,143 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
         && (rawStdin instanceof Uint8Array || rawStdin instanceof ArrayBuffer || ArrayBuffer.isView(rawStdin)
           || typeof rawStdin.arrayBuffer === 'function' || typeof rawStdin.bytes === 'function');
       const isStdinBunFile = Boolean(rawStdin && typeof rawStdin === 'object' && typeof rawStdin.__homeFilePath === 'string');
-      const spawnEnv = isStdinBunFile
-        ? Object.assign({}, opts.env || (globalThis.process ? globalThis.process.env : {}), { HOME_STDIN_IS_FILE: '1' })
-        : opts.env;
+      const wantsBunIpc = typeof opts.ipc === 'function'
+        || (Array.isArray(opts.stdio) && opts.stdio.indexOf('ipc') !== -1);
+      const useAdvIpc = opts.serialization !== 'json';
+      let ipcServer = null;
+      let ipcSocket = null;
+      let ipcSockPath = null;
+      let ipcConnected = false;
+      const pendingIpcOut = [];
+      let procRef = null;
+
+      const alsCtor = builtins && builtins['node:async_hooks'] && builtins['node:async_hooks'].AsyncLocalStorage;
+      const boundIpc = (typeof opts.ipc === 'function' && alsCtor && typeof alsCtor.bind === 'function')
+        ? alsCtor.bind(opts.ipc)
+        : opts.ipc;
+
+      let spawnEnv = opts.env;
+      if (isStdinBunFile || wantsBunIpc) {
+        spawnEnv = Object.assign({}, opts.env || (globalThis.process ? globalThis.process.env : {}));
+        if (isStdinBunFile) spawnEnv.HOME_STDIN_IS_FILE = '1';
+      }
+
+      const fsMod = builtins['node:fs'] || builtins.fs;
+      const cleanupIpcServerAndPath = () => {
+        if (ipcServer) { try { ipcServer.close(); } catch {} ipcServer = null; }
+        if (ipcSockPath) { try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {} ipcSockPath = null; }
+      };
+      const cleanupIpcAll = () => {
+        if (ipcSocket) { try { ipcSocket.destroy(); } catch {} ipcSocket = null; }
+        cleanupIpcServerAndPath();
+      };
+
+      const existingIpcEnv = spawnEnv && spawnEnv.HOME_IPC_SOCKET;
+      if (wantsBunIpc && !existingIpcEnv) {
+        const netMod = builtins['node:net'] || builtins.net;
+        if (netMod && typeof netMod.createServer === 'function' && osMod && pathMod) {
+          ipcSockPath = pathMod.join(osMod.tmpdir(), `home-ipc-${process.pid}-${Date.now()}-${++nodeSpawnIpcSeq}.sock`);
+          try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {}
+          ipcConnected = true;
+          spawnEnv.HOME_IPC_SOCKET = ipcSockPath;
+          if (useAdvIpc) spawnEnv.HOME_IPC_SERIALIZATION = 'advanced';
+          else delete spawnEnv.HOME_IPC_SERIALIZATION;
+
+          const deliverIpcMessage = (msg) => {
+            if (typeof boundIpc !== 'function') return;
+            const schedIpc = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+              ? globalThis.process.nextTick
+              : queueMicrotask;
+            schedIpc(() => { boundIpc(msg, procRef); });
+          };
+
+          ipcServer = netMod.createServer((sock) => {
+            ipcSocket = sock;
+            if (record && record._referenced === false && typeof sock.unref === 'function') sock.unref();
+            sock.on('error', () => {});
+            while (pendingIpcOut.length > 0) {
+              const payload = pendingIpcOut.shift();
+              try { sock.write(payload); } catch {}
+            }
+            const ipcChunks = [];
+            let advNeed = -1;
+            let advAvail = 0;
+            const consumeAdv = (n) => {
+              if (n === 0) return BufferCtor.alloc(0);
+              if (ipcChunks.length === 1 && ipcChunks[0].byteLength === n) {
+                advAvail -= n;
+                return ipcChunks.pop();
+              }
+              const out = BufferCtor.allocUnsafe(n);
+              let off = 0;
+              while (off < n) {
+                const head = ipcChunks[0];
+                const take = Math.min(n - off, head.byteLength);
+                head.copy(out, off, 0, take);
+                off += take;
+                if (take === head.byteLength) ipcChunks.shift();
+                else ipcChunks[0] = head.subarray(take);
+              }
+              advAvail -= n;
+              return out;
+            };
+            sock.on('data', (chunk) => {
+              const b = BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk);
+              if (useAdvIpc) {
+                if (b.byteLength === 0) return;
+                ipcChunks.push(b);
+                advAvail += b.byteLength;
+                const v8Mod = builtins['node:v8'] || builtins.v8;
+                while (true) {
+                  if (advNeed === -1) {
+                    if (advAvail < 4) break;
+                    const hdr = consumeAdv(4);
+                    advNeed = hdr.readUInt32BE(0);
+                  }
+                  if (advAvail < advNeed) break;
+                  const msgBuf = consumeAdv(advNeed);
+                  advNeed = -1;
+                  let parsed;
+                  try {
+                    parsed = v8Mod && typeof v8Mod.deserialize === 'function'
+                      ? v8Mod.deserialize(msgBuf)
+                      : JSON.parse(msgBuf.toString('utf8'));
+                  } catch { continue; }
+                  deliverIpcMessage(parsed);
+                }
+                return;
+              }
+              let pos = 0;
+              let nl;
+              while ((nl = b.indexOf(0x0a, pos)) !== -1) {
+                let lineBuf;
+                if (ipcChunks.length === 0) {
+                  lineBuf = b.subarray(pos, nl);
+                } else {
+                  if (nl > pos) ipcChunks.push(b.subarray(pos, nl));
+                  lineBuf = BufferCtor.concat(ipcChunks);
+                  ipcChunks.length = 0;
+                }
+                pos = nl + 1;
+                if (lineBuf.length === 0) continue;
+                let parsed;
+                try {
+                  parsed = JSON.parse(lineBuf.toString('utf8'));
+                } catch { continue; }
+                deliverIpcMessage(parsed);
+              }
+              if (pos < b.length) ipcChunks.push(pos === 0 ? b : b.subarray(pos));
+            });
+            sock.on('close', () => {
+              ipcConnected = false;
+              ipcSocket = null;
+              cleanupIpcServerAndPath();
+            });
+          });
+          ipcServer.listen(ipcSockPath);
+        }
+      }
+
       const info = spawnAsyncCore(argv, {
         cwd: opts.cwd,
         env: spawnEnv,
@@ -12746,6 +12880,8 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
         stderr: rawStderr !== undefined && rawStderr !== null ? rawStderr : 'inherit',
       });
       if (info.error) {
+        ipcConnected = false;
+        cleanupIpcAll();
         throw makeSpawnError(info.error, info.errno, String(argv[0]), argv.slice(1));
       }
 
@@ -12797,12 +12933,58 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
         exited,
         get exitCode() { return exitCode; },
         get signalCode() { return signalCode; },
+        get killed() { return exitCode !== null || signalCode !== null; },
+        get connected() { return ipcConnected; },
         kill(sig) {
           if (info.pid > 0) killNative(info.pid, toSignalNumber(sig));
         },
-        ref() { if (record) record._referenced = true; },
-        unref() { if (record) record._referenced = false; },
+        send(message) {
+          if (!ipcConnected) {
+            const err = new Error(exitCode !== null || signalCode !== null
+              ? 'Subprocess.send() cannot be used after the process has exited.'
+              : 'Subprocess.send() can only be used if an IPC channel is open.');
+            err.code = 'ERR_IPC_CHANNEL_CLOSED';
+            throw err;
+          }
+          let payload;
+          if (useAdvIpc) {
+            const v8Mod = builtins['node:v8'] || builtins.v8;
+            const rawSer = v8Mod && typeof v8Mod.serialize === 'function'
+              ? v8Mod.serialize(message)
+              : BufferCtor.from(JSON.stringify(message), 'utf8');
+            const serBuf = BufferCtor.isBuffer(rawSer) ? rawSer : BufferCtor.from(rawSer.buffer, rawSer.byteOffset, rawSer.byteLength);
+            const frame = BufferCtor.allocUnsafe(4 + serBuf.byteLength);
+            frame.writeUInt32BE(serBuf.byteLength, 0);
+            serBuf.copy(frame, 4);
+            payload = frame;
+          } else {
+            payload = JSON.stringify(message) + '\n';
+          }
+          if (ipcSocket) {
+            try { ipcSocket.write(payload); } catch { return false; }
+          } else {
+            pendingIpcOut.push(payload);
+          }
+          return true;
+        },
+        disconnect() {
+          if (!ipcConnected) return;
+          ipcConnected = false;
+          if (ipcSocket) { try { ipcSocket.end(); } catch {} ipcSocket = null; }
+          cleanupIpcServerAndPath();
+        },
+        ref() {
+          if (record) record._referenced = true;
+          if (ipcServer && typeof ipcServer.ref === 'function') ipcServer.ref();
+          if (ipcSocket && typeof ipcSocket.ref === 'function') ipcSocket.ref();
+        },
+        unref() {
+          if (record) record._referenced = false;
+          if (ipcServer && typeof ipcServer.unref === 'function') ipcServer.unref();
+          if (ipcSocket && typeof ipcSocket.unref === 'function') ipcSocket.unref();
+        },
       };
+      procRef = proc;
       if (typeof Symbol.dispose === 'symbol') {
         proc[Symbol.dispose] = function () {
           if (exitCode === null && signalCode === null) proc.kill();
@@ -12815,7 +12997,6 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
         };
       }
 
-      const alsCtor = builtins && builtins['node:async_hooks'] && builtins['node:async_hooks'].AsyncLocalStorage;
       const boundOnExit = (typeof opts.onExit === 'function' && alsCtor && typeof alsCtor.bind === 'function')
         ? alsCtor.bind(opts.onExit)
         : opts.onExit;
@@ -12836,6 +13017,9 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
           _onExit(code, sig, sigNum) {
             exitCode = code;
             signalCode = sig;
+            ipcConnected = false;
+            cleanupIpcServerAndPath();
+            if (ipcSocket && typeof ipcSocket.unref === 'function') ipcSocket.unref();
             if (stdinStream && typeof stdinStream.destroy === 'function') stdinStream.destroy();
             resolveExited(code !== null ? code : 128 + (sigNum || 0));
             if (typeof boundOnExit === 'function') boundOnExit(proc, code, sig, undefined);

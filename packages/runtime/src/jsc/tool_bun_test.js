@@ -573,17 +573,24 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   }
   globalThis.__home_tool_discover_bunfig_preloads = discoverBunfigPreloads;
 
-  function buildMatchers(actual, negated) {
+  function buildMatchers(actual, negated, customMessage) {
+    function withCustomMessage(msg) {
+      if (customMessage !== undefined && customMessage !== null) {
+        const prefix = String(customMessage);
+        if (prefix.length > 0) return `${prefix}\n\n${msg}`;
+      }
+      return msg;
+    }
     function check(pass, msg) {
       if (negated ? pass : !pass) {
         const text = typeof msg === 'function' ? msg() : msg;
-        const err = new Error(negated ? `Expected NOT: ${text}` : text);
+        const err = new Error(withCustomMessage(negated ? `Expected NOT: ${text}` : text));
         err.name = 'ExpectError';
         throw err;
       }
     }
     const m = {
-      get not() { return buildMatchers(actual, !negated); },
+      get not() { return buildMatchers(actual, !negated, customMessage); },
       get resolves() {
         return new Proxy({}, {
           get(_, prop) {
@@ -592,14 +599,14 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
                 get(__, innerProp) {
                   return async (...args) => {
                     const resolved = await actual;
-                    return buildMatchers(resolved, !negated)[innerProp](...args);
+                    return buildMatchers(resolved, !negated, customMessage)[innerProp](...args);
                   };
                 },
               });
             }
             return async (...args) => {
               const resolved = await actual;
-              return buildMatchers(resolved, negated)[prop](...args);
+              return buildMatchers(resolved, negated, customMessage)[prop](...args);
             };
           },
         });
@@ -613,8 +620,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
                   return async (...args) => {
                     let rejected = false, reason;
                     try { await actual; } catch (e) { rejected = true; reason = e; }
-                    if (!rejected) throw new Error('Expected promise to reject, but it resolved');
-                    return buildMatchers(reason, !negated)[innerProp](...args);
+                    if (!rejected) throw new Error(withCustomMessage('Expected promise to reject, but it resolved'));
+                    return buildMatchers(reason, !negated, customMessage)[innerProp](...args);
                   };
                 },
               });
@@ -624,12 +631,12 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
               try { await actual; } catch (e) { rejected = true; reason = e; }
               if (!rejected) {
                 if (prop === 'toThrow' && negated) return;
-                throw new Error('Expected promise to reject, but it resolved');
+                throw new Error(withCustomMessage('Expected promise to reject, but it resolved'));
               }
               if (prop === 'toThrow' || prop === 'toThrowError') {
-                return buildMatchers(() => { throw reason; }, negated)[prop](...args);
+                return buildMatchers(() => { throw reason; }, negated, customMessage)[prop](...args);
               }
-              return buildMatchers(reason, negated)[prop](...args);
+              return buildMatchers(reason, negated, customMessage)[prop](...args);
             };
           },
         });
@@ -901,7 +908,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         try { actual(); } catch (e) { threw = true; err = e; }
         if (!threw) { check(false, 'Expected function to throw'); return; }
         const msg = err && err.message !== undefined ? String(err.message) : String(err);
-        return buildMatchers(msg, negated).toMatchSnapshot(hint);
+        return buildMatchers(msg, negated, customMessage).toMatchSnapshot(hint);
       },
       toMatchInlineSnapshot(propOrExpected, maybeExpected) {
         let propMatchers = null;
@@ -929,7 +936,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
               const msg = typeof resolved.message === 'function'
                 ? resolved.message()
                 : (negated ? `Expected NOT: Custom matcher ${k} failed` : `Custom matcher ${k} failed`);
-              const err = new Error(msg);
+              const err = new Error(withCustomMessage(msg));
               err.name = 'ExpectError';
               throw err;
             }
@@ -979,9 +986,9 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     return lines.join('\n');
   }
 
-  function expect(actual) {
+  function expect(actual, customMessage) {
     assertionCount++;
-    return buildMatchers(actual, false);
+    return buildMatchers(actual, false, customMessage);
   }
   expect.extend = function extend(matchers) {
     if (matchers && typeof matchers === 'object') {
