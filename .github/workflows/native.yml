@@ -67,7 +67,11 @@ jobs:
             native: true
 
     steps:
+      # The conformance unit tests read the TypeScript cases and baselines from
+      # the submodules. Jobs that do not run unit tests go without them.
       - uses: actions/checkout@v6
+        with:
+          submodules: ${{ matrix.native && matrix.platform != 'windows' && 'recursive' || 'false' }}
 
       - name: Checkout zig-tls for the encryption of the embedded runtime
         uses: actions/checkout@v6
