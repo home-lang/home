@@ -138638,10 +138638,16 @@ pub const Checker = struct {
                             // concrete return as evidence for the remaining
                             // type parameters. This is the rest-signature form
                             // of the two-phase inference below.
-                            for (0..n) |i| {
+                            // Callbacks in the rest position (`...fs: ((x: T) =>
+                            // unknown)[]`) wait for the fixed ones.
+                            const rest_callback_t = if (self.interner.pool.flagsOf(rest_arr_t).is_type_parameter)
+                                types.Primitive.none
+                            else
+                                self.interner.objectNumberIndex(rest_arr_t);
+                            for (0..arg_types.items.len) |i| {
                                 if (!self.functionExpressionHasContextSensitiveParameters(args[i])) continue;
-                                const param_t = param_ts[i];
-                                if (!self.interner.isSignature(param_t)) continue;
+                                if (i >= fixed_count and rest_callback_t == types.Primitive.none) break;
+                                const param_t = self.onlyCallbackMember(if (i < fixed_count) param_ts[i] else rest_callback_t) orelse continue;
                                 const contextual_param_t = self.substituteType(param_t, &call_subs) catch param_t;
                                 if (contextual_param_t == param_t) continue;
                                 var contextual_evidence: TypeId = types.Primitive.none;
@@ -138701,8 +138707,9 @@ pub const Checker = struct {
                                             // instantiated signature before using its body as inference evidence.
                                             // Otherwise `(value: T) => U | PromiseLike<U>` is checked while T is
                                             // still opaque, so `value.member` degrades to `any` and poisons U.
-                                            const contextual_param_t = self.substituteType(param_t, &call_subs) catch param_t;
-                                            if (contextual_param_t != param_t) {
+                                            const substituted_param_t = self.substituteType(param_t, &call_subs) catch param_t;
+                                            const contextual_param_t = self.onlyCallbackMember(substituted_param_t) orelse substituted_param_t;
+                                            if (substituted_param_t != param_t) {
                                                 var contextual_evidence: TypeId = types.Primitive.none;
                                                 try self.checkFunctionWithContextualSignatureMode(
                                                     args[i],
@@ -197053,12 +197060,28 @@ pub const Checker = struct {
 
     /// Whether inference reads `param_t` through its signature. The other
     /// members of `S | (() => S)` take an argument that is not a function.
+    /// The one function type of `((x: T) => K) | keyof T | undefined`.
+    fn onlyCallbackMember(self: *Checker, param_t: TypeId) ?TypeId {
+        if (param_t >= self.interner.pool.typeCount()) return null;
+        if (!self.interner.pool.flagsOf(param_t).is_union) return if (self.interner.isSignature(param_t)) param_t else null;
+        var found: ?TypeId = null;
+        for (self.interner.unionMembers(param_t)) |member| {
+            if (self.interner.isSignature(member)) {
+                if (found != null) return null;
+                found = member;
+            } else if (self.firstSignatureType(member) != null) return null;
+        }
+        return found;
+    }
+
     fn parameterInfersAsCallback(self: *Checker, param_t: TypeId, arg_t: TypeId) bool {
         const flags = self.interner.pool.flagsOf(param_t);
         if (!flags.is_signature) return false;
         if (!flags.is_union or arg_t >= self.interner.pool.typeCount()) return true;
         // `Partial<S>` ranks below the other candidates for `S`.
         for (self.interner.unionMembers(param_t)) |member| if (self.typeIsMappedPayloadType(member)) return true;
+        // A callback that waits for the other arguments has no type yet.
+        if (arg_t == types.Primitive.none) return self.onlyCallbackMember(param_t) != null;
         return self.interner.pool.flagsOf(arg_t).is_signature or self.firstSignatureType(arg_t) != null;
     }
 
@@ -340312,5 +340335,44 @@ test "checker: an argument keeps its literal once another argument decides the c
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an optional or alternative callback parameter types its callback" {
+    const b = try newBoundSetup(
+        \\declare const os: { id: string; n: number }[]; declare function uniq<T>(xs: T[], key?: (x: T) => unknown): T[]; uniq(os, o => o.n); uniq(os); declare function by<T>(xs: T[], key: ((x: T) => unknown) | keyof T): T[]; by(os, "n"); by(os, o => o.id);
+        \\uniq(os, o => o.zip);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an optional callback decides the result type" {
+    const b = try newBoundSetup(
+        \\declare const os: { id: string; n: number }[]; declare function col<T, K>(xs: T[], key?: (x: T) => K): K[]; col(os, o => o.n)[0].toFixed(); col(os, o => o.id)[0].length;
+        \\col(os, o => o.n)[0].zip;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: callbacks passed to a rest parameter are typed by the other arguments" {
+    const b = try newBoundSetup(
+        \\declare const os: { id: string; n: number }[]; declare function each<T>(xs: T[], ...fs: ((x: T) => unknown)[]): T[]; each(os, o => o.n, o => o.id); each(os);
+        \\each(os, o => o.n, o => o.zip);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
