@@ -97110,6 +97110,7 @@ pub const Checker = struct {
         if (node == hir_mod.none_node_id) return false;
         switch (self.hir.kindOf(node)) {
             .infer_type => return true,
+            .type_predicate_type => return self.typeNodeContainsInfer(hir_mod.typePredicateOf(self.hir, node).target_type),
             .object_type => {
                 for (hir_mod.objectTypeMembers(self.hir, node)) |member| {
                     switch (self.hir.kindOf(member)) {
@@ -97655,6 +97656,12 @@ pub const Checker = struct {
             // placeholders intentionally ignore arity and infer only the
             // return. Parameter/tuple inference above handles Parameters and
             // callable-preserving mapped types such as ProtoOf<T>.
+            // `(x: any) => x is infer T` takes the type a guard proves.
+            if (self.signature_predicates.get(ext)) |wanted| {
+                const given = self.signature_predicates.get(source) orelse return false;
+                if (given.param_index != wanted.param_index or given.is_asserts != wanted.is_asserts) return false;
+                return self.matchInfer(given.target_type, wanted.target_type, subs);
+            }
             const er = self.interner.signatureReturn(ext) orelse return true;
             if (er == types.Primitive.any) return true;
             const cr = self.interner.signatureReturn(source) orelse return true;
@@ -98194,6 +98201,7 @@ pub const Checker = struct {
             } else if (flags.is_signature) {
                 try pending.appendSlice(allocator, self.interner.signatureParams(current));
                 if (self.interner.signatureReturn(current)) |result| try pending.append(allocator, result);
+                if (self.signature_predicates.get(current)) |predicate| try pending.append(allocator, predicate.target_type);
             } else if (flags.is_keyof) {
                 const index = self.interner.pool.payloadOf(current);
                 if (index < self.interner.pool.keyof_payloads.items.len)
@@ -340424,5 +340432,18 @@ test "checker: a type guard argument decides what the guard accepts" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a conditional type infers what a type guard proves" {
+    const b = try newBoundSetup(
+        \\type Proven<G> = G extends (x: any) => x is infer T ? T : never; declare function isS(x: unknown): x is string; declare const p: Proven<typeof isS>; p.trim(); const n: Proven<() => boolean> extends never ? 1 : 2 = 1;
+        \\p.zip;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
