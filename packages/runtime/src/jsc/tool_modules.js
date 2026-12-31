@@ -39,7 +39,12 @@
   }
   function resolveNative(specifier, parent, lookupOnly, importMode) {
     const result = rawResolve(specifier, parent, lookupOnly, !!importMode, effectiveConditions(), isCompatMode(), tsconfigOverride);
-    if (result && result.error) throw moduleError(result.code, `Cannot resolve ${specifier} from ${parent}: ${result.error}`);
+    if (result && result.error) {
+      if (result.code === 'ERR_MODULE_NOT_FOUND' || result.code === 'MODULE_NOT_FOUND') {
+        throw moduleError(result.code, `Cannot find module '${specifier}' from '${parent}': ${result.error}`);
+      }
+      throw moduleError(result.code, `Cannot resolve ${specifier} from ${parent}: ${result.error}`);
+    }
     return result;
   }
   let _evalAncestry = null;
@@ -442,7 +447,7 @@
         }
         throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
       }
-      throw moduleError('MODULE_NOT_FOUND', `cannot resolve module ${request} from ${parentPath(parent)}`);
+      throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}' from '${parentPath(parent)}'`);
     }
     return cachePathResult(resolved.path);
   };
@@ -719,14 +724,10 @@
     }
     const resolved = resolveNative(specifier, parentPath || '', true, importMode);
     if (resolved === null) {
-      if (isCompatMode()) {
-        const isRelOrAbs = isPathRequest(specifier) || specifier === '.' || specifier === '..';
-        const msg = isRelOrAbs
-          ? `Cannot find module '${specifier}' from '${parentPath || ''}'`
-          : `Cannot find package '${specifier}' from '${parentPath || ''}'`;
-        throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND', msg);
-      }
-      throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${parentPath}`);
+      // Bun says "package" only for a bare name without a subpath or scope.
+      const isBarePackage = isCompatMode() && !isPathRequest(specifier) && specifier !== '.' && specifier !== '..' && !specifier.includes('/');
+      throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND',
+        `Cannot find ${isBarePackage ? 'package' : 'module'} '${specifier}' from '${parentPath || ''}'`);
     }
     const suffix = urlSuffix || '';
     const preserveThis = isMainEntry ? isPreserveSymlinksMain() : isPreserveSymlinks();
@@ -869,7 +870,7 @@
       }
       const resolved = resolveNative(request, basePath, true, true);
       if (resolved === null) {
-        throw moduleError('ERR_MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${basePath}`);
+        throw moduleError('ERR_MODULE_NOT_FOUND', `Cannot find module '${specifier}' from '${basePath}'`);
       }
       return fileURL(resolved.path) + urlSuffix;
     };
@@ -1701,7 +1702,7 @@
     if (resolved === null) {
       resolved = resolveNative(String(specifier), String(parentPath || ''), true, false);
     }
-    if (resolved === null) throw new Error(`cannot resolve module ${specifier}`);
+    if (resolved === null) throw moduleError('ERR_MODULE_NOT_FOUND', `Cannot find module '${specifier}'`);
     return resolved.path;
   };
   Home.resolveSync = function(specifier, root) {
@@ -1730,7 +1731,7 @@
       resolved = resolveNative(specifier, parent, true, false);
     }
     if (resolved === null) {
-      throw moduleError('ERR_MODULE_NOT_FOUND', `Cannot resolve "${specifier}" from "${root || ''}"`);
+      throw moduleError('ERR_MODULE_NOT_FOUND', `Cannot find module '${specifier}' from '${root || ''}'`);
     }
     return resolved.path;
   };

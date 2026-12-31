@@ -438,7 +438,8 @@ globalThis.__home_tool_init_readline = function(deps) {
         };
         const onKeypress = (s, key) => {
           if (this.closed) return;
-          if (key && (key.ctrl || key.meta || key.sequence === '\x1f' || key.sequence === '\x1e' ||
+          if (key && key.name === 'escape' && !key.ctrl && !key.meta) return;
+          if (key && (key.ctrl || key.meta || key.name === 'return' || key.name === 'enter' || key.sequence === '\x1f' || key.sequence === '\x1e' ||
               key.name === 'home' || key.name === 'end' || key.name === 'left' || key.name === 'right' ||
               key.name === 'up' || key.name === 'down' || key.name === 'backspace' || key.name === 'delete')) {
             this.write(s, key);
@@ -645,19 +646,30 @@ globalThis.__home_tool_init_readline = function(deps) {
           return;
         }
         if (s.length > 0) this._lastTabKey = false;
-        if (fromInput && this.terminal && this.output && typeof this.output.write === 'function') {
+        const echo = () => {
+          if (!fromInput || !this.terminal || !this.output || typeof this.output.write !== 'function') return;
           const printable = s.replace(/\r?\n/g, '\r\n');
           if (printable) this.output.write(printable);
-        }
-        if (s.length > 0 && !s.includes('\r') && !s.includes('\n') && this.cursor < this._pendingBuf.length) {
-          this._substringSearch = null;
-          this.historyIndex = -1;
-          this._lastWasYank = false;
-          this._pendingBuf = this._pendingBuf.slice(0, this.cursor) + s + this._pendingBuf.slice(this.cursor);
-          this.line = this._pendingBuf;
-          this.cursor += s.length;
+        };
+        // Typed text reaches the line before its echo reaches the output; a line
+        // ending is echoed before the line is handed over. Both follow Node.js.
+        if (!s.includes('\r') && !s.includes('\n')) {
+          if (s.length > 0 && this.cursor < this._pendingBuf.length) {
+            this._substringSearch = null;
+            this.historyIndex = -1;
+            this._lastWasYank = false;
+            this._pendingBuf = this._pendingBuf.slice(0, this.cursor) + s + this._pendingBuf.slice(this.cursor);
+            this.line = this._pendingBuf;
+            this.cursor += s.length;
+          } else {
+            this._pendingBuf += s;
+            this.line = this._pendingBuf;
+            this.cursor = this.line.length;
+          }
+          echo();
           return;
         }
+        echo();
         let buf = this._pendingBuf + s;
         this._pendingBuf = '';
         let i = 0;
@@ -1048,6 +1060,10 @@ globalThis.__home_tool_init_readline = function(deps) {
             }
             return;
           }
+          if (key.ctrl && key.name === 'd' && this.line.length === 0) {
+            this.close();
+            return;
+          }
           if ((key.name === 'delete' && !key.ctrl && !key.meta) || (key.ctrl && key.name === 'd')) {
             if (this.cursor < this.line.length) {
               this._pushUndo();
@@ -1058,8 +1074,14 @@ globalThis.__home_tool_init_readline = function(deps) {
             return;
           }
           if (key.name === 'return' || key.name === 'enter') {
+            // "enter" is the \n of a \r\n pair when it closely follows "return".
+            const elapsed = this._sawReturnAt ? Date.now() - this._sawReturnAt : Infinity;
+            const isPairTail = key.name === 'enter' && this._sawReturnAt !== 0 && (this.crlfDelay === Infinity || elapsed <= this.crlfDelay);
+            this._sawReturnAt = 0;
+            if (isPairTail) return;
             if (this.terminal && this.output && typeof this.output.write === 'function') this.output.write('\r\n');
             this._onString('\n', false);
+            if (key.name === 'return') this._sawReturnAt = Date.now();
             return;
           }
         }
