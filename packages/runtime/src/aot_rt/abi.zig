@@ -11123,3 +11123,132 @@ test "AOT runtime path: the results of path.win32" {
     try S.expect("C:\\a\\idx.ts", __home_rt_path_format(S.str("C:\\a"), null, null, S.str("idx"), S.str("ts")));
     try S.expect("C:\\idx.ts", __home_rt_path_format(null, S.str("C:\\"), S.str("idx.ts"), null, null));
 }
+
+/// The program and the client of the test of the HTTP server.
+const HttpTest = struct {
+    var server: *AotHttpServer = undefined;
+    var listening = false;
+    var closed = false;
+    var big: []u8 = &.{};
+
+    fn onListening() callconv(.c) void {
+        listening = true;
+    }
+
+    fn onClosed() callconv(.c) void {
+        closed = true;
+    }
+
+    fn onRequest(req: *const AotHttpReq, res: *AotHttpRes) callconv(.c) void {
+        const url = req.url.slice();
+        if (std.mem.eql(u8, url, "/big")) {
+            const body: SimpleStr = .{ .ptr = big.ptr, .len = big.len };
+            __home_rt_http_res_end(res, &body);
+        } else if (std.mem.eql(u8, url, "/stop")) {
+            __home_rt_http_res_end(res, __home_rt_str_from_lit("bye", 3));
+            __home_rt_http_server_close(server, &.{ .fn_ptr = @ptrCast(&onClosed), .env = null });
+        } else {
+            _ = __home_rt_http_res_write_head(res, 404, Value.undefinedVal().bits());
+            httpHeaderAppend(res, "X-Method", Value.fromBits(__home_rt_str_new(getDefaultRuntime().?, req.method.ptr, @intCast(req.method.len))));
+            __home_rt_http_res_end(res, &req.url);
+        }
+    }
+
+    fn client(result: *anyerror!void) void {
+        result.* = requests();
+        // Without this a failure above would leave the server waiting for `/stop`.
+        if (std.meta.isError(result.*)) @atomicStore(bool, &server.running, false, .seq_cst);
+    }
+
+    fn connect() !std.Io.net.Stream {
+        const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(@intCast(server.port)) };
+        return address.connect(std.testing.io, .{ .mode = .stream });
+    }
+
+    fn send(stream: std.Io.net.Stream, text: []const u8) !void {
+        var writer = stream.writer(std.testing.io, &.{});
+        try writer.interface.writeAll(text);
+    }
+
+    fn expect(reader: *std.Io.Reader, expected: []const u8) !void {
+        const actual = try reader.readAlloc(std.testing.allocator, expected.len);
+        defer std.testing.allocator.free(actual);
+        // Not `expectEqualStrings`, which would print all of a big body.
+        if (!std.mem.eql(u8, expected, actual)) return error.UnexpectedResponse;
+    }
+
+    fn requests() !void {
+        const io = std.testing.io;
+        const first = try connect();
+        defer first.close(io);
+        const second = try connect();
+        defer second.close(io);
+        var first_buf: [4096]u8 = undefined;
+        var second_buf: [4096]u8 = undefined;
+        var first_reader = first.reader(io, &first_buf);
+        var second_reader = second.reader(io, &second_buf);
+
+        // Two connections at once, with more than one request on the same one.
+        try send(first, "GET /a HTTP/1.1\r\nHost: x\r\n\r\n");
+        try expect(&first_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\n\r\n/a");
+        try send(second, "POST /b?c=1 HTTP/1.1\r\nHost: x\r\n\r\n");
+        try expect(&second_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: POST\r\n\r\n/b?c=1");
+        try send(first, "GET /d HTTP/1.1\r\nHost: x\r\n\r\n");
+        try expect(&first_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\n\r\n/d");
+
+        // `Connection: close` ends the connection after the response.
+        const third = try connect();
+        defer third.close(io);
+        var third_buf: [64]u8 = undefined;
+        var third_reader = third.reader(io, &third_buf);
+        try send(third, "GET /e HTTP/1.1\r\nConnection: close\r\n\r\n");
+        try expect(&third_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\n\r\n/e");
+        try std.testing.expectError(error.EndOfStream, third_reader.interface.takeByte());
+
+        if (big_responses) {
+            // The second response starts while the first is still unread, so the socket is full.
+            try send(second, "GET /big HTTP/1.1\r\n\r\n");
+            try io.sleep(.fromMilliseconds(200), .awake);
+            try send(second, "GET /big HTTP/1.1\r\n\r\n");
+            try io.sleep(.fromMilliseconds(200), .awake);
+            for (0..2) |_| {
+                try expect(&second_reader.interface, "HTTP/1.1 200 OK\r\n\r\n");
+                try expect(&second_reader.interface, big);
+            }
+        }
+
+        try send(first, "GET /stop HTTP/1.1\r\n\r\n");
+        try expect(&first_reader.interface, "HTTP/1.1 200 OK\r\n\r\nbye");
+    }
+
+    /// `sockets_posix.zig` drops what does not fit in the socket's buffer, so not there.
+    const big_responses = is_windows;
+};
+
+test "AOT runtime http: a server answers requests until it is closed" {
+    const testing = std.testing;
+    const T = HttpTest;
+    T.big = try testing.allocator.alloc(u8, 8 << 20);
+    defer testing.allocator.free(T.big);
+    for (T.big, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% (i >> 8));
+
+    T.server = __home_rt_http_create_server(&.{ .fn_ptr = @ptrCast(&T.onRequest), .env = null }).?;
+    defer std.heap.c_allocator.destroy(T.server);
+    try testing.expectEqual(T.server, __home_rt_http_server_listen(T.server, 0, null, &.{ .fn_ptr = @ptrCast(&T.onListening), .env = null }).?);
+    try testing.expect(T.listening and T.server.running);
+    const port = __home_rt_http_server_address_port(T.server);
+    try testing.expect(port > 0 and port <= 65535);
+
+    // The port is taken now, so a second server does not start.
+    const other = __home_rt_http_create_server(&T.server.handler).?;
+    defer std.heap.c_allocator.destroy(other);
+    _ = __home_rt_http_server_listen(other, port, null, null);
+    try testing.expect(!other.running);
+
+    var result: anyerror!void = {};
+    const thread = try std.Thread.spawn(.{}, T.client, .{&result});
+    __home_rt_drain_event_loop();
+    thread.join();
+    try result;
+    try testing.expect(T.closed and !T.server.running);
+}
