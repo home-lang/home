@@ -118,8 +118,9 @@ describe('Wave 21: Bun.spawn IPC, expect customMessage, and Bun package.json res
       proc.disconnect()
       expect(proc.connected).toBe(false)
       proc.kill('SIGKILL')
-      expect(proc.killed).toBe(true)
       await proc.exited
+      expect(proc.killed).toBe(true)
+      expect(() => proc.send('late')).toThrow('after the process has exited')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
