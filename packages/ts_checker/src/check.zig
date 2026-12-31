@@ -123402,11 +123402,17 @@ pub const Checker = struct {
         const locales = try self.interner.internUnion(&.{ single, list, types.Primitive.undefined_t });
         const signature = try self.interner.internSignature(&.{ types.Primitive.string_t, locales, options }, types.Primitive.number_t, false);
         try self.signature_min_args.put(self.gpa, signature, 1);
+        const case_signature = try self.interner.internSignature(&.{locales}, types.Primitive.string_t, false);
+        try self.signature_min_args.put(self.gpa, case_signature, 0);
+        const lower_case = self.string_interner.intern("toLocaleLowerCase") catch return error.OutOfMemory;
+        const upper_case = self.string_interner.intern("toLocaleUpperCase") catch return error.OutOfMemory;
         const base_members = self.interner.objectMembers(base);
-        const members = try self.gpa.alloc(types.ObjectMember, base_members.len + 1);
+        const members = try std.mem.concat(self.gpa, types.ObjectMember, &.{ base_members, &.{
+            .{ .name = name, .type = signature, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = lower_case, .type = case_signature, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = upper_case, .type = case_signature, .is_optional = false, .is_readonly = false, .is_method = true },
+        } });
         defer self.gpa.free(members);
-        @memcpy(members[0..base_members.len], base_members);
-        members[base_members.len] = .{ .name = name, .type = signature, .is_optional = false, .is_readonly = false, .is_method = true };
         const result = try self.interner.internObjectType(members);
         self.lib_cache.string_intl_protos[variant] = result;
         return result;
@@ -168826,18 +168832,30 @@ pub const Checker = struct {
     // bare `Cannot find name 'Intl'` and `Property 'X' does not exist
     // on Intl` TS2304/TS2339 noise broadly.
 
+    /// `supportedLocalesOf(locales, options?): string[]`. Collator, DateTimeFormat
+    /// and the like require the locales; DisplayNames does not.
+    fn intlSupportedLocalesOf(self: *Checker, locales: enum { required, optional }) CheckError!TypeId {
+        const options = try self.interner.internUnion(&.{ types.Primitive.object_t, types.Primitive.undefined_t });
+        const names = self.interner.internArrayType(self.string_interner, types.Primitive.string_t) catch return error.OutOfMemory;
+        const locales_t = switch (locales) {
+            .required => types.Primitive.any,
+            .optional => types.Primitive.unknown,
+        };
+        const signature = try self.interner.internSignature(&.{ locales_t, options }, names, false);
+        try self.recordSignatureMinArgs(signature, &.{ locales == .optional, true });
+        return signature;
+    }
+
     fn intlCollatorType(self: *Checker) CheckError!TypeId {
         const any_t = types.Primitive.any;
         const string_t = types.Primitive.string_t;
         const number_t = types.Primitive.number_t;
-        const string_arr = self.interner.internArrayType(self.string_interner, string_t) catch return error.OutOfMemory;
         // compare(x: string, y: string): number — Array.prototype.sort
         // routes its compare callback through this signature when
         // `arr.sort(collator.compare)` is the call pattern.
         const sig_compare = self.interner.internSignature(&[_]TypeId{ string_t, string_t }, number_t, false) catch return error.OutOfMemory;
         const sig_resolved = try self.seedAnySig0(any_t);
-        // supportedLocalesOf(locales, options?): string[] — static.
-        const sig_supported = self.interner.internSignature(&[_]TypeId{ any_t, any_t }, string_arr, false) catch return error.OutOfMemory;
+        const sig_supported = try self.intlSupportedLocalesOf(.required);
         const m = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("compare") catch return error.OutOfMemory, .type = sig_compare, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("resolvedOptions") catch return error.OutOfMemory, .type = sig_resolved, .is_optional = false, .is_readonly = false, .is_method = true },
@@ -168851,7 +168869,6 @@ pub const Checker = struct {
         const string_t = types.Primitive.string_t;
         const number_t = types.Primitive.number_t;
         const boolean_t = types.Primitive.boolean_t;
-        const string_arr = self.interner.internArrayType(self.string_interner, string_t) catch return error.OutOfMemory;
         const parts_t = try self.intlFormatPartsType(&.{
             "literal",       "nan",              "infinity",          "percent",         "integer",
             "group",         "decimal",          "fraction",          "plusSign",        "minusSign",
@@ -168865,8 +168882,11 @@ pub const Checker = struct {
             self.sourceDirectiveValueMentions("lib", "es2023.intl") or
             self.sourceDirectiveValueMentions("lib", "esnext.intl");
 
-        const style_t = try self.intlStringLiteralUnion(&.{ "decimal", "percent", "currency" }, true);
-        const currency_display_t = try self.intlStringLiteralUnion(&.{ "code", "symbol", "name" }, true);
+        const es2020 = self.configuredLibrarySelection().contains("es2020.intl");
+        const styles: []const []const u8 = if (es2020) &.{ "decimal", "percent", "currency", "unit" } else &.{ "decimal", "percent", "currency" };
+        const currency_displays: []const []const u8 = if (es2020) &.{ "code", "symbol", "name", "narrowSymbol" } else &.{ "code", "symbol", "name" };
+        const style_t = try self.intlStringLiteralUnion(styles, true);
+        const currency_display_t = try self.intlStringLiteralUnion(currency_displays, true);
         const use_grouping_t = if (modern_options)
             try self.intlStringLiteralUnionWithBase(
                 &.{ "true", "false", "min2", "auto", "always" },
@@ -168883,7 +168903,11 @@ pub const Checker = struct {
         );
         const trailing_zero_display_t = try self.intlStringLiteralUnion(&.{ "auto", "stripIfInteger" }, true);
 
-        const options_t = self.interner.internObjectType(&.{
+        const notations = [_][]const u8{ "standard", "scientific", "engineering", "compact" };
+        const compact_display_t = try self.intlStringLiteralUnion(&.{ "short", "long" }, true);
+        const unit_display_t = try self.intlStringLiteralUnion(&.{ "short", "long", "narrow" }, true);
+        const currency_sign_t = try self.intlStringLiteralUnion(&.{ "standard", "accounting" }, true);
+        const base_options_t = self.interner.internObjectType(&.{
             .{ .name = self.string_interner.intern("localeMatcher") catch return error.OutOfMemory, .type = optional_string_t, .is_optional = true, .is_readonly = false, .is_method = false },
             .{ .name = self.string_interner.intern("style") catch return error.OutOfMemory, .type = style_t, .is_optional = true, .is_readonly = false, .is_method = false },
             .{ .name = self.string_interner.intern("currency") catch return error.OutOfMemory, .type = optional_string_t, .is_optional = true, .is_readonly = false, .is_method = false },
@@ -168900,6 +168924,14 @@ pub const Checker = struct {
             .{ .name = self.string_interner.intern("roundingMode") catch return error.OutOfMemory, .type = rounding_mode_t, .is_optional = true, .is_readonly = false, .is_method = false },
             .{ .name = self.string_interner.intern("trailingZeroDisplay") catch return error.OutOfMemory, .type = trailing_zero_display_t, .is_optional = true, .is_readonly = false, .is_method = false },
         }) catch return error.OutOfMemory;
+        const options_t = if (es2020) try self.withDataMembers(base_options_t, &.{
+            .{ .name = "numberingSystem", .type = optional_string_t, .is_optional = true },
+            .{ .name = "compactDisplay", .type = compact_display_t, .is_optional = true },
+            .{ .name = "notation", .type = try self.intlStringLiteralUnion(&notations, true), .is_optional = true },
+            .{ .name = "unit", .type = optional_string_t, .is_optional = true },
+            .{ .name = "unitDisplay", .type = unit_display_t, .is_optional = true },
+            .{ .name = "currencySign", .type = currency_sign_t, .is_optional = true },
+        }) else base_options_t;
         try self.alias_display_names.put(self.gpa, options_t, "NumberFormatOptions");
         const resolved_use_grouping_t = if (modern_options)
             try self.intlStringLiteralUnionWithBase(
@@ -168915,7 +168947,7 @@ pub const Checker = struct {
             false,
         );
         const resolved_trailing_zero_display_t = try self.intlStringLiteralUnion(&.{ "auto", "stripIfInteger" }, false);
-        const resolved_options_t = self.interner.internObjectType(&.{
+        const base_resolved_options_t = self.interner.internObjectType(&.{
             .{ .name = self.string_interner.intern("locale") catch return error.OutOfMemory, .type = string_t, .is_optional = false, .is_readonly = false, .is_method = false },
             .{ .name = self.string_interner.intern("numberingSystem") catch return error.OutOfMemory, .type = string_t, .is_optional = false, .is_readonly = false, .is_method = false },
             .{ .name = self.string_interner.intern("useGrouping") catch return error.OutOfMemory, .type = resolved_use_grouping_t, .is_optional = false, .is_readonly = false, .is_method = false },
@@ -168925,6 +168957,23 @@ pub const Checker = struct {
             .{ .name = self.string_interner.intern("roundingMode") catch return error.OutOfMemory, .type = resolved_rounding_mode_t, .is_optional = false, .is_readonly = false, .is_method = false },
             .{ .name = self.string_interner.intern("trailingZeroDisplay") catch return error.OutOfMemory, .type = resolved_trailing_zero_display_t, .is_optional = false, .is_readonly = false, .is_method = false },
         }) catch return error.OutOfMemory;
+        const es5_resolved_options_t = try self.withDataMembers(base_resolved_options_t, &.{
+            .{ .name = "style", .type = try self.intlStringLiteralUnion(styles, false) },
+            .{ .name = "currency", .type = optional_string_t, .is_optional = true },
+            .{ .name = "currencyDisplay", .type = currency_display_t, .is_optional = true },
+            .{ .name = "minimumIntegerDigits", .type = number_t },
+            .{ .name = "minimumFractionDigits", .type = optional_number_t, .is_optional = true },
+            .{ .name = "maximumFractionDigits", .type = optional_number_t, .is_optional = true },
+            .{ .name = "minimumSignificantDigits", .type = optional_number_t, .is_optional = true },
+            .{ .name = "maximumSignificantDigits", .type = optional_number_t, .is_optional = true },
+        });
+        const resolved_options_t = if (es2020) try self.withDataMembers(es5_resolved_options_t, &.{
+            .{ .name = "compactDisplay", .type = compact_display_t, .is_optional = true },
+            .{ .name = "notation", .type = try self.intlStringLiteralUnion(&notations, false) },
+            .{ .name = "unit", .type = optional_string_t, .is_optional = true },
+            .{ .name = "unitDisplay", .type = unit_display_t, .is_optional = true },
+            .{ .name = "currencySign", .type = currency_sign_t, .is_optional = true },
+        }) else es5_resolved_options_t;
         try self.alias_display_names.put(self.gpa, resolved_options_t, "ResolvedNumberFormatOptions");
         // format(value: number | bigint): string. ES2023 also takes decimal
         // text such as "1.50".
@@ -168934,12 +168983,14 @@ pub const Checker = struct {
             &.{ number_t, types.Primitive.bigint_t }) catch return error.OutOfMemory;
         const sig_format = self.interner.internSignature(&[_]TypeId{value_t}, string_t, false) catch return error.OutOfMemory;
         // formatToParts(value?): NumberFormatPart[].
-        const sig_format_to_parts = self.interner.internSignature(&[_]TypeId{value_t}, parts_t, false) catch return error.OutOfMemory;
+        const optional_value_t = try self.interner.internUnion(&.{ value_t, undefined_t });
+        const sig_format_to_parts = self.interner.internSignature(&[_]TypeId{optional_value_t}, parts_t, false) catch return error.OutOfMemory;
+        try self.recordSignatureMinArgs(sig_format_to_parts, &.{true});
         // formatRange(start, end): string — ES2023.
         const sig_format_range = self.interner.internSignature(&[_]TypeId{ value_t, value_t }, string_t, false) catch return error.OutOfMemory;
         const sig_format_range_to_parts = self.interner.internSignature(&[_]TypeId{ value_t, value_t }, parts_t, false) catch return error.OutOfMemory;
         const sig_resolved = try self.seedAnySig0(resolved_options_t);
-        const sig_supported = self.interner.internSignature(&[_]TypeId{ any_t, any_t }, string_arr, false) catch return error.OutOfMemory;
+        const sig_supported = try self.intlSupportedLocalesOf(.required);
         const instance_members = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("format") catch return error.OutOfMemory, .type = sig_format, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("formatToParts") catch return error.OutOfMemory, .type = sig_format_to_parts, .is_optional = false, .is_readonly = false, .is_method = true },
@@ -168953,7 +169004,6 @@ pub const Checker = struct {
         try self.recordSignatureMinArgs(sig_construct, &.{ true, true });
         const sig_call = self.interner.internSignature(&[_]TypeId{ any_t, options_t }, instance_t, false) catch return error.OutOfMemory;
         try self.recordSignatureMinArgs(sig_call, &.{ true, true });
-        try self.recordSignatureMinArgs(sig_supported, &.{ false, true });
         const m = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("__construct") catch return error.OutOfMemory, .type = sig_construct, .is_optional = false, .is_readonly = true, .is_method = true },
             .{ .name = self.string_interner.intern("__call") catch return error.OutOfMemory, .type = sig_call, .is_optional = false, .is_readonly = true, .is_method = true },
@@ -168965,6 +169015,20 @@ pub const Checker = struct {
             .{ .name = self.string_interner.intern("supportedLocalesOf") catch return error.OutOfMemory, .type = sig_supported, .is_optional = false, .is_readonly = false, .is_method = true },
         };
         return self.interner.internObjectType(&m) catch return error.OutOfMemory;
+    }
+
+    const DataMember = struct { name: []const u8, type: TypeId, is_optional: bool = false };
+
+    /// `base` with more writable properties.
+    fn withDataMembers(self: *Checker, base: TypeId, added: []const DataMember) CheckError!TypeId {
+        var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+        defer members.deinit(self.gpa);
+        try members.appendSlice(self.gpa, self.interner.objectMembers(base));
+        for (added) |member| {
+            const name = self.string_interner.intern(member.name) catch return error.OutOfMemory;
+            try members.append(self.gpa, .{ .name = name, .type = member.type, .is_optional = member.is_optional, .is_readonly = false, .is_method = false });
+        }
+        return self.interner.internObjectType(members.items) catch return error.OutOfMemory;
     }
 
     fn intlStringLiteralUnion(self: *Checker, values: []const []const u8, include_undefined: bool) CheckError!TypeId {
@@ -168998,7 +169062,6 @@ pub const Checker = struct {
     fn intlDateTimeFormatType(self: *Checker) CheckError!TypeId {
         const any_t = types.Primitive.any;
         const string_t = types.Primitive.string_t;
-        const string_arr = self.interner.internArrayType(self.string_interner, string_t) catch return error.OutOfMemory;
         const parts_t = try self.intlFormatPartsType(&.{
             "day",  "dayPeriod", "era",    "fractionalSecond", "hour",    "literal", "minute",
             "month", "second",   "timeZoneName", "unknown",    "weekday", "year",
@@ -169013,7 +169076,7 @@ pub const Checker = struct {
         const sig_format_range = self.interner.internSignature(&[_]TypeId{ any_t, any_t }, string_t, false) catch return error.OutOfMemory;
         const sig_format_range_to_parts = self.interner.internSignature(&[_]TypeId{ any_t, any_t }, parts_t, false) catch return error.OutOfMemory;
         const sig_resolved = try self.seedAnySig0(any_t);
-        const sig_supported = self.interner.internSignature(&[_]TypeId{ any_t, any_t }, string_arr, false) catch return error.OutOfMemory;
+        const sig_supported = try self.intlSupportedLocalesOf(.required);
         const instance_members = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("format") catch return error.OutOfMemory, .type = sig_format, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("formatToParts") catch return error.OutOfMemory, .type = sig_format_to_parts, .is_optional = false, .is_readonly = false, .is_method = true },
@@ -169027,7 +169090,6 @@ pub const Checker = struct {
         try self.recordSignatureMinArgs(sig_construct, &.{ true, true });
         const sig_call = self.interner.internSignature(&[_]TypeId{ any_t, any_t }, instance_t, false) catch return error.OutOfMemory;
         try self.recordSignatureMinArgs(sig_call, &.{ true, true });
-        try self.recordSignatureMinArgs(sig_supported, &.{ false, true });
         const m = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("__construct") catch return error.OutOfMemory, .type = sig_construct, .is_optional = false, .is_readonly = true, .is_method = true },
             .{ .name = self.string_interner.intern("__call") catch return error.OutOfMemory, .type = sig_call, .is_optional = false, .is_readonly = true, .is_method = true },
@@ -169054,14 +169116,13 @@ pub const Checker = struct {
         const any_t = types.Primitive.any;
         const string_t = types.Primitive.string_t;
         const number_t = types.Primitive.number_t;
-        const string_arr = self.interner.internArrayType(self.string_interner, string_t) catch return error.OutOfMemory;
         // select(n: number): string — returns a plural category name
         // ("one" | "other" | ...); modeled as string.
         const sig_select = self.interner.internSignature(&[_]TypeId{number_t}, string_t, false) catch return error.OutOfMemory;
         // selectRange(start, end): string — ES2023.
         const sig_select_range = self.interner.internSignature(&[_]TypeId{ number_t, number_t }, string_t, false) catch return error.OutOfMemory;
         const sig_resolved = try self.seedAnySig0(any_t);
-        const sig_supported = self.interner.internSignature(&[_]TypeId{ any_t, any_t }, string_arr, false) catch return error.OutOfMemory;
+        const sig_supported = try self.intlSupportedLocalesOf(.required);
         const m = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("select") catch return error.OutOfMemory, .type = sig_select, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("selectRange") catch return error.OutOfMemory, .type = sig_select_range, .is_optional = false, .is_readonly = false, .is_method = true },
@@ -169075,13 +169136,12 @@ pub const Checker = struct {
         const any_t = types.Primitive.any;
         const string_t = types.Primitive.string_t;
         const number_t = types.Primitive.number_t;
-        const string_arr = self.interner.internArrayType(self.string_interner, string_t) catch return error.OutOfMemory;
         const any_arr = self.interner.internArrayType(self.string_interner, any_t) catch return error.OutOfMemory;
         // format(value: number, unit: string): string
         const sig_format = self.interner.internSignature(&[_]TypeId{ number_t, string_t }, string_t, false) catch return error.OutOfMemory;
         const sig_format_to_parts = self.interner.internSignature(&[_]TypeId{ number_t, string_t }, any_arr, false) catch return error.OutOfMemory;
         const sig_resolved = try self.seedAnySig0(any_t);
-        const sig_supported = self.interner.internSignature(&[_]TypeId{ any_t, any_t }, string_arr, false) catch return error.OutOfMemory;
+        const sig_supported = try self.intlSupportedLocalesOf(.required);
         const m = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("format") catch return error.OutOfMemory, .type = sig_format, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("formatToParts") catch return error.OutOfMemory, .type = sig_format_to_parts, .is_optional = false, .is_readonly = false, .is_method = true },
@@ -169100,7 +169160,7 @@ pub const Checker = struct {
         const sig_format = self.interner.internSignature(&[_]TypeId{string_arr}, string_t, false) catch return error.OutOfMemory;
         const sig_format_to_parts = self.interner.internSignature(&[_]TypeId{string_arr}, any_arr, false) catch return error.OutOfMemory;
         const sig_resolved = try self.seedAnySig0(any_t);
-        const sig_supported = self.interner.internSignature(&[_]TypeId{ any_t, any_t }, string_arr, false) catch return error.OutOfMemory;
+        const sig_supported = try self.intlSupportedLocalesOf(.required);
         const m = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("format") catch return error.OutOfMemory, .type = sig_format, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("formatToParts") catch return error.OutOfMemory, .type = sig_format_to_parts, .is_optional = false, .is_readonly = false, .is_method = true },
@@ -169113,7 +169173,6 @@ pub const Checker = struct {
     fn intlDisplayNamesType(self: *Checker) CheckError!TypeId {
         const any_t = types.Primitive.any;
         const string_t = types.Primitive.string_t;
-        const string_arr = self.interner.internArrayType(self.string_interner, string_t) catch return error.OutOfMemory;
         const options_members = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("type") catch return error.OutOfMemory, .type = string_t, .is_optional = false, .is_readonly = false, .is_method = false },
         };
@@ -169126,8 +169185,7 @@ pub const Checker = struct {
         // call sites and a unioned literal_payload isn't wired here).
         const sig_of = self.interner.internSignature(&[_]TypeId{string_t}, string_t, false) catch return error.OutOfMemory;
         const sig_resolved = try self.seedAnySig0(any_t);
-        const sig_supported = self.interner.internSignature(&[_]TypeId{ any_t, any_t }, string_arr, false) catch return error.OutOfMemory;
-        try self.recordSignatureMinArgs(sig_supported, &.{ true, true });
+        const sig_supported = try self.intlSupportedLocalesOf(.optional);
         const m = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("__construct") catch return error.OutOfMemory, .type = sig_construct, .is_optional = false, .is_readonly = true, .is_method = true },
             .{ .name = self.string_interner.intern("of") catch return error.OutOfMemory, .type = sig_of, .is_optional = false, .is_readonly = false, .is_method = true },
@@ -169140,15 +169198,13 @@ pub const Checker = struct {
     fn intlSegmenterType(self: *Checker) CheckError!TypeId {
         const any_t = types.Primitive.any;
         const string_t = types.Primitive.string_t;
-        const string_arr = self.interner.internArrayType(self.string_interner, string_t) catch return error.OutOfMemory;
         const sig_construct = self.interner.internSignature(&[_]TypeId{ any_t, any_t }, any_t, true) catch return error.OutOfMemory;
         try self.recordSignatureMinArgs(sig_construct, &.{ true, true });
         // segment(input: string): Segments (Iterable<SegmentData>) —
         // modeled as `any` to surface `.containing(...)` / for-of access.
         const sig_segment = self.interner.internSignature(&[_]TypeId{string_t}, any_t, false) catch return error.OutOfMemory;
         const sig_resolved = try self.seedAnySig0(any_t);
-        const sig_supported = self.interner.internSignature(&[_]TypeId{ any_t, any_t }, string_arr, false) catch return error.OutOfMemory;
-        try self.recordSignatureMinArgs(sig_supported, &.{ false, true });
+        const sig_supported = try self.intlSupportedLocalesOf(.required);
         const m = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("__construct") catch return error.OutOfMemory, .type = sig_construct, .is_optional = false, .is_readonly = true, .is_method = true },
             .{ .name = self.string_interner.intern("segment") catch return error.OutOfMemory, .type = sig_segment, .is_optional = false, .is_readonly = false, .is_method = true },
@@ -339976,4 +340032,16 @@ test "checker: an underscore excuses an unused using declaration or loop variabl
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 2);
     try T.expectEqual(TsCodes.declared_but_not_read, b.base.checker.diagnostics.items[0].code);
+}
+
+test "checker: Intl methods take their optional arguments and string case methods take locales" {
+    const b = try newBoundSetup(
+        \\const locale = new Intl.Locale("en"); Intl.Collator.supportedLocalesOf("en"); Intl.PluralRules.supportedLocalesOf(locale); Intl.ListFormat.supportedLocalesOf([locale]); Intl.DisplayNames.supportedLocalesOf(); new Intl.NumberFormat().formatToParts();
+        \\const s: string = "a".toLocaleLowerCase(); "a".toLocaleUpperCase("en"); "a".toLocaleLowerCase(locale); "a".toLocaleUpperCase([locale, locale]); const { notation, unit, style, currency } = new Intl.NumberFormat("en", { notation: "compact", unit: "kilogram", style: "unit", currencySign: "accounting" }).resolvedOptions();
+        \\Intl.PluralRules.supportedLocalesOf();
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }

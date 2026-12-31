@@ -534,6 +534,7 @@ pub fn stringProto(
     const locales = try ti.internUnion(&.{ string_t, string_arr, types.Primitive.undefined_t });
     const optional_collator = try ti.internUnion(&.{ collator_options, types.Primitive.undefined_t });
     const sig_locale_compare = try ti.internSignature(&.{ string_t, locales, optional_collator }, number_t, false);
+    const sig_locale_case = try ti.internSignature(&.{locales}, string_t, false);
     // lib.es2020.string's Intl.LocalesArgument overload is library-gated:
     // Checker.stringPrototype adds it only when es2020.string is selected.
     const sig_locale_compare_simple = try ti.internSignature(&.{string_t}, number_t, false);
@@ -570,15 +571,10 @@ pub fn stringProto(
         .{ .name = try sint.intern("charCodeAt"), .type = sig_num_num, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("toUpperCase"), .type = sig_void_string, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("toLowerCase"), .type = sig_void_string, .is_optional = false, .is_readonly = false, .is_method = true },
-        // Locale-aware case variants — tsc declares them as
-        // `toLocaleUpperCase(locales?: ...): string` /
-        // `toLocaleLowerCase(locales?: ...): string`; we model the
-        // parameterless form which still satisfies the 0-arg call
-        // sites that show up in conformance fixtures. Without these,
-        // `s.toLocaleLowerCase()` on a `string` value wrongly trips
-        // TS2339. Pins `spreadObjectOrFalsy.ts:44`.
-        .{ .name = try sint.intern("toLocaleUpperCase"), .type = sig_void_string, .is_optional = false, .is_readonly = false, .is_method = true },
-        .{ .name = try sint.intern("toLocaleLowerCase"), .type = sig_void_string, .is_optional = false, .is_readonly = false, .is_method = true },
+        // `toLocaleUpperCase(locales?: string | string[]): string`. Like
+        // `localeCompare`, es2020.string adds an overload in the checker.
+        .{ .name = try sint.intern("toLocaleUpperCase"), .type = sig_locale_case, .is_optional = false, .is_readonly = false, .is_method = true },
+        .{ .name = try sint.intern("toLocaleLowerCase"), .type = sig_locale_case, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("startsWith"), .type = sig_str_pos_bool, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("endsWith"), .type = sig_str_pos_bool, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("includes"), .type = sig_str_pos_bool, .is_optional = false, .is_readonly = false, .is_method = true },
