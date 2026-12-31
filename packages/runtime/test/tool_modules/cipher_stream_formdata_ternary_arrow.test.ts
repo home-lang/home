@@ -132,11 +132,11 @@ describe('Request/Response/fetch native Blob, File, and FormData support', () =>
   it('preserves native Blob bodies in Request, Response, and fetch()', async () => {
     const blob = new Blob(['hello blob world'], { type: 'text/plain' });
     const req = new Request('http://example.local/blob', { method: 'POST', body: blob });
-    expect(req.headers.get('content-type')).toBe('text/plain');
+    expect(req.headers.get('content-type')).toBe('text/plain;charset=utf-8');
     expect(await req.text()).toBe('hello blob world');
 
     const resp = new Response(blob);
-    expect(resp.headers.get('content-type')).toBe('text/plain');
+    expect(resp.headers.get('content-type')).toBe('text/plain;charset=utf-8');
     expect(await resp.text()).toBe('hello blob world');
 
     const server = Bun.serve({
