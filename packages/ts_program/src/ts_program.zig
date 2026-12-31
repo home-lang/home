@@ -213,6 +213,23 @@ test "Program: loaded library filenames do not invent constructor declarations" 
     try expectCompilationLacksDiagnosticCode(program.files.items[globals].compilation.?, 2403);
 }
 
+test "Program: a variable repeated in one global file is compared by its checker alone" {
+    var fs = ts_resolver.VirtualFs.init(T.allocator);
+    defer fs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    const related = try program.add("/related.ts",
+        \\var call = () => 1; var call: { (): number; };
+        \\interface Shape { p: number } interface Shape { q: Shape } var shape: { p: number; q: Shape }; var shape: Shape;
+    );
+    const unrelated = try program.add("/unrelated.ts", "var other = 1; var other: string;\n");
+    try program.compileAll(.{ .no_emit = true });
+    try expectCompilationLacksDiagnosticCode(program.files.items[related].compilation.?, 2403);
+    try expectCompilationHasDiagnosticCode(program.files.items[unrelated].compilation.?, 2403);
+}
+
 test "Program: global declaration diagnostics retain ownership on allocation failure" {
     var fs = ts_resolver.VirtualFs.init(T.allocator);
     defer fs.deinit();
@@ -10002,6 +10019,9 @@ pub const Program = struct {
                             prior_declaration = current;
                             continue;
                         };
+                        // The checker of one file already compared the types it
+                        // gave both declarations.
+                        if (prior.file == f) continue;
                         const identical = if (self.globalVariableRepeatsDeclaredType(globals, prior, current))
                             true
                         else
