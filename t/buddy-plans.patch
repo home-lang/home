@@ -31,10 +31,10 @@ index 22a4ddf2..07d0861e 100644
    const child = Bun.spawn([join(resources, 'bun'), main, ...process.argv.slice(2)], {
 diff --git a/app/Desktop/prepare-pages.ts b/app/Desktop/prepare-pages.ts
 new file mode 100644
-index 00000000..099dc48c
+index 00000000..b58e840b
 --- /dev/null
 +++ b/app/Desktop/prepare-pages.ts
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,59 @@
 +import type { Command } from '@buddy/engine'
 +import { copyFileSync, mkdirSync } from 'node:fs'
 +import { join } from 'node:path'
@@ -56,7 +56,18 @@ index 00000000..099dc48c
 +const output = process.argv[2]
 +if (!output) throw new Error('Name the folder to write the pages to.')
 +
-+const pages = ['/', '/inbox', '/threads', '/issues', '/pull-requests', '/tools', '/usage', '/buddies', '/settings/about/licenses']
++/** Each address, and the view it shows. */
++const pages = {
++  '/': 'buddy',
++  '/inbox': 'buddy-inbox',
++  '/threads': 'buddy-threads',
++  '/issues': 'buddy-issues',
++  '/pull-requests': 'buddy-pull-requests',
++  '/tools': 'buddy-tools',
++  '/usage': 'buddy-usage',
++  '/buddies': 'buddy-buddies',
++  '/settings/about/licenses': 'buddy-licenses',
++}
 +const database = join(dataRoot(), 'database')
 +mkdirSync(database, { recursive: true })
 +copyFileSync(join(appRoot, 'database/template.sqlite'), join(database, 'stacks.sqlite'))
@@ -68,7 +79,7 @@ index 00000000..099dc48c
 +  await response.arrayBuffer()
 +}
 +
-+for (const page of pages) await open(page)
++for (const page of Object.keys(pages)) await open(page)
 +// The sidebar's profiles and threads bring styles of their own.
 +for (const name of ['One', 'Two']) await dispatch(name, { type: 'profile.create', name })
 +await dispatch('folder', { type: 'workspace.add', profileId: derivedId('One'), path: dataRoot() })
@@ -77,10 +88,47 @@ index 00000000..099dc48c
 +await open(`/s/${derivedId('thread')}`)
 +await open(`/?profile=${derivedId('One')}`)
 +host.stop()
-+collectPreparedPages(pageStateDirectory(dataRoot()), output)
++
++const compiled = collectPreparedPages(pageStateDirectory(dataRoot()), output)
++// stx renders a page it cannot compile in full, which works and is slow.
++const slow = Object.values(pages).filter(view => !compiled.some(plan => plan.includes(`${view}.stx"`)))
++if (slow.length) throw new Error(`stx could not compile ${slow.join(', ')}. Render them with \`debug: true\` to see why.`)
 +process.exit(0)
+diff --git a/app/Support/desktop-window.ts b/app/Support/desktop-window.ts
+index 2d62258b..d93112a7 100644
+--- a/app/Support/desktop-window.ts
++++ b/app/Support/desktop-window.ts
+@@ -86,6 +86,20 @@ function openWindow(craftBin: string, args: string[]) {
+   return { exited, close, wasInterrupted: () => interrupted }
+ }
+ 
++/**
++ * Make the window's first page while the window is still opening, so what only
++ * the first one needs is ready when the window asks. Returns whether it was
++ * made. The window makes the page itself when this could not.
++ */
++export async function prepareFirstPage(address: string, token?: string): Promise<boolean> {
++  try {
++    const page = await fetch(address, token ? { headers: { authorization: `Bearer ${token}` } } : undefined)
++    await page.arrayBuffer()
++    return page.ok
++  }
++  catch { return false }
++}
++
+ // Craft reserves this result for the configured native menu action.
+ const returnFromRemote = 42
+ 
+@@ -368,6 +382,7 @@ export async function runDesktopWindow(options: DesktopWindowOptions): Promise<n
+     // The window authenticates through a one-time token in the URL; the
+     // server swaps it for a cookie and redirects, so it does not linger.
+     window = openLocalWindow(craftBin, access ? `${landing}?token=${access.localToken}` : landing, dimensions, options.tray === true)
++    void prepareFirstPage(landing, access?.localToken)
+     let code: number
+     try {
+       code = await window.exited
 diff --git a/packages/server/package.json b/packages/server/package.json
-index 2e5e3ff6..1a92d35c 100644
+index 5e54a934..b140fbd2 100644
 --- a/packages/server/package.json
 +++ b/packages/server/package.json
 @@ -9,7 +9,9 @@
@@ -96,16 +144,16 @@ index 2e5e3ff6..1a92d35c 100644
      "@anthropic-ai/sdk": "^0.122.0",
 diff --git a/packages/server/src/prepared-pages.ts b/packages/server/src/prepared-pages.ts
 new file mode 100644
-index 00000000..52f0499b
+index 00000000..05138929
 --- /dev/null
 +++ b/packages/server/src/prepared-pages.ts
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,48 @@
 +import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 +import { join } from 'node:path'
 +
 +/**
-+ * The workspace page as the app's build compiled it. A new install fills it in
-+ * for each thread from the first one on, instead of compiling it first.
++ * Buddy's pages as the app's build compiled them. A new install fills them in
++ * from the first request on, instead of compiling each one first.
 + */
 +
 +/** What stx kept of a page: the page, the files it links, and what those were made from. */
@@ -116,16 +164,17 @@ index 00000000..52f0499b
 +/** Where stx keeps its files in a data folder. */
 +export const pageStateDirectory = (dataDir: string): string => join(dataDir, 'storage/framework/stx')
 +
-+/** Collect what a render left in `state`, for `installPreparedPages` to put back on another computer. */
-+export function collectPreparedPages(state: string, output: string): void {
++/** Collect what renders left in `state`, for `installPreparedPages` to put back on another computer. Returns the compiled pages. */
++export function collectPreparedPages(state: string, output: string): string[] {
 +  const plans = existsSync(join(state, 'page-plans')) ? readdirSync(join(state, 'page-plans')).filter(name => name.endsWith('.json')).sort() : []
 +  if (!plans.length) throw new Error('stx compiled no page.')
 +  mkdirSync(output, { recursive: true })
 +  for (const part of PARTS) {
 +    if (existsSync(join(state, part))) cpSync(join(state, part), join(output, part), { recursive: true })
 +  }
-+  const made = plans.map(name => `${name}\0${readFileSync(join(state, 'page-plans', name), 'utf8')}`).join('\0')
-+  writeFileSync(join(output, MARKER), Bun.hash(made).toString(36))
++  const compiled = plans.map(name => readFileSync(join(state, 'page-plans', name), 'utf8'))
++  writeFileSync(join(output, MARKER), Bun.hash(plans.map((name, i) => `${name}\0${compiled[i]}`).join('\0')).toString(36))
++  return compiled
 +}
 +
 +/** Put a build's pages in place, once per build. Returns whether there was anything to do. */
@@ -148,20 +197,10 @@ index 00000000..52f0499b
 +  catch { return null }
 +}
 diff --git a/packages/server/src/views.ts b/packages/server/src/views.ts
-index 68ea7c0d..018a36ff 100644
+index 6421cbca..84ed2b0c 100644
 --- a/packages/server/src/views.ts
 +++ b/packages/server/src/views.ts
-@@ -554,7 +554,8 @@ export async function renderHarnessView(props: ViewProps): Promise<string | null
-   const path = resolveView()
-   if (!path) return null
-   // Keep request data in the document and let browsers cache the shared workspace setup.
--  const html = await renderHarnessTemplate(path, props as unknown as Record<string, unknown>, { externalizePageSetup: true })
-+  // Threads differ in little of the page, so it is compiled once and filled in.
-+  const html = await renderHarnessTemplate(path, props as unknown as Record<string, unknown>, { externalizePageSetup: true, pagePlans: true })
-   const responses = props.activeSession?.turns.filter(turn => turn.response)
-   if (!responses?.length) return html
- 
-@@ -563,27 +564,42 @@ export async function renderHarnessView(props: ViewProps): Promise<string | null
+@@ -570,27 +570,42 @@ export async function renderHarnessView(props: ViewProps): Promise<string | null
    if (!cachedMarkdownRenderer) {
      cachedMarkdownRenderer = (await import('./transcript-markdown')).renderTranscriptMarkdown
    }
@@ -223,15 +262,53 @@ index 68ea7c0d..018a36ff 100644
    if (!cachedRenderer) {
      // Socket-only hosts never need the renderer. Web requests load its STX
      // subpath directly so rendering does not also load the other SDK features.
-@@ -598,6 +614,8 @@ export async function renderHarnessTemplate(path: string, props: Record<string,
+@@ -605,6 +620,8 @@ export async function renderHarnessTemplate(path: string, props: Record<string,
    }
    return cachedRenderer.renderView(path, props, {
      ...cachedRenderer.ui,
-+    pagePlans: !process.env.NO_PLANS,
-+    debug: Boolean(process.env.PLAN_DEBUG),
++    // Requests differ in little of a page, so it is compiled once and filled in.
++    pagePlans: true,
      ...options,
      stateDir: join(dataRoot(), 'storage/framework/stx'),
      buildMode: 'serve',
+diff --git a/packages/server/test/first-page.test.ts b/packages/server/test/first-page.test.ts
+new file mode 100644
+index 00000000..9c496b57
+--- /dev/null
++++ b/packages/server/test/first-page.test.ts
+@@ -0,0 +1,32 @@
++import { expect, it } from 'bun:test'
++import { mkdtempSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { prepareFirstPage } from '../../../app/Support/desktop-window'
++import { serve } from '../src/server'
++import { prepareDatabase } from './fixtures/host'
++
++it('has the first page ready before the window asks, also where it must sign in', async () => {
++  const dir = mkdtempSync(join(tmpdir(), 'first-page-'))
++  const databasePath = join(dir, 'test.sqlite')
++  prepareDatabase(databasePath)
++  const start = (remote: boolean) => serve({ port: 0, databasePath, remote, localTokenPath: join(dir, 'token') })
++  const local = await start(false)
++  try {
++    const address = `http://127.0.0.1:${local.server.port}/`
++    expect(await prepareFirstPage(address)).toBe(true)
++    expect((await fetch(address)).headers.get('x-render-cache')).toBe('hit')
++  }
++  finally { await local.stop() }
++
++  const remote = await start(true)
++  const address = `http://127.0.0.1:${remote.server.port}/`
++  try {
++    expect(await prepareFirstPage(address, 'not-the-token')).toBe(false)
++    expect(await prepareFirstPage(address, remote.access!.localToken)).toBe(true)
++  }
++  finally { await remote.stop() }
++  // A host that has gone is the window's to report.
++  expect(await prepareFirstPage(address)).toBe(false)
++  rmSync(dir, { recursive: true, force: true })
++})
 diff --git a/packages/server/test/prepared-pages.test.ts b/packages/server/test/prepared-pages.test.ts
 new file mode 100644
 index 00000000..cb8131d9
@@ -293,7 +370,7 @@ index 00000000..cb8131d9
 +  })
 +})
 diff --git a/packages/server/test/views.test.ts b/packages/server/test/views.test.ts
-index 76f7aacf..f270c73c 100644
+index 76f7aacf..fbb066fb 100644
 --- a/packages/server/test/views.test.ts
 +++ b/packages/server/test/views.test.ts
 @@ -1,6 +1,7 @@
@@ -314,7 +391,7 @@ index 76f7aacf..f270c73c 100644
  
  /**
   * A turn with every field the projection sets.
-@@ -117,6 +118,97 @@ it('renders transcript markup in threads and keeps settled responses out of clie
+@@ -117,6 +118,99 @@ it('renders transcript markup in threads and keeps settled responses out of clie
    finally { process.chdir(previousCwd) }
  })
  
@@ -370,7 +447,7 @@ index 76f7aacf..f270c73c 100644
 +    },
 +    'a question and queued messages': {
 +      state: 'awaiting-input',
-+      pendingInputs: [{ requestId: 'q', turnId: 1, outcome: 'pending', questions: [{ id: 'one', header: 'Scope', question: 'Which "parser"?', options: [{ label: 'Old', value: 'old', description: 'Keep it' }, { label: 'New', value: 'new', description: '' }] }] }],
++      pendingInputs: [{ requestId: 'q', turnId: 1, outcome: 'pending', questions: [{ id: 'one', kind: 'choice', header: 'Scope', question: 'Which "parser"?', options: [{ label: 'Old', value: 'old', description: 'Keep it' }, { label: 'New', value: 'new', description: '' }] }] }],
 +      followUps: { entries: [{ id: 'f', text: 'then run the tests' }], held: true },
 +    },
 +    'an empty thread in a worktree': { state: 'idle', turns: [], isolate: true, worktreePath: '/tmp/tree', branch: 'fix/parser' },
@@ -390,10 +467,12 @@ index 76f7aacf..f270c73c 100644
 +      pages.push(viewProps(stateWith(), { workspaceId: 10, freshDraft: true, serverUrl: 'ws://localhost/ws' }))
 +      // The build compiles the page for an install with nothing in it, and every other install fills that one in.
 +      pages.unshift(viewProps(emptyState(), { serverUrl: 'ws://localhost/ws' }))
++      // The browser module is linked in the head, from a page that is first compiled without it.
++      pages.push({ ...pages[1]!, codecUrl: '/_stx/codec.1234abcd.js' })
 +      for (const props of pages) {
 +        const values = props as unknown as Record<string, unknown>
 +        const planned = await renderHarnessTemplate(page, values, { externalizePageSetup: true, pagePlans: true, debug: true })
-+        const full = await renderHarnessTemplate(page, values, { externalizePageSetup: true, debug: true })
++        const full = await renderHarnessTemplate(page, values, { externalizePageSetup: true, pagePlans: false, debug: true })
 +        expect(visible(planned)).toBe(visible(full))
 +        // A compiled page may keep the style of a component this one does not show. It has all the others, in order.
 +        const styles: string[] = full.match(componentStyle) ?? []
@@ -449,10 +528,10 @@ index 1bfa3a68..9e13f9ed 100644
  
  <script client>
 diff --git a/resources/views/buddy-issues.stx b/resources/views/buddy-issues.stx
-index 41b432cd..db3d101a 100644
+index 41b432cd..0a11b0bd 100644
 --- a/resources/views/buddy-issues.stx
 +++ b/resources/views/buddy-issues.stx
-@@ -101,14 +101,22 @@ export const reactionAction = $props.reactionAction
+@@ -101,14 +101,23 @@ export const reactionAction = $props.reactionAction
  export const olderActivityHref = $props.olderActivityHref
  export const newerActivityHref = $props.newerActivityHref
  export const states = [{ value: 'open', name: 'Open' }, { value: 'closed', name: 'Closed' }, { value: 'all', name: 'All states' }]
@@ -466,6 +545,7 @@ index 41b432cd..db3d101a 100644
 +  repositoryKeys: repositories.map(item => item.toLowerCase()),
 +})
  </script>
++
  <script client>
  import { loadOlderAzureComments } from '../client/issue-activity'
  import { initialSavedViews, issueViews, savedViewsMenu } from '../client/saved-views'
@@ -478,7 +558,7 @@ index 41b432cd..db3d101a 100644
  const projectSearch = state('')
  const projectVisibility = derived(() => hiddenProjects().length ? hiddenProjects().length + ' hidden' : 'All shown')
  const matchingProjects = derived(() => {
-@@ -127,9 +135,9 @@ const savedViewState = state(initialSavedViews())
+@@ -127,9 +136,9 @@ const savedViewState = state(initialSavedViews())
  const listViews = savedViewsMenu({
    kind: issueViews,
    scope: () => issueScope,
@@ -491,6 +571,14 @@ index 41b432cd..db3d101a 100644
    elements: () => ({ menu: savedViewMenuRef.current, trigger: savedViewTrigger.current,
      dialog: savedViewDialog.current, nameInput: savedViewNameInput.current }),
    publish: value => savedViewState.set(value),
+@@ -223,6 +232,7 @@ function closeIssueFilters(event) {
+   issueFilterTrigger.current?.focus()
+ }
+ </script>
++
+ <main data-harness-shell data-issue-workspace class="text-neutral-900 dark:text-neutral-100">
+   <header data-issue-header>
+     <a href="{{ backHref }}" data-issue-back>
 diff --git a/resources/views/buddy-licenses.stx b/resources/views/buddy-licenses.stx
 index 4a198482..e0e2ca0a 100644
 --- a/resources/views/buddy-licenses.stx
@@ -510,7 +598,7 @@ index 4a198482..e0e2ca0a 100644
  const licenseMatches = index => searchWords().every(word => searchFields[index]?.includes(word))
  const resultCount = derived(() => searchFields.filter((_, index) => licenseMatches(index)).length)
 diff --git a/resources/views/buddy-pull-requests.stx b/resources/views/buddy-pull-requests.stx
-index 01b873bb..5c268fce 100644
+index 01b873bb..5fd3532f 100644
 --- a/resources/views/buddy-pull-requests.stx
 +++ b/resources/views/buddy-pull-requests.stx
 @@ -155,6 +155,40 @@ export const linkedPatchLabel = linkedPatch ? lineLabel(linkedPatch.start)
@@ -676,16 +764,25 @@ index 01b873bb..5c268fce 100644
    }
    listViews.mount()
    const root = prFocusRoot.current
+@@ -997,6 +1018,7 @@ function prFiltersKeydown(event) {
+   prFiltersTrigger.current?.focus()
+ }
+ </script>
++
+ <main ref="prFocusRoot" data-diff-colors="{{ initialDiffColorScheme }}" :data-diff-colors="prDiffColorScheme()" @focusin="rememberPrFocus" @keydown="focusPrArea" data-harness-shell data-pr-workspace class="h-[100dvh] w-full text-neutral-900 dark:text-neutral-100" @click="livePrSearch?.rememberNavigation($event)">
+   <header data-pr-workspace-header>
+     <a href="{{ backHref }}" data-pr-back>
 diff --git a/resources/views/buddy-threads.stx b/resources/views/buddy-threads.stx
-index 7bc5dfde..812a8a09 100644
+index 7bc5dfde..bd6ecd34 100644
 --- a/resources/views/buddy-threads.stx
 +++ b/resources/views/buddy-threads.stx
-@@ -30,12 +30,11 @@ export const filters = [
+@@ -30,12 +30,12 @@ export const filters = [
      options: [{ value: '', name: 'Any tag' }, ...tags.map(item => ({ value: item.name, name: item.name + ' (' + item.threads + ')' }))] },
    { name: 'group', label: 'Group by', value: groupBy, options: $props.groupings },
  ]
 +defineClientPayload({ attentionAsset: attentionCodecUrl, threadScope: scope, rowIds, profileIds: profiles.map(item => String(item.id)) })
  </script>
++
  <script client>
  import { initialSavedViews, savedViewsMenu, threadViews } from '../client/saved-views'
  
@@ -694,7 +791,7 @@ index 7bc5dfde..812a8a09 100644
  const selected = state([])
  const selectedLabel = derived(() => selected().length ? selected().length + ' selected' : 'Select all')
  const savedViewTitle = 'thread view'
-@@ -48,7 +47,7 @@ const listViews = savedViewsMenu({
+@@ -48,7 +48,7 @@ const listViews = savedViewsMenu({
    kind: threadViews,
    scope: () => threadScope,
    detail: '',
@@ -703,6 +800,14 @@ index 7bc5dfde..812a8a09 100644
    repositories: [],
    elements: () => ({ menu: savedViewMenuRef.current, trigger: savedViewTrigger.current,
      dialog: savedViewDialog.current, nameInput: savedViewNameInput.current }),
+@@ -69,6 +69,7 @@ function selectAll(event) {
+   selected.set(event.target.checked ? [...rowIds] : [])
+ }
+ </script>
++
+ <main data-harness-shell data-issue-workspace data-threads class="text-neutral-900 dark:text-neutral-100">
+   <header data-issue-header>
+     <a href="/?profile={{ profile }}" data-issue-back>
 diff --git a/resources/views/buddy-tools.stx b/resources/views/buddy-tools.stx
 index 867468b7..53da0ee0 100644
 --- a/resources/views/buddy-tools.stx
@@ -721,7 +826,7 @@ index 867468b7..53da0ee0 100644
  const confirmDialog = useRef('confirmDialog')
  const projects = state([])
 diff --git a/resources/views/buddy-usage.stx b/resources/views/buddy-usage.stx
-index 49b464e7..2c58a0e9 100644
+index 49b464e7..b9bb8923 100644
 --- a/resources/views/buddy-usage.stx
 +++ b/resources/views/buddy-usage.stx
 @@ -1,20 +1,22 @@
@@ -751,8 +856,17 @@ index 49b464e7..2c58a0e9 100644
  const historyError = state('')
  let limitRequest
  
+@@ -249,7 +251,7 @@ if (limitUrl) void refreshLimits()
+                 <h2 id="usage-summary" class="font-semibold text-sm">{{ view.totalLabel }}</h2>
+                 <p class="font-semibold tabular-nums {{ view.metric === 'cost' && view.unpriced === view.turns ? 'text-lg' : 'text-3xl' }}" data-usage-total>{{ view.total }}</p>
+                 @if(view.estimatedCost)
+-                  <p class="text-neutral-600 text-xs tabular-nums dark:text-neutral-300" data-usage-estimated-cost>Est. API value: {{ view.estimatedCost }}</p>
++                  <p class="tabular-nums text-neutral-600 text-xs dark:text-neutral-300" data-usage-estimated-cost>Est. API value: {{ view.estimatedCost }}</p>
+                 @endif
+                 <p class="text-neutral-600 text-xs dark:text-neutral-300">{{ view.sessions }} {{ view.sessions === 1 ? 'session' : 'sessions' }}</p>
+               </div>
 diff --git a/resources/views/buddy-workflows.stx b/resources/views/buddy-workflows.stx
-index 44464c8b..d32a3676 100644
+index 44464c8b..427f0793 100644
 --- a/resources/views/buddy-workflows.stx
 +++ b/resources/views/buddy-workflows.stx
 @@ -38,10 +38,18 @@ export const initialView = {
@@ -789,6 +903,14 @@ index 44464c8b..d32a3676 100644
  const workflowThread = derived(() => workflowThreadTabs().find(tab => tab.id === workflowThreadId()) || null)
  const workflowThreadFrame = useRef('workflowThreadFrame')
  const workflowThreadLoaded = state(false)
+@@ -142,7 +148,6 @@ useEventListener('message', (event) => {
+     && event.data === 'harness-workflow-close-transcript') closeWorkflowThreads()
+ })
+ 
+-
+ async function readWorkflowView(lifetime = workflowDocument) {
+   if (lifetime.signal.aborted || workflowRefreshPending()) return
+   workflowRefreshPending.set(true)
 diff --git a/scripts/check-macos-installer.ts b/scripts/check-macos-installer.ts
 index 62d81ae9..421739ac 100644
 --- a/scripts/check-macos-installer.ts
@@ -805,10 +927,18 @@ index 62d81ae9..421739ac 100644
    if (complaints.length) throw new Error(`The app could not build its pages:\n${complaints.join('\n').slice(0, 2000)}`)
  
 diff --git a/scripts/stage-desktop-app.ts b/scripts/stage-desktop-app.ts
-index d6bceb62..4dc151c3 100644
+index d6bceb62..64a36e57 100644
 --- a/scripts/stage-desktop-app.ts
 +++ b/scripts/stage-desktop-app.ts
-@@ -206,7 +206,7 @@ for (const directory of found) {
+@@ -14,6 +14,7 @@ import { bundleClientCodec, CLIENT_CODEC } from '../packages/server/src/client-b
+ import { bundleCodeEditor, CODE_EDITOR_BUNDLE } from '../packages/server/src/code-editor-asset'
+ import { noticeFile } from '../packages/server/src/open-source-licenses'
+ import { bundleHighlightWorker, HIGHLIGHT_WORKER } from '../packages/server/src/transcript-highlight-asset'
++import { combinePackage } from './support/combine-package'
+ 
+ interface Manifest {
+   name: string
+@@ -206,7 +207,7 @@ for (const directory of found) {
  
  const bundle = join(app, 'packages/server/bundle')
  const built = await Bun.build({
@@ -817,10 +947,17 @@ index d6bceb62..4dc151c3 100644
      .map(path => join(root, path)),
    outdir: bundle,
    target: 'bun',
-@@ -236,6 +236,18 @@ for (const [name, contents] of [[CLIENT_CODEC, await bundleClientCodec()], [HIGH
+@@ -236,6 +237,25 @@ for (const [name, contents] of [[CLIENT_CODEC, await bundleClientCodec()], [HIGH
    writeFileSync(join(bundle, name), contents)
  }
  
++// stx has a file for each of its modules, and a page needs hundreds of them.
++const stxEntries = new Set(['index'])
++for (const path of readdirSync(bundle)) {
++  for (const [, entry] of readFileSync(join(bundle, path), 'utf8').matchAll(/["']@stacksjs\/stx\/([\w./-]+)["']/g)) stxEntries.add(entry!)
++}
++const combined = await combinePackage(join(app, 'node_modules/@stacksjs/stx'), [...stxEntries], ['acorn', 'entities', 'eslint-scope', 'esrecurse', 'estraverse'])
++
 +// The first page a new install opens is as quick as the ones after it. The home
 +// and data folders are scratch ones, so nothing of this computer gets into a page.
 +const pages = join(output, 'pages')
@@ -836,3 +973,125 @@ index d6bceb62..4dc151c3 100644
  writeFileSync(join(output, 'bun'), `#!/bin/sh
  # Run the app's own executable as Bun.
  BUN_BE_BUN=1 exec "$(dirname "$0")/../MacOS/Buddy" --config=/dev/null --no-env-file "$@"
+@@ -252,4 +272,4 @@ exec "$resources/bun" "$resources/app/packages/server/bundle/buddy.js" "$@"
+ chmodSync(join(output, 'buddy'), 0o755)
+ 
+ const megabytes = Number(Bun.spawnSync(['du', '-sk', output]).stdout.toString().split('\t')[0]) / 1024
+-console.log(`Staged a bundle, ${whole.size} of ${found.size} packages, and ${migrations.length} migrations, ${megabytes.toFixed(0)} MB, in ${relative(process.cwd(), output)}`)
++console.log(`Staged a bundle, ${whole.size} of ${found.size} packages, ${combined} stx modules combined, and ${migrations.length} migrations, ${megabytes.toFixed(0)} MB, in ${relative(process.cwd(), output)}`)
+diff --git a/scripts/support/combine-package.ts b/scripts/support/combine-package.ts
+new file mode 100644
+index 00000000..07a212bc
+--- /dev/null
++++ b/scripts/support/combine-package.ts
+@@ -0,0 +1,65 @@
++import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { dirname, join, relative } from 'node:path'
++
++/**
++ * Put the modules of a package in `directory` that ships one file per source
++ * file into a few shared ones, in place. Opening hundreds of files is most of
++ * what loading such a package costs.
++ *
++ * `entries` are the subpaths others import, with `index` for the package
++ * itself. One build makes them all, so they share their modules' state. Every
++ * other file stays for whoever opens it by name. Packages in `inline` go in
++ * with it, and all others are still imported.
++ *
++ * @returns how many of the package's files were combined
++ */
++export async function combinePackage(directory: string, entries: string[], inline: string[] = []): Promise<number> {
++  const dist = realpathSync(join(directory, 'dist'))
++  const combined = new Set<string>()
++  const output = mkdtempSync(join(tmpdir(), 'combine-package-'))
++  try {
++    const built = await Bun.build({
++      entrypoints: entries.map((entry) => {
++        const path = [join(dist, `${entry}.js`), join(dist, entry, 'index.js')].find(existsSync)
++        if (!path) throw new Error(`${directory} has no ${entry}.`)
++        return path
++      }),
++      root: dist,
++      outdir: output,
++      target: 'bun',
++      splitting: true,
++      minify: { whitespace: true, syntax: true },
++      naming: { entry: '[dir]/[name].[ext]', chunk: 'part-[hash].[ext]' },
++      plugins: [{
++        name: 'combine-package',
++        setup(build) {
++          build.onResolve({ filter: /^(?:@[a-z]|[a-z])[^:]*$/ }, ({ path }) => {
++            const name = path.split('/').slice(0, path.startsWith('@') ? 2 : 1).join('/')
++            return inline.includes(name) ? undefined : { path, external: true }
++          })
++          build.onLoad({ filter: /\.js$/ }, ({ path }) => {
++            const place = relative(dist, path)
++            if (place.startsWith('..')) return undefined
++            combined.add(path)
++            return { contents: keepPlace(readFileSync(path, 'utf8'), place), loader: 'js' }
++          })
++        },
++      }],
++    })
++    if (!built.success) throw new AggregateError(built.logs, `${directory} could not be combined.`)
++    cpSync(output, dist, { recursive: true })
++    return combined.size
++  }
++  finally { rmSync(output, { recursive: true, force: true }) }
++}
++
++/** Shared files are in `dist` itself, so a module from a folder in it says where it was. */
++export function keepPlace(source: string, place: string): string {
++  if (dirname(place) === '.') return source
++  // A quoted `import.meta.url` is about the code of a page, not this module.
++  return source
++    .replace(/(?<![`\\])\bimport\.meta\.(?:dirname|dir)\b/g, `(import.meta.dir + ${JSON.stringify(`/${dirname(place)}`)})`)
++    .replace(/(?<![`\\])\bimport\.meta\.(?:filename|path)\b/g, `(import.meta.dir + ${JSON.stringify(`/${place}`)})`)
++    .replace(/(?<![`\\])\bimport\.meta\.url\b/g, `new URL(${JSON.stringify(`./${place}`)}, import.meta.url).href`)
++}
+diff --git a/tests/unit/combine-package.test.ts b/tests/unit/combine-package.test.ts
+new file mode 100644
+index 00000000..7be81a68
+--- /dev/null
++++ b/tests/unit/combine-package.test.ts
+@@ -0,0 +1,39 @@
++import { expect, it } from 'bun:test'
++import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { combinePackage, keepPlace } from '../../scripts/support/combine-package'
++
++it('combines a package without splitting its state or losing where its files were', async () => {
++  const root = realpathSync(mkdtempSync(join(tmpdir(), 'combine-')))
++  try {
++    const dist = join(root, 'dist')
++    mkdirSync(join(dist, 'deep'), { recursive: true })
++    writeFileSync(join(root, 'package.json'), '{ "type": "module" }')
++    writeFileSync(join(dist, 'count.js'), 'let n = 0\nexport const add = () => ++n\n')
++    writeFileSync(join(dist, 'index.js'), 'export { add } from "./count.js"\nexport { dir, url, path } from "./deep/place.js"\n')
++    writeFileSync(join(dist, 'deep/place.js'), 'export const dir = import.meta.dir, url = import.meta.url, path = import.meta.path\n')
++    writeFileSync(join(dist, 'deep/other.js'), 'export { add } from "../count.js"\nexport { join } from "node:path"\n')
++    writeFileSync(join(dist, 'unused.js'), 'export const unused = true\n')
++
++    expect(await combinePackage(root, ['index', 'deep/other'])).toBe(4)
++    const main = await import(join(dist, 'index.js'))
++    const other = await import(join(dist, 'deep/other.js'))
++    main.add()
++    expect(other.add()).toBe(2)
++    expect(other.join('a', 'b')).toBe('a/b')
++    expect(main.dir).toBe(join(dist, 'deep'))
++    expect(main.path).toBe(join(dist, 'deep/place.js'))
++    expect(main.url).toBe(Bun.pathToFileURL(join(dist, 'deep/place.js')).href)
++    expect(readdirSync(dist).some(name => name.startsWith('part-'))).toBe(true)
++    expect(existsSync(join(dist, 'unused.js'))).toBe(true)
++    await expect(combinePackage(root, ['missing'])).rejects.toThrow('has no missing')
++  }
++  finally { rmSync(root, { recursive: true, force: true }) }
++})
++
++it('leaves text about import.meta alone', () => {
++  const source = 'const hint = "move `import.meta.url` out", found = /import\\.meta\\.url/.test(page)\n'
++  expect(keepPlace(source, 'deep/a.js')).toBe(source)
++  expect(keepPlace('import.meta.dir', 'a.js')).toBe('import.meta.dir')
++})

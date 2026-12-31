@@ -2,7 +2,7 @@ name: Buddy pages
 # Scratch branch: time Buddy's current app on a trial Home build and on Bun. Never merged.
 on:
   push:
-    branches: [try/buddy-pages]
+    branches: [try/buddy-pages-one]
 permissions:
   contents: read
   actions: read
@@ -32,22 +32,26 @@ jobs:
           mkdir "$RUNNER_TEMP/css"; curl -sSfL https://registry.npmjs.org/@stacksjs/ts-css/-/ts-css-0.3.36.tgz | tar xz -C "$RUNNER_TEMP/css"; rm -rf $M/ts-css/dist; cp -R "$RUNNER_TEMP/css/package/dist" $M/ts-css/dist; cp "$RUNNER_TEMP/css/package/package.json" $M/ts-css/package.json
           ls $M/ts-css/package.json && grep '"version"' $M/ts-css/package.json $M/stx/package.json
           sed -i '' "/rmSync(join(bundle, 'prepare-pages.js'))/d" scripts/stage-desktop-app.ts
-          HARNESS_RUNTIME=bun BUDDY_RUNTIME=bun bun --config=/dev/null scripts/stage-desktop-app.ts
-          mkdir -p "$RUNNER_TEMP/app/Resources" "$RUNNER_TEMP/out"; cp -R storage/framework/desktop-app/* "$RUNNER_TEMP/app/Resources/"
+          export HARNESS_RUNTIME=bun BUDDY_RUNTIME=bun; mkdir -p "$RUNNER_TEMP/app/Resources" "$RUNNER_TEMP/many/Resources" "$RUNNER_TEMP/out"
+          bun --config=/dev/null scripts/stage-desktop-app.ts; cp -R storage/framework/desktop-app/* "$RUNNER_TEMP/app/Resources/"
+          sed -i '' "s/^const combined = await combinePackage.*/const combined = 0/" scripts/stage-desktop-app.ts
+          bun --config=/dev/null scripts/stage-desktop-app.ts; cp -R storage/framework/desktop-app/* "$RUNNER_TEMP/many/Resources/"
           APP=$RUNNER_TEMP/app/Resources/app; echo "APP=$APP" >> "$GITHUB_ENV"
           printf '#!/bin/sh\nexec sleep 600 > /dev/null 2>&1 < /dev/null\n' > "$RUNNER_TEMP/window"; chmod +x "$RUNNER_TEMP/window"
       - name: Prepare the page on Home
         run: |
           cd "$APP"; mkdir -p $RUNNER_TEMP/prep; export HOME=$RUNNER_TEMP/prep HOME_BE_TOOL=1 BUDDY_DATA_DIR=$RUNNER_TEMP/prep HARNESS_DATA_DIR=$RUNNER_TEMP/prep
           time "$NEW" --config=/dev/null --no-env-file packages/server/bundle/prepare-pages.js "$RUNNER_TEMP/pages-home" 2>&1 | tail -5
+          (cd "$RUNNER_TEMP/many/Resources/app"; mkdir "$RUNNER_TEMP/prep2"; HOME=$RUNNER_TEMP/prep2 BUDDY_DATA_DIR=$RUNNER_TEMP/prep2 HARNESS_DATA_DIR=$RUNNER_TEMP/prep2 "$NEW" --config=/dev/null --no-env-file packages/server/bundle/prepare-pages.js "$RUNNER_TEMP/pages-many" 2>&1 | tail -5)
           cp -R storage/pages "$RUNNER_TEMP/pages-bun"; ls -la "$RUNNER_TEMP"/pages-*/page-plans; cp -R "$RUNNER_TEMP"/pages-* "$RUNNER_TEMP/out/"
       - name: Time
         if: matrix.part == 'time'
         run: |
           export HOME_BE_TOOL=1 TURNS=2 ALL=1
-          for n in 1 2 3; do
+          for n in 1 2; do
             PAGES_FROM=$RUNNER_TEMP/pages-bun SAVE="$RUNNER_TEMP/out/bun$n" t/pages.sh bun$n 491$n cold "$(which bun)" --config=/dev/null --no-env-file
             PAGES_FROM=$RUNNER_TEMP/pages-home SAVE="$RUNNER_TEMP/out/home$n" t/pages.sh home$n 492$n cold "$NEW" --config=/dev/null --no-env-file
+            APP=$RUNNER_TEMP/many/Resources/app PAGES_FROM=$RUNNER_TEMP/pages-many t/pages.sh many$n 493$n cold "$NEW" --config=/dev/null --no-env-file
           done
       - name: Profile
         if: matrix.part == 'profile'
