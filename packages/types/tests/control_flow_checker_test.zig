@@ -1101,3 +1101,23 @@ test "size builtins return u64 and type tests return bool" {
     }
     try std.testing.expect(!try checkSource("fn size(): u8 { return @sizeOf([16]u8) }"));
 }
+
+test "checker resolves enclosing variables inside a catch clause" {
+    try std.testing.expect(try checkSource(
+        \\fn run() {
+        \\    let x = 1
+        \\    try {
+        \\    } catch (e) {
+        \\        let y = x
+        \\    }
+        \\}
+    ));
+    try std.testing.expect(try checkSourceErrorContains(
+        \\fn run() {
+        \\    try {
+        \\    } catch (e) {
+        \\        let y = missing
+        \\    }
+        \\}
+    , "Undefined variable"));
+}
