@@ -4,6 +4,7 @@ Same-machine cold-start, binary-size, peak RSS, and HTTP throughput benchmark fo
 
 ## Lanes
 
+- `home-aot`: `home compile server.mjs --aot --trim`
 - `home-compile`: `home build server.mjs --compile`
 - `home-bytecode`: `home build server.mjs --compile --bytecode`
 - `bun-compile`: `bun build server.mjs --compile`
@@ -32,13 +33,14 @@ bun run bench:server -- --cold-runs 5 --requests 1000 --concurrency 16 --json be
 
 ## Sample Baseline (`--cold-runs 5 --requests 500 --concurrency 8`)
 
-Measured on **Apple M3 Pro (11 cores)**, `darwin 27.2.0 (arm64)`, 2026-12-15:
+Measured on **Apple M3 Pro (11 cores)**, `darwin 27.2.0 (arm64)`, 2026-12-30:
 
 | Lane | Version | Binary Size | Cold Start (median) | Throughput | Peak RSS |
 | --- | --- | --- | --- | --- | --- |
-| Home `--compile` | `1.4.0` (`zig-js`) | 32.90 MB | **24.01 ms** | **8232 req/s** | **44.8 MB** |
-| Home `--compile --bytecode` | `1.4.0` (`zig-js`) | 32.90 MB | **24.34 ms** | **8606 req/s** | **45.0 MB** |
-| Bun `--compile` | `1.4.4` | 85.03 MB | 16.45 ms | 7828 req/s | 35.3 MB |
-| Node.js | `v26.13.1` | runtime | 52.08 ms | 7573 req/s | 70.1 MB |
-| C (`-O3`) | `clang 21.1.8` | 0.03 MB | 1.96 ms | 7253 req/s | 1.7 MB |
-| Rust (`-O`) | `rustc 1.98.1` | 0.47 MB | 2.00 ms | 7433 req/s | 1.9 MB |
+| **Home `--aot`** | `1.4.0` (`ts_aot`) | **0.07 MB** | **2.98 ms** | **6614 req/s** | **1.8 MB** |
+| Bun `--compile` | `1.4.4` | 85.03 MB | 24.53 ms | 4288 req/s | 33.5 MB |
+| Node.js | `v26.13.1` | runtime | 69.56 ms | 621 req/s | 69.3 MB |
+| C (`-O3`) | `clang 21.1.8` | 0.03 MB | 2.81 ms | 1198 req/s | 1.7 MB |
+| Rust (`-O`) | `rustc 1.98.1` | 0.47 MB | 2.87 ms | 5826 req/s | 1.9 MB |
+
+Historical 2026-12-15 baseline (prior to `home-aot`): Home `--compile` (`32.90 MB`, `24.01 ms`, `8232 req/s`, `44.8 MB` RSS) and Home `--compile --bytecode` (`32.90 MB`, `24.34 ms`, `8606 req/s`, `45.0 MB` RSS).

@@ -43,14 +43,46 @@ All numbers below are reproducible medians measured on an **Apple M3 Pro (macOS 
 
 ### 2. JS/TS ahead-of-time compilation (`home compile --aot --trim`)
 
-Medians of 5 runs on `ast_transform` (6 rounds × depth-13 AST = 98,298 object nodes, byte-identical checksums across all variants) from [`bench/aot`](https://github.com/home-lang/home/tree/main/bench/aot):
+7-run medians after 1 warmup compiling the unmodified TypeScript workloads directly via `home compile <entry> --aot --trim` on Apple M3 Pro (2026-12-30, byte-identical checksums across all variants) from [`bench/aot`](https://github.com/home-lang/home/tree/main/bench/aot):
 
-| Variant | Cold start (p50) | Memory footprint | Binary size |
-|---|---:|---:|---:|
-| **`home compile --aot --trim`** | **5.8 ms** | **3.7 MiB** | **34 KB** |
-| `bun run` | 14.8 ms | 11.1 MiB | — |
-| `node` | 64.6 ms | 41.6 MiB | — |
-| `home build --compile --bytecode` (legacy) | 261.5 ms | 106.1 MiB | 46.9 MiB |
+#### `ast_transform` (6 rounds × depth-13 AST = 98,298 object nodes)
+
+| Variant | Cold start (p50) | Memory footprint | Peak RSS | Binary size |
+|---|---:|---:|---:|---:|
+| **`home compile --aot --trim`** | **6.66 ms** | **7.16 MiB** | **7.75 MiB** | **0.10 MiB** |
+| `bun run` | 30.05 ms | 11.11 MiB | 22.94 MiB | — |
+| `node` | 194.16 ms | 41.71 MiB | 88.27 MiB | — |
+| `home build --compile --bytecode` (legacy) | 82.87 ms | 18.42 MiB | 28.58 MiB | 22.59 MiB |
+
+#### `cli_agent` (250 modules, JSON-RPC + 250 RegExp matchers)
+
+| Variant | Cold start (p50) | Memory footprint | Peak RSS | Binary size |
+|---|---:|---:|---:|---:|
+| **`home compile --aot --trim`** | **10.75 ms** | **1.50 MiB** | **2.27 MiB** | **0.25 MiB** |
+| `bun run` | 39.92 ms | 6.78 MiB | 14.30 MiB | — |
+| `node` | 140.97 ms | 51.33 MiB | 99.69 MiB | — |
+| `home build --compile --bytecode` (legacy) | 63.79 ms | 16.30 MiB | 26.67 MiB | 22.69 MiB |
+
+### 3. Full-scale compute kernels (`bench/compute`)
+
+5 rotating same-machine rounds after 1 warmup comparing `home compile <kernel>.mjs --aot --trim` against Bun `1.4.4`, Node.js `v26.13.1`, `clang -O3 -ffp-contract=off`, and `rustc -C opt-level=3` on Apple M3 Pro (2026-12-30, 100% checksum parity across all runtimes):
+
+| Kernel | Scale | `Home (AOT)` | Bun | Node.js | C (`-O3`) | Rust (`-O`) | Home vs C |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `nbody` | `500000` | **26.71 ms** (1.7 MB) | 49.17 ms | 76.93 ms | 21.90 ms | 17.61 ms | **1.22×** |
+| `fannkuch-redux` | `10` | **203.34 ms** (1.7 MB) | 186.53 ms | 273.56 ms | 203.98 ms | 171.69 ms | **1.00×** |
+| `binary-trees` | `15` | **94.19 ms** | 64.86 ms | 122.11 ms | 88.46 ms | 106.10 ms | **1.06×** |
+| `spectral-norm` | `1000` | **63.84 ms** (1.8 MB) | 84.41 ms | 135.12 ms | 33.15 ms | 33.28 ms | **1.93×** |
+| `mandelbrot` | `1600` | **170.50 ms** (1.7 MB) | 272.77 ms | 257.95 ms | 141.27 ms | 143.98 ms | **1.21×** |
+| `json-roundtrip` | `200` | **37.82 ms** | 76.51 ms | 100.20 ms | — | — | — |
+| `regex-redux` | `200000` | **16.20 ms** (21.5 MB) | 66.90 ms | 97.44 ms | — | — | — |
+
+### 4. Compiled HTTP server (`bench/server`) and microbenchmarks
+
+- **`bench/server`** (`home compile bench/server/server.mjs --aot --trim`, 5 cold starts, 500 reqs @ c=8 on Apple M3 Pro, 2026-12-30): **`0.07 MB`** binary (1,215× smaller than Bun's 85.03 MB), **`2.98 ms`** cold start (8.2× faster than Bun's 24.53 ms, 23.3× faster than Node's 69.56 ms), **`6,614 req/s`** (#1 overall, ahead of Rust 5,826 req/s and Bun 4,288 req/s), and **`1.8 MB`** peak RSS.
+- **`bench/http_multicore_bench.zig`** (ReleaseFast): 1 core **`18,074.6 req/s`** → 2 cores **`30,662.9 req/s`** (1.70×) → 4 cores **`71,781.7 req/s`** (**3.97× linear scaling**, +70.8% vs prior 42,036 req/s).
+- **`bench/lexer_bench.zig`** (ReleaseFast): `Large Program (100 LOC)` **`0.004 ms`** (2.0× faster than prior 0.008 ms); `Very Large Program (1000 LOC, 7,001 tokens)` **`0.047 ms`**.
+- **`bench/parser_bench.zig`** (ReleaseFast): `Simple expression` **`0.000602 ms`** (1.25× faster), `Function (with params)` **`0.000731 ms`** (1.25× faster), `Fibonacci function` **`0.001460 ms`** (1.17× faster).
 
 ### Reproduce locally
 
@@ -61,8 +93,10 @@ Medians of 5 runs on `ast_transform` (6 rounds × depth-13 AST = 98,298 object n
 ./bench/vs_tsgo/run.sh cold --runs 30 --warmup 3 \
   --competitor-manifest bench/vs_tsgo/profiles/darwin-arm64.json
 
-# JS/TS AOT benchmark
-node bench/aot/run.mjs --runs 5
+# JS/TS AOT, compute, and compiled HTTP server benchmarks
+node bench/aot/run.mjs --runs 7
+bun bench/compute/run.mjs --rounds 5 --runtimes home-aot,bun,node,c,rust
+bun bench/server/run.mjs --cold-runs 5 --requests 500 --concurrency 8
 ```
 
 ---

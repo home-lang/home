@@ -110,16 +110,14 @@ Across all 20 workloads, Home is faster than native `tsc` 7.1.1-rc on **20 of 20
 
 ### JS/TS ahead-of-time compilation (`home compile --aot --trim`)
 
-5-run medians on `ast_transform` (6 rounds × depth-13 AST, 98,298 object nodes, byte-identical checksums across all variants) from [`bench/aot`](bench/aot/README.md):
+7-run medians compiling unmodified TypeScript directly via `home compile --aot --trim` (byte-identical checksums across all variants) from [`bench/aot`](bench/aot/README.md):
 
-| Variant | Cold start (p50) | Memory footprint | Binary size |
-|---|---:|---:|---:|
-| **`home compile --aot --trim`** | **5.7 ms** | **3.7 MiB** | **34 KB** |
-| `bun run` | 16.2 ms | 11.3 MiB | — |
-| `node` | 67.1 ms | 41.8 MiB | — |
-| `home build --compile --bytecode` (legacy) | 108.6 ms | 73.9 MiB | 32.9 MiB |
+| Workload | `home compile --aot --trim` | `bun run` | `node` | AOT binary |
+|---|---:|---:|---:|---:|
+| **`ast_transform`** (98,298 nodes) | **6.66 ms** (7.75 MiB RSS) | 30.05 ms (22.94 MiB) | 194.16 ms (88.27 MiB) | **0.10 MiB** |
+| **`cli_agent`** (250 modules) | **10.75 ms** (2.27 MiB RSS) | 39.92 ms (14.30 MiB) | 140.97 ms (99.69 MiB) | **0.25 MiB** |
 
-Compared to legacy bytecode bundles, AOT cuts cold start by 19× (p50 **5.65 ms**, p95 **5.93 ms**), memory footprint by 95%, and binary size by 99.9%. Compiled HTTP server (**24.0 ms** cold start, **8,232–8,606 req/s**, **44.8 MB** peak RSS) and compute kernel suites are tracked separately in [`bench/server`](bench/server/README.md) and [`bench/compute`](bench/compute/README.md).
+Compared to legacy bytecode bundles, AOT cuts cold start by 6–12×, RSS by 73–91%, and binary size by >99%. Compiled AOT HTTP server (**2.98 ms** cold start, **6,614 req/s**, **0.07 MB** binary, **1.8 MB** peak RSS) and full-scale compute kernel suites (7/7 wins over Node, up to **4.13×** faster than Bun, **1.00–1.22×** of `clang -O3` C) are tracked in [`bench/server`](bench/server/README.md) and [`bench/compute`](bench/compute/README.md).
 
 ## Features
 
