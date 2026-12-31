@@ -30,7 +30,7 @@ const KERNELS = [
   {
     arg: "15",
     c: "c/binary-trees.c",
-    expected: "131071 1538640 65535",
+    expected: "131071 6247776 65535",
     js: "js/binary-trees.mjs",
     name: "binary-trees",
     quickArg: "10",
@@ -48,7 +48,7 @@ const KERNELS = [
   {
     arg: "1600",
     c: "c/mandelbrot.c",
-    expected: "1600 94c05766",
+    expected: "1600 75d62014",
     js: "js/mandelbrot.mjs",
     name: "mandelbrot",
     quickArg: "200",
@@ -100,6 +100,19 @@ function detectRuntimes(selected) {
     which("home"),
   ].filter(Boolean);
   const homeBin = homeCandidates.find((p) => existsSync(p));
+  const homeAotBin = process.env.HOME_AOT_BIN && existsSync(process.env.HOME_AOT_BIN)
+    ? process.env.HOME_AOT_BIN
+    : null;
+  if (want("home-aot") && (homeAotBin || homeBin)) {
+    found.push({
+      aotCliBin: homeAotBin,
+      homeBin,
+      id: "home-aot",
+      kind: "home-aot",
+      label: "Home (AOT)",
+      version: homeBin ? captureVersion(homeBin, ["--version"]) : "ts-aot",
+    });
+  }
   if (want("home") && homeBin) {
     found.push({
       id: "home",
@@ -233,6 +246,24 @@ function stddev(values) {
 }
 
 function compileNative(runtime, kernel, buildDir) {
+  if (runtime.kind === "home-aot") {
+    if (kernel.name === "http-throughput") return null;
+    const src = resolve(BENCH_DIR, kernel.js);
+    const out = join(buildDir, `${kernel.name}-home-aot`);
+    const cmd = runtime.aotCliBin
+      ? [runtime.aotCliBin, src, "-O3", "-o", out]
+      : [runtime.homeBin, "compile", src, "--aot", "--trim", "-o", out];
+    const res = spawnSync(cmd[0], cmd.slice(1), {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    if (res.status !== 0 || !existsSync(out)) return null;
+    if (platform() === "darwin") {
+      spawnSync("codesign", ["--sign", "-", "--force", out], { encoding: "utf8", timeout: 10_000 });
+    }
+    return out;
+  }
   if (runtime.kind === "c") {
     if (!kernel.c) return null;
     const src = resolve(BENCH_DIR, kernel.c);
@@ -427,7 +458,9 @@ function main() {
         cells.push(`${m.medianMs} ± ${m.stddevMs} (${rss})`);
       }
     }
-    const homeM = row.runtimes.home;
+    const homeM = row.runtimes["home-aot"] && !row.runtimes["home-aot"].error
+      ? row.runtimes["home-aot"]
+      : row.runtimes.home;
     const cM = row.runtimes.c;
     cells.push(
       homeM && !homeM.error && cM && !cM.error

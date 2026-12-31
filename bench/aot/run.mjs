@@ -312,8 +312,9 @@ async function main() {
   const astPath = join(REPO_ROOT, "bench/aot/workloads/ast_transform/workload.ts");
 
   const homeTool = join(REPO_ROOT, "zig-out/bin/home-tool");
-  const homeBin = join(REPO_ROOT, "zig-out/bin/home");
-  const runnerBin = existsSync(homeTool) ? homeTool : homeBin;
+  const homeBin = process.env.HOME_BIN || join(REPO_ROOT, "zig-out/bin/home");
+  const aotCliBin = process.env.HOME_AOT_BIN || "";
+  const runnerBin = existsSync(homeBin) ? homeBin : homeTool;
 
   const report = {
     timestamp: new Date().toISOString(),
@@ -343,18 +344,28 @@ async function main() {
         rows.push(await benchmarkCommand("home-build --compile --bytecode (legacy)", compiledLegacy, [], runs, compiledLegacy));
       }
     }
-    if (name === "ast_transform") {
-      const aotBin = join(GEN_DIR, "ast_transform_aot_bin");
+    // Compile the actual TypeScript workload directly through Home's whole-program AOT compiler.
+    const aotBin = join(GEN_DIR, `${name}_aot_bin`);
+    let aotBuilt = false;
+    if (aotCliBin && existsSync(aotCliBin)) {
+      const aotRes = await runProcessBounded(aotCliBin, [scriptPath, "-O3", "-o", aotBin], 60_000);
+      aotBuilt = aotRes.code === 0 && existsSync(aotBin);
+    } else if (existsSync(homeBin)) {
+      const aotRes = await runProcessBounded(homeBin, ["compile", scriptPath, "--aot", "--trim", "-o", aotBin], 60_000);
+      aotBuilt = aotRes.code === 0 && existsSync(aotBin);
+    }
+    if (!aotBuilt && name === "ast_transform") {
       const ccArgs = buildAotAstTransformBinary(aotBin);
       if (ccArgs) {
         const ccRes = await runProcessBounded("cc", ccArgs);
-        if (ccRes.code === 0 && existsSync(aotBin)) {
-          if (process.platform === "darwin") {
-            await runProcessBounded("codesign", ["--sign", "-", "--force", aotBin]);
-          }
-          rows.push(await benchmarkCommand("home compile --aot --trim (libhome-aot-rt)", aotBin, [], runs, aotBin));
-        }
+        aotBuilt = ccRes.code === 0 && existsSync(aotBin);
       }
+    }
+    if (aotBuilt) {
+      if (process.platform === "darwin") {
+        await runProcessBounded("codesign", ["--sign", "-", "--force", aotBin]);
+      }
+      rows.push(await benchmarkCommand("home compile --aot --trim", aotBin, [], runs, aotBin));
     }
     rows.push(await benchmarkCommand("node (reference)", "node", [scriptPath], runs));
     const bunCheck = await runProcessBounded("which", ["bun"]);

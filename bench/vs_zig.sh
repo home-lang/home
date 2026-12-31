@@ -7,7 +7,7 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
-ZIG="$PROJECT_ROOT/pantry/.bin/zig"
+ZIG="${ZIG:-$PROJECT_ROOT/pantry/.bin/zig}"
 
 echo "🏃 Home vs Zig Benchmark Suite"
 echo "================================"

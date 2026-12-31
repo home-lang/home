@@ -180,6 +180,40 @@ function prepareLanes(buildDir, selected) {
     which("home"),
   ].filter((p) => p && existsSync(p));
   const homeBin = homeCandidates[0];
+  const homeAotBin = process.env.HOME_AOT_BIN && existsSync(process.env.HOME_AOT_BIN)
+    ? process.env.HOME_AOT_BIN
+    : null;
+
+  if (want("home-aot") && (homeAotBin || homeBin)) {
+    const out = join(buildDir, "server-home-aot");
+    const cmd = homeAotBin
+      ? [homeAotBin, jsServer, "-O3", "-o", out]
+      : [homeBin, "compile", jsServer, "--aot", "--trim", "-o", out];
+    const res = spawnSync(cmd[0], cmd.slice(1), {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    if (res.status === 0 && existsSync(out)) {
+      if (platform() === "darwin") {
+        spawnSync("codesign", ["--sign", "-", "--force", out], { encoding: "utf8", timeout: 10_000 });
+      }
+      lanes.push({
+        binarySizeBytes: statSync(out).size,
+        cmd: [out],
+        id: "home-aot",
+        label: "Home --aot",
+        version: homeBin ? captureVersion(homeBin, ["--version"]) : "ts-aot",
+      });
+    } else {
+      lanes.push({
+        error: (res.stderr || res.stdout || `exit ${res.status}`).trim().split("\n")[0],
+        id: "home-aot",
+        label: "Home --aot",
+        version: homeBin ? captureVersion(homeBin, ["--version"]) : "ts-aot",
+      });
+    }
+  }
 
   if (want("home-compile") && homeBin) {
     const out = join(buildDir, "server-home");
