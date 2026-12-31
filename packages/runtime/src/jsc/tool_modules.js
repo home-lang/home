@@ -443,7 +443,7 @@
           if (request === 'stream/iter') {
             throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
           }
-          throw moduleError('MODULE_NOT_FOUND', `Cannot find package '${request}' from '${parentPath(parent)}'`);
+          throw moduleError('MODULE_NOT_FOUND', `Cannot find ${missingKind(request)} '${request}' from '${parentPath(parent)}'`);
         }
         throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
       }
@@ -587,6 +587,10 @@
     }
     return `file://${path.split('/').map(encodeFileURLSegment).join('/')}`;
   }
+  // Bun calls a missing bare name a package only without a scope or subpath.
+  function missingKind(request) {
+    return request.includes('/') ? 'module' : 'package';
+  }
   function makeRequire(module) {
     function localRequire(request) {
       return module.require(request);
@@ -596,14 +600,14 @@
         return Module._resolveFilename(moduleId(request, 'request'), module, false, options);
       } catch (err) {
         if (isCompatMode() && err && err.code === 'ERR_UNKNOWN_BUILTIN_MODULE') {
-          throw moduleError('MODULE_NOT_FOUND', `Cannot find package '${request}' from '${parentPath(module)}'`);
+          throw moduleError('MODULE_NOT_FOUND', `Cannot find ${missingKind(request)} '${request}' from '${parentPath(module)}'`);
         }
         if (isCompatMode() && err && err.code === 'MODULE_NOT_FOUND' && typeof request === 'string') {
           const isRelOrAbs = pathApi.isAbsolute(request) || request === '.' || request === '..' ||
             request.startsWith('./') || request.startsWith('../') ||
             (isWindows && (request.startsWith('.\\') || request.startsWith('..\\')));
           if (!isRelOrAbs && !request.startsWith('node:')) {
-            throw moduleError('MODULE_NOT_FOUND', `Cannot find package '${request}' from '${parentPath(module)}'`);
+            throw moduleError('MODULE_NOT_FOUND', `Cannot find ${missingKind(request)} '${request}' from '${parentPath(module)}'`);
           }
         }
         throw err;
@@ -745,10 +749,9 @@
     }
     const resolved = resolveNative(specifier, parentPath || '', true, importMode);
     if (resolved === null) {
-      // Bun says "package" only for a bare name without a subpath or scope.
-      const isBarePackage = isCompatMode() && !isPathRequest(specifier) && specifier !== '.' && specifier !== '..' && !specifier.includes('/');
+      const kind = isCompatMode() && !isPathRequest(specifier) && specifier !== '.' && specifier !== '..' ? missingKind(specifier) : 'module';
       throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND',
-        `Cannot find ${isBarePackage ? 'package' : 'module'} '${specifier}' from '${parentPath || ''}'`);
+        `Cannot find ${kind} '${specifier}' from '${parentPath || ''}'`);
     }
     const suffix = urlSuffix || '';
     const preserveThis = isMainEntry ? isPreserveSymlinksMain() : isPreserveSymlinks();

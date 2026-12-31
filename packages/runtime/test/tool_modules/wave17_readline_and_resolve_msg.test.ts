@@ -104,7 +104,8 @@ describe('module-not-found diagnostic wording', () => {
     }
     expect(resolveErr).toBeTruthy()
     expect(resolveErr.code).toBe('MODULE_NOT_FOUND')
-    expect(String(resolveErr.message)).toContain(`Cannot find package '${missing}'`)
+    expect(String(resolveErr.message)).toContain(`Cannot find module '${missing}'`)
+    expect(() => req.resolve('no-such-pkg-home-wave17')).toThrow("Cannot find package 'no-such-pkg-home-wave17'")
 
     let metaErr: any = null
     try {
