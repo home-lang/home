@@ -3096,3 +3096,27 @@ test "Scanner: postfix non-null bang before slash scans as division while prefix
         try t.expectEqual(@as(usize, 3), regex_count);
     }
 }
+
+test "Scanner: contextual and type keywords before slash scan as division" {
+    const cases = [_][]const u8{
+        "export function f(number) { return [number/100, 1/2]; }",
+        "export function f(string, boolean, type, any) { return string/2 + boolean/2 + type/2 + any/2; }",
+        "export function f(unknown, never, object, symbol, bigint) { return unknown/2 + never/2 + object/2 + symbol/2 + bigint/2; }",
+        "export function f(from, get, set, module, namespace, readonly) { return from/2 + get/2 + set/2 + module/2 + namespace/2 + readonly/2; }",
+    };
+    for (cases) |src| {
+        var s = Scanner.init(t.allocator, src);
+        defer s.deinit(t.allocator);
+        var toks = try s.tokenize(t.allocator);
+        defer toks.deinit(t.allocator);
+        for (toks.items) |tok| {
+            try t.expect(tok.kind != .regex_literal);
+        }
+    }
+    try t.expect(!Scanner.slashStartsRegex(.kw_number));
+    try t.expect(!Scanner.slashStartsRegex(.kw_string));
+    try t.expect(!Scanner.slashStartsRegex(.kw_type));
+    try t.expect(Scanner.slashStartsRegex(.kw_return));
+    try t.expect(Scanner.slashStartsRegex(.kw_of));
+    try t.expect(Scanner.slashStartsRegex(.kw_await));
+}

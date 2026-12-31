@@ -272,6 +272,13 @@ fn resolvePackageImport(allocator: std.mem.Allocator, specifier: []const u8, par
 
 const PackageExport = union(enum) { absent, path: []u8 };
 
+fn hasBunCondition(conditions: []const []const u8) bool {
+    for (conditions) |cond| {
+        if (std.mem.eql(u8, cond, "bun")) return true;
+    }
+    return false;
+}
+
 fn packageExport(allocator: std.mem.Allocator, directory: []const u8, subpath: []const u8, mode: package_exports.Mode, conditions: []const []const u8, self_name: ?[]const u8) !PackageExport {
     const package_path = try std.fs.path.join(allocator, &.{ directory, "package.json" });
     defer allocator.free(package_path);
@@ -296,8 +303,14 @@ fn packageExport(allocator: std.mem.Allocator, directory: []const u8, subpath: [
     const target = try std.fs.path.join(allocator, &.{ directory, relative });
     defer allocator.free(target);
     // Exports selects an exact file, never extension/index/array fallbacks
-    // chosen by filesystem existence. A missing selected target stays failed.
-    return .{ .path = resolvedFile(allocator, target) orelse return error.ExportedFileNotFound };
+    // chosen by filesystem existence. A missing selected target stays failed,
+    // except Bun-compat `<pkg>/package.json` when a wildcard export (like
+    // `"./*": "./dist/*.js"`) expands to a missing file rather than blocking it.
+    if (resolvedFile(allocator, target)) |resolved| return .{ .path = resolved };
+    if (hasBunCondition(conditions) and std.mem.eql(u8, subpath, "./package.json")) {
+        if (resolvedFile(allocator, package_path)) |manifest| return .{ .path = manifest };
+    }
+    return error.ExportedFileNotFound;
 }
 
 fn resolvePackage(allocator: std.mem.Allocator, specifier: []const u8, parent_dir: []const u8, mode: package_exports.Mode, conditions: []const []const u8) !?[]u8 {
@@ -538,7 +551,8 @@ fn resolveModuleNative(
     const object = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
     setProperty(c, object, "path", stringValue(c, path));
     setProperty(c, object, "source", stringValue(c, emitted));
-    setProperty(c, object, "originalSource", stringValue(c, source));
+    // Disk modules load originalSource lazily on stack-excerpt formatting in
+    // tool_inspect.js instead of pinning every loaded file's raw text in the JS heap.
     if (source_map) |sm| setProperty(c, object, "sourceMap", stringValue(c, sm));
     if (meta_binding) |name| setProperty(c, object, "metaBinding", stringValue(c, name));
     if (module_binding) |name| setProperty(c, object, "moduleBinding", stringValue(c, name));

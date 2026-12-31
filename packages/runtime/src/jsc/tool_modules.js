@@ -555,16 +555,37 @@
     Object.defineProperty(namespace, 'default', { enumerable: true, value: value });
     return namespace;
   };
+  function encodeFileURLSegment(part) {
+    let out = '';
+    for (let i = 0; i < part.length; i++) {
+      const ch = part[i];
+      const code = part.charCodeAt(i);
+      if (code > 0x7e) {
+        // Preserve surrogate pairs cleanly through encodeURIComponent.
+        if (code >= 0xd800 && code <= 0xdbff && i + 1 < part.length) {
+          out += encodeURIComponent(part.slice(i, i + 2));
+          i += 1;
+        } else {
+          out += encodeURIComponent(ch);
+        }
+      } else if (code <= 0x20 || '"#%<>?[\\]^`{|}~'.indexOf(ch) !== -1) {
+        out += '%' + code.toString(16).toUpperCase().padStart(2, '0');
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
   function fileURL(path) {
     if (isWindows) {
       // `C:\dir\a.ts` is `file:///C:/dir/a.ts`; `\\host\share` is `file://host/share`.
       const parts = path.replace(/\\/g, '/').split('/');
       const encoded = parts.map(function(part, index) {
-        return index === 0 && /^[A-Za-z]:$/.test(part) ? part : encodeURIComponent(part);
+        return index === 0 && /^[A-Za-z]:$/.test(part) ? part : encodeFileURLSegment(part);
       }).join('/');
       return encoded.startsWith('//') ? `file:${encoded}` : `file:///${encoded}`;
     }
-    return `file://${path.split('/').map(encodeURIComponent).join('/')}`;
+    return `file://${path.split('/').map(encodeFileURLSegment).join('/')}`;
   }
   function makeRequire(module) {
     function localRequire(request) {
@@ -1042,10 +1063,19 @@
       // its enclosing evaluation budget remains shared across module loads.
       const factory = rawEvaluate ? rawEvaluate(factorySource, `${metadata.url}?home-emitted`) : (0, eval)(factorySource);
       const wrapper = factory(metadata, module, staticImport, dynamicImport, evalDepsFn || function() {});
-      return wrapper.call(payload.esModule ? undefined : module.exports, module.exports, localRequire, module, modPath, directory);
+      const result = wrapper.call(payload.esModule ? undefined : module.exports, module.exports, localRequire, module, modPath, directory);
+      // A module that ran to its end never runs again, so its cached record need
+      // not keep the text. One that threw, or still awaits, may be retried.
+      if (!payload.topLevelAwait && !record.asynchronous) {
+        record.hoistHook = hasHoistHook(record);
+        payload.source = '';
+        payload.sourceMap = '';
+      }
+      return result;
     };
   }
   function hasHoistHook(record) {
+    if (record && record.hoistHook !== undefined) return record.hoistHook;
     return !!(
       record &&
       !record.builtin &&

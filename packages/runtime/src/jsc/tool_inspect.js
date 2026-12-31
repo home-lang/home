@@ -5,6 +5,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   const nativeIsPromise = deps.nativeIsPromise;
   const nativeIsProxy = deps.nativeIsProxy;
   const nativeDecodeSourceMap = deps.nativeDecodeSourceMap;
+  const readFileSync = typeof deps.readFileSync === 'function' ? deps.readFileSync : null;
 
   const _p = (deps && deps.primordials) || {};
   const ObjectPrototype = _p.ObjectPrototype || Object.prototype;
@@ -96,7 +97,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   if (deps && ArrayIsArray(deps.pendingSourceMaps) && deps.pendingSourceMaps.length > 0) {
     for (let i = 0; i < deps.pendingSourceMaps.length; i++) {
       const item = deps.pendingSourceMaps[i];
-      if (item) registerSourceMap(item[0], item[1]);
+      if (item) registerSourceMap(...item);
     }
     deps.pendingSourceMaps.length = 0;
   }
@@ -240,7 +241,14 @@ globalThis.__home_tool_inspect_factory = function(deps) {
 
   function getSourceExcerptLines(fileOrUrl, lineNum, colNum) {
     const entry = sourceByOriginalPath.get(fileOrUrl) || sourceMapByEmittedUrl.get(fileOrUrl);
-    if (!entry || !entry.source) return null;
+    if (!entry) return null;
+    if (!entry.source && entry.originalPath && readFileSync) {
+      try {
+        const text = readFileSync(entry.originalPath, 'utf8');
+        if (typeof text === 'string' && text.length > 0) entry.source = text;
+      } catch {}
+    }
+    if (!entry.source) return null;
     if (!entry.lines) entry.lines = entry.source.split(/\r?\n/);
     if (lineNum < 1 || lineNum > entry.lines.length) return null;
     const startLine = Math.max(1, lineNum - 3);

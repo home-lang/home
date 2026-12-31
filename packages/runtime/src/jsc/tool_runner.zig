@@ -35,6 +35,25 @@ extern fn home_tsc_free_bytes(ptr: ?[*]u8, len: usize) callconv(.c) void;
 const g_io = std.Io.Threaded.global_single_threaded.io();
 
 const is_windows = @import("builtin").os.tag == .windows;
+const is_macos = @import("builtin").os.tag == .macos;
+const is_gnu_linux = @import("builtin").os.tag == .linux and @import("builtin").abi.isGnu();
+
+const AllocatorTrim = struct {
+    extern "c" fn malloc_zone_pressure_relief(zone: ?*anyopaque, goal: usize) usize;
+    extern "c" fn malloc_trim(pad: usize) c_int;
+};
+
+/// Return freed large-allocation caches (`MALLOC_LARGE (empty)` on macOS,
+/// glibc malloc arenas on Linux) back to the OS between isolated test files
+/// so multi-file `home test` runs do not accumulate hundreds of MiB of dirty
+/// freed slabs across context teardowns.
+fn releaseAllocatorMemory() void {
+    if (comptime is_macos) {
+        _ = AllocatorTrim.malloc_zone_pressure_relief(null, 0);
+    } else if (comptime is_gnu_linux) {
+        _ = AllocatorTrim.malloc_trim(0);
+    }
+}
 
 const STANDALONE_TRAILER_MAGIC = "HOMESTA1";
 const STANDALONE_TRAILER_SIZE: usize = 24; // payload_len(u64) + flags(u64) + magic(8)
@@ -2763,6 +2782,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         for (discovered.items) |entry_path| {
             const argv = [_][]const u8{ "home", entry_path };
             const code = try runSource(allocator, opts_buf.items, entry_path, &argv, false, true, conditions.items, true);
+            releaseAllocatorMemory();
             if (code != 0) {
                 any_failed = true;
                 if (bail) break;

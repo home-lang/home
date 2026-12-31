@@ -133501,7 +133501,8 @@ pub const Checker = struct {
         if (!declaration.contextual_projection) return null;
         var bindings: std.AutoHashMapUnmanaged(*const ProgramClassSchema.Parameter, ProgramProjectionBinding) = .empty;
         defer bindings.deinit(self.gpa);
-        for (declaration.parameters, args) |*parameter, argument| {
+        const param_bound = @min(declaration.parameters.len, args.len);
+        for (declaration.parameters[0..param_bound], args[0..param_bound]) |*parameter, argument| {
             try bindings.put(self.gpa, parameter, .{ .type_id = argument });
         }
         var active: std.AutoHashMapUnmanaged(*const ProgramClassSchema.Declaration, void) = .empty;
@@ -133733,7 +133734,8 @@ pub const Checker = struct {
                     if (declaration.contextual_only) types.Primitive.any else error.UnsupportedProgramType;
             },
             .parameter => |parameter| {
-                for (declaration.parameters, args) |*param, arg| if (param == parameter) return arg;
+                const param_bound = @min(declaration.parameters.len, args.len);
+                for (declaration.parameters[0..param_bound], args[0..param_bound]) |*param, arg| if (param == parameter) return arg;
                 return self.programExpressionParameter(parameter);
             },
             .string => |value| return self.interner.internStringLiteral(self.string_interner.intern(value) catch return error.OutOfMemory),

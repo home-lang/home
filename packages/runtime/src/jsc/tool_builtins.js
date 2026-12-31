@@ -2879,8 +2879,8 @@
   };
   const pendingSourceMaps = [];
   if (typeof globalThis.__home_register_source_map !== 'function') {
-    globalThis.__home_register_source_map = function queueSourceMap(emittedUrl, mapJson) {
-      pendingSourceMaps.push([emittedUrl, mapJson]);
+    globalThis.__home_register_source_map = function queueSourceMap(...entry) {
+      pendingSourceMaps.push(entry);
     };
   }
   if (typeof Error.prepareStackTrace !== 'function') {
@@ -2909,6 +2909,7 @@
             nativeIsPromise,
             nativeIsProxy,
             nativeDecodeSourceMap,
+            readFileSync: fs.readFileSync,
             primordials: inspectPrimordials,
             publicUtilInspect: lazyUtilInspect,
             utilInspectStyles: sharedInspectStyles,
