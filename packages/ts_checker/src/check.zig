@@ -58865,7 +58865,8 @@ pub const Checker = struct {
         if (!flags.is_object_type) return;
         for (self.interner.objectMembers(pt)) |m| {
             const cand = self.string_interner.get(m.name);
-            if (cand.len == 0) continue;
+            // A name this short is only suggested for a difference in case.
+            if (cand.len < 3 and !std.ascii.eqlIgnoreCase(cand, typo)) continue;
             if (std.mem.eql(u8, cand, typo)) continue;
             const dist = spellingSuggestionDistanceIcase(typo, cand);
             if (dist < best_dist.*) {
@@ -340446,4 +340447,18 @@ test "checker: a conditional type infers what a type guard proves" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a name of two letters is not suggested for a longer one" {
+    const b = try newBoundSetup(
+        \\declare const o: { id: string; n: number }; o.id;
+        \\o.idd;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+    try T.expectEqualStrings("Property 'idd' does not exist on type '{ id: string; n: number; }'.", b.base.checker.diagnostics.items[0].message);
 }
