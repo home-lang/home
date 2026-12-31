@@ -127012,6 +127012,21 @@ pub const Checker = struct {
         return if (saw_enum_brand) backing else types.Primitive.none;
     }
 
+    /// Whether one side is a string enum member and the other the plain
+    /// string literal of its value. The two are comparable (tsgo
+    /// `isSimpleTypeRelatedTo`), so an equality test can rule either out.
+    fn stringLiteralEqualsEnumMember(self: *Checker, a: TypeId, b: TypeId) bool {
+        if (self.interner.isEnumLiteral(a) == self.interner.isEnumLiteral(b)) return false;
+        const a_value = switch (self.interner.literalOfOrNull(a) orelse return false) {
+            .string_lit => |value| value,
+            else => return false,
+        };
+        return switch (self.interner.literalOfOrNull(b) orelse return false) {
+            .string_lit => |value| value == a_value,
+            else => false,
+        };
+    }
+
     fn typeMatchesPredicateTarget(self: *Checker, member: TypeId, target: TypeId) bool {
         if (member == target) return true;
         // `Window & typeof globalThis` is never nullish, whatever its parts
@@ -127028,6 +127043,7 @@ pub const Checker = struct {
             }
             return false;
         }
+        if (self.stringLiteralEqualsEnumMember(member, target)) return true;
         if (self.isBareTypeParameter(member) and self.isBareTypeParameter(target)) {
             return self.predicateTypeParameterDerivesFrom(member, target, 0);
         }
@@ -163352,7 +163368,7 @@ pub const Checker = struct {
             const disc_t = (try self.lookupObjectMember(candidate, prop_name)) orelse continue;
             const keep_variant = if (positive)
                 try self.discriminantTypeMatchesLiteral(disc_t, lit_t)
-            else if (disc_t == lit_t)
+            else if (disc_t == lit_t or self.stringLiteralEqualsEnumMember(disc_t, lit_t))
                 false
             else if (self.enum_nominal_names.count() == 0 and
                 disc_t >= types.Primitive.first_dynamic and lit_t >= types.Primitive.first_dynamic and
@@ -163551,7 +163567,7 @@ pub const Checker = struct {
             // `number` still admits values other than `1` (array lengths).
             const keep_variant = if (positive)
                 try self.discriminantTypeMatchesLiteral(disc_t, lit_t)
-            else if (disc_t == lit_t)
+            else if (disc_t == lit_t or self.stringLiteralEqualsEnumMember(disc_t, lit_t))
                 false
             else if (self.enum_nominal_names.count() == 0 and
                 disc_t >= types.Primitive.first_dynamic and lit_t >= types.Primitive.first_dynamic and
