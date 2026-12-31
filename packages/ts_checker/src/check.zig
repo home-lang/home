@@ -43104,6 +43104,25 @@ pub const Checker = struct {
     /// What iterating `lists[k]` with a generic key reads: the constraint of
     /// the lookup. A type parameter and a deferred conditional type read
     /// their constraints the same way.
+    /// The element of `{ [K in keyof A]: Box<A[K]> }` where `A` is an array or
+    /// tuple still to be decided: mapping over an array gives an array.
+    fn mappedArrayElement(self: *Checker, t: TypeId) CheckError!?TypeId {
+        if (!self.typeIsMappedPayloadType(t)) return null;
+        const source = self.homomorphicMappedTypeParameter(t) orelse return null;
+        const mapped = self.interner.mappedPayload(t);
+        if (mapped.name_type != types.Primitive.none) return null;
+        const constraint = self.typeParameterConstraint(source) orelse return null;
+        if (!self.everyTypeIsArrayOrTuple(constraint)) return null;
+        return try self.mappedArrayElementFromConstraint(mapped, constraint);
+    }
+
+    /// The element of `[...Boxes<A>]`, whose own element is not known yet.
+    fn spreadMappedElement(self: *Checker, tuple_t: TypeId) CheckError!?TypeId {
+        const spread_t = self.tuple_trailing_variadic_types.get(tuple_t) orelse return null;
+        if (self.interner.objectNumberIndex(tuple_t) != spread_t) return null;
+        return self.mappedArrayElement(spread_t);
+    }
+
     fn iterableLookupConstraint(self: *Checker, t: TypeId) ?TypeId {
         if (t >= self.interner.pool.typeCount()) return null;
         if (self.interner.isDirectTypeParameter(t)) return self.resolveBaseConstraint(t);
@@ -43113,6 +43132,9 @@ pub const Checker = struct {
             return self.interner.internUnion(&.{ conditional.true_branch, conditional.false_branch }) catch null;
         }
         if (self.nonNullableIntersectionBase(t) != null) return self.nonNullableIntersectionConstraint(t) catch null;
+        if (self.mappedArrayElement(t) catch null) |element| {
+            return self.interner.internArrayType(self.string_interner, element) catch null;
+        }
         if (self.indexedAccessPayloadOrNull(t) == null) return null;
         const constraint = (self.indexedAccessBaseConstraint(t, 0) catch null) orelse return null;
         return if (constraint == t) null else constraint;
@@ -43315,7 +43337,9 @@ pub const Checker = struct {
             if (elems.items.len == 1) return elems.items[0];
             return self.interner.internIntersection(elems.items) catch return error.OutOfMemory;
         }
+        if (try self.mappedArrayElement(t)) |element| return element;
         if (!flags.is_object_type) return types.Primitive.any;
+        if (try self.spreadMappedElement(t)) |element| return element;
         const number_idx = self.interner.objectNumberIndex(t);
         if (number_idx != types.Primitive.none) return self.resolveGenericType(number_idx);
         const next_id = self.string_interner.intern("next") catch return error.OutOfMemory;
@@ -340209,6 +340233,19 @@ test "checker: a fallback after a call that may return nothing drops void" {
     const b = try newBoundSetup(
         \\const patch = <T extends object>(t: T, f: (d: T) => void | T): T => f(t) ?? t; declare function get(): number | void; const n: number = get() ?? 1; const m: number = get()!; patch({ a: 1 }, d => { d.a = 2; }).a.toFixed();
         \\const s: string = get() ?? 1;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an array mapped over a type parameter can be iterated and spread" {
+    const b = try newBoundSetup(
+        \\type Q<T> = (s: string) => T; const seq = <T extends unknown[]>(...ps: { [K in keyof T]: Q<T[K]> }) => { const all = [...ps]; all.length; for (const p of ps) { p("a"); } };
+        \\function f<T extends unknown[]>(ps: { [K in keyof T]: Q<T[K]> }) { for (const p of ps) { const n: number = p; } }
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
