@@ -4514,6 +4514,19 @@ pub const TypeChecker = struct {
             .StructLiteral => |struct_lit| try self.inferStructLiteralWithHint(struct_lit, eff_hint),
             .TupleExpr => |tuple| try self.inferTupleExpressionWithHint(tuple, eff_hint),
             .CallExpr => |call| try self.inferCallExpressionWithHint(call, hint),
+            // The value is already computed, so it takes the type it is
+            // wanted as when it fits, like a literal.
+            .ComptimeExpr => |comptime_expr| blk: {
+                const inferred = try self.inferExpression(comptime_expr.expression);
+                const dest = eff_hint orelse break :blk inferred;
+                const store = self.comptime_store orelse break :blk inferred;
+                const value = store.get(comptime_expr.expression) orelse break :blk inferred;
+                break :blk switch (value) {
+                    .int => |int| if (inferred == .Int and integerLiteralFits(int, dest)) dest else inferred,
+                    .float => |float| if (inferred == .Float and isFloatType(dest) and floatLiteralFits(float, dest)) dest else inferred,
+                    else => inferred,
+                };
+            },
             .Identifier => |id| blk: {
                 if (std.mem.eql(u8, id.name, "None") and self.env.get("None") == null) {
                     if (hint) |raw_h| {

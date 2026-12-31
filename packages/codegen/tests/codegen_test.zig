@@ -412,6 +412,31 @@ test "codegen: comptime values are evaluated before native emission" {
     try testing.expectEqual(std.process.Child.Term{ .exited = 42 }, result.term);
 }
 
+test "codegen: a comptime value takes a narrower type only when it fits" {
+    const allocator = testing.allocator;
+    const cases = [_]struct { source: []const u8, passes: bool }{
+        .{ .source = "fn main() -> u8 {\n    return comptime 5 * 51\n}\n", .passes = true },
+        .{ .source = "fn main() -> u8 {\n    return comptime 4 * 64\n}\n", .passes = false },
+        .{ .source = "fn main() -> i32 {\n    let small: u8 = comptime 6 * 7\n    return 0\n}\n", .passes = true },
+    };
+    for (cases) |case| {
+        var lexer = Lexer.init(allocator, case.source);
+        var tokens = try lexer.tokenize();
+        defer tokens.deinit(allocator);
+        var parser = try Parser.init(allocator, tokens.items);
+        defer parser.deinit();
+        const program = try parser.parse();
+        defer program.deinit(allocator);
+
+        var comptime_store = ComptimeValueStore.init(allocator);
+        defer comptime_store.deinit();
+        var checker = TypeChecker.initWithComptime(allocator, program, &comptime_store);
+        defer checker.deinit();
+        errdefer std.debug.print("{s}", .{case.source});
+        try testing.expectEqual(case.passes, try checker.check());
+    }
+}
+
 test "codegen: dynamic arrays use mapped native storage" {
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
 
