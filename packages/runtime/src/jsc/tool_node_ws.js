@@ -255,9 +255,19 @@ globalThis.__home_tool_init_ws = function(deps) {
               this._finishClose(code, reason, true);
             } else if (opcode === 0x9) {
               this._sendFrame(0xA, payload);
-              enqueue(() => { this.dispatchEvent(new MessageEvent('ping', { data: payload, origin: state.origin })); });
+              enqueue(() => {
+                const data = state.binaryType === 'arraybuffer'
+                  ? payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength)
+                  : (state.binaryType === 'nodebuffer' ? payload : new Blob([payload]));
+                this.dispatchEvent(new MessageEvent('ping', { data, origin: state.origin }));
+              });
             } else if (opcode === 0xA) {
-              enqueue(() => { this.dispatchEvent(new MessageEvent('pong', { data: payload, origin: state.origin })); });
+              enqueue(() => {
+                const data = state.binaryType === 'arraybuffer'
+                  ? payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength)
+                  : (state.binaryType === 'nodebuffer' ? payload : new Blob([payload]));
+                this.dispatchEvent(new MessageEvent('pong', { data, origin: state.origin }));
+              });
             } else if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
               let finalOpcode = opcode;
               let finalPayload = payload;

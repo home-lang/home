@@ -1534,7 +1534,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof globalThis.structuredClone === 'function') {
       const origSc = globalThis.structuredClone;
       globalThis.structuredClone = function structuredClone(value, options) {
-        if (options && typeof options === 'object' && Array.isArray(options.transfer) && options.transfer.length > 0) {
+        if (
+          (value && typeof value === 'object' && (typeof value.__homeFilePath === 'string' || value === globalThis.process?.env || value[kFileHandleBrand])) ||
+          (options && typeof options === 'object' && options.transfer !== undefined)
+        ) {
           globalThis.structuredClone = origSc;
           ensureFhTransfer();
           return globalThis.structuredClone.call(this, value, options);
@@ -1545,6 +1548,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (lazyHooks && typeof lazyHooks.onWorkerThreads === 'function') {
       lazyHooks.onWorkerThreads(() => { ensureFhTransfer(); });
     }
+  }
+
+  // Lazy-loaded WebAssembly.compileStreaming / instantiateStreaming supporting HomeResponse
+  if (typeof globalThis.WebAssembly === 'object' && globalThis.WebAssembly !== null) {
+    globalThis.WebAssembly.compileStreaming = function compileStreaming(source) {
+      return ensureCompatLazy().wasmCompileStreaming(source);
+    };
+    globalThis.WebAssembly.instantiateStreaming = function instantiateStreaming(source, importObject) {
+      return ensureCompatLazy().wasmInstantiateStreaming(source, importObject);
+    };
   }
 
   // ---- 16. Stream.prototype.pipe, Readable operators, url.Url/domainToASCII, process/vm/assert helpers ----
