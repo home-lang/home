@@ -1131,6 +1131,9 @@ pub const LowerContext = struct {
         const AssignedParam = struct { name: []const u8, value: ir.ValueId, to_f64: bool };
         var assigned_params: std.ArrayListUnmanaged(AssignedParam) = .empty;
         defer assigned_params.deinit(self.allocator);
+        const PatternParam = struct { pattern: NodeId, value: ir.ValueId, shape: ?sema_mod.ShapeId, type: StaticType };
+        var pattern_params: std.ArrayListUnmanaged(PatternParam) = .empty;
+        defer pattern_params.deinit(self.allocator);
 
         var p_idx: i64 = 0;
         if (class_name) |cn| {
@@ -1223,7 +1226,8 @@ pub const LowerContext = struct {
             try builder.noteArray(pv, ptype);
             if (pty == .js_array_t and ptype.holdsMixed()) try builder.array_elem_types.put(pv, .nanbox_t);
             if (is_pat_param) {
-                try builder.bindDestructurePattern(pp.name, pv, param_sid, ptype, true);
+                // Taking a value apart can call the runtime, which overwrites the parameters not read yet.
+                try pattern_params.append(self.allocator, .{ .pattern = pp.name, .value = pv, .shape = param_sid, .type = ptype });
             } else {
                 try builder.env.put(pname, pv);
                 if (param_sid) |sid| try builder.local_shapes.put(pname, sid);
@@ -1266,6 +1270,7 @@ pub const LowerContext = struct {
         for (assigned_params.items) |p| {
             try builder.bindLocalValue(p.name, if (p.to_f64) try builder.toF64(p.value) else p.value, true);
         }
+        for (pattern_params.items) |p| try builder.bindDestructurePattern(p.pattern, p.value, p.shape, p.type, true);
 
         if (fp.body != hir_mod.none_node_id) {
             if (mod.hir.kindOf(fp.body) == .block_stmt) {
