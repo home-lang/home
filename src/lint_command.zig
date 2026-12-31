@@ -164,7 +164,8 @@ pub fn lintCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, io:
                 }
 
                 if (!dry_run) {
-                    const target_path = Io.Dir.cwd().realPathFileAlloc(io, path, allocator) catch try allocator.dupe(u8, path);
+                    const target_path: [:0]const u8 = Io.Dir.cwd().realPathFileAlloc(io, path, allocator) catch
+                        try allocator.dupeSentinel(u8, path, 0);
                     defer allocator.free(target_path);
                     const target_perms: Io.File.Permissions = if (Io.Dir.cwd().statFile(io, target_path, .{})) |st|
                         st.permissions
