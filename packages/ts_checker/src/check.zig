@@ -45269,7 +45269,7 @@ pub const Checker = struct {
                         self.fnHasLeadingJsDocParam(node, param_name))
                     {
                         // Skip ÃÂ¢ÃÂÃÂ JSDoc supplies the type.
-                    } else if (self.fnIsObjectLiteralSetterWithPairedGetter(node)) {
+                    } else if (try self.fnIsObjectLiteralSetterWithPairedGetter(node)) {
                         // Skip — a paired getter supplies the setter
                         // parameter's type (thisTypeInAccessors.ts).
                     } else if (pp.flags.is_rest) {
@@ -78514,7 +78514,7 @@ pub const Checker = struct {
     /// accessor that has a paired `get <name>` accessor. The getter then
     /// supplies the type of the setter's unannotated parameter, so it owes
     /// no TS7006. Mirrors `thisTypeInAccessors.ts`.
-    fn fnIsObjectLiteralSetterWithPairedGetter(self: *Checker, fn_node: NodeId) bool {
+    fn fnIsObjectLiteralSetterWithPairedGetter(self: *Checker, fn_node: NodeId) CheckError!bool {
         const kind = self.hir.kindOf(fn_node);
         if (kind != .fn_decl and kind != .fn_expr and kind != .arrow_fn) return false;
         const f = hir_mod.fnDeclOf(self.hir, fn_node);
@@ -78522,9 +78522,30 @@ pub const Checker = struct {
         const prop = self.hir.parentOf(fn_node);
         if (prop == hir_mod.none_node_id or self.hir.kindOf(prop) != .object_property) return false;
         const op = hir_mod.objectPropertyOf(self.hir, prop);
-        if (op.value != fn_node or self.hir.kindOf(op.key) != .identifier) return false;
-        const name = hir_mod.identifierOf(self.hir, op.key).name;
-        return self.objectLiteralHasGetterForName(self.hir.parentOf(prop), name);
+        if (op.value != fn_node) return false;
+        const object_node = self.hir.parentOf(prop);
+        if (!op.is_computed) {
+            if (self.hir.kindOf(op.key) != .identifier) return false;
+            return self.objectLiteralHasGetterForName(object_node, hir_mod.identifierOf(self.hir, op.key).name);
+        }
+        // `get [Symbol.x]()` and `set [Symbol.x](v)` name the same property when their keys have the same unit type.
+        const key_t = try self.checkExpression(op.key);
+        const key_name = try self.classMemberNameFromPropertyKey(op.key, true);
+        if (key_name == null and self.interner.literalOfOrNull(key_t) == null) return false;
+        for (hir_mod.objectLiteralProps(self.hir, object_node)) |sibling| {
+            if (sibling == prop or self.hir.kindOf(sibling) != .object_property) continue;
+            const other = hir_mod.objectPropertyOf(self.hir, sibling);
+            if (!other.is_computed or other.value == hir_mod.none_node_id) continue;
+            switch (self.hir.kindOf(other.value)) {
+                .fn_decl, .fn_expr, .arrow_fn => {},
+                else => continue,
+            }
+            if (!hir_mod.fnDeclOf(self.hir, other.value).flags.is_getter) continue;
+            if (key_name) |name| {
+                if (try self.classMemberNameFromPropertyKey(other.key, true) == name) return true;
+            } else if (try self.checkExpression(other.key) == key_t) return true;
+        }
+        return false;
     }
 
     fn reportSetterPropertyImplicitAny(self: *Checker, node: NodeId, name: hir_mod.StringId) CheckError!void {
