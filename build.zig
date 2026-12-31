@@ -746,9 +746,11 @@ pub fn build(b: *std.Build) void {
     const diagnostics_pkg = createPackage(b, "packages/diagnostics/src/diagnostics.zig", target, optimize, zig_test_framework);
     const types_pkg = createPackage(b, "packages/types/src/type_system.zig", target, optimize, zig_test_framework);
     const interpreter_pkg = createPackage(b, "packages/interpreter/src/interpreter.zig", target, optimize, zig_test_framework);
+    interpreter_pkg.link_libc = true; // clock_gettime, getenv
     const comptime_pkg = createPackage(b, "packages/comptime/src/comptime.zig", target, optimize, zig_test_framework);
     const generics_pkg = createPackage(b, "packages/generics/src/generic_system.zig", target, optimize, zig_test_framework);
     const codegen_pkg = createPackage(b, "packages/codegen/src/codegen.zig", target, optimize, zig_test_framework);
+    codegen_pkg.link_libc = true; // The native allocator maps memory and reads the environment.
     const linker_pkg = createPackage(b, "packages/linker/src/linker.zig", target, optimize, zig_test_framework);
     const build_cli_options_pkg = createPackage(b, "src/build_cli_options.zig", target, optimize, zig_test_framework);
     const crypto_compat_pkg = createPackage(b, "packages/runtime/src/jsc/crypto_compat.zig", target, optimize, zig_test_framework);
@@ -763,6 +765,7 @@ pub fn build(b: *std.Build) void {
     const traits_pkg = createPackage(b, "packages/traits/src/traits.zig", target, optimize, zig_test_framework);
     const type_inference_pkg = createPackage(b, "packages/types/src/type_inference.zig", target, optimize, zig_test_framework);
     const pkg_manager_pkg = createPackage(b, "packages/pkg/src/package_manager.zig", target, optimize, zig_test_framework);
+    pkg_manager_pkg.link_libc = true; // clock_gettime, getenv
     const queue_pkg = createPackage(b, "packages/queue/src/queue.zig", target, optimize, zig_test_framework);
     const database_pkg = createPackage(b, "packages/database/src/database.zig", target, optimize, zig_test_framework);
     {
@@ -2512,6 +2515,18 @@ pub fn build(b: *std.Build) void {
     home_test_bun_tier2_diff_format_pkg.addImport("bun", compat_pkg);
     const home_test_bun_tier2_execution_pkg = createPackage(b, "packages/home_test/src/bun_tier2_execution_tests.zig", target, optimize, zig_test_framework);
     home_test_bun_tier2_execution_pkg.addImport("bun", compat_pkg);
+    // The diff printer they share reads the clock through libc.
+    for ([_]*std.Build.Module{
+        home_test_pkg,
+        home_test_bun_tier0_pkg,
+        home_test_bun_tier1_pkg,
+        home_test_bun_tier2_order_pkg,
+        home_test_bun_tier2_collection_pkg,
+        home_test_bun_tier2_done_callback_pkg,
+        home_test_bun_tier2_debug_pkg,
+        home_test_bun_tier2_diff_format_pkg,
+        home_test_bun_tier2_execution_pkg,
+    }) |module| module.link_libc = true;
     const home_test_bun_expect_matcher_scaffold_pkg = createPackage(b, "packages/home_test/src/bun/expect_matcher_scaffold.zig", target, optimize, zig_test_framework);
     const home_test_bun_tier2_expect_matchers_pkg = createPackage(b, "packages/home_test/src/bun_tier2_expect_matchers_tests.zig", target, optimize, zig_test_framework);
     home_test_bun_tier2_expect_matchers_pkg.addImport("bun", home_test_bun_expect_matcher_scaffold_pkg);
@@ -2598,6 +2613,7 @@ pub fn build(b: *std.Build) void {
     const modern_test_pkg = createPackage(b, "packages/testing/src/modern_test.zig", target, optimize, zig_test_framework);
     const vitest_pkg = createPackage(b, "packages/testing/src/vitest.zig", target, optimize, zig_test_framework);
     const cached_test_runner_pkg = createPackage(b, "packages/testing/src/runner.zig", target, optimize, zig_test_framework);
+    cached_test_runner_pkg.link_libc = true; // kill
     const test_runner_pkg = createPackage(b, "packages/testing/src/test_runner.zig", target, optimize, zig_test_framework);
     test_runner_pkg.addImport("ast", ast_pkg);
     test_runner_pkg.addImport("interpreter", interpreter_pkg);
@@ -2623,6 +2639,7 @@ pub fn build(b: *std.Build) void {
     const json_pkg = createPackage(b, "packages/json/src/json.zig", target, optimize, zig_test_framework);
     const toml_pkg = createPackage(b, "packages/toml/src/toml.zig", target, optimize, zig_test_framework);
     const file_pkg = createPackage(b, "packages/file/src/file.zig", target, optimize, zig_test_framework);
+    file_pkg.link_libc = true; // fcntl
     const modules_pkg = createPackage(b, "packages/modules/src/module_system.zig", target, optimize, zig_test_framework);
     modules_pkg.addImport("ast", ast_pkg);
     modules_pkg.addImport("lexer", lexer_pkg);
