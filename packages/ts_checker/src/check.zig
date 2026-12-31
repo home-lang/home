@@ -153886,6 +153886,12 @@ pub const Checker = struct {
         }
         if (!flags.is_object_type) return;
 
+        // A class keeps its constructor overloads beside its static type.
+        if (self.class_name_by_static.get(t)) |class_name| {
+            if (self.class_constructor_overload_sigs.get(class_name)) |overloads| {
+                if (overloads.items.len > 1) return out.appendSlice(self.gpa, overloads.items);
+            }
+        }
         const own = self.ordered_overload_types.get(t);
         if (own != null and own.? != t) try self.collectConstructSignatures(own.?, out);
         const construct_member_id = self.string_interner.intern("__construct") catch return error.OutOfMemory;
