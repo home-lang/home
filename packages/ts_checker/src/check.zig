@@ -38183,11 +38183,21 @@ pub const Checker = struct {
             }
         }
         if (try self.singleResolvedUnionCallSignature(callee_t)) |signature| return signature;
+        if (args.len >= 2 and callee_t < self.interner.pool.typeCount() and !self.interner.pool.flagsOf(callee_t).is_union) {
+            var signatures: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer signatures.deinit(self.gpa);
+            try self.collectCallSignatures(callee_t, &signatures);
+            if (self.ordered_overload_types.contains(callee_t)) self.prioritizeLiteralOverloads(signatures.items);
+            // A nested call keeps what the first overload gave it, even when a
+            // literal beside it rules that overload out. A callback does not.
+            const has_callback = for (args) |arg| {
+                if (self.isContextualFunctionExpressionLike(arg)) break true;
+            } else false;
+            if (try self.laterContextualOverload(call_node, signatures.items, args, has_callback)) |signature| return signature;
+        }
         return self.firstSignatureType(callee_t);
     }
 
-    /// tsgo types a callback from the first overload its other arguments
-    /// allow. Returns null when that is simply the first overload.
     fn contextualMemberOverload(
         self: *Checker,
         call_node: NodeId,
@@ -38199,11 +38209,23 @@ pub const Checker = struct {
         var signatures: std.ArrayListUnmanaged(TypeId) = .empty;
         defer signatures.deinit(self.gpa);
         try self.collectNamedMemberSignatures(receiver_t, name, &signatures);
-        if (signatures.items.len < 2) return null;
         if (self.ordered_overload_types.contains(receiver_t)) self.prioritizeLiteralOverloads(signatures.items);
-        for (signatures.items, 0..) |signature, index| {
+        return self.laterContextualOverload(call_node, signatures.items, args, true);
+    }
+
+    /// tsgo types a callback from the first overload its other arguments
+    /// allow. Returns null when that is simply the first overload.
+    fn laterContextualOverload(
+        self: *Checker,
+        call_node: NodeId,
+        signatures: []const TypeId,
+        args: []const NodeId,
+        literals_decide: bool,
+    ) CheckError!?TypeId {
+        if (signatures.len < 2) return null;
+        for (signatures, 0..) |signature, index| {
             if (!self.callArityFitsSignature(call_node, signature, args)) continue;
-            if (try self.contextualOverloadRejectsLiteral(signature, args)) continue;
+            if (literals_decide and try self.contextualOverloadRejectsLiteral(signature, args)) continue;
             return if (index == 0) null else signature;
         }
         return null;
