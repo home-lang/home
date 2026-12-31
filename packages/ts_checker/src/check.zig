@@ -5455,6 +5455,8 @@ pub const Checker = struct {
     /// ÃÂ¢ÃÂÃÂ guards against `twoInterfacesDifferentRootModule`-style
     /// false merges across namespace boundaries.
     last_iface_decl_for_name: std.AutoHashMapUnmanaged(hir_mod.StringId, NodeId),
+    /// The latest declaration of every scope that declares the interface name.
+    scoped_iface_decls_for_name: std.AutoHashMapUnmanaged(hir_mod.StringId, std.ArrayListUnmanaged(NodeId)),
     /// Generic alias name ÃÂ¢ÃÂÃÂ (params, body) mapping. Populated by
     /// `checkTypeAliasDecl` when an alias declares type parameters.
     /// Consulted by `lowererLowerWithTypeParams` to instantiate
@@ -6831,6 +6833,7 @@ pub const Checker = struct {
             .named_type_by_id = .empty,
             .local_named_type_decl_by_id = .empty,
             .last_iface_decl_for_name = .empty,
+            .scoped_iface_decls_for_name = .empty,
             .generic_aliases = .empty,
             .generic_interfaces_by_decl = .empty,
             .generic_interface_decl_by_instance = .empty,
@@ -8102,6 +8105,9 @@ pub const Checker = struct {
         self.local_named_type_decl_by_id.deinit(self.gpa);
         self.registered_named_type_ids.deinit(self.gpa);
         self.last_iface_decl_for_name.deinit(self.gpa);
+        var scoped_iface_it = self.scoped_iface_decls_for_name.valueIterator();
+        while (scoped_iface_it.next()) |declarations| declarations.deinit(self.gpa);
+        self.scoped_iface_decls_for_name.deinit(self.gpa);
         var ga_it = self.generic_aliases.valueIterator();
         while (ga_it.next()) |info| self.gpa.free(info.params);
         self.generic_aliases.deinit(self.gpa);
@@ -77105,6 +77111,7 @@ pub const Checker = struct {
             // `twoInterfacesDifferentRootModule.ts`). Mirrors upstream
             // tsc's `mergeTwoInterfaces` / `mergeThreeInterfaces`.
             var keep_first_params = false;
+            try self.resumeInterfaceScope(node, id.name);
             const final_t = blk: {
                 const local_existing = self.type_names.get(id.name);
                 const program_existing = if (local_existing == null and
@@ -77290,6 +77297,7 @@ pub const Checker = struct {
                 self.hir.spanOf(latest.?).start <= self.hir.spanOf(node).start)
             {
                 try self.last_iface_decl_for_name.put(self.gpa, id.name, node);
+                try self.recordScopedInterfaceDecl(node, id.name);
             }
             if (class_owns_name) {
                 try self.recordGenericInterfaceDecl(node, param_ids.items, final_t);
@@ -77932,6 +77940,51 @@ pub const Checker = struct {
     /// the namespace's own re-opening (`mergeTwoInterfaces2`).
     fn interfaceDeclScopesMatchExistingType(self: *Checker, iface_decl: NodeId, name: hir_mod.StringId) bool {
         const previous = self.last_iface_decl_for_name.get(name) orelse return false;
+        return self.interfaceDeclsShareScope(iface_decl, previous);
+    }
+
+    /// The latest registered declaration of interface `name` that `iface_decl`
+    /// merges with. Same-named interfaces of other scopes may come between.
+    fn latestInterfaceDeclInScope(self: *Checker, iface_decl: NodeId, name: hir_mod.StringId) ?NodeId {
+        const declarations = self.scoped_iface_decls_for_name.get(name) orelse return null;
+        for (declarations.items) |declaration| {
+            if (self.interfaceDeclsShareScope(iface_decl, declaration)) return declaration;
+        }
+        return null;
+    }
+
+    fn recordScopedInterfaceDecl(self: *Checker, iface_decl: NodeId, name: hir_mod.StringId) CheckError!void {
+        const entry = try self.scoped_iface_decls_for_name.getOrPut(self.gpa, name);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        for (entry.value_ptr.items) |*declaration| {
+            if (!self.interfaceDeclsShareScope(iface_decl, declaration.*)) continue;
+            declaration.* = iface_decl;
+            return;
+        }
+        try entry.value_ptr.append(self.gpa, iface_decl);
+    }
+
+    /// The caches keyed by name describe the scope that declared the interface
+    /// last. Point them back at the scope of `iface_decl` before it merges.
+    fn resumeInterfaceScope(self: *Checker, iface_decl: NodeId, name: hir_mod.StringId) CheckError!void {
+        const declaration = self.latestInterfaceDeclInScope(iface_decl, name) orelse return;
+        if (self.last_iface_decl_for_name.get(name) == declaration) return;
+        const declared_t = self.hir.typeOf(declaration);
+        if (declared_t == types.Primitive.none or declared_t == types.Primitive.unknown) return;
+        if (self.generic_interfaces_by_decl.get(declaration)) |info| {
+            const params = try self.gpa.dupe(TypeId, info.params);
+            errdefer self.gpa.free(params);
+            if (try self.generic_aliases.fetchPut(self.gpa, name, .{
+                .params = params,
+                .body = declared_t,
+                .body_node = hir_mod.none_node_id,
+            })) |old| self.gpa.free(old.value.params);
+        }
+        try self.last_iface_decl_for_name.put(self.gpa, name, declaration);
+        try self.putTypeName(name, declared_t);
+    }
+
+    fn interfaceDeclsShareScope(self: *Checker, iface_decl: NodeId, previous: NodeId) bool {
         if (self.nearestLexicalBlock(iface_decl) != self.nearestLexicalBlock(previous)) return false;
         // Blocks of one namespace share only what they export.
         if (self.declarationContainer(iface_decl) != self.declarationContainer(previous) and
@@ -81088,8 +81141,7 @@ pub const Checker = struct {
         const iface = hir_mod.interfaceOf(self.hir, node);
         if (iface.name == hir_mod.none_node_id or self.hir.kindOf(iface.name) != .identifier) return false;
         const interface_name = hir_mod.identifierOf(self.hir, iface.name).name;
-        if (!self.interfaceDeclScopesMatchExistingType(node, interface_name)) return false;
-        const previous = self.last_iface_decl_for_name.get(interface_name) orelse return false;
+        const previous = self.latestInterfaceDeclInScope(node, interface_name) orelse return false;
         if (previous == node or self.hir.kindOf(previous) != .interface_decl) return false;
 
         const member = hir_mod.interfaceMemberOf(self.hir, member_node);
@@ -184797,11 +184849,8 @@ pub const Checker = struct {
                 .interface_decl => {
                     if (self.interface_this_types.get(owner)) |bound| return bound;
                     const interface_name = self.declarationName(owner);
-                    const previous = if (interface_name) |id| self.last_iface_decl_for_name.get(id) else null;
-                    const prior = if (previous) |decl|
-                        if (self.interfaceDeclScopesMatchExistingType(owner, interface_name.?)) self.interface_this_types.get(decl) else null
-                    else
-                        null;
+                    const previous = if (interface_name) |id| self.latestInterfaceDeclInScope(owner, id) else null;
+                    const prior = if (previous) |decl| self.interface_this_types.get(decl) else null;
                     const bound = prior orelse try self.freshThisTypeParameter(name);
                     try self.interface_this_types.put(self.gpa, owner, bound);
                     if (self.typeParamNodesOfDecl(owner).len > 0) try self.generic_polymorphic_this_types.put(self.gpa, bound, {});
@@ -339868,6 +339917,31 @@ test "checker: blocks of a namespace merge only the interfaces they export" {
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 2);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+}
+
+test "checker: a private interface leaves the exported one of another block to merge" {
+    const b = try newBoundSetup(
+        \\namespace A { export interface P { x: number } } namespace A { interface P { y: string } } namespace A { export interface P { z: number } } declare const p: A.P; p.x; p.z;
+        \\p.y;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+}
+
+test "checker: interfaces of a reopened namespace merge past a namesake elsewhere" {
+    const b = try newBoundSetup(
+        \\namespace A { export interface P { x: number } } namespace B { export interface P { y: string } } namespace A { export interface P { z: number } } declare const p: A.P; p.x; p.z; declare const q: B.P; q.y;
+        \\namespace C { export interface P<T> { x: T } } namespace C { interface P<U> { y: U } } namespace C { export interface P<T> { z: T } } declare const c: C.P<number>; const a: number = c.x; const d: number = c.z;
+        \\const e: string = c.z;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
 }
 
 test "checker: an underscore excuses an unused using declaration or loop variable" {
