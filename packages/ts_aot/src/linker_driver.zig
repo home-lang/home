@@ -2556,6 +2556,630 @@ test "AOT native binary matches Node.js on typed arrays and nested arrays" {
     for (programs) |program| try expectNativeOutput(program.name, program.src, program.expected);
 }
 
+test "AOT native binary matches Node.js on printed objects, mixed arrays, tuples, maps of arrays and array lengths" {
+    if (!can_run_compiled_programs) return error.SkipZigTest;
+    Io.Dir.cwd().access(std.testing.io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+    const programs = [_]struct { name: []const u8, src: []const u8, expected: []const u8 }{
+        .{
+            .name = "printing-objects",
+            .src =
+            \\const o = { a: 1, b: "x" };
+            \\console.log(o);
+            \\console.log("v:", o, 5);
+            \\console.log({ m: [[1, 2]], t: true, n: null, u: undefined, f: 1.5 });
+            \\console.log([{ a: 1 }, { a: 2 }]);
+            \\console.log({});
+            \\console.log({ in: { x: { y: { z: 1 } } } });
+            \\class Rect { w: number; h: number; name = "r"; constructor(w: number, h: number) { this.w = w; this.h = h; } area() { return this.w * this.h; } }
+            \\const r = new Rect(1.5, 2);
+            \\console.log(r);
+            \\console.log([r, new Rect(3, 4)]);
+            \\console.log({ r });
+            \\class Sq extends Rect { tags: string[] = ["a", "b"]; }
+            \\console.log(new Sq(2, 2));
+            \\class Empty {}
+            \\console.log(new Empty(), [new Empty()]);
+            \\function show(x: { a: number; b: string }) { console.log(x); console.log(JSON.stringify(x)); }
+            \\show(o);
+            \\show({ a: 5, b: "q" });
+            \\function showR(q: Rect) { console.log(q, JSON.stringify(q)); }
+            \\showR(r);
+            \\function any2(z) { console.log(z); }
+            \\any2(o);
+            \\interface P { name: string; tags: string[]; pos: { x: number; y: number } }
+            \\const p: P = { name: "n", tags: ["t1", "t2"], pos: { x: 1, y: -2.5 } };
+            \\console.log(p);
+            \\function pr(p: P) { console.log(p, p.pos); return JSON.stringify(p); }
+            \\console.log(pr(p));
+            \\console.log({ "a-b": 1, $x: 2, "3d": 3, ok_1: 4 });
+            \\console.log({ long1: "aaaaaaaaaaaaaaaaaaaaaaaa", long2: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbb", long3: "ccccccccccccccccc", d: 1 });
+            \\console.log({ list: [{ id: 1, name: "one" }, { id: 2, name: "two" }], total: 2 });
+            \\const list = [{ id: 1, tags: ["x"] }, { id: 2, tags: [] }];
+            \\console.log(list);
+            \\for (const l of list) console.log(l);
+            \\console.log(list.map((l) => ({ id: l.id * 2 })));
+            \\console.log(list[0], list.find((l) => l.id === 2));
+            \\const { id, ...rest } = { id: 1, tags: ["x"] };
+            \\console.log(id, rest);
+            \\console.log({ ...o, c: [1] });
+            \\function mk(i: number) { return { i, sq: i * i }; }
+            \\console.log(mk(3));
+            \\console.log([1, 2].map(mk));
+            \\const maybe: Rect | null = r.w > 1 ? r : null;
+            \\console.log(maybe);
+            \\let nothing: Rect | null = null;
+            \\console.log(nothing);
+            \\nothing = r;
+            \\console.log(nothing);
+            ,
+            .expected =
+            \\{ a: 1, b: 'x' }
+            \\v: { a: 1, b: 'x' } 5
+            \\{ m: [ [ 1, 2 ] ], t: true, n: null, u: undefined, f: 1.5 }
+            \\[ { a: 1 }, { a: 2 } ]
+            \\{}
+            \\{ in: { x: { y: [Object] } } }
+            \\Rect { w: 1.5, h: 2, name: 'r' }
+            \\[ Rect { w: 1.5, h: 2, name: 'r' }, Rect { w: 3, h: 4, name: 'r' } ]
+            \\{ r: Rect { w: 1.5, h: 2, name: 'r' } }
+            \\Sq { w: 2, h: 2, name: 'r', tags: [ 'a', 'b' ] }
+            \\Empty {} [ Empty {} ]
+            \\{ a: 1, b: 'x' }
+            \\{"a":1,"b":"x"}
+            \\{ a: 5, b: 'q' }
+            \\{"a":5,"b":"q"}
+            \\Rect { w: 1.5, h: 2, name: 'r' } {"w":1.5,"h":2,"name":"r"}
+            \\{ a: 1, b: 'x' }
+            \\{ name: 'n', tags: [ 't1', 't2' ], pos: { x: 1, y: -2.5 } }
+            \\{ name: 'n', tags: [ 't1', 't2' ], pos: { x: 1, y: -2.5 } } { x: 1, y: -2.5 }
+            \\{"name":"n","tags":["t1","t2"],"pos":{"x":1,"y":-2.5}}
+            \\{ 'a-b': 1, '$x': 2, '3d': 3, ok_1: 4 }
+            \\{
+            \\  long1: 'aaaaaaaaaaaaaaaaaaaaaaaa',
+            \\  long2: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            \\  long3: 'ccccccccccccccccc',
+            \\  d: 1
+            \\}
+            \\{ list: [ { id: 1, name: 'one' }, { id: 2, name: 'two' } ], total: 2 }
+            \\[ { id: 1, tags: [ 'x' ] }, { id: 2, tags: [] } ]
+            \\{ id: 1, tags: [ 'x' ] }
+            \\{ id: 2, tags: [] }
+            \\[ { id: 2 }, { id: 4 } ]
+            \\{ id: 1, tags: [ 'x' ] } { id: 2, tags: [] }
+            \\1 { tags: [ 'x' ] }
+            \\{ a: 1, b: 'x', c: [ 1 ] }
+            \\{ i: 3, sq: 9 }
+            \\[ { i: 1, sq: 1 }, { i: 2, sq: 4 } ]
+            \\Rect { w: 1.5, h: 2, name: 'r' }
+            \\null
+            \\Rect { w: 1.5, h: 2, name: 'r' }
+            \\
+            ,
+        },
+        .{
+            .name = "circular-objects",
+            .src =
+            \\interface N { v: number; next: N | null }
+            \\const a: N = { v: 1, next: null };
+            \\const b: N = { v: 2, next: a };
+            \\console.log(b);
+            \\console.log(JSON.stringify(b));
+            \\a.next = b;
+            \\console.log(a);
+            \\class Tree { kids: Tree[] = []; name: string; constructor(name: string) { this.name = name; } add(t: Tree) { this.kids.push(t); return this; } }
+            \\const t = new Tree("root").add(new Tree("l").add(new Tree("ll").add(new Tree("lll")))).add(new Tree("r"));
+            \\console.log(t);
+            \\console.log(JSON.stringify(t));
+            ,
+            .expected =
+            \\{ v: 2, next: { v: 1, next: null } }
+            \\{"v":2,"next":{"v":1,"next":null}}
+            \\<ref *1> { v: 1, next: { v: 2, next: [Circular *1] } }
+            \\Tree {
+            \\  kids: [ Tree { kids: [Array], name: 'l' }, Tree { kids: [], name: 'r' } ],
+            \\  name: 'root'
+            \\}
+            \\{"kids":[{"kids":[{"kids":[{"kids":[],"name":"lll"}],"name":"ll"}],"name":"l"},{"kids":[],"name":"r"}],"name":"root"}
+            \\
+            ,
+        },
+        .{
+            .name = "mixed-arrays",
+            .src =
+            \\console.log([1, "a"]);
+            \\console.log([null, undefined]);
+            \\console.log([1, null, "a", true, 2.5]);
+            \\console.log([1, null]);
+            \\console.log([[1, "a"], ["b", 2]]);
+            \\console.log(JSON.stringify([1, "a", null, true]), [1, "a", null].join("-"), String([1, "a"]));
+            \\console.log([undefined, 1]);
+            \\const m = [1, "two", true, null];
+            \\for (const x of m) console.log(x, typeof x);
+            \\console.log(m[0], m[1], m.length, m[3] === null, m[1] === "two");
+            \\m.push("z");
+            \\m.push(9);
+            \\m[0] = "first";
+            \\console.log(m);
+            \\m.forEach((x, i) => console.log(i, x));
+            \\const tup: [string, number] = ["age", 41];
+            \\console.log(tup[0], tup[1], tup[1] + 1);
+            \\console.log(tup);
+            \\const [k, v] = tup;
+            \\console.log(k, v, v * 2, k.toUpperCase());
+            \\function pair(): [string, number] { return ["p", 7]; }
+            \\const [pk, pv] = pair();
+            \\console.log(pk, pv + 1);
+            \\function f(xs: (string | number)[]) { for (const x of xs) { if (typeof x === "number") console.log(x + 1); else console.log(x.length); } return xs.length; }
+            \\console.log(f([1, "abc", 2.5]));
+            \\console.log(m.map((x) => typeof x));
+            \\console.log(m.filter((x) => typeof x === "string"));
+            \\console.log(m.includes("two"), m.indexOf(true));
+            \\const objs = [{ a: 1 }, null, { a: 2 }];
+            \\console.log(objs);
+            \\console.log(["s", { a: 1 }, [1, 2], 3]);
+            \\const nn = [1, 2, null, 4];
+            \\let sum = 0;
+            \\for (const n of nn) if (n !== null) sum += n;
+            \\console.log(sum);
+            \\console.log([true, 1], [1.5, "x"], ["x", 1.5]);
+            \\console.log([...[1, 2], "c"]);
+            \\console.log([[1], null, "x"]);
+            ,
+            .expected =
+            \\[ 1, 'a' ]
+            \\[ null, undefined ]
+            \\[ 1, null, 'a', true, 2.5 ]
+            \\[ 1, null ]
+            \\[ [ 1, 'a' ], [ 'b', 2 ] ]
+            \\[1,"a",null,true] 1-a- 1,a
+            \\[ undefined, 1 ]
+            \\1 number
+            \\two string
+            \\true boolean
+            \\null object
+            \\1 two 4 true true
+            \\[ 'first', 'two', true, null, 'z', 9 ]
+            \\0 first
+            \\1 two
+            \\2 true
+            \\3 null
+            \\4 z
+            \\5 9
+            \\age 41 42
+            \\[ 'age', 41 ]
+            \\age 41 82 AGE
+            \\p 8
+            \\2
+            \\3
+            \\3.5
+            \\3
+            \\[ 'string', 'string', 'boolean', 'object', 'string', 'number' ]
+            \\[ 'first', 'two', 'z' ]
+            \\true 2
+            \\[ { a: 1 }, null, { a: 2 } ]
+            \\[ 's', { a: 1 }, [ 1, 2 ], 3 ]
+            \\7
+            \\[ true, 1 ] [ 1.5, 'x' ] [ 'x', 1.5 ]
+            \\[ 1, 2, 'c' ]
+            \\[ [ 1 ], null, 'x' ]
+            \\
+            ,
+        },
+        .{
+            .name = "arrays-in-maps",
+            .src =
+            \\const m = new Map<string, number[]>();
+            \\m.set("k", [1, 2]);
+            \\console.log(m.get("k"));
+            \\m.get("k")!.push(3);
+            \\console.log(m.get("k"), m.get("k")!.length, m.get("k")![0] + 0.5);
+            \\for (const [k, v] of m) console.log(k, v);
+            \\m.forEach((v, k) => console.log(k, v));
+            \\for (const v of m.values()) console.log(v);
+            \\console.log([...m.values()]);
+            \\const w = new Map<string, string[]>();
+            \\w.set("a", ["x"]);
+            \\if (!w.has("b")) w.set("b", []);
+            \\w.get("b")!.push("y");
+            \\console.log(w.get("a"), w.get("b"), w.get("a")![0].toUpperCase());
+            \\const u = new Map();
+            \\u.set(1, [1.5, 2]);
+            \\console.log(u.get(1));
+            \\const init = new Map([["q", [1, 2.5]], ["r", [3]]]);
+            \\console.log(init.get("q"), init.get("r"));
+            \\function total(m: Map<string, number[]>): number { let t = 0; for (const xs of m.values()) for (const x of xs) t += x; return t; }
+            \\console.log(total(m), total(new Map([["z", [0.5, 1]]])));
+            \\class G { adj: Map<number, number[]> = new Map(); add(a: number, b: number) { if (!this.adj.has(a)) this.adj.set(a, []); this.adj.get(a)!.push(b); } show(a: number) { console.log(this.adj.get(a)); } }
+            \\const g = new G();
+            \\g.add(1, 2);
+            \\g.add(1, 3.5);
+            \\g.show(1);
+            \\const groups = new Map<string, number[]>();
+            \\for (const n of [1, 2, 3, 4.5]) { const key = n % 2 === 0 ? "even" : "odd"; const cur = groups.get(key) ?? []; cur.push(n); groups.set(key, cur); }
+            \\console.log(groups.get("even"), groups.get("odd"));
+            \\const mo = new Map<string, { n: number }>();
+            \\mo.set("a", { n: 1 });
+            \\console.log(mo.get("a"));
+            \\const nested = new Map<string, number[][]>();
+            \\nested.set("g", [[1], [2, 3]]);
+            \\console.log(nested.get("g"), nested.get("zz"));
+            ,
+            .expected =
+            \\[ 1, 2 ]
+            \\[ 1, 2, 3 ] 3 1.5
+            \\k [ 1, 2, 3 ]
+            \\k [ 1, 2, 3 ]
+            \\[ 1, 2, 3 ]
+            \\[ [ 1, 2, 3 ] ]
+            \\[ 'x' ] [ 'y' ] X
+            \\[ 1.5, 2 ]
+            \\[ 1, 2.5 ] [ 3 ]
+            \\6 1.5
+            \\[ 2, 3.5 ]
+            \\[ 2 ] [ 1, 3, 4.5 ]
+            \\{ n: 1 }
+            \\[ [ 1 ], [ 2, 3 ] ] undefined
+            \\
+            ,
+        },
+        .{
+            .name = "typed-array-length",
+            .src =
+            \\const a = new Uint8Array(2);
+            \\a[5] = 1;
+            \\console.log(a.length);
+            \\a[-1] = 3;
+            \\console.log(a);
+            \\const f = new Float64Array([1, 2]);
+            \\let i = 2;
+            \\f[i] = 9;
+            \\console.log(f.length, f);
+            \\for (let j = 0; j < 5; j++) a[j] = j + 1;
+            \\console.log(a, a.length);
+            \\a[1]++;
+            \\a[7]++;
+            \\a[8] += 2;
+            \\console.log(a, a.length);
+            \\const s = a.slice(0, 1);
+            \\s[3] = 1;
+            \\console.log(s);
+            \\const m = a.map((x) => x * 2);
+            \\m[9] = 1;
+            \\console.log(m.length);
+            \\const o = Uint8Array.of(1, 2);
+            \\o[2] = 3;
+            \\console.log(o);
+            \\const fr = Uint16Array.from([1]);
+            \\fr[1] = 1;
+            \\console.log(fr);
+            \\function put(t: Int32Array, i: number, v: number) { t[i] = v; return t.length; }
+            \\console.log(put(new Int32Array(3), 3, 1), put(new Int32Array(3), 2, 1));
+            \\const e = new Uint8Array(0);
+            \\e[0] = 1;
+            \\console.log(e, e.length);
+            \\const w = new Uint8Array([3, 1, 2]).toSorted();
+            \\w[3] = 1;
+            \\console.log(w);
+            \\const plain = [1, 2];
+            \\plain[3] = 5;
+            \\console.log(plain.length);
+            \\const c = new Uint8Array(a);
+            \\c[2] = 9;
+            \\console.log(c);
+            \\class B { d = new Uint8Array(2); put(i: number) { this.d[i] = 7; } }
+            \\const b = new B();
+            \\b.put(4);
+            \\b.put(1);
+            \\console.log(b.d);
+            ,
+            .expected =
+            \\2
+            \\Uint8Array(2) [ 0, 0 ]
+            \\2 Float64Array(2) [ 1, 2 ]
+            \\Uint8Array(2) [ 1, 2 ] 2
+            \\Uint8Array(2) [ 1, 3 ] 2
+            \\Uint8Array(1) [ 1 ]
+            \\2
+            \\Uint8Array(2) [ 1, 2 ]
+            \\Uint16Array(1) [ 1 ]
+            \\3 3
+            \\Uint8Array(0) [] 0
+            \\Uint8Array(3) [ 1, 2, 3 ]
+            \\4
+            \\Uint8Array(2) [ 1, 3 ]
+            \\Uint8Array(2) [ 0, 7 ]
+            \\
+            ,
+        },
+        .{
+            .name = "array-without-new",
+            .src =
+            \\const z = Array(2).fill(0);
+            \\console.log(z, z.length);
+            \\const g = Array(2).fill(0).map(() => Array(3).fill(0));
+            \\g[0][1] = 5;
+            \\console.log(g);
+            \\console.log(Array(1, 2, 3), Array("a", "b"));
+            \\const s = Array(3).fill("x");
+            \\console.log(s.join(""));
+            \\function zeros(n: number): number[] { return Array(n).fill(0); }
+            \\const q = zeros(3);
+            \\q[1] = 1.5;
+            \\console.log(q);
+            \\console.log(Array(3).fill(null).map((_, i) => i * i));
+            \\const e = Array();
+            \\e.push(1);
+            \\console.log(e);
+            \\class H { b: number[] = Array(2).fill(1); }
+            \\console.log(new H().b);
+            \\console.log(new Array(2).fill(true), new Array("q"), new Array(1, "b"));
+            ,
+            .expected =
+            \\[ 0, 0 ] 2
+            \\[ [ 0, 5, 0 ], [ 0, 0, 0 ] ]
+            \\[ 1, 2, 3 ] [ 'a', 'b' ]
+            \\xxx
+            \\[ 0, 1.5, 0 ]
+            \\[ 0, 1, 4 ]
+            \\[ 1 ]
+            \\[ 1, 1 ]
+            \\[ true, true ] [ 'q' ] [ 1, 'b' ]
+            \\
+            ,
+        },
+        .{
+            .name = "missing-map-values",
+            .src =
+            \\const g = new Map<string, number[]>();
+            \\function add(k: string, v: number) { const cur = g.get(k); if (cur) cur.push(v); else g.set(k, [v]); }
+            \\add("a", 1);
+            \\add("a", 2);
+            \\add("b", 3);
+            \\console.log(g.get("a"), g.get("b"), g.get("c"));
+            \\function add2(k: string, v: number) { let cur = g.get(k); if (cur === undefined) { cur = []; g.set(k, cur); } cur.push(v); }
+            \\add2("d", 1.5);
+            \\add2("d", 2);
+            \\console.log(g.get("d"));
+            \\if (!g.get("zz")) console.log("none");
+            \\console.log(g.get("zz") === undefined, g.get("a") !== undefined, g.get("zz") == null);
+            \\const names = new Map<string, string>();
+            \\names.set("k", "v");
+            \\console.log(names.get("k") ?? "none", names.get("q") ?? "none", names.get("q") || "or");
+            \\const c = new Map<string, number>();
+            \\for (const w of ["x", "y", "x"]) c.set(w, (c.get(w) ?? 0) + 1);
+            \\console.log(c.get("x"), c.get("y"));
+            \\for (const [k, v] of c) console.log(k, v, v / 2);
+            \\class N { next: N | null = null; v: number; constructor(v: number) { this.v = v; } }
+            \\const n1 = new N(1);
+            \\const n2 = new N(2);
+            \\n1.next = n2;
+            \\let p: N | null = n1;
+            \\let s = 0;
+            \\while (p) { s += p.v; p = p.next; }
+            \\console.log(s, n2.next === null, n1.next !== null);
+            \\const reg = new Map<string, N>();
+            \\reg.set("a", n1);
+            \\const f = reg.get("a");
+            \\if (f) console.log(f.v);
+            \\const miss = reg.get("b");
+            \\console.log(miss ? 1 : 0, miss === undefined);
+            \\for (const [k, o] of reg) console.log(k, o.v);
+            \\reg.forEach((o, k) => console.log(k, o.v));
+            ,
+            .expected =
+            \\[ 1, 2 ] [ 3 ] undefined
+            \\[ 1.5, 2 ]
+            \\none
+            \\true true true
+            \\v none or
+            \\2 1
+            \\x 2 1
+            \\y 1 0.5
+            \\3 true true
+            \\1
+            \\0 true
+            \\a 1
+            \\a 1
+            \\
+            ,
+        },
+        .{
+            .name = "tuples",
+            .src =
+            \\function pair(): [string, number] { return ["p", 7]; }
+            \\const [pk, pv] = pair();
+            \\console.log(pk, pv + 1);
+            \\function swap(t: [string, number]): [number, string] { return [t[1], t[0]]; }
+            \\const sw = swap(["a", 2.5]);
+            \\console.log(sw, sw[0] * 2, sw[1].length);
+            \\class C { p: [string, number] = ["z", 1]; get() { return this.p; } }
+            \\console.log(new C().p[0], new C().p[1] + 1);
+            \\console.log(new C());
+            \\const rows: [string, number][] = [["a", 1], ["b", 2.5]];
+            \\for (const [k, v] of rows) console.log(k, v + 1);
+            \\console.log(rows, rows[1][1] + 1);
+            \\console.log(rows.map(([k, v]) => k + v));
+            \\console.log(rows.map((r) => r[0]));
+            \\const same: [number, number] = [1, 2];
+            \\const [x, y] = same;
+            \\console.log(x + y, same);
+            ,
+            .expected =
+            \\p 8
+            \\[ 2.5, 'a' ] 5 1
+            \\z 2
+            \\C { p: [ 'z', 1 ] }
+            \\a 2
+            \\b 3.5
+            \\[ [ 'a', 1 ], [ 'b', 2.5 ] ] 3.5
+            \\[ 'a1', 'b2.5' ]
+            \\[ 'a', 'b' ]
+            \\3 [ 1, 2 ]
+            \\
+            ,
+        },
+        .{
+            .name = "mixed-array-methods",
+            .src =
+            \\function f(xs: (string | number)[]) { for (const x of xs) { if (typeof x === "number") console.log(x + 1); else console.log(x.length); } return xs.length; }
+            \\console.log(f([1, "abc", 2.5]));
+            \\const u: (string | number)[] = [];
+            \\u.push(1);
+            \\u.push("b");
+            \\console.log(u, u.length, u.indexOf("b"), u.includes(1), u.includes("z"));
+            \\u[0] = "k";
+            \\console.log(u.join("|"), u.slice(1), u.concat(["q"]));
+            \\console.log(u.map((x) => x + "!"));
+            \\let t = "";
+            \\for (const x of u) t += x;
+            \\console.log(t);
+            \\console.log(u.pop(), u.shift(), u.length);
+            \\console.log([1, "a"].reverse(), [3, "b"].at(0), [..."ab", 1]);
+            \\const e: (number | null)[] = [1, null, 2.5];
+            \\for (const x of e) if (x !== null) console.log(x * 2);
+            \\console.log(e.filter((x) => x !== null));
+            \\function g(v: string | number) { console.log(v); }
+            \\g(1);
+            \\g("s");
+            \\for (const v of [1, "a"]) g(v);
+            ,
+            .expected =
+            \\2
+            \\3
+            \\3.5
+            \\3
+            \\[ 1, 'b' ] 2 1 true false
+            \\k|b [ 'b' ] [ 'k', 'b', 'q' ]
+            \\[ 'k!', 'b!' ]
+            \\kb
+            \\b k 0
+            \\[ 'a', 1 ] 3 [ 'a', 'b', 1 ]
+            \\2
+            \\5
+            \\[ 1, 2.5 ]
+            \\1
+            \\s
+            \\1
+            \\a
+            \\
+            ,
+        },
+        .{
+            .name = "nested-objects",
+            .src =
+            \\const o = { a: 1, f: () => 1, n: { list: [1, 2, 3], s: "it's" } };
+            \\console.log(o.n);
+            \\console.log([[{ a: 1 }]], { a: [{ b: [1.5, 2] }] });
+            \\console.log("x", { y: "z" }, [1, "2"], null, undefined, true);
+            \\console.log({ a: null, b: undefined, c: NaN, d: -0, e: 1e21, f: "" });
+            \\console.log({ a: "line\nbreak", b: 'q"uote' });
+            \\console.log([{ name: "aaaaaaaaaaaaaaaaaaaaaaaaa", v: 1 }, { name: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", v: 2 }]);
+            \\console.log({ a: { b: { c: {} } }, z: { q: { w: [] } } });
+            \\console.log(`${[1, "a"]}`, String({ a: 1 }));
+            \\class A { x = 1; }
+            \\class B extends A { y = "b"; }
+            \\const l: A[] = [new A(), new B()];
+            \\console.log(l);
+            \\for (const q of l) console.log(q);
+            ,
+            .expected =
+            \\{ list: [ 1, 2, 3 ], s: "it's" }
+            \\[ [ { a: 1 } ] ] { a: [ { b: [Array] } ] }
+            \\x { y: 'z' } [ 1, '2' ] null undefined true
+            \\{ a: null, b: undefined, c: NaN, d: -0, e: 1e+21, f: '' }
+            \\{ a: 'line\nbreak', b: 'q"uote' }
+            \\[
+            \\  { name: 'aaaaaaaaaaaaaaaaaaaaaaaaa', v: 1 },
+            \\  { name: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', v: 2 }
+            \\]
+            \\{ a: { b: { c: {} } }, z: { q: { w: [] } } }
+            \\1,a [object Object]
+            \\[ A { x: 1 }, B { x: 1, y: 'b' } ]
+            \\A { x: 1 }
+            \\B { x: 1, y: 'b' }
+            \\
+            ,
+        },
+        .{
+            .name = "maps-of-numbers",
+            .src =
+            \\const m = new Map();
+            \\m.set("a", 1);
+            \\m.set("b", 2);
+            \\console.log(m.get("a") + m.get("b"), m.size);
+            \\const c = new Map(new Map([["x", 11], ["y", 22]]));
+            \\console.log(c.get("x") + c.get("y"));
+            \\const h = 1.5;
+            \\console.log([h, 2]);
+            \\const k = new Map([["x", 11], ["y", 22]]);
+            \\let t = 0;
+            \\for (const v of k.values()) t += v;
+            \\console.log(t, k.get("x"));
+            \\const mm = new Map([[1, "one"], [2, "two"]]);
+            \\console.log(mm.get(1), mm.get(2));
+            \\console.log([...k.keys()], [...k.values()], Array.from(k.values()));
+            \\function mk(): Map<string, number> { const r = new Map<string, number>(); r.set("q", 3); return r; }
+            \\console.log(mk().get("q"));
+            ,
+            .expected =
+            \\3 2
+            \\33
+            \\[ 1.5, 2 ]
+            \\33 11
+            \\one two
+            \\[ 'x', 'y' ] [ 11, 22 ] [ 11, 22 ]
+            \\3
+            \\
+            ,
+        },
+        .{
+            .name = "more-mixed-array-methods",
+            .src =
+            \\const m = [3, "a", 1, true];
+            \\console.log(m.find((x) => x === "a"), m.some((x) => x === true), m.every((x) => x !== 9), m.findIndex((x) => x === 1));
+            \\console.log(m.reduce((s, x) => s + x, ""));
+            \\console.log(m.slice().reverse(), m.slice(-2));
+            \\const c = [...m];
+            \\c[1] = 2;
+            \\console.log(m, c);
+            \\console.log([[1, "a"], ["b"]].flat());
+            \\const [a, b, ...r] = m;
+            \\console.log(a, b, r);
+            \\for (const [i, x] of m.entries()) console.log(i, x);
+            \\console.log([1, "b"].concat([2], "c"));
+            \\console.log(m.lastIndexOf("a"), [null, 1].indexOf(null));
+            \\m.splice(0, 1, "in", 8);
+            \\console.log(m);
+            \\console.log(JSON.stringify({ k: [1, "z", { q: null }] }));
+            \\let v = [1, "x"];
+            \\v = ["y", 2, 3];
+            \\console.log(v);
+            \\console.log([1, "a"].toString(), "" + [1, "b"]);
+            ,
+            .expected =
+            \\a true true 2
+            \\3a1true
+            \\[ true, 1, 'a', 3 ] [ 1, true ]
+            \\[ 3, 'a', 1, true ] [ 3, 2, 1, true ]
+            \\[ 1, 'a', 'b' ]
+            \\3 a [ 1, true ]
+            \\0 3
+            \\1 a
+            \\2 1
+            \\3 true
+            \\[ 1, 'b', 2, 'c' ]
+            \\1 0
+            \\[ 'in', 8, 'a', 1, true ]
+            \\{"k":[1,"z",{"q":null}]}
+            \\[ 'y', 2, 3 ]
+            \\1,a 1,b
+            \\
+            ,
+        },
+    };
+    for (programs) |program| try expectNativeOutput(program.name, program.src, program.expected);
+}
+
 test "linker_driver Wave 12A: cache_salt invalidation, Windows /OPT:REF /SUBSYSTEM:WINDOWS, and Mach-O LC_CODE_SIGNATURE detection" {
     const testing = std.testing;
     const h1 = computeModuleHashWithSalt(.aarch64_macos, .O2, "t=0;e=0;", "console.log(1);");
