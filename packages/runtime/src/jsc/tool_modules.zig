@@ -762,19 +762,56 @@ fn scanModuleNative(
 const install_glue = minified_js.tool_modules;
 const bundler_glue = @embedFile("tool_bundler.js");
 
-fn initBundlerNative(
+fn loadBundlerNative(
     ctx: ?*JSContextRef,
     _: ?*JSObject,
     _: ?*JSObject,
     _: usize,
     _: [*c]const ?*JSValue,
-    _: extern_fns.ExceptionRef,
+    exception: extern_fns.ExceptionRef,
 ) callconv(.c) ?*JSValue {
-    const cx = ctx orelse return null;
-    const bundler_res = evaluate.evaluateUtf8Detailed(std.heap.page_allocator, cx, bundler_glue, "home:tool-bundler-install", 1) catch return extern_fns.JSValueMakeBoolean(cx, false);
-    defer bundler_res.deinit(std.heap.page_allocator);
-    return extern_fns.JSValueMakeBoolean(cx, bundler_res.exception == null);
+    const c = ctx orelse return null;
+    const res = evaluate.evaluateUtf8Detailed(std.heap.page_allocator, c, bundler_glue, "home:tool-bundler-install", 1) catch {
+        return extern_fns.JSValueMakeBoolean(c, false);
+    };
+    defer res.deinit(std.heap.page_allocator);
+    if (res.exception) |exc| {
+        if (exception != null) exception.* = exc;
+        return null;
+    }
+    return extern_fns.JSValueMakeBoolean(c, true);
 }
+
+const lazy_bundler_stub =
+    \\(function() {
+    \\  'use strict';
+    \\  const rawResolve = globalThis.__home_tool_resolve_module;
+    \\  const rawTranspile = globalThis.__home_tool_bundle_transpile;
+    \\  const loadBundler = globalThis.__home_tool_load_bundler;
+    \\  delete globalThis.__home_tool_resolve_module;
+    \\  delete globalThis.__home_tool_bundle_transpile;
+    \\  delete globalThis.__home_tool_load_bundler;
+    \\  if (!globalThis.Bun || typeof rawResolve !== 'function' || typeof rawTranspile !== 'function' || typeof loadBundler !== 'function') return;
+    \\  let realBuild = null;
+    \\  globalThis.Bun.build = function build(options) {
+    \\    if (realBuild === null) {
+    \\      const current = globalThis.Bun.build;
+    \\      globalThis.__home_tool_resolve_module = rawResolve;
+    \\      globalThis.__home_tool_bundle_transpile = rawTranspile;
+    \\      try {
+    \\        loadBundler();
+    \\        if (globalThis.Bun.build === current) throw new Error('Failed to initialize Bun.build');
+    \\        realBuild = globalThis.Bun.build;
+    \\      } finally {
+    \\        delete globalThis.__home_tool_resolve_module;
+    \\        delete globalThis.__home_tool_bundle_transpile;
+    \\        globalThis.Bun.build = current;
+    \\      }
+    \\    }
+    \\    return realBuild.apply(this, arguments);
+    \\  };
+    \\})();
+;
 
 pub fn install(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlobalObject) void {
     installWithOptions(allocator, ctx, global, &.{}, null);
@@ -805,10 +842,9 @@ pub fn installWithOptions(allocator: std.mem.Allocator, ctx: *JSContextRef, glob
         _ = extern_fns.ZJSContextSetStepBudget(ctx, 0);
         callback.registerCallback(ctx, global, "__home_tool_set_import_handler", setImportHandlerNative);
     } else callback.registerCallback(ctx, global, "__home_tool_evaluate_module", evaluateModuleNative);
+    callback.registerCallback(ctx, global, "__home_tool_load_bundler", loadBundlerNative);
     const result = evaluate.evaluateUtf8Detailed(allocator, ctx, install_glue, "home:tool-module-install", 1) catch return;
     result.deinit(allocator);
-    callback.registerCallback(ctx, global, "__home_tool_init_bundler", initBundlerNative);
-    const lazy_bundler_stub = "if(globalThis.Bun&&typeof globalThis.__home_tool_init_bundler==='function'){globalThis.Bun.build=function build(){const init=globalThis.__home_tool_init_bundler;delete globalThis.__home_tool_init_bundler;if(typeof init==='function')init();return globalThis.Bun.build.apply(this,arguments);};}";
     const bundler_res = evaluate.evaluateUtf8Detailed(allocator, ctx, lazy_bundler_stub, null, 1) catch return;
     bundler_res.deinit(allocator);
 }
