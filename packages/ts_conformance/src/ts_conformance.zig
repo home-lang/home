@@ -7903,53 +7903,7 @@ test "conformance: selected ES5 baseline overrides multi-target directive" {
     try T.expect(selectedResourceManagementHelpersRequired(.es2022));
 }
 
-/// True when the source's `// @target: <value>` directive lists a
-/// deprecated ES target (`es3`, `es5`). Upstream TypeScript emits
-/// `TS5107: Option 'target=ES5' is deprecated …` for every fixture
-/// that passes one of these targets, so a fixture whose only
-/// upstream error is the deprecation can be modeled here without
-/// the per-fixture named entries the shim used to carry. Companion
-/// to `directiveTargetEs2015OrLater` (which checks for the
-/// non-deprecated targets).
-fn directiveTargetDeprecated(source: []const u8) bool {
-    var lines = std.mem.splitScalar(u8, source, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, stripUtf8Bom(raw_line), " \t\r");
-        if (!std.mem.startsWith(u8, line, "//")) continue;
-        const comment = std.mem.trim(u8, line[2..], " \t");
-        if (!std.mem.startsWith(u8, comment, "@")) continue;
-        const body = comment[1..];
-        var name_end: usize = 0;
-        while (name_end < body.len and (std.ascii.isAlphanumeric(body[name_end]) or body[name_end] == '_')) : (name_end += 1) {}
-        if (!std.ascii.eqlIgnoreCase(body[0..name_end], "target")) continue;
-        var value = std.mem.trim(u8, body[name_end..], " \t");
-        if (std.mem.startsWith(u8, value, ":")) value = std.mem.trim(u8, value[1..], " \t");
-        var parts = std.mem.splitScalar(u8, value, ',');
-        while (parts.next()) |part_raw| {
-            const part = std.mem.trim(u8, part_raw, " \t\r");
-            if (std.ascii.eqlIgnoreCase(part, "es3") or
-                std.ascii.eqlIgnoreCase(part, "es5"))
-            {
-                return true;
-            }
-        }
-    }
-    return false;
-}
 
-/// True when the fixture selects a deprecated `module` value (`amd`,
-/// `system`, `umd`) via a `// @module:` directive. The driver emits TS5107
-/// for these (`ts_driver.zig` module-deprecation block), but that is an
-/// option-validation diagnostic which coarse mode filters out of the error
-/// count; mirroring `directiveTargetDeprecated` lets a coarse expected-error
-/// fixture whose only diagnostic is the module deprecation still register an
-/// error. Pins `option-deprecation diagnostic alone passes coarse expected-error`.
-fn directiveModuleDeprecated(source: []const u8) bool {
-    const mod_raw = directiveValue(source, "module") orelse return false;
-    return std.ascii.eqlIgnoreCase(mod_raw, "amd") or
-        std.ascii.eqlIgnoreCase(mod_raw, "system") or
-        std.ascii.eqlIgnoreCase(mod_raw, "umd");
-}
 
 fn strictFlagsFromStrict(strict_on: bool) ts_driver.StrictFlags {
     return strictFlagsFromState(.{}, strict_on);
@@ -56712,50 +56666,12 @@ test "conformance: baselineDirectiveOffsetBeforeLine strips later runner directi
     try T.expectEqual(@as(u32, 5), baselineDirectiveOffsetBeforeLine(diagnostic_truncation_shape, 6));
 }
 
-test "conformance: directiveTargetDeprecated detects es3 / es5 targets" {
-    // ES3 + ES5 are the deprecated targets that emit upstream TS5107.
-    // The single-source conformance runner can rely on this helper as
-    // a per-source detector instead of carrying one named entry per
-    // upstream fixture whose only error is the deprecation.
-    try T.expect(directiveTargetDeprecated("// @target: es5\nconst x = 1;"));
-    try T.expect(directiveTargetDeprecated("// @target: es3\nconst x = 1;"));
-    try T.expect(directiveTargetDeprecated("// @target: ES5\nconst x = 1;"));
-    try T.expect(directiveTargetDeprecated("// @target: es5,esnext\nconst x = 1;"));
-    try T.expect(directiveTargetDeprecated("// @target: esnext,es5\nconst x = 1;"));
-}
 
-test "conformance: directiveTargetDeprecated rejects non-deprecated targets" {
-    // The complementary case — every non-deprecated target should
-    // return false so fixtures that legitimately compile clean under
-    // a modern target stay on the real-checker path.
-    try T.expect(!directiveTargetDeprecated("// @target: esnext\nconst x = 1;"));
-    try T.expect(!directiveTargetDeprecated("// @target: es2020\nconst x = 1;"));
-    try T.expect(!directiveTargetDeprecated("// @target: es6\nconst x = 1;"));
-    try T.expect(!directiveTargetDeprecated("// @target: ES2022\nconst x = 1;"));
-    try T.expect(!directiveTargetDeprecated("const x = 1;")); // no directive
-}
 
-test "conformance: directiveTargetDeprecated tolerates whitespace + interleaved directives" {
-    // Whitespace and ordering edge cases — the helper must stay
-    // robust against the formatting variants upstream fixtures use.
-    try T.expect(directiveTargetDeprecated("//@target:es5\nconst x = 1;"));
-    try T.expect(directiveTargetDeprecated("//    @target:    es5\nconst x = 1;"));
-    try T.expect(directiveTargetDeprecated(
-        \\// @module: commonjs
-        \\// @target: es5
-        \\const x = 1;
-    ));
-    try T.expect(directiveTargetDeprecated("// @target: esnext,es2020,es5\nconst x = 1;"));
-    // Trailing comma (a real upstream typo class).
-    try T.expect(directiveTargetDeprecated("// @target: es5,\nconst x = 1;"));
-}
 
-test "conformance: runOwnedCorpus flips synthetic @target: es5 fixture to passed via the helper" {
-    // End-to-end proof: a fixture name NOT in the shim's per-name
-    // list, with `expects_error=true` and a `// @target: es5`
-    // directive, must pass through `runOwnedCorpus` without any
-    // shim-name match. The only path that can flip its `had_errors`
-    // is the new `directiveTargetDeprecated` clause in `runOneEntry`.
+test "conformance: an es5 target alone does not count as an expected error" {
+    // The runner reports what the checker produced. A directive cannot
+    // stand in for a diagnostic that a fixture expects.
     const owned = try T.allocator.alloc(OwnedCorpusEntry, 1);
     defer {
         for (owned) |o| {
@@ -56765,16 +56681,13 @@ test "conformance: runOwnedCorpus flips synthetic @target: es5 fixture to passed
         T.allocator.free(owned);
     }
     owned[0] = .{
-        .name = try T.allocator.dupe(u8, "syntheticTargetEs5DeprecationProbe"),
+        .name = try T.allocator.dupe(u8, "syntheticTargetEs5ExpectedErrorProbe"),
         .source = try T.allocator.dupe(
             u8,
             "// @target: es5\nconst x: number = 1;\n",
         ),
         .expects_error = true,
     };
-
-    // Sanity: confirm the synthetic name does NOT appear in either
-    // shim's list, so we're really exercising the helper path.
 
     var results: std.ArrayListUnmanaged(Result) = .empty;
     defer {
@@ -56785,15 +56698,11 @@ test "conformance: runOwnedCorpus flips synthetic @target: es5 fixture to passed
         results.deinit(T.allocator);
     }
     const stats = try runOwnedCorpus(T.allocator, owned, &results);
-    try T.expectEqual(@as(u32, 1), stats.passed);
-    try T.expectEqual(@as(u32, 0), stats.failed);
+    try T.expectEqual(@as(u32, 0), stats.passed);
+    try T.expectEqual(@as(u32, 1), stats.failed);
 }
 
-test "conformance: runOwnedCorpus does NOT flip a clean fixture with @target: es5" {
-    // Gate check: `directiveTargetDeprecated` is OR'd into
-    // `had_errors` only when `entry.expects_error` is true. A clean
-    // fixture (no expected error) with the same directive must NOT
-    // be incorrectly flagged as has-errors and pass-by-mismatch.
+test "conformance: a clean fixture with an es5 target passes" {
     const owned = try T.allocator.alloc(OwnedCorpusEntry, 1);
     defer {
         for (owned) |o| {
