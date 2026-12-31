@@ -2663,8 +2663,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     let _defaultNodeConsole = null;
     function ensureNodeConsole() {
       if (!_nodeConsoleCtor) {
-        _nodeConsoleCtor = ensureCompatLazy().initNodeConsole(utilMod);
-        _defaultNodeConsole = new _nodeConsoleCtor(globalThis.process.stdout, globalThis.process.stderr, true);
+        const init = () => {
+          _nodeConsoleCtor = ensureCompatLazy().initNodeConsole(utilMod);
+          _defaultNodeConsole = new _nodeConsoleCtor(globalThis.process.stdout, globalThis.process.stderr, true);
+        };
+        if (typeof builtins._withSafeArrayIterator === 'function') builtins._withSafeArrayIterator(init);
+        else init();
         if (globalThis.console && typeof globalThis.console === 'object') {
           Object.defineProperty(globalThis.console, 'Console', { value: _nodeConsoleCtor, writable: true, enumerable: true, configurable: true });
           try { Object.setPrototypeOf(globalThis.console, _nodeConsoleCtor.prototype); } catch {}
@@ -2690,8 +2694,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 return origCur.apply(globalThis.console, arguments);
               } catch (e) {
                 if (e instanceof TypeError && /Symbol\.iterator/.test(String(e.message))) {
-                  const dc = ensureNodeConsole();
-                  if (typeof dc[m] === 'function') return dc[m].apply(dc, arguments);
+                  const callArgs = arguments;
+                  const run = () => {
+                    const dc = ensureNodeConsole();
+                    if (typeof dc[m] === 'function') return dc[m].apply(dc, callArgs);
+                  };
+                  return typeof builtins._withSafeArrayIterator === 'function' ? builtins._withSafeArrayIterator(run) : run();
                 }
                 throw e;
               }

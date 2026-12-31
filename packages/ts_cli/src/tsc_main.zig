@@ -7676,10 +7676,9 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
     }
 
     const config_pretty: ?bool = if (loaded_cfg) |c| c.compiler_options.pretty else null;
-    // The diagnostic reporter uses command-line/TTY mode; the summary
-    // independently honors the project's effective pretty setting.
-    const pretty = opts.pretty orelse default_pretty;
-    const summary_pretty = opts.pretty orelse config_pretty orelse default_pretty;
+    // TypeScript 5 formats everything after the config is read by its `pretty`.
+    // tsgo 7.0.2 reads it for the summary only and prints a mix of both forms.
+    const pretty = opts.pretty orelse config_pretty orelse default_pretty;
     const diagnostic_color = pretty;
     const preserve_watch_output = opts.preserve_watch_output orelse
         (if (loaded_cfg) |c| c.compiler_options.preserve_watch_output else null) orelse false;
@@ -8380,7 +8379,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
             printProgramFileList(gpa, &program, diagnostic_paths.directory);
         }
         reportErrorSummary(
-            summary_pretty,
+            pretty,
             stream_error_count,
             stream_files_with_errors,
             stream_first_error_file,
@@ -8499,7 +8498,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
         reportWatchErrorStatus(stream_error_count, pretty);
     } else {
         reportErrorSummary(
-            summary_pretty,
+            pretty,
             stream_error_count,
             stream_files_with_errors,
             stream_first_error_file,

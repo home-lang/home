@@ -12,6 +12,8 @@ pub const max_head = 16 * 1024;
 pub const Request = struct {
     method: []const u8,
     url: []const u8,
+    /// An HTTP/1.0 client keeps the connection open only if the response says so.
+    confirm_keep_alive: bool,
 };
 
 pub const Next = union(enum) {
@@ -19,7 +21,7 @@ pub const Next = union(enum) {
     request: Request,
     /// The rest has not arrived yet.
     incomplete,
-    /// The client asked to close the connection after the last request.
+    /// The client expects the connection to end after the last request.
     finished,
     invalid_head,
     head_too_large,
@@ -87,8 +89,11 @@ pub const Input = struct {
         const version = words.next() orelse return error.Invalid;
         if (words.next() != null or !isToken(method) or url.len == 0) return error.Invalid;
         for (url) |c| if (c < ' ' or c == 0x7f) return error.Invalid;
-        if (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) return error.Invalid;
+        const old = std.mem.eql(u8, version, "HTTP/1.0");
+        if (!old and !std.mem.eql(u8, version, "HTTP/1.1")) return error.Invalid;
 
+        var close = false;
+        var keep_alive = false;
         var length: ?u64 = null;
         var chunked = false;
         while (lines.next()) |line| {
@@ -107,13 +112,17 @@ pub const Input = struct {
             } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
                 var options = std.mem.splitScalar(u8, value, ',');
                 while (options.next()) |option| {
-                    if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, option, " \t"), "close")) self.closing = true;
+                    const text = std.mem.trim(u8, option, " \t");
+                    if (std.ascii.eqlIgnoreCase(text, "close")) close = true;
+                    if (std.ascii.eqlIgnoreCase(text, "keep-alive")) keep_alive = true;
                 }
             }
         }
         if (chunked and length != null) return error.Invalid;
+        // HTTP/1.0 clients wait for the end of the connection unless they ask otherwise.
+        self.closing = close or (old and !keep_alive);
         self.body = if (chunked) .chunk_size else .{ .length = length orelse 0 };
-        return .{ .method = method, .url = url };
+        return .{ .method = method, .url = url, .confirm_keep_alive = old and !self.closing };
     }
 
     /// Whether all of the body has arrived.
@@ -219,6 +228,12 @@ test "HTTP requests are found however they are split" {
         "GET /after HTTP/1.1\r\n\r\n";
     const requests = [_][]const u8{ "GET /a?b=c", "POST /length", "PUT /chunked", "OPTIONS *" };
     for (1..text.len + 1) |piece| try expectRequests(text, piece, &requests, .finished);
+}
+
+test "HTTP requests that keep the connection open" {
+    try expectRequests("GET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\nConnection: keep-alive\r\n\r\n", 9, &.{ "GET /a", "GET /b" }, .incomplete);
+    try expectRequests("GET /a HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\nGET /b HTTP/1.0\r\n\r\nGET /c HTTP/1.0\r\n\r\n", 9, &.{ "GET /a", "GET /b" }, .finished);
+    try expectRequests("GET /a HTTP/1.1\r\nConnection: keep-alive\r\nConnection: close\r\n\r\nGET /b HTTP/1.1\r\n\r\n", 9, &.{"GET /a"}, .finished);
 }
 
 test "HTTP requests that are not valid" {

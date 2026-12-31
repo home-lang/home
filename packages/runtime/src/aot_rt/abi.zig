@@ -7334,6 +7334,16 @@ pub const AotHttpRes = struct {
     headers_buf: [2048]u8 = undefined,
     headers_len: usize = 0,
     ended: bool = false,
+    /// The request is a `HEAD` request, whose response has no body.
+    head_only: bool = false,
+    /// The client needs `Connection: keep-alive` to keep the connection open.
+    confirm_keep_alive: bool = false,
+    /// The program set `Connection`.
+    has_connection: bool = false,
+    /// The program set `Content-Length`.
+    has_length: bool = false,
+    /// The program set `Transfer-Encoding: chunked`.
+    chunked: bool = false,
 };
 
 pub const AotHttpServer = struct {
@@ -7394,6 +7404,9 @@ fn httpHeaderAppend(res: *AotHttpRes, name: []const u8, val: Value) void {
     res.headers_buf[res.headers_len] = '\r';
     res.headers_buf[res.headers_len + 1] = '\n';
     res.headers_len += 2;
+    if (std.ascii.eqlIgnoreCase(name, "connection")) res.has_connection = true;
+    if (std.ascii.eqlIgnoreCase(name, "content-length")) res.has_length = true;
+    if (std.ascii.eqlIgnoreCase(name, "transfer-encoding") and std.ascii.eqlIgnoreCase(vslice, "chunked")) res.chunked = true;
 }
 
 pub export fn __home_rt_http_create_server(handler_opt: ?*const SimpleClosure) callconv(.c) ?*AotHttpServer {
@@ -7443,6 +7456,9 @@ pub export fn __home_rt_http_res_write_head(res_opt: ?*AotHttpRes, status: i64, 
     const res = res_opt orelse return null;
     res.status = status;
     res.headers_len = 0;
+    res.has_connection = false;
+    res.has_length = false;
+    res.chunked = false;
     const v = Value.fromBits(headers_bits);
     if (v.tag() == .object) {
         const obj = v.asPtr(cs.AotObjectHeader);
@@ -7465,27 +7481,28 @@ pub export fn __home_rt_http_res_end(res_opt: ?*AotHttpRes, body_opt: ?*const Si
     const res = res_opt orelse return;
     if (res.ended) return;
     res.ended = true;
-    const body = if (body_opt) |b| b.slice() else "";
+    // Clients take these to end after the headers.
+    const no_body = res.head_only or res.status == 204 or res.status == 304 or (res.status >= 100 and res.status < 200);
+    const body = if (no_body) "" else if (body_opt) |b| b.slice() else "";
+    // The status line and the headers of the program take less than 2200 bytes.
     var out_buf: [4096]u8 = undefined;
-    var w: usize = 0;
-    const head_line = std.fmt.bufPrint(&out_buf, "HTTP/1.1 {d} {s}\r\n", .{ res.status, httpStatusText(res.status) }) catch return;
-    w += head_line.len;
-    if (res.headers_len > 0 and w + res.headers_len + 2 <= out_buf.len) {
-        @memcpy(out_buf[w..][0..res.headers_len], res.headers_buf[0..res.headers_len]);
-        w += res.headers_len;
-    }
-    if (w + 2 <= out_buf.len) {
-        out_buf[w] = '\r';
-        out_buf[w + 1] = '\n';
-        w += 2;
-    }
-    if (body.len > 0 and w + body.len <= out_buf.len) {
-        @memcpy(out_buf[w..][0..body.len], body);
-        w += body.len;
-        sockets.send(res.fd, out_buf[0..w]);
+    var out = std.Io.Writer.fixed(&out_buf);
+    out.print("HTTP/1.1 {d} {s}\r\n{s}", .{ res.status, httpStatusText(res.status), res.headers_buf[0..res.headers_len] }) catch return;
+    if (res.confirm_keep_alive and !res.has_connection) out.writeAll("Connection: keep-alive\r\n") catch return;
+    // The connection stays open, so the client has to know where the body ends.
+    if (!no_body and !res.has_length and !res.chunked) out.print("Content-Length: {d}\r\n", .{body.len}) catch return;
+    out.writeAll("\r\n") catch return;
+    const chunked = res.chunked and !no_body;
+    if (chunked and body.len > 0) out.print("{x}\r\n", .{body.len}) catch return;
+    const tail: []const u8 = if (!chunked) "" else if (body.len > 0) "\r\n0\r\n\r\n" else "0\r\n\r\n";
+    if (body.len + tail.len <= out.unusedCapacityLen()) {
+        out.writeAll(body) catch return;
+        out.writeAll(tail) catch return;
+        sockets.send(res.fd, out.buffered());
     } else {
-        sockets.send(res.fd, out_buf[0..w]);
-        if (body.len > 0) sockets.send(res.fd, body);
+        sockets.send(res.fd, out.buffered());
+        sockets.send(res.fd, body);
+        sockets.send(res.fd, tail);
     }
 }
 
@@ -7502,7 +7519,11 @@ fn handleHttpRead(srv: *AotHttpServer, cfd: sockets.Socket, input: *http_request
                 .method = .{ .ptr = request.method.ptr, .len = request.method.len },
                 .url = .{ .ptr = request.url.ptr, .len = request.url.len },
             };
-            var res = AotHttpRes{ .fd = cfd };
+            var res = AotHttpRes{
+                .fd = cfd,
+                .head_only = std.mem.eql(u8, request.method, "HEAD"),
+                .confirm_keep_alive = request.confirm_keep_alive,
+            };
             invokeSimpleClosure2(&srv.handler, @intFromPtr(&req), @intFromPtr(&res));
         },
         .incomplete => return .keep_open,
@@ -11234,6 +11255,16 @@ const HttpTest = struct {
         } else if (std.mem.eql(u8, url, "/stop")) {
             __home_rt_http_res_end(res, __home_rt_str_from_lit("bye", 3));
             __home_rt_http_server_close(server, &.{ .fn_ptr = @ptrCast(&onClosed), .env = null });
+        } else if (std.mem.eql(u8, url, "/own-length")) {
+            httpHeaderAppend(res, "content-length", Value.fromI64(3));
+            __home_rt_http_res_end(res, __home_rt_str_from_lit("own", 3));
+        } else if (std.mem.eql(u8, url, "/own-chunks")) {
+            httpHeaderAppend(res, "Transfer-Encoding", Value.fromBits(__home_rt_str_new(getDefaultRuntime().?, "chunked", 7)));
+            const body: SimpleStr = .{ .ptr = big.ptr, .len = if (req.method.len == 3) 5000 else 0 };
+            __home_rt_http_res_end(res, &body);
+        } else if (std.mem.eql(u8, url, "/none")) {
+            _ = __home_rt_http_res_write_head(res, 204, Value.undefinedVal().bits());
+            __home_rt_http_res_end(res, __home_rt_str_from_lit("none", 4));
         } else {
             _ = __home_rt_http_res_write_head(res, 404, Value.undefinedVal().bits());
             httpHeaderAppend(res, "X-Method", Value.fromBits(__home_rt_str_new(getDefaultRuntime().?, req.method.ptr, @intCast(req.method.len))));
@@ -11277,11 +11308,11 @@ const HttpTest = struct {
 
         // Two connections at once, with more than one request on the same one.
         try send(first, "GET /a HTTP/1.1\r\nHost: x\r\n\r\n");
-        try expect(&first_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\n\r\n/a");
+        try expect(&first_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\nContent-Length: 2\r\n\r\n/a");
         try send(second, "POST /b?c=1 HTTP/1.1\r\nHost: x\r\n\r\n");
-        try expect(&second_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: POST\r\n\r\n/b?c=1");
+        try expect(&second_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: POST\r\nContent-Length: 6\r\n\r\n/b?c=1");
         try send(first, "GET /d HTTP/1.1\r\nHost: x\r\n\r\n");
-        try expect(&first_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\n\r\n/d");
+        try expect(&first_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\nContent-Length: 2\r\n\r\n/d");
 
         // `Connection: close` ends the connection after the response.
         const third = try connect();
@@ -11289,7 +11320,7 @@ const HttpTest = struct {
         var third_buf: [64]u8 = undefined;
         var third_reader = third.reader(io, &third_buf);
         try send(third, "GET /e HTTP/1.1\r\nConnection: close\r\n\r\n");
-        try expect(&third_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\n\r\n/e");
+        try expect(&third_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\nContent-Length: 2\r\n\r\n/e");
         try std.testing.expectError(error.EndOfStream, third_reader.interface.takeByte());
 
         // The second response starts while the first is still unread, so the socket is full.
@@ -11298,7 +11329,7 @@ const HttpTest = struct {
         try send(second, "GET /big HTTP/1.1\r\n\r\n");
         try io.sleep(.fromMilliseconds(200), .awake);
         for (0..2) |_| {
-            try expect(&second_reader.interface, "HTTP/1.1 200 OK\r\n\r\n");
+            try expect(&second_reader.interface, "HTTP/1.1 200 OK\r\nContent-Length: 8388608\r\n\r\n");
             try expect(&second_reader.interface, big);
         }
 
@@ -11307,7 +11338,7 @@ const HttpTest = struct {
             try send(first, piece);
             try io.sleep(.fromMilliseconds(50), .awake);
         }
-        try expect(&first_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\n\r\n/split");
+        try expect(&first_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\nContent-Length: 6\r\n\r\n/split");
 
         // Headers and bodies bigger than one read, and requests sent without waiting.
         const filler: [40_000]u8 = @splat('x');
@@ -11316,17 +11347,31 @@ const HttpTest = struct {
             "PUT /chunked HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" ++
             "9c40;a=b\r\n" ++ filler ++ "\r\n5\r\nGET /\r\n0\r\nTrailer: x\r\n\r\n" ++
             "GET /last HTTP/1.1\r\n\r\n");
-        try expect(&first_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\n\r\n/headers" ++
-            "HTTP/1.1 404 Not Found\r\nX-Method: POST\r\n\r\n/length" ++
-            "HTTP/1.1 404 Not Found\r\nX-Method: PUT\r\n\r\n/chunked" ++
-            "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\n\r\n/last");
+        try expect(&first_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\nContent-Length: 8\r\n\r\n/headers" ++
+            "HTTP/1.1 404 Not Found\r\nX-Method: POST\r\nContent-Length: 7\r\n\r\n/length" ++
+            "HTTP/1.1 404 Not Found\r\nX-Method: PUT\r\nContent-Length: 8\r\n\r\n/chunked" ++
+            "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\nContent-Length: 5\r\n\r\n/last");
+
+        // Where a response ends, when it is not at the `Content-Length` of the server.
+        try send(first, "GET /own-length HTTP/1.1\r\n\r\nGET /own-chunks HTTP/1.1\r\n\r\nPOST /own-chunks HTTP/1.1\r\n\r\n" ++
+            "GET /none HTTP/1.1\r\n\r\nHEAD /head HTTP/1.1\r\n\r\nHEAD /own-length HTTP/1.1\r\n\r\nPUT /g HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+        try expect(&first_reader.interface, "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nown" ++
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1388\r\n");
+        try expect(&first_reader.interface, big[0..5000]);
+        try expect(&first_reader.interface, "\r\n0\r\n\r\n" ++
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" ++
+            "HTTP/1.1 204 No Content\r\n\r\n" ++
+            "HTTP/1.1 404 Not Found\r\nX-Method: HEAD\r\n\r\n" ++
+            "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n" ++
+            "HTTP/1.1 404 Not Found\r\nX-Method: PUT\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\n/g");
 
         // Requests that end the connection: the first only after its body.
         const ending = [_][2][]const u8{
             .{
                 "POST /f HTTP/1.1\r\nConnection: close\r\nContent-Length: 40000\r\n\r\n" ++ filler,
-                "HTTP/1.1 404 Not Found\r\nX-Method: POST\r\n\r\n/f",
+                "HTTP/1.1 404 Not Found\r\nX-Method: POST\r\nContent-Length: 2\r\n\r\n/f",
             },
+            .{ "GET /h HTTP/1.0\r\n\r\n", "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\nContent-Length: 2\r\n\r\n/h" },
             .{ "nonsense\r\n\r\n", "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n" },
             .{ filler[0..16_384], "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n" },
         };
@@ -11341,7 +11386,7 @@ const HttpTest = struct {
         }
 
         try send(first, "GET /stop HTTP/1.1\r\n\r\n");
-        try expect(&first_reader.interface, "HTTP/1.1 200 OK\r\n\r\nbye");
+        try expect(&first_reader.interface, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbye");
     }
 };
 
