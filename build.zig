@@ -4156,6 +4156,31 @@ pub fn build(b: *std.Build) void {
         bundled_trace.addArgs(&.{ "-p", "trace.json", "--pretty", "false", "--generateTrace", "trace" });
         bundled_trace.expectStdOutEqual("");
 
+        // `pretty` in the config formats the errors as well as the summary,
+        // and the command line overrides it.
+        const pretty_project = b.addWriteFiles();
+        _ = pretty_project.add("main.ts", "export const x = ;\n");
+        _ = pretty_project.add("base.json",
+            \\{"compilerOptions":{"pretty":true}}
+        );
+        _ = pretty_project.add("tsconfig.json",
+            \\{"extends":"./base.json","compilerOptions":{"noEmit":true,"types":[]},"files":["main.ts"]}
+        );
+        inline for (.{
+            .{ &[_][]const u8{ "-p", "tsconfig.json" }, "\x1b[96mmain.ts\x1b[0m:\x1b[93m1\x1b[0m:\x1b[93m18\x1b[0m - \x1b[91merror\x1b[0m\x1b[90m TS1109: \x1b[0mExpression expected.\n\n" ++
+                "\x1b[7m1\x1b[0m export const x = ;\n\x1b[7m \x1b[0m \x1b[91m                 ~\x1b[0m\n\n\nFound 1 error in main.ts\x1b[90m:1\x1b[0m\n\n" },
+            .{ &[_][]const u8{ "-p", "tsconfig.json", "--pretty", "false" }, "main.ts(1,18): error TS1109: Expression expected.\n" },
+        }) |case| {
+            const config_pretty = b.addRunArtifact(home_tsc_exe);
+            config_pretty.setCwd(pretty_project.getDirectory());
+            config_pretty.clearEnvironment();
+            config_pretty.addArgs(case[0]);
+            config_pretty.expectStdOutEqual(case[1]);
+            config_pretty.expectStdErrEqual("");
+            config_pretty.expectExitCode(1);
+            tsc_streams_step.dependOn(&config_pretty.step);
+        }
+
         // #957: checked and unchecked JavaScript collection exports must
         // retain their generic arguments through both module systems.
         const collections_dir = b.path("packages/ts_cli/testdata/issue957-collections");
