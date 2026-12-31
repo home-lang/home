@@ -193476,6 +193476,32 @@ pub const Checker = struct {
             (wanted.is_boolean and given.is_boolean) or (wanted.is_bigint and given.is_bigint);
     }
 
+    /// The literals of a nested object or array that `T extends { x: { y: "a" | "b" } }`
+    /// asks to keep.
+    fn contextualLiteralizedMember(self: *Checker, value_node: NodeId, value_t: TypeId, target_t: TypeId) CheckError!?TypeId {
+        switch (self.hir.kindOf(value_node)) {
+            .object_literal => return self.contextualLiteralizedObjectForConstraint(value_node, value_t, target_t),
+            .array_literal => {
+                if (target_t >= self.interner.pool.typeCount() or self.interner.pool.flagsOf(target_t).is_union or
+                    self.isTupleShapedTarget(target_t) or self.isTupleShapedTarget(value_t)) return null;
+                const element_target = self.interner.objectNumberIndex(target_t);
+                if (element_target == types.Primitive.none or !self.typeContainsLiteralUnit(element_target, 0)) return null;
+                const elements = hir_mod.arrayLiteralElements(self.hir, value_node);
+                if (elements.len == 0) return null;
+                var kept: std.ArrayListUnmanaged(TypeId) = .empty;
+                defer kept.deinit(self.gpa);
+                for (elements) |element| {
+                    if (element == hir_mod.none_node_id or
+                        !try self.literalExpressionAssignableToTarget(element, element_target)) return null;
+                    try kept.append(self.gpa, try self.literalizeForAsConst(element, self.hir.typeOf(element)));
+                }
+                const element_t = if (kept.items.len == 1) kept.items[0] else self.interner.internUnion(kept.items) catch return error.OutOfMemory;
+                return try self.internMutableArrayType(element_t);
+            },
+            else => return null,
+        }
+    }
+
     fn contextualLiteralizedObjectForConstraint(
         self: *Checker,
         arg_node: NodeId,
@@ -193493,7 +193519,10 @@ pub const Checker = struct {
             var next = am;
             if (self.findObjectLiteralPropValue(arg_node, am.name)) |val_node| {
                 if (try self.contextualObjectLiteralMemberTarget(constraint_t, am.name)) |member_target| {
-                    if ((self.typeContainsLiteralUnit(member_target, 0) and
+                    if (try self.contextualLiteralizedMember(val_node, am.type, member_target)) |lit_t| {
+                        next.type = lit_t;
+                        changed = true;
+                    } else if ((self.typeContainsLiteralUnit(member_target, 0) and
                         try self.literalExpressionAssignableToTarget(val_node, member_target)) or
                         self.typeParameterKeepsLiteral(member_target, val_node, am.type))
                     {
@@ -194960,7 +194989,9 @@ pub const Checker = struct {
                         const obj_constraint_t = (try self.reduceDisplayedAliasInstance(substituted_obj_constraint_t)) orelse substituted_obj_constraint_t;
                         if (try self.contextualLiteralizedObjectForConstraint(arg_node, arg_t, obj_constraint_t)) |lit_obj_t| {
                             const bound_t = try self.indexConstraintAtItsParameters(obj_constraint_t, subs);
-                            if (self.engine.isAssignableTo(lit_obj_t, bound_t) catch false) {
+                            if ((self.engine.isAssignableTo(lit_obj_t, bound_t) catch false) or
+                                try self.checkerAssignableTo(lit_obj_t, bound_t))
+                            {
                                 try subs.put(self.gpa, param_t, lit_obj_t);
                                 return;
                             }
@@ -340246,6 +340277,19 @@ test "checker: an array mapped over a type parameter can be iterated and spread"
     const b = try newBoundSetup(
         \\type Q<T> = (s: string) => T; const seq = <T extends unknown[]>(...ps: { [K in keyof T]: Q<T[K]> }) => { const all = [...ps]; all.length; for (const p of ps) { p("a"); } };
         \\function f<T extends unknown[]>(ps: { [K in keyof T]: Q<T[K]> }) { for (const p of ps) { const n: number = p; } }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an argument keeps the literals its constraint asks for inside" {
+    const b = try newBoundSetup(
+        \\const css = <T extends Record<string, `${number}px` | `${number}%`>>(t: T) => t; css({ w: "1px", h: "50%" }).w; declare function deep<T extends { x: { y: "a" | "b" } }>(t: T): T; deep({ x: { y: "a" } }); declare function list<T extends { x: ("a" | "b")[] }>(t: T): T; list({ x: ["a", "b"] });
+        \\deep({ x: { y: "c" } });
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
