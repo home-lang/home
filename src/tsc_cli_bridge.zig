@@ -219,6 +219,8 @@ pub const TranspileModuleOut = extern struct {
     source_map_len: usize = 0,
     is_esm: u8 = 0,
     top_await: u8 = 0,
+    /// Whether a syntax error was printed.
+    diagnosed: u8 = 0,
 };
 
 fn hasHoistedExportOrReExport(hir: *const hir_mod.Hir, interner: anytype, root: hir_mod.NodeId) bool {
@@ -406,6 +408,7 @@ export fn home_tsc_transpile_module(
         .source_map_len = emitted_pair.mappings.len,
         .is_esm = if (is_esm) 1 else 0,
         .top_await = if (top_await) 1 else 0,
+        .diagnosed = @intFromBool(compilation.has_syntactic_parse_diagnostics),
     };
     committed = true;
     return 0;

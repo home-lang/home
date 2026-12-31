@@ -877,35 +877,9 @@ fn emitTypeScript(allocator: std.mem.Allocator, source: []const u8, is_tsx: bool
 
 fn configureScriptCache(ctx: *tool_runtime.opaques.JSContextRef) void {
     if (comptime !build_options.use_zig_js or is_windows) return;
-    if (std.c.getenv("HOME_DISABLE_SCRIPT_CACHE")) |v| {
-        const s = std.mem.span(v);
-        if (s.len > 0 and !std.mem.eql(u8, s, "0")) return;
-    }
-    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cache_dir_z: ?[:0]const u8 = blk: {
-        if (std.c.getenv("XDG_CACHE_HOME")) |xdg| {
-            const s = std.mem.span(xdg);
-            if (s.len > 0) {
-                if (std.fmt.bufPrint(dir_buf[0 .. dir_buf.len - 1], "{s}/home-js-ast", .{s})) |p| {
-                    dir_buf[p.len] = 0;
-                    break :blk dir_buf[0..p.len :0];
-                } else |_| {}
-            }
-        }
-        if (std.c.getenv("HOME")) |home_env| {
-            const s = std.mem.span(home_env);
-            if (s.len > 0) {
-                if (std.fmt.bufPrint(dir_buf[0 .. dir_buf.len - 1], "{s}/.cache/home-js-ast", .{s})) |p| {
-                    dir_buf[p.len] = 0;
-                    break :blk dir_buf[0..p.len :0];
-                } else |_| {}
-            }
-        }
-        break :blk null;
-    };
-    if (cache_dir_z) |dir| {
-        _ = tool_runtime.extern_fns.ZJSContextSetScriptCacheDirectory(ctx, dir.ptr);
-    }
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const directory = tool_runtime.emit_cache.directory(&buffer, "home-js-ast") orelse return;
+    _ = tool_runtime.extern_fns.ZJSContextSetScriptCacheDirectory(ctx, directory.ptr);
 }
 
 fn runSource(
