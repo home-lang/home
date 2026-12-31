@@ -184642,12 +184642,25 @@ pub const Checker = struct {
         const return_t = self.interner.signatureReturn(sig) orelse return false;
         if (!try self.containsTypeParameterMatching(return_t, false, generic_params, null)) return false;
 
+        // `map<A, B>(…): P<B>` for `P<number>` gives `B` the number, not `A`.
+        const parameters = try self.gpa.dupe(TypeId, generic_params);
+        defer self.gpa.free(parameters);
+        const target_t = try self.lowererLowerWithTypeParams(target_type_node);
+        var from_result: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer from_result.deinit(self.gpa);
+        try self.inferFromPair(return_t, target_t, &from_result);
+
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
         defer subs.deinit(self.gpa);
         const contextual_types = try self.gpa.alloc(TypeId, target_arg_nodes.len);
         defer self.gpa.free(contextual_types);
-        for (target_arg_nodes, generic_params[0..target_arg_nodes.len], 0..) |arg_node, parameter, i| {
+        for (target_arg_nodes, parameters[0..target_arg_nodes.len], 0..) |arg_node, parameter, i| {
             const argument = try self.lowererLowerWithTypeParams(arg_node);
+            if (from_result.get(parameter) == null) {
+                for (parameters) |other| {
+                    if (other != parameter and from_result.get(other) == argument) return false;
+                }
+            }
             try subs.put(self.gpa, parameter, argument);
             contextual_types[i] = argument;
         }
@@ -184657,12 +184670,12 @@ pub const Checker = struct {
         // explicit call-site type arguments do.
         try self.addExplicitTypeArgNameSubstitutions(
             sig,
-            generic_params[0..target_arg_nodes.len],
+            parameters[0..target_arg_nodes.len],
             contextual_types,
             &subs,
             true,
         );
-        for (generic_params[target_arg_nodes.len..]) |parameter| {
+        for (parameters[target_arg_nodes.len..]) |parameter| {
             if (parameter >= self.interner.pool.typeCount()) continue;
             if (!self.interner.isDirectTypeParameter(parameter)) continue;
             const payload_index = self.interner.pool.payloadOf(parameter);
@@ -340044,4 +340057,17 @@ test "checker: Intl methods take their optional arguments and string case method
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: an annotated result types a callback through the type parameters it decides" {
+    const b = try newBoundSetup(
+        \\type P<T> = (s: string) => T; declare function map<A, B>(p: P<A>, f: (a: A) => B): P<B>; declare const ps: P<string>; const len: P<number> = map(ps, d => d.length); const back: P<string> = map(len, n => n.toFixed());
+        \\const w: P<string> = map(len, n => n.zip);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
