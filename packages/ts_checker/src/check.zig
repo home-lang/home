@@ -81853,8 +81853,7 @@ pub const Checker = struct {
         // tracked number (string-valued or unresolvable expression),
         // so an un-initialized successor is an error.
         var next_numeric: ?f64 = 0;
-        // Once a string-valued member appears, plain auto-increment
-        // is forbidden for any later un-initialized member.
+        // A string-valued member makes the enum a union of its members.
         var saw_string: bool = false;
         var previous_nonliteral_numeric_for_isolated: bool = false;
         var member_literal_types: std.ArrayListUnmanaged(TypeId) = .empty;
@@ -81868,7 +81867,7 @@ pub const Checker = struct {
             const key: MemberKey = .{ .obj_name = enum_name, .prop_name = member_name };
 
             if (prop.value == hir_mod.none_node_id) {
-                if (saw_string or next_numeric == null) {
+                if (next_numeric == null) {
                     if (!self.sourceHasAllowJsDirective()) {
                         if (self.strict_flags.isolated_modules and previous_nonliteral_numeric_for_isolated) {
                             try self.report(
@@ -82207,7 +82206,18 @@ pub const Checker = struct {
     }
 
     fn enumInitializerReferencesMember(self: *Checker, enum_decl: NodeId, init_node: NodeId) bool {
-        if (self.hir.kindOf(init_node) != .identifier) return false;
+        if (init_node == hir_mod.none_node_id) return false;
+        switch (self.hir.kindOf(init_node)) {
+            .identifier => {},
+            // `B = A + 1` with a computed `A` is itself computed.
+            .binary_op => {
+                const binary = hir_mod.binopOf(self.hir, init_node);
+                return self.enumInitializerReferencesMember(enum_decl, binary.lhs) or
+                    self.enumInitializerReferencesMember(enum_decl, binary.rhs);
+            },
+            .unary_op => return self.enumInitializerReferencesMember(enum_decl, hir_mod.unaryOf(self.hir, init_node).operand),
+            else => return false,
+        }
         const name = hir_mod.identifierOf(self.hir, init_node).name;
         for (hir_mod.enumMembers(self.hir, enum_decl)) |member| {
             if (self.hir.kindOf(member) != .object_property) continue;
