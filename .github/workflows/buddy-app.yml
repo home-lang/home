@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v6
         with: { ref: d92496f78799047b58ef2a627017036640c651e0 }
       - uses: actions/checkout@v6
-        with: { repository: zig-utils/zig-js, ref: 8ec9a9f23448ce5a149cde7aa17abcdb32056918, path: deps/zig-js }
+        with: { repository: zig-utils/zig-js, ref: 3887043573a780df4c3a98285ff3f338d6fc3fd9, path: deps/zig-js }
       - uses: actions/checkout@v6
         with: { repository: zig-utils/zig-tls, ref: v0.2.0, path: pantry/zig-tls }
       - uses: oven-sh/setup-bun@v2
