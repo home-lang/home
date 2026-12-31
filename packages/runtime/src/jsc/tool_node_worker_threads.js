@@ -444,6 +444,10 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
         if (port._queue.length === 0) return undefined;
         return { message: port._queue.shift() };
       }
+      const kRecv = Symbol.for('home.messagePort.receiveSync');
+      if (typeof port[kRecv] === 'function') {
+        return port[kRecv]();
+      }
       return undefined;
     }
 
