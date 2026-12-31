@@ -6881,6 +6881,9 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
         if (value && typeof value === 'object' && typeof value.__homeFilePath === 'string' && globalThis.Bun && typeof globalThis.Bun.file === 'function') {
           return globalThis.Bun.file(value.__homeFilePath);
         }
+        if (value && typeof value === 'object' && typeof value[Symbol.for('home.cloneBlockList')] === 'function') {
+          return value[Symbol.for('home.cloneBlockList')]();
+        }
         // The environment turns what is assigned to it into text, so it is a proxy.
         if (value !== undefined && value === globalThis.process?.env) value = { ...value };
         const transfer = options && typeof options === 'object' ? options.transfer : undefined;
@@ -9877,33 +9880,102 @@ globalThis.__home_tool_init_bc_mc = function(builtins, argError) {
       }
       postMessage(data, transfer) {
         const s = getMpState(this);
-        const transferList = Array.isArray(transfer)
-          ? transfer
-          : (transfer && typeof transfer === 'object' && Array.isArray(transfer.transfer) ? transfer.transfer : null);
+        const makeDataCloneErr = (msg) => (
+          typeof globalThis.DOMException === 'function'
+            ? new globalThis.DOMException(msg, 'DataCloneError')
+            : Object.assign(new Error(msg), { name: 'DataCloneError' })
+        );
+        let transferIterable = null;
+        if (transfer !== undefined && transfer !== null) {
+          if (typeof transfer !== 'object') {
+            throw new TypeError('The "transfer" argument must be an object or iterable');
+          }
+          if (Array.isArray(transfer)) {
+            transferIterable = transfer;
+          } else if (typeof transfer[Symbol.iterator] === 'function') {
+            transferIterable = Array.from(transfer);
+          } else if ('transfer' in transfer) {
+            if (transfer.transfer !== undefined) {
+              if (!transfer.transfer || typeof transfer.transfer[Symbol.iterator] !== 'function') {
+                throw new TypeError('options.transfer is not iterable');
+              }
+              transferIterable = Array.from(transfer.transfer);
+            }
+          } else {
+            throw new TypeError('The "transfer" argument must be an iterable or an object with a transfer property');
+          }
+        }
         const rawPorts = [];
         const nonPortTransfers = [];
-        if (transferList) {
+        if (transferIterable) {
           const seenTransfer = new Set();
-          for (let i = 0; i < transferList.length; i++) {
-            const item = transferList[i];
+          const len = transferIterable.length >>> 0;
+          for (let i = 0; i < len; i++) {
+            if (!(i in transferIterable)) {
+              throw makeDataCloneErr('Transfer list contains undefined/empty entry');
+            }
+            const item = transferIterable[i];
+            if (item === null || typeof item !== 'object') {
+              throw makeDataCloneErr('Value in transfer list is not transferable');
+            }
             if (seenTransfer.has(item)) {
-              throw typeof globalThis.DOMException === 'function'
-                ? new globalThis.DOMException('Duplicate transferable object', 'DataCloneError')
-                : Object.assign(new Error('Duplicate transferable object'), { name: 'DataCloneError' });
+              throw makeDataCloneErr('Duplicate transferable object');
             }
             seenTransfer.add(item);
             if (item instanceof MessagePort) {
               if (item === this || item === s.peer) {
-                throw typeof globalThis.DOMException === 'function'
-                  ? new globalThis.DOMException('Cannot transfer source or target MessagePort', 'DataCloneError')
-                  : Object.assign(new Error('Cannot transfer source or target MessagePort'), { name: 'DataCloneError' });
+                throw makeDataCloneErr('Cannot transfer source or target MessagePort');
+              }
+              const ps = getMpState(item);
+              if (ps.neutered) {
+                throw makeDataCloneErr('MessagePort has already been neutered');
               }
               rawPorts.push(item);
-            } else {
+            } else if (item instanceof ArrayBuffer) {
               nonPortTransfers.push(item);
+            } else {
+              throw makeDataCloneErr('Value in transfer list is not transferable');
             }
           }
         }
+        const rawPortSet = new Set(rawPorts);
+        // Validate data is cloneable BEFORE mutating/neutering transferred ports!
+        const checkCloneable = (val, seen) => {
+          if (val === null || val === undefined) return;
+          const t = typeof val;
+          if (t === 'boolean' || t === 'number' || t === 'string' || t === 'bigint') return;
+          if (t === 'function' || t === 'symbol') {
+            throw makeDataCloneErr(`${t} could not be cloned.`);
+          }
+          if (seen.has(val)) return;
+          seen.add(val);
+          if (val instanceof MessagePort) {
+            if (!rawPortSet.has(val)) {
+              throw makeDataCloneErr('MessagePort must be in transfer list');
+            }
+            return;
+          }
+          if (val instanceof MessageChannel) {
+            throw makeDataCloneErr('MessageChannel could not be cloned.');
+          }
+          if (val instanceof ArrayBuffer || ArrayBuffer.isView(val) || val instanceof Date || val instanceof RegExp || val instanceof Error) return;
+          if (typeof val[Symbol.for('home.cloneBlockList')] === 'function') return;
+          if (typeof val.__homeFilePath === 'string' || (typeof globalThis.Blob === 'function' && val instanceof globalThis.Blob)) return;
+          if (Array.isArray(val)) {
+            for (let i = 0; i < val.length; i++) checkCloneable(val[i], seen);
+            return;
+          }
+          if (val instanceof Map) {
+            for (const [mk, mv] of val.entries()) { checkCloneable(mk, seen); checkCloneable(mv, seen); }
+            return;
+          }
+          if (val instanceof Set) {
+            for (const sv of val.values()) checkCloneable(sv, seen);
+            return;
+          }
+          for (const k of Object.keys(val)) checkCloneable(val[k], seen);
+        };
+        checkCloneable(data, new Set());
         const portMap = new Map();
         const transferredPorts = [];
         for (let i = 0; i < rawPorts.length; i++) {
@@ -9911,17 +9983,65 @@ globalThis.__home_tool_init_bc_mc = function(builtins, argError) {
           portMap.set(rawPorts[i], np);
           transferredPorts.push(np);
         }
-        let cloned;
-        if (portMap.has(data)) {
-          cloned = portMap.get(data);
-        } else if (typeof globalThis.structuredClone === 'function') {
-          try {
-            cloned = nonPortTransfers.length > 0
-              ? globalThis.structuredClone(data, { transfer: nonPortTransfers })
-              : globalThis.structuredClone(data);
-          } catch {
-            cloned = data;
+        const cloneWithPorts = (val, seen) => {
+          if (val === null || typeof val !== 'object') return val;
+          if (portMap.has(val)) return portMap.get(val);
+          if (seen.has(val)) return seen.get(val);
+          if (typeof val[Symbol.for('home.cloneBlockList')] === 'function') return val[Symbol.for('home.cloneBlockList')]();
+          if (val instanceof Date) return new Date(val.getTime());
+          if (val instanceof RegExp) return new RegExp(val.source, val.flags);
+          if (val instanceof Error) {
+            const e = new val.constructor(val.message);
+            if (val.stack !== undefined) e.stack = val.stack;
+            if (val.code !== undefined) e.code = val.code;
+            seen.set(val, e);
+            return e;
           }
+          if (val instanceof ArrayBuffer) {
+            const c = val.slice(0);
+            seen.set(val, c);
+            return c;
+          }
+          if (ArrayBuffer.isView(val)) {
+            const bc = cloneWithPorts(val.buffer, seen);
+            const v = val instanceof DataView ? new DataView(bc, val.byteOffset, val.byteLength) : new val.constructor(bc, val.byteOffset, val.length);
+            seen.set(val, v);
+            return v;
+          }
+          if (Array.isArray(val)) {
+            const a = new Array(val.length);
+            seen.set(val, a);
+            for (let i = 0; i < val.length; i++) a[i] = cloneWithPorts(val[i], seen);
+            return a;
+          }
+          if (val instanceof Map) {
+            const m = new Map();
+            seen.set(val, m);
+            for (const [mk, mv] of val.entries()) m.set(cloneWithPorts(mk, seen), cloneWithPorts(mv, seen));
+            return m;
+          }
+          if (val instanceof Set) {
+            const st = new Set();
+            seen.set(val, st);
+            for (const sv of val.values()) st.add(cloneWithPorts(sv, seen));
+            return st;
+          }
+          const o = {};
+          seen.set(val, o);
+          for (const k of Object.keys(val)) o[k] = cloneWithPorts(val[k], seen);
+          return o;
+        };
+        let cloned;
+        if (portMap.size > 0) {
+          cloned = cloneWithPorts(data, new Map());
+          for (let i = 0; i < nonPortTransfers.length; i++) {
+            const ab = nonPortTransfers[i];
+            if (typeof ab.transfer === 'function') { try { ab.transfer(); } catch {} }
+          }
+        } else if (typeof globalThis.structuredClone === 'function') {
+          cloned = nonPortTransfers.length > 0
+            ? globalThis.structuredClone(data, { transfer: nonPortTransfers })
+            : globalThis.structuredClone(data);
         } else {
           cloned = data;
         }
@@ -13105,9 +13225,10 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
     const delim = encodeUtf8('--' + boundary);
     const buf = BufferCtor.from(bytes);
     let pos = buf.indexOf(delim);
+    let sawEnd = false;
     while (pos !== -1) {
       let partStart = pos + delim.length;
-      if (buf[partStart] === 45 && buf[partStart + 1] === 45) break; // '--' end
+      if (buf[partStart] === 45 && buf[partStart + 1] === 45) { sawEnd = true; break; } // '--' end
       if (buf[partStart] === 13 && buf[partStart + 1] === 10) partStart += 2;
       else if (buf[partStart] === 10) partStart += 1;
       const nextPos = buf.indexOf(delim, partStart);
@@ -13136,6 +13257,9 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
         }
       }
       pos = nextPos;
+    }
+    if (!sawEnd) {
+      throw new TypeError('FormData parse error missing final boundary');
     }
     return fd;
   }
@@ -13301,7 +13425,8 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
     }
     async _consumeBytes() {
       const s = getReqState(this);
-      if (s.bodyUsed) throw new TypeError('Body already used');
+      if (s.bodyStream && s.bodyStream.locked) throw new TypeError('ReadableStream is locked');
+      if (s.bodyUsed || (s.bodyStream && (s.bodyStream._disturbed || s.bodyStream._homeDisturbed))) throw new TypeError('Body already used');
       s.bodyUsed = true;
       if (s.bodyStream) return drainStreamToBytes(s.bodyStream);
       if (s.bodyFormData) {
@@ -13558,7 +13683,8 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
     }
     async _consumeBytes() {
       const s = getRespState(this);
-      if (s.bodyUsed) throw new TypeError('Body already used');
+      if (s.bodyStream && s.bodyStream.locked) throw new TypeError('ReadableStream is locked');
+      if (s.bodyUsed || (s.bodyStream && (s.bodyStream._disturbed || s.bodyStream._homeDisturbed))) throw new TypeError('Body already used');
       s.bodyUsed = true;
       if (s.bodyStream) return drainStreamToBytes(s.bodyStream);
       if (s.bodyFormData) {
@@ -14850,18 +14976,22 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
       out.sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
       return out;
     };
+    const hdrIterState = new WeakMap();
+    const HeadersIteratorPrototype = Object.create(Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())));
+    Object.defineProperty(HeadersIteratorPrototype, Symbol.toStringTag, { value: 'Headers Iterator', configurable: true });
+    HeadersIteratorPrototype.next = function next() {
+      const st = hdrIterState.get(this);
+      if (!st) throw new TypeError('Illegal invocation');
+      const es = snapshotEntries(st.self);
+      if (st.idx >= es.length) return { value: undefined, done: true };
+      const pair = es[st.idx++];
+      return { value: st.kind === 0 ? pair[0] : (st.kind === 1 ? pair[1] : pair), done: false };
+    };
+    HeadersIteratorPrototype[Symbol.iterator] = function() { return this; };
     const makeLiveIter = (self, kind) => {
       checkHdrRecv(self);
-      let idx = 0;
-      const iter = {
-        next() {
-          const es = snapshotEntries(self);
-          if (idx >= es.length) return { value: undefined, done: true };
-          const pair = es[idx++];
-          return { value: kind === 0 ? pair[0] : (kind === 1 ? pair[1] : pair), done: false };
-        },
-        [Symbol.iterator]() { return this; },
-      };
+      const iter = Object.create(HeadersIteratorPrototype);
+      hdrIterState.set(iter, { self, kind, idx: 0 });
       return iter;
     };
     OrigHeaders.prototype.keys = function keys() { return makeLiveIter(this, 0); };

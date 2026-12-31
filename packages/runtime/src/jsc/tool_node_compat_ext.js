@@ -1543,7 +1543,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const origSc = globalThis.structuredClone;
       globalThis.structuredClone = function structuredClone(value, options) {
         if (
-          (value && typeof value === 'object' && (typeof value.__homeFilePath === 'string' || value === globalThis.process?.env || value[kFileHandleBrand])) ||
+          (value && typeof value === 'object' && (
+            typeof value.__homeFilePath === 'string' ||
+            typeof value[Symbol.for('home.cloneBlockList')] === 'function' ||
+            value === globalThis.process?.env ||
+            value[kFileHandleBrand]
+          )) ||
           (options && typeof options === 'object' && options.transfer !== undefined)
         ) {
           globalThis.structuredClone = origSc;
