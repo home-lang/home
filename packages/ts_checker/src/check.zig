@@ -164337,9 +164337,11 @@ pub const Checker = struct {
             !self.isActualTupleType(source_t)) return null;
         const source_elem = self.interner.objectNumberIndex(source_t);
         const iterator_name = self.string_interner.intern("Symbol.iterator") catch return error.OutOfMemory;
-        if (self.interner.objectMember(target_t, iterator_name) != null and
-            self.interner.objectMember(source_t, iterator_name) == null and
-            !self.array_origin_types.contains(source_t) and !self.tuple_origin_types.contains(source_t)) return false;
+        if (self.interner.objectMemberInfo(target_t, iterator_name)) |iterator| {
+            if (!iterator.is_optional and
+                self.interner.objectMember(source_t, iterator_name) == null and
+                !self.array_origin_types.contains(source_t) and !self.tuple_origin_types.contains(source_t)) return false;
+        }
         const target_elem = if (self.generator_type_info.get(target_t)) |iterable|
             iterable.yield_type
         else
