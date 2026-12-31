@@ -50792,6 +50792,7 @@ pub const Checker = struct {
                                         parent_static_t,
                                     )) orelse getter_t;
                                 }
+                                if (fn_p.return_type == hir_mod.none_node_id) getter_t = self.widenInferredReturnType(getter_t);
                                 break :blk getter_t;
                             } else blk: {
                                 const params = self.interner.signatureParams(sig);
@@ -50972,6 +50973,7 @@ pub const Checker = struct {
                                         parent_static_t,
                                     )) orelse getter_t;
                                 }
+                                if (fn_p.return_type == hir_mod.none_node_id) getter_t = self.widenInferredReturnType(getter_t);
                                 break :blk getter_t;
                             }
                             const params = self.interner.signatureParams(sig);
