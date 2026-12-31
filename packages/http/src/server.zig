@@ -1194,13 +1194,11 @@ pub const Server = struct {
             }
         }
 
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(file_fd, &st) != 0 or (st.mode & std.c.S.IFMT) != std.c.S.IFREG) {
+        const file_size = regularFileSize(file_fd) orelse {
             _ = res.setStatus(.NotFound);
             try res.send("404 Not Found");
             return;
-        }
-        const file_size: usize = if (st.size < 0) 0 else @intCast(st.size);
+        };
         if (file_size > self.max_body_bytes) {
             _ = res.setStatus(.Forbidden);
             try res.send("403 Forbidden");
@@ -1260,6 +1258,20 @@ pub const Server = struct {
         };
     }
 };
+
+/// Size of the open file, or null when it is not a regular file or cannot be examined.
+fn regularFileSize(fd: c_int) ?usize {
+    if (builtin.os.tag == .linux) {
+        // Zig's std.c has no `fstat` for Linux; an empty path makes statx examine `fd` itself.
+        var info: std.os.linux.Statx = undefined;
+        if (std.c.statx(fd, "", std.c.AT.EMPTY_PATH, .{ .TYPE = true, .SIZE = true }, &info) != 0) return null;
+        if (!info.mask.TYPE or !info.mask.SIZE or !std.c.S.ISREG(info.mode)) return null;
+        return std.math.cast(usize, info.size);
+    }
+    var info: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &info) != 0 or !std.c.S.ISREG(info.mode)) return null;
+    return std.math.cast(usize, info.size);
+}
 
 /// Route group for organizing routes with a common prefix
 pub const RouteGroup = struct {
