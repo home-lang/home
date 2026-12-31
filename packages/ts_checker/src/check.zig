@@ -162022,7 +162022,8 @@ pub const Checker = struct {
         // so `"foo" in x.inner.value` narrows that stable reference in
         // the branch. The else branch keeps variants without the member.
         if (b.op == .in and self.nodeIsNarrowableReference(b.rhs)) {
-            const property_name = (try self.staticStringValue(b.lhs)) orelse return;
+            const property_name = (try self.staticStringValue(b.lhs)) orelse
+                (try self.constantStringKey(b.lhs)) orelse return;
             switch (self.hir.kindOf(b.rhs)) {
                 .identifier => {
                     const rhs_id = hir_mod.identifierOf(self.hir, b.rhs);
@@ -162572,6 +162573,20 @@ pub const Checker = struct {
         }
         const operand = hir_mod.keyofTypeOf(self.hir, declared.constraint).operand;
         return self.nodeSourceTextEqual(operand, object_type_node);
+    }
+
+    /// The value of an identifier or enum member whose type is one string
+    /// literal, such as `a` after `const a = "a"`.
+    fn constantStringKey(self: *Checker, node: NodeId) CheckError!?hir_mod.StringId {
+        const kind = self.hir.kindOf(node);
+        if (kind != .identifier and kind != .member_access) return null;
+        const checked_t = self.hir.typeOf(node);
+        const t = if (checked_t != types.Primitive.none) checked_t else try self.checkExpression(node);
+        if (t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(t).is_literal) return null;
+        return switch (self.interner.literalOfOrNull(t) orelse return null) {
+            .string_lit => |value| value,
+            else => null,
+        };
     }
 
     fn staticStringValue(self: *Checker, node: NodeId) CheckError!?hir_mod.StringId {
