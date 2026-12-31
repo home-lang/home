@@ -9,6 +9,7 @@ const cs = @import("compiled_shape.zig");
 const arrays = @import("compiled_array.zig");
 const sm = @import("stackmap.zig");
 const fm = @import("feature_mask.zig");
+const http_request = @import("http_request.zig");
 const windows = @import("windows.zig");
 const sockets = if (is_windows) @import("sockets_win32.zig") else @import("sockets_posix.zig");
 const node_path = if (is_windows) @import("path_win32.zig") else @import("path_posix.zig");
@@ -7362,40 +7363,34 @@ pub export fn __home_rt_http_res_end(res_opt: ?*AotHttpRes, body_opt: ?*const Si
     }
 }
 
-fn reqHasConnectionClose(buf: []const u8) bool {
-    // Fast case-insensitive check for "connection: close" in HTTP request headers.
-    const needle = "connection:";
-    if (buf.len < needle.len + 5) return false;
-    var i: usize = 0;
-    while (i + needle.len <= buf.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(buf[i .. i + needle.len], needle)) {
-            var j = i + needle.len;
-            while (j < buf.len and (buf[j] == ' ' or buf[j] == '\t')) : (j += 1) {}
-            if (j + 5 <= buf.len and std.ascii.eqlIgnoreCase(buf[j .. j + 5], "close")) return true;
-        }
-    }
-    return false;
-}
-
-fn handleHttpRead(srv: *AotHttpServer, cfd: sockets.Socket, req_buf: *[2048]u8) enum { keep_open, close_conn, would_block } {
-    const n = sockets.receive(cfd, req_buf) catch |err| return switch (err) {
-        error.WouldBlock => .would_block,
+fn handleHttpRead(srv: *AotHttpServer, cfd: sockets.Socket, input: *http_request.Input) enum { keep_open, close_conn } {
+    const n = sockets.receive(cfd, input.freeSpace()) catch |err| return switch (err) {
+        error.WouldBlock => .keep_open,
         error.Failed => .close_conn,
     };
     if (n == 0) return .close_conn;
-    const raw = req_buf[0..n];
-    var m_end: usize = 0;
-    while (m_end < raw.len and raw[m_end] != ' ') : (m_end += 1) {}
-    const u_start: usize = if (m_end < raw.len) m_end + 1 else m_end;
-    var u_end: usize = u_start;
-    while (u_end < raw.len and raw[u_end] != ' ' and raw[u_end] != '\r') : (u_end += 1) {}
-    var req = AotHttpReq{
-        .method = .{ .ptr = raw.ptr, .len = m_end },
-        .url = .{ .ptr = raw.ptr + u_start, .len = u_end - u_start },
+    input.added(n);
+    while (srv.running) switch (input.next()) {
+        .request => |request| {
+            var req = AotHttpReq{
+                .method = .{ .ptr = request.method.ptr, .len = request.method.len },
+                .url = .{ .ptr = request.url.ptr, .len = request.url.len },
+            };
+            var res = AotHttpRes{ .fd = cfd };
+            invokeSimpleClosure2(&srv.handler, @intFromPtr(&req), @intFromPtr(&res));
+        },
+        .incomplete => return .keep_open,
+        .finished, .invalid_body => return .close_conn,
+        .invalid_head => {
+            sockets.send(cfd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+            return .close_conn;
+        },
+        .head_too_large => {
+            sockets.send(cfd, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n");
+            return .close_conn;
+        },
     };
-    var res = AotHttpRes{ .fd = cfd };
-    invokeSimpleClosure2(&srv.handler, @intFromPtr(&req), @intFromPtr(&res));
-    return if (reqHasConnectionClose(raw)) .close_conn else .keep_open;
+    return .keep_open;
 }
 
 fn runHttpServerLoop(srv: *AotHttpServer) void {
@@ -7404,7 +7399,8 @@ fn runHttpServerLoop(srv: *AotHttpServer) void {
     var pfds: [1 + MAX_CLIENTS]sockets.PollFd = undefined;
     var n_fds: usize = 1;
     pfds[0] = .{ .fd = srv.fd, .events = sockets.POLL.IN, .revents = 0 };
-    var req_buf: [2048]u8 = undefined;
+    // The input of the client at the same index of `pfds`. The first is not used.
+    var inputs: [1 + MAX_CLIENTS]*http_request.Input = undefined;
 
     while (srv.running and srv.fd != sockets.invalid) {
         const ready = sockets.poll(pfds[0..n_fds], 1000);
@@ -7421,12 +7417,14 @@ fn runHttpServerLoop(srv: *AotHttpServer) void {
             const cfd = pfds[i].fd;
             var close_conn = (rev & (sockets.POLL.HUP | sockets.POLL.ERR | sockets.POLL.NVAL)) != 0 and (rev & sockets.POLL.IN) == 0;
             if (!close_conn and (rev & sockets.POLL.IN) != 0) {
-                if (handleHttpRead(srv, cfd, &req_buf) == .close_conn) close_conn = true;
+                if (handleHttpRead(srv, cfd, inputs[i]) == .close_conn) close_conn = true;
             }
             if (close_conn) {
                 sockets.close(cfd);
+                std.heap.c_allocator.destroy(inputs[i]);
                 n_fds -= 1;
                 pfds[i] = pfds[n_fds];
+                inputs[i] = inputs[n_fds];
             } else {
                 i += 1;
             }
@@ -7438,10 +7436,16 @@ fn runHttpServerLoop(srv: *AotHttpServer) void {
                 const cfd = sockets.accept(srv.fd) orelse break;
                 sockets.setNoDelay(cfd);
                 sockets.setNonBlocking(cfd);
-                const st = handleHttpRead(srv, cfd, &req_buf);
-                if (st == .close_conn) {
+                const input = std.heap.c_allocator.create(http_request.Input) catch {
                     sockets.close(cfd);
+                    continue;
+                };
+                input.init();
+                if (handleHttpRead(srv, cfd, input) == .close_conn) {
+                    sockets.close(cfd);
+                    std.heap.c_allocator.destroy(input);
                 } else {
+                    inputs[n_fds] = input;
                     pfds[n_fds] = .{ .fd = cfd, .events = sockets.POLL.IN, .revents = 0 };
                     n_fds += 1;
                 }
@@ -7451,6 +7455,7 @@ fn runHttpServerLoop(srv: *AotHttpServer) void {
     var ci: usize = 1;
     while (ci < n_fds) : (ci += 1) {
         sockets.close(pfds[ci].fd);
+        std.heap.c_allocator.destroy(inputs[ci]);
     }
 }
 
@@ -11169,6 +11174,44 @@ const HttpTest = struct {
         for (0..2) |_| {
             try expect(&second_reader.interface, "HTTP/1.1 200 OK\r\n\r\n");
             try expect(&second_reader.interface, big);
+        }
+
+        // A request that arrives in pieces.
+        for ([_][]const u8{ "GET /spl", "it HTTP/1.1\r\nHo", "st: x\r\n\r", "\n" }) |piece| {
+            try send(first, piece);
+            try io.sleep(.fromMilliseconds(50), .awake);
+        }
+        try expect(&first_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\n\r\n/split");
+
+        // Headers and bodies bigger than one read, and requests sent without waiting.
+        const filler: [40_000]u8 = @splat('x');
+        try send(first, "GET /headers HTTP/1.1\r\nCookie: " ++ filler[0..12_000] ++ "\r\n\r\n" ++
+            "POST /length HTTP/1.1\r\nContent-Length: 40000\r\n\r\n" ++ filler ++
+            "PUT /chunked HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" ++
+            "9c40;a=b\r\n" ++ filler ++ "\r\n5\r\nGET /\r\n0\r\nTrailer: x\r\n\r\n" ++
+            "GET /last HTTP/1.1\r\n\r\n");
+        try expect(&first_reader.interface, "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\n\r\n/headers" ++
+            "HTTP/1.1 404 Not Found\r\nX-Method: POST\r\n\r\n/length" ++
+            "HTTP/1.1 404 Not Found\r\nX-Method: PUT\r\n\r\n/chunked" ++
+            "HTTP/1.1 404 Not Found\r\nX-Method: GET\r\n\r\n/last");
+
+        // Requests that end the connection: the first only after its body.
+        const ending = [_][2][]const u8{
+            .{
+                "POST /f HTTP/1.1\r\nConnection: close\r\nContent-Length: 40000\r\n\r\n" ++ filler,
+                "HTTP/1.1 404 Not Found\r\nX-Method: POST\r\n\r\n/f",
+            },
+            .{ "nonsense\r\n\r\n", "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n" },
+            .{ filler[0..16_384], "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n" },
+        };
+        for (ending) |case| {
+            const stream = try connect();
+            defer stream.close(io);
+            var buf: [256]u8 = undefined;
+            var reader = stream.reader(io, &buf);
+            try send(stream, case[0]);
+            try expect(&reader.interface, case[1]);
+            try std.testing.expectError(error.EndOfStream, reader.interface.takeByte());
         }
 
         try send(first, "GET /stop HTTP/1.1\r\n\r\n");

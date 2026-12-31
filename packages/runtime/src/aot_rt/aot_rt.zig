@@ -27,6 +27,7 @@ test {
     _ = stackmap;
     _ = feature_mask;
     _ = abi;
+    _ = @import("http_request.zig");
     _ = @import("path_posix.zig");
     _ = @import("path_win32.zig");
 }
