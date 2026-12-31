@@ -103,6 +103,7 @@ const ModuleGlobalInfo = struct {
     map_type: ?StaticType = null,
     is_set: bool = false,
     is_date: bool = false,
+    is_http_server: bool = false,
     regex_id: ?cp_mod.RegexId = null,
 };
 
@@ -557,7 +558,8 @@ pub const LowerContext = struct {
                 if (k != .let_decl and k != .var_decl and k != .const_decl) continue;
                 const vp = hir_mod.varDeclOf(&mod.hir, s);
                 const vname = identText(&mod.hir, &mod.sint, vp.name) orelse continue;
-                if (!is_exported and !fn_ident_refs.contains(vname)) continue;
+                // The handler of a server can use the variable that holds the server, for example to close it.
+                if (!is_exported and !fn_ident_refs.contains(vname) and !isHttpServer(&mod.hir, &mod.sint, vp.init)) continue;
                 if (ctx.module_globals.contains(vname)) continue;
                 var init_regex_id: ?cp_mod.RegexId = null;
                 if (vp.init != hir_mod.none_node_id) {
@@ -961,7 +963,7 @@ pub const LowerContext = struct {
     fn declareClosure(self: *LowerContext, mod: *const mg.LoadedModule, sym: []const u8, tag: []const u8, node: NodeId, outer: *const static_types.Scope) !void {
         const ret = (try self.fnResult(mod, node, outer, 0)).ty;
         try self.fn_nodes.put(sym, .{ .mod = mod, .node = node });
-        try self.callback_sigs.put(sym, try self.callbackSig(mod, node, outer, ret));
+        var sig = try self.callbackSig(mod, node, outer, ret);
         const flow = self.flow.?;
         const mask = try flow.paramMask(mod, node, tag, false);
         try self.fn_float_param_masks.put(sym, mask);
@@ -970,6 +972,13 @@ pub const LowerContext = struct {
             errdefer self.allocator.free(params);
             try self.owned_param_slices.append(self.allocator, params);
         }
+        var sig_differs = false;
+        for (params, 0..) |*ty, i| if (runtimeParamType(sym, i)) |given| {
+            if (ty.* != .aot_obj_t) ty.* = given;
+            sig_differs = true;
+        };
+        if (sig_differs) sig.params = params;
+        try self.callback_sigs.put(sym, sig);
         try self.fn_param_types.put(sym, params);
         try self.fn_return_types.put(sym, if (ret == .i64_t and flow.returnsFloat(mod, node)) .f64_t else ret);
     }
@@ -1173,6 +1182,9 @@ pub const LowerContext = struct {
             } else if (!pp.flags.is_rest and !is_pat_param and pty == .i64_t and has_float_call_arg and isNumberTypeAnnotation(&mod.hir, &mod.sint, pp.type_annotation)) {
                 pty = .f64_t;
             }
+            if (runtimeParamType(sym_name, user_pi)) |given| {
+                if (pty != .aot_obj_t) pty = given;
+            }
             try f.param_types.append(self.allocator, pty);
             const pv = try f.emit(entry, .{ .id = 0, .op = .param, .ty = pty, .imm_i64 = p_idx });
             if (std.mem.startsWith(u8, sym_name, "__fn_http_handler_") and user_pi == 1) {
@@ -1295,6 +1307,28 @@ const KnownClosure = struct {
     /// Closure value that has the function's direct signature, without the adapter.
     direct: ir.ValueId,
 };
+
+/// Whether `id` is `http.createServer(...)`, or that with `.listen(...)` after it.
+fn isHttpServer(hir: *const Hir, sint: *const StringInterner, id: NodeId) bool {
+    if (id == hir_mod.none_node_id or hir.kindOf(id) != .call_expr) return false;
+    const callee = hir_mod.callOf(hir, id).callee;
+    if (hir.kindOf(callee) != .member_access) return false;
+    const mp = hir_mod.memberOf(hir, callee);
+    const name = sint.get(mp.name);
+    if (std.mem.eql(u8, name, "listen")) return isHttpServer(hir, sint, mp.object);
+    return std.mem.eql(u8, name, "createServer") and std.mem.eql(u8, objBindingName(hir, sint, mp.object) orelse "", "http");
+}
+
+/// What the runtime passes for parameter `index` of the function `sym`, when it is one the runtime
+/// calls with values of its own: a request is an object, and a response a number that stands for it.
+fn runtimeParamType(sym: []const u8, index: usize) ?ir.ValType {
+    if (!std.mem.startsWith(u8, sym, "__fn_http_handler_")) return null;
+    return switch (index) {
+        0 => .nanbox_t,
+        1 => .i64_t,
+        else => null,
+    };
+}
 
 const CallbackSig = struct {
     params: []const ir.ValType,
@@ -1795,6 +1829,7 @@ const FnBuilder = struct {
         if (ginfo.map_type) |t| try self.map_types.put(v, t);
         if (ginfo.is_set) try self.set_vals.put(v, {});
         if (ginfo.is_date) try self.date_vals.put(v, {});
+        if (ginfo.is_http_server) try self.http_server_vals.put(v, {});
         return v;
     }
 
@@ -8574,7 +8609,10 @@ const FnBuilder = struct {
                             return out_r;
                         }
                         if (std.mem.eql(u8, mname, "end")) {
-                            const body_v = if (lowered_args.items.len >= 1) lowered_args.items[0] else try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            const body_v = if (lowered_args.items.len >= 1)
+                                (if (self.f.insts.items[lowered_args.items[0]].ty == .nanbox_t) try self.unboxPtr(lowered_args.items[0], .js_string_t) else lowered_args.items[0])
+                            else
+                                try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
                             const sp = try self.f.emitCallArgs(&.{ recv, body_v });
                             _ = try self.f.emit(self.cur_block, .{
                                 .id = 0,
@@ -10060,6 +10098,7 @@ const FnBuilder = struct {
                         }
                         return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
                     }
+                    if (try self.lowerTimerCall(fname, lowered_args.items)) |v| return v;
                     // Built-in global conversions & IEEE-754 predicates: String(), Number(), Boolean(), isNaN(), isFinite()!
                     if (try self.lowerConversion(fname, lowered_args.items)) |v| return v;
                     if (std.mem.eql(u8, fname, "BigInt") and lowered_args.items.len >= 1) {
@@ -12490,6 +12529,31 @@ const FnBuilder = struct {
         };
     }
 
+    /// `setTimeout`, `clearTimeout` and `queueMicrotask`.
+    fn lowerTimerCall(self: *FnBuilder, name: []const u8, args: []const ir.ValueId) !?ir.ValueId {
+        const Fn = enum { setTimeout, clearTimeout, queueMicrotask };
+        const which = std.meta.stringToEnum(Fn, name) orelse return null;
+        if (args.len == 0 or !self.ctx.types.?.isGlobal(&self.scope(), name)) return null;
+        if (which == .clearTimeout) {
+            _ = try self.callRuntime("__home_rt_clear_timeout", .void_t, &.{try self.toI64(args[0])});
+            return try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+        }
+        const callback = if (self.f.insts.items[args[0]].ty == .nanbox_t) try self.unboxPtr(args[0], .js_closure_t) else args[0];
+        if (which == .queueMicrotask) {
+            _ = try self.callRuntime("__home_rt_queue_microtask", .void_t, &.{callback});
+            return try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+        }
+        // Leaving out the arguments for the callback would run it with the wrong ones.
+        if (args.len > 2) return error.UnsupportedTimerArguments;
+        const delay = if (args.len == 2) try self.toI64(args[1]) else try self.constInt(1);
+        return try self.callRuntime("__home_rt_set_timeout", .i64_t, &.{ callback, delay });
+    }
+
+    fn toI64(self: *FnBuilder, v: ir.ValueId) !ir.ValueId {
+        if (self.f.insts.items[v].ty == .i64_t) return v;
+        return self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = try self.toF64(v) });
+    }
+
     /// Call the global conversion function `name`; `null` when there is none of that name.
     fn lowerConversion(self: *FnBuilder, name: []const u8, args: []const ir.ValueId) anyerror!?ir.ValueId {
         if (args.len == 0 or !StaticTypes.conversions.has(name)) return null;
@@ -12874,6 +12938,11 @@ fn inferModuleGlobalInfo(
             if (mod.hir.kindOf(cp.callee) == .member_access) {
                 const mp = hir_mod.memberOf(&mod.hir, cp.callee);
                 const mname = mod.sint.get(mp.name);
+                if (isHttpServer(&mod.hir, &mod.sint, init_id)) {
+                    info.ty = .raw_ptr_t;
+                    info.is_http_server = true;
+                    return info;
+                }
                 if (std.mem.eql(u8, mname, "fill") or std.mem.eql(u8, mname, "slice") or std.mem.eql(u8, mname, "copyWithin")) {
                     const sub_vp = hir_mod.VarDeclPayload{ .name = vp.name, .type_annotation = vp.type_annotation, .init = mp.object };
                     return inferModuleGlobalInfo(mod, sub_vp, sema, fn_ret_types, fn_ret_shapes, slot);

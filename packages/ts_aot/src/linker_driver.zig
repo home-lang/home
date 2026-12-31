@@ -1518,9 +1518,24 @@ fn expectNativeOutput(name: []const u8, src: []const u8, expected: []const u8) !
     const alloc = testing.allocator;
     const io = testing.io;
     const dir = "/tmp/home_aot_native_output_test";
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const exe_out = try compileNative(dir, src);
+    const run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(run.stdout);
+    defer alloc.free(run.stderr);
+    testing.expectEqualStrings(expected, run.stdout) catch |err| {
+        std.debug.print("program: {s}, ended with {any}\n", .{ name, run.term });
+        return err;
+    };
+    try testing.expect(run.term == .exited and run.term.exited == 0);
+}
+
+/// Compiles a program in the new directory `dir`, and returns the path of the executable.
+fn compileNative(comptime dir: []const u8, src: []const u8) ![]const u8 {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
     Io.Dir.cwd().deleteTree(io, dir) catch {};
     try Io.Dir.cwd().createDirPath(io, dir);
-    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
     const entry_path = dir ++ "/entry.ts";
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
 
@@ -1544,14 +1559,108 @@ fn expectNativeOutput(name: []const u8, src: []const u8, expected: []const u8) !
     defer cached.deinit(alloc);
     const exe_out = dir ++ "/bin";
     try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
-    const run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
-    defer alloc.free(run.stdout);
-    defer alloc.free(run.stderr);
-    testing.expectEqualStrings(expected, run.stdout) catch |err| {
-        std.debug.print("program: {s}, ended with {any}\n", .{ name, run.term });
-        return err;
+    return exe_out;
+}
+
+test "AOT native binary matches Node.js on timers and parameters taken apart" {
+    if (!can_run_compiled_programs) return error.SkipZigTest;
+    Io.Dir.cwd().access(std.testing.io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+    try expectNativeOutput("timers",
+        \\function tick() { console.log("tick"); }
+        \\const never = setTimeout(() => console.log("never"), 5);
+        \\setTimeout(() => console.log("c"), 150.5);
+        \\setTimeout(() => { console.log("b"); setTimeout(tick, 1); }, 50);
+        \\setTimeout(() => console.log("a"));
+        \\queueMicrotask(() => console.log("micro"));
+        \\clearTimeout(never);
+        \\const wait = { ms: 100 };
+        \\let n = 0;
+        \\setTimeout(() => { n++; console.log("n", n); }, wait.ms);
+        \\console.log("start");
+    , "start\nmicro\na\nb\ntick\nn 1\nc\n");
+    try expectNativeOutput("parameters",
+        \\function f({ a, b }: any, c: string, d: string) { return a + ":" + b + ":" + c + ":" + d; }
+        \\console.log(f(JSON.parse('{"a":"x","b":"y"}'), "c", "d"));
+    , "x:y:c:d\n");
+}
+
+test "AOT native HTTP server sends responses that end after the handler returned" {
+    if (!can_run_compiled_programs) return error.SkipZigTest;
+    const io = std.testing.io;
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+    const dir = "/tmp/home_aot_native_http_test";
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const exe = try compileNative(dir,
+        \\import http from "node:http";
+        \\// Ends the program if a response or a server is lost.
+        \\const guard = setTimeout(() => process.exit(3), 20000);
+        \\let late = 0;
+        \\const server = http.createServer((req, res) => {
+        \\  const delay = 1.5 * 100;
+        \\  if (req.url === "/now") { res.end(req.url); return; }
+        \\  if (req.url === "/stop") { res.end("bye"); server.close(() => { console.log("closed", late); clearTimeout(guard); }); return; }
+        \\  setTimeout(() => {
+        \\    late++;
+        \\    res.writeHead(201, { "X-Url": req.url });
+        \\    res.end(req.method + " " + req.url);
+        \\    res.end("again");
+        \\  }, delay);
+        \\});
+        \\const parts = http.createServer(({ url }, res) => { setTimeout(() => res.end(url), 1); });
+        \\parts.listen(0, () => {
+        \\  const address = parts.address();
+        \\  console.log(typeof address === "object" && address ? address.port : 0);
+        \\});
+        \\server.listen(0, () => {
+        \\  const address = server.address();
+        \\  console.log(typeof address === "object" && address ? address.port : 0);
+        \\});
+        \\setTimeout(() => parts.close(), 1000);
+    );
+    var child = try std.process.spawn(io, .{ .argv = &.{exe}, .stdout = .pipe });
+    defer child.kill(io);
+    var out_buf: [256]u8 = undefined;
+    var out = child.stdout.?.reader(io, &out_buf);
+
+    const Client = struct {
+        stream: Io.net.Stream,
+
+        fn connect(port_line: []const u8) !@This() {
+            const address: Io.net.IpAddress = .{ .ip4 = .loopback(try std.fmt.parseInt(u16, port_line, 10)) };
+            return .{ .stream = try address.connect(std.testing.io, .{ .mode = .stream }) };
+        }
+
+        fn send(self: @This(), path: []const u8) !void {
+            var writer = self.stream.writer(std.testing.io, &.{});
+            try writer.interface.print("GET {s} HTTP/1.1\r\n\r\n", .{path});
+        }
+
+        fn expect(self: @This(), comptime expected: []const u8) !void {
+            var buf: [expected.len]u8 = undefined;
+            var reader = self.stream.reader(std.testing.io, &.{});
+            try reader.interface.readSliceAll(&buf);
+            try std.testing.expectEqualStrings(expected, &buf);
+        }
     };
-    try testing.expect(run.term == .exited and run.term.exited == 0);
+    const parts = try Client.connect(try out.interface.takeDelimiter('\n') orelse return error.EndOfStream);
+    defer parts.stream.close(io);
+    const port = try out.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    const slow = try Client.connect(port);
+    defer slow.stream.close(io);
+    const quick = try Client.connect(port);
+    defer quick.stream.close(io);
+
+    try slow.send("/late");
+    try quick.send("/now");
+    try parts.send("/parts");
+    try quick.expect("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n/now");
+    try parts.expect("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n/parts");
+    try slow.expect("HTTP/1.1 201 Created\r\nX-Url: /late\r\nContent-Length: 9\r\n\r\nGET /late");
+    try slow.send("/stop");
+    try slow.expect("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbye");
+    try std.testing.expectEqualStrings("closed 1", try out.interface.takeDelimiter('\n') orelse return error.EndOfStream);
+    const term = try child.wait(io);
+    try std.testing.expect(term == .exited and term.exited == 0);
 }
 
 // Every expected output below is what Node.js prints for the program.
