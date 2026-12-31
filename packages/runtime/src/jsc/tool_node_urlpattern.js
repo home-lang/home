@@ -128,7 +128,11 @@ globalThis.__home_tool_init_urlpattern = function() {
         i++;
       }
       src += '$';
-      return { regex: new RegExp(src, ignoreCase ? 'i' : ''), source: src, groups, hasRegExpGroups };
+      try {
+        return { regex: new RegExp(src, ignoreCase ? 'i' : ''), source: src, groups, hasRegExpGroups };
+      } catch (e) {
+        throw new TypeError(`Invalid URLPattern regular expression: ${e && e.message ? e.message : String(e)}`);
+      }
     }
 
     function parseUrlPatternString(input, baseURL) {
@@ -199,8 +203,8 @@ globalThis.__home_tool_init_urlpattern = function() {
       const inheritDefaults = base
         ? {
             protocol: base.protocol.replace(/:$/, ''),
-            username: base.username,
-            password: base.password,
+            username: '*',
+            password: '*',
             hostname: base.hostname,
             port: base.port,
             pathname: base.pathname,

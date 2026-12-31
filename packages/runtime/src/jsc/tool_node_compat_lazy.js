@@ -695,27 +695,12 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
               addEventListener: () => {},
               removeEventListener: () => {},
             };
+            workerSelf.self = workerSelf;
             this._workerSelf = workerSelf;
 
             try {
-              const fn = new Function(
-                'self',
-                'postMessage',
-                'close',
-                'BroadcastChannel',
-                'addEventListener',
-                'removeEventListener',
-                sourceCode,
-              );
-              fn.call(
-                workerSelf,
-                workerSelf,
-                workerPostMessage,
-                workerSelf.close,
-                ScopedBroadcastChannel,
-                workerSelf.addEventListener,
-                workerSelf.removeEventListener,
-              );
+              const fn = new Function('__homeWorkerSelf', 'with (__homeWorkerSelf) {\n' + sourceCode + '\n}');
+              fn.call(workerSelf, workerSelf);
               const queued = workerInstance._pendingMessages.splice(0);
               for (let i = 0; i < queued.length; i++) {
                 workerInstance._deliverToWorker(queued[i].data, queued[i].ports);
@@ -13260,6 +13245,8 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
           if (!s.headers.has('content-type')) s.headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
         } else if (typeof body === 'object' && (typeof body.getReader === 'function' || typeof body[Symbol.asyncIterator] === 'function')) {
           s.bodyStream = body;
+        } else if (typeof SharedArrayBuffer === 'function' && body instanceof SharedArrayBuffer) {
+          s.bodyBytes = new Uint8Array(body).slice();
         } else {
           s.bodyBytes = toUint8(body);
         }
@@ -13479,8 +13466,8 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
       } else if (ArrayBuffer.isView(body)) {
         s.bodyBytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
         s.implicitContentType = 'application/octet-stream';
-      } else if (body instanceof ArrayBuffer) {
-        s.bodyBytes = new Uint8Array(body);
+      } else if (body instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && body instanceof SharedArrayBuffer)) {
+        s.bodyBytes = new Uint8Array(body).slice();
         s.implicitContentType = 'application/octet-stream';
       } else if (isBlobLike(body)) {
         if (body._bytes instanceof Uint8Array) {
@@ -14854,31 +14841,39 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'delete' on 'Headers': 1 argument required");
       return origDelete.call(this, name);
     };
-    if (typeof OrigHeaders.prototype._allEntries === 'function') {
-      const makeLiveIter = (self, kind) => {
-        checkHdrRecv(self);
-        let idx = 0;
-        const iter = {
-          next() {
-            const es = self._allEntries();
-            if (idx >= es.length) return { value: undefined, done: true };
-            const pair = es[idx++];
-            return { value: kind === 0 ? pair[0] : (kind === 1 ? pair[1] : pair), done: false };
-          },
-          [Symbol.iterator]() { return this; },
-        };
-        return iter;
+    const origEntriesFn = OrigHeaders.prototype.entries;
+    const snapshotEntries = (self) => {
+      if (typeof self._allEntries === 'function') return self._allEntries();
+      if (typeof origEntriesFn === 'function') return Array.from(origEntriesFn.call(self));
+      const out = [];
+      origForEach.call(self, (v, k) => out.push([k, v]));
+      out.sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+      return out;
+    };
+    const makeLiveIter = (self, kind) => {
+      checkHdrRecv(self);
+      let idx = 0;
+      const iter = {
+        next() {
+          const es = snapshotEntries(self);
+          if (idx >= es.length) return { value: undefined, done: true };
+          const pair = es[idx++];
+          return { value: kind === 0 ? pair[0] : (kind === 1 ? pair[1] : pair), done: false };
+        },
+        [Symbol.iterator]() { return this; },
       };
-      OrigHeaders.prototype.keys = function keys() { return makeLiveIter(this, 0); };
-      OrigHeaders.prototype.values = function values() { return makeLiveIter(this, 1); };
-      OrigHeaders.prototype.entries = function entries() { return makeLiveIter(this, 2); };
-      OrigHeaders.prototype[Symbol.iterator] = OrigHeaders.prototype.entries;
-      OrigHeaders.prototype.forEach = function forEach(cb, thisArg) {
-        checkHdrRecv(this);
-        if (typeof cb !== 'function') throw new TypeError("Failed to execute 'forEach' on 'Headers': parameter 1 is not of type 'Function'");
-        return origForEach.call(this, cb, thisArg);
-      };
-    }
+      return iter;
+    };
+    OrigHeaders.prototype.keys = function keys() { return makeLiveIter(this, 0); };
+    OrigHeaders.prototype.values = function values() { return makeLiveIter(this, 1); };
+    OrigHeaders.prototype.entries = function entries() { return makeLiveIter(this, 2); };
+    OrigHeaders.prototype[Symbol.iterator] = OrigHeaders.prototype.entries;
+    OrigHeaders.prototype.forEach = function forEach(cb, thisArg) {
+      checkHdrRecv(this);
+      if (typeof cb !== 'function') throw new TypeError("Failed to execute 'forEach' on 'Headers': parameter 1 is not of type 'Function'");
+      return origForEach.call(this, cb, thisArg);
+    };
+
     Object.defineProperty(OrigHeaders.prototype, '__homeCookieAppendWrapped', { value: true, configurable: true });
     if (typeof OrigHeaders.prototype.toJSON !== 'function') {
       Object.defineProperty(OrigHeaders.prototype, 'toJSON', {
@@ -14902,6 +14897,9 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
     }
     const WrappedHeaders = function Headers(init) {
       if (!new.target) throw new TypeError("Class constructor Headers cannot be invoked without 'new'");
+      if (init !== undefined && init !== null && typeof init === 'object' && Symbol.iterator in init && typeof init[Symbol.iterator] !== 'function') {
+        throw new TypeError('Headers init object has non-callable Symbol.iterator');
+      }
       if (Array.isArray(init)) {
         let cookieCount = 0;
         for (let i = 0; i < init.length; i++) {

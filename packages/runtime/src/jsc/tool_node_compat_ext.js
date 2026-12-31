@@ -180,11 +180,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const wrapper = kind === 'immediate' ? new Immediate() : new Timeout();
       Object.assign(wrapper, {
         _destroyed: false,
+        _cleared: false,
         _idleTimeout: kind === 'immediate' ? -1 : effDelay,
         _onTimeout: fn,
         _repeat: kind === 'interval' ? effDelay : null,
         close() {
           wrapper._destroyed = true;
+          wrapper._cleared = true;
+          wrapper._onTimeout = null;
           wrapper._idleTimeout = -1;
           if (numericId) idToWrapper.delete(numericId);
           if (kind === 'interval') origClearInterval(inner);
@@ -206,6 +209,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return refd;
         },
         refresh() {
+          if (wrapper._cleared) return wrapper;
           refreshGen++;
           if (kind === 'interval') origClearInterval(inner);
           else if (kind === 'immediate') origClearImmediate(inner);
@@ -220,6 +224,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         },
         [Symbol.dispose]() {
           wrapper._destroyed = true;
+          wrapper._cleared = true;
+          wrapper._onTimeout = null;
           if (numericId) idToWrapper.delete(numericId);
           if (kind === 'interval') origClearInterval(inner);
           else if (kind === 'immediate') origClearImmediate(inner);
@@ -241,6 +247,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const entry = handleMap.get(id);
         if (isImmediate ? entry.kind !== 'immediate' : entry.kind === 'immediate') return;
         id._destroyed = true;
+        id._cleared = true;
+        id._onTimeout = null;
         if (entry.numericId) idToWrapper.delete(entry.numericId);
         if (entry.kind === 'immediate') return origClearImmediate(entry.inner);
         if (entry.kind === 'interval') return origClearInterval(entry.inner);

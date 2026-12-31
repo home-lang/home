@@ -2675,6 +2675,27 @@
       return inst;
     };
     Blob.prototype = NativeBlob.prototype;
+    if (typeof Blob.prototype.json !== 'function') {
+      Object.defineProperty(Blob.prototype, 'json', {
+        value: async function json() {
+          const text = await this.text();
+          return JSON.parse(text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text);
+        },
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    if (typeof Blob.prototype.formData !== 'function') {
+      Object.defineProperty(Blob.prototype, 'formData', {
+        value: async function formData() {
+          return new globalThis.Response(this, { headers: { 'content-type': this.type || '' } }).formData();
+        },
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
     Object.defineProperty(Blob.prototype, 'constructor', { value: Blob, writable: true, enumerable: false, configurable: true });
     globalThis.Blob = Blob;
   }
