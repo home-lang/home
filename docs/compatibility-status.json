@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-30 18:58 UTC",
-  "git_sha": "1510415f2",
+  "generated_at": "2026-12-31 20:44 UTC",
+  "git_sha": "373b86c0c",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 195,
+      "passed": 196,
       "skipped": 16,
-      "failed": 54,
-      "pass_rate_pct": 78.31,
-      "coverage_pct": 73.58,
-      "elapsed_sec": 142.9,
+      "failed": 53,
+      "pass_rate_pct": 78.71,
+      "coverage_pct": 73.96,
+      "elapsed_sec": 144.5,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1337,12 +1337,12 @@
           "coverage_pct": 100.0
         },
         "dns": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 3,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 66.7
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "events": {
           "passed": 1,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 13
+          "count": 14
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -1579,10 +1579,6 @@
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c25::66', family: 6 } to equal { address: '2a00:<line>:c25::8b', family: 6 }",
-          "count": 1
-        },
-        {
           "error": "Error: Expected \"Error: ENOENT: no such file or directory, open '/nonexistent-path/does-not-exist.txt'\\n\" +",
           "count": 1
         },
@@ -1595,15 +1591,15 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/j",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'node-fetch' from '<path>'",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
+          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '<path>'",
           "count": 1
         },
         {
-          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
+          "error": "Error: Cannot find package 'node-fetch' from '<path>'",
           "count": 1
         },
         {
@@ -1619,7 +1615,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '/root/home-compat/packages/runtime/test/test/js/node/h",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '<path>'",
           "count": 1
         },
         {
@@ -1627,11 +1623,15 @@
           "count": 1
         },
         {
-          "error": "Error: Expected [ '/root/.node_modules', '/root/.node_libraries' ] to equal []",
+          "error": "SyntaxError: JSON Parse error: Unexpected EOF",
           "count": 1
         },
         {
-          "error": "SyntaxError: JSON Parse error: Unexpected EOF",
+          "error": "Error: Expected [ '<path>', '<path>' ] to equal []",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 'Uncaught uncaughtException: Error: boom\\n' +",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2692,
+      "passed": 2693,
       "skipped": 98,
-      "failed": 28,
-      "pass_rate_pct": 98.97,
-      "coverage_pct": 95.53,
-      "elapsed_sec": 556.2,
+      "failed": 27,
+      "pass_rate_pct": 99.01,
+      "coverage_pct": 95.56,
+      "elapsed_sec": 529.0,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2273,12 +2273,12 @@
           "coverage_pct": 100.0
         },
         "process": {
-          "passed": 82,
+          "passed": 83,
           "skipped": 1,
-          "failed": 1,
+          "failed": 0,
           "total": 84,
-          "pass_rate_pct": 98.8,
-          "coverage_pct": 97.6
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 98.8
         },
         "promise": {
           "passed": 10,
@@ -2624,7 +2624,7 @@
         },
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 8
+          "count": 7
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2647,11 +2647,11 @@
           "count": 1
         },
         {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream2-writable.js (0 pass, 0 skip, 0 todo",
+          "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
           "count": 1
         },
         {
-          "error": "at assertMultiKeyUnsupported (/root/home-compat/packages/runtime/test/test/js/node/test/common/boringssl.js:<line>)",
+          "error": "at assertMultiKeyUnsupported (<path>)",
           "count": 1
         },
         {
@@ -2659,7 +2659,7 @@
           "count": 1
         },
         {
-          "error": "'Uncaught uncaughtException: Error: cannot emit module /root/home-compat/packages/runtime/test/test/js/node/test/fixture",
+          "error": "'Uncaught uncaughtException: Error: cannot emit module <path>' +",
           "count": 1
         },
         {
@@ -2678,7 +2678,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 35.1,
+      "elapsed_sec": 33.1,
       "categories": {
         "buffer": {
           "passed": 0,

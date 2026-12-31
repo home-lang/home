@@ -5,9 +5,9 @@ description: Live Node.js compatibility pass rates across the official Node.js t
 
 # Node.js Compatibility
 
-_Automatically updated on 2026-12-30 18:58 UTC against commit `1510415f2` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
+_Automatically updated on 2026-12-31 20:44 UTC against commit `373b86c0c` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
 
-> **Overall Node.js Test Parity:** **97.2%** runnable pass rate (2,923 / 3,007 runnable tests) · **93.3%** overall 100%-denominator progress (2,923 / 3,133 total, 126 skipped) `█████████░`
+> **Overall Node.js Test Parity:** **97.3%** runnable pass rate (2,925 / 3,007 runnable tests) · **93.4%** overall 100%-denominator progress (2,925 / 3,133 total, 126 skipped) `█████████░`
 >
 > **Core API Export Surface (v22.18.0):** **100.0%** (1,213 / 1,213 core exports across 53 `node:*` modules) `██████████`
 
@@ -17,9 +17,9 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 
 | Suite | Source | Passed | Skipped | Failed | Total | Runnable Pass % | Overall Progress |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,692 | 98 | 28 | 2,818 | **99.0%** | `██████████` **95.5%** |
+| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,693 | 98 | 27 | 2,818 | **99.0%** | `██████████` **95.6%** |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 36 | 12 | 2 | 50 | **94.7%** | `███████░░░` **72.0%** |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 195 | 16 | 54 | 265 | **78.3%** | `███████░░░` **73.6%** |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 196 | 16 | 53 | 265 | **78.7%** | `███████░░░` **74.0%** |
 
 ## Core Built-in Modules (48 Modules)
 
@@ -35,7 +35,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:crypto` | 🟢 High | **100.0%** (67/67) | 105 / 1 / 107 | 15 / 17 | **97.6%** | `██████████` | OpenSSL-compat ciphers, sign/verify RSA/EC/Ed25519, X509, DH |
 | `node:dgram` | 🟢 High | **100.0%** (2/2) | 65 / 1 / 66 | 1 / 1 | **100.0%** | `██████████` | Native UDP sockets (createSocket, bind, send, multicast) |
 | `node:diagnostics_channel` | 🟢 High | **100.0%** (6/6) | 35 / 0 / 35 | 1 / 1 | **100.0%** | `██████████` | TracingChannel async store binding & built-in hooks |
-| `node:dns` | 🟢 High | **100.0%** (50/50) | 23 / 0 / 23 | 2 / 3 | **96.2%** | `██████████` | Full c-ares / native record resolvers (resolve4/6/MX/TXT/SRV/Resolver) |
+| `node:dns` | 🟢 High | **100.0%** (50/50) | 23 / 0 / 23 | 3 / 3 | **100.0%** | `██████████` | Full c-ares / native record resolvers (resolve4/6/MX/TXT/SRV/Resolver) |
 | `node:domain` | 🟢 High | **100.0%** (4/4) | 4 / 0 / 4 | — | **100.0%** | `██████████` | Legacy domain error-catching context |
 | `node:events` | 🟢 High | **100.0%** (15/15) | 39 / 0 / 39 | 1 / 1 | **100.0%** | `██████████` | EventEmitter errorMonitor, captureRejections, maxListeners warnings |
 | `node:fs` | 🟢 High | **100.0%** (105/105) | 316 / 11 / 328 | 15 / 21 | **98.5%** | `██████████` | ReadStream/WriteStream, fs.watch/watchFile, FileHandle, full errno parity |
@@ -49,7 +49,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:os` | 🟢 High | **100.0%** (23/23) | 5 / 0 / 5 | 1 / 1 | **100.0%** | `██████████` | Native priority, userInfo edge options, Windows compat |
 | `node:path` | 🟢 High | **100.0%** (16/16) | 16 / 0 / 16 | 18 / 19 | **100.0%** | `██████████` | Full win32 path surface (relative/resolve/parse/format/matchesGlob) |
 | `node:perf_hooks` | 🟢 High | **100.0%** (11/11) | 1 / 0 / 1 | 1 / 1 | **100.0%** | `██████████` | PerformanceObserver, monitorEventLoopDelay, histogram |
-| `node:process` | 🟢 High | **100.0%** (67/67) | 82 / 1 / 84 | 13 / 17 | **96.0%** | `██████████` | Full stdio TTY/pipe streams, warnings, POSIX signals, hrtime/dlopen |
+| `node:process` | 🟢 High | **100.0%** (67/67) | 83 / 1 / 84 | 13 / 17 | **97.0%** | `██████████` | Full stdio TTY/pipe streams, warnings, POSIX signals, hrtime/dlopen |
 | `node:punycode` | 🟢 High | **100.0%** (6/6) | 1 / 0 / 1 | — | **100.0%** | `██████████` | RFC 3492 IDNA punycode encode/decode |
 | `node:querystring` | 🟢 High | **100.0%** (7/7) | 4 / 0 / 4 | — | **100.0%** | `██████████` | Surrogate pair & maxKeys edge cases |
 | `node:readline` | 🟢 High | **100.0%** (8/8) | 19 / 0 / 19 | 6 / 7 | **96.2%** | `██████████` | Interactive TTY editing, history, readline/promises |
@@ -79,16 +79,16 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | Count | Top Error |
 |---:|---|
 | 9 | `at NodeAssertionError (<anonymous>:<line>)` |
-| 8 | `TIMEOUT (6.0s)` |
+| 7 | `TIMEOUT (6.0s)` |
 | 2 | `AssertionError: Expected values to be strictly deep-equal:` |
 | 1 | `'RangeError: Invalid string length'` |
 | 1 | `Uncaught uncaughtException: Error: FIPS mode not supported` |
 | 1 | `Uncaught uncaughtException: Error: Cannot find module '../common/websocket-server'` |
 | 1 | `Uncaught uncaughtException: Error: error:0f000076:SSL routines:OPENSSL_internal:INVALID_COMMAND` |
-| 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream2-writable.js (0 pass, 0 skip, 0 todo` |
-| 1 | `at assertMultiKeyUnsupported (/root/home-compat/packages/runtime/test/test/js/node/test/common/boringssl.js:<line>)` |
+| 1 | `PASS <path> (0 pass, 0 skip, 0 todo)` |
+| 1 | `at assertMultiKeyUnsupported (<path>)` |
 | 1 | `-   stack: 'Error: Sample Error\n    at <anonymous> (file:///:<line>)'` |
-| 1 | `'Uncaught uncaughtException: Error: cannot emit module /root/home-compat/packages/runtime/test/test/js/node/test/fixture` |
+| 1 | `'Uncaught uncaughtException: Error: cannot emit module <path>' +` |
 | 1 | `Uncaught uncaughtException: CompileError: WebAssembly.Module(): WebAssembly feature threads is disabled @+11` |
 
 ## Updating Locally
