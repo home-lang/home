@@ -1985,7 +1985,7 @@ pub const Printer = struct {
         return col;
     }
 
-    fn fixupAfterSplice(self: *Printer, mark_line: u32, mark_col: u32, inserted: []const u8) void {
+    fn fixupAfterSplice(self: *Printer, mark_byte: usize, mark_line: u32, mark_col: u32, inserted: []const u8) void {
         var added_lines: u32 = 0;
         var last_line_start: usize = 0;
         var idx: usize = 0;
@@ -2002,7 +2002,7 @@ pub const Printer = struct {
         }
         const last_len: u32 = utf16CodeUnits(inserted[last_line_start..]);
         if (self.options.source_map) |sm| {
-            sm.invalidateGeneratedCursor();
+            sm.shiftGeneratedCursor(mark_byte, mark_line, mark_col, inserted.len, added_lines, last_len);
             for (sm.mappings.items) |*m| {
                 if (m.gen_line > mark_line) {
                     m.gen_line += added_lines;
@@ -2059,7 +2059,7 @@ pub const Printer = struct {
         try decl.appendSlice(self.gpa, ";");
         try decl.appendSlice(self.gpa, sep);
         try self.out.insertSlice(self.gpa, scope.mark, decl.items);
-        self.fixupAfterSplice(scope.mark_line, scope.mark_col, decl.items);
+        self.fixupAfterSplice(scope.mark, scope.mark_line, scope.mark_col, decl.items);
     }
 
     /// Close the current temp scope inside a multi-line block body: the
@@ -2083,7 +2083,7 @@ pub const Printer = struct {
         }
         try decl.appendSlice(self.gpa, ";");
         try self.out.insertSlice(self.gpa, scope.mark, decl.items);
-        self.fixupAfterSplice(scope.mark_line, scope.mark_col, decl.items);
+        self.fixupAfterSplice(scope.mark, scope.mark_line, scope.mark_col, decl.items);
     }
 
     pub fn toOwnedSlice(self: *Printer) ![]u8 {

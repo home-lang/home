@@ -121,102 +121,179 @@
 
   // Scan JS/TS source skipping comments, strings, and template literal text,
   // returning statically determinable `require("...")` string literals.
+  // Uses native `indexOf` jumps so large minified bundles do not burn VM step budget.
   function scanStaticRequires(source) {
+    let nReq = source.indexOf('require');
+    if (nReq === -1) return [];
     const out = [];
     const len = source.length;
     let i = 0;
-    let prevSig = '';
+    let nSq = -2;
+    let nDq = -2;
+    let nBt = -2;
+    let nSl = -2;
+
+    function isIdentChar(code) {
+      return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
+        (code >= 48 && code <= 57) || code === 95 || code === 36;
+    }
+
+    function skipQuoted(start, q) {
+      let pos = start;
+      while (pos < len) {
+        const endQ = source.indexOf(q, pos);
+        if (endQ === -1) return len;
+        // Count preceding backslashes to distinguish escaped quotes.
+        let bs = 0;
+        let k = endQ - 1;
+        while (k >= pos && source.charCodeAt(k) === 92) { bs++; k--; }
+        if ((bs & 1) === 0) return endQ + 1;
+        pos = endQ + 1;
+      }
+      return len;
+    }
+
+    function skipTemplate(start) {
+      let pos = start;
+      let depth = 0;
+      while (pos < len) {
+        const b = source.indexOf('`', pos);
+        const d = source.indexOf('${', pos);
+        const c = depth > 0 ? source.indexOf('}', pos) : -1;
+        let hit = len;
+        if (b !== -1 && b < hit) hit = b;
+        if (d !== -1 && d < hit) hit = d;
+        if (c !== -1 && c < hit) hit = c;
+        if (hit === len) return len;
+        let bs = 0;
+        let k = hit - 1;
+        while (k >= pos && source.charCodeAt(k) === 92) { bs++; k--; }
+        if ((bs & 1) === 1) {
+          pos = hit + 1;
+          continue;
+        }
+        if (hit === b) {
+          if (depth === 0) return hit + 1;
+          pos = skipTemplate(hit + 1);
+          continue;
+        }
+        if (hit === d) {
+          depth++;
+          pos = hit + 2;
+          continue;
+        }
+        depth--;
+        pos = hit + 1;
+      }
+      return len;
+    }
+
     while (i < len) {
-      const ch = source[i];
-      const next = i + 1 < len ? source[i + 1] : '';
-      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
-        i++;
+      if (nReq < i) {
+        nReq = source.indexOf('require', i);
+        if (nReq === -1) break;
+      }
+      if (nSq !== -1 && nSq < i) nSq = source.indexOf('\'', i);
+      if (nDq !== -1 && nDq < i) nDq = source.indexOf('"', i);
+      if (nBt !== -1 && nBt < i) nBt = source.indexOf('`', i);
+      if (nSl !== -1 && nSl < i) nSl = source.indexOf('/', i);
+
+      let next = nReq;
+      if (nSq !== -1 && nSq < next) next = nSq;
+      if (nDq !== -1 && nDq < next) next = nDq;
+      if (nBt !== -1 && nBt < next) next = nBt;
+      if (nSl !== -1 && nSl < next) next = nSl;
+
+      i = next;
+      if (i === nSq) {
+        i = skipQuoted(i + 1, '\'');
         continue;
       }
-      if (ch === '/' && next === '/') {
-        i += 2;
-        while (i < len && source[i] !== '\n') i++;
+      if (i === nDq) {
+        i = skipQuoted(i + 1, '"');
         continue;
       }
-      if (ch === '/' && next === '*') {
-        i += 2;
-        while (i + 1 < len && !(source[i] === '*' && source[i + 1] === '/')) i++;
-        i += 2;
+      if (i === nBt) {
+        i = skipTemplate(i + 1);
         continue;
       }
-      if (ch === '\'' || ch === '"') {
-        const q = ch;
-        i++;
-        while (i < len) {
-          if (source[i] === '\\') { i += 2; continue; }
-          if (source[i] === q) { i++; break; }
-          i++;
+      if (i === nSl) {
+        const c2 = i + 1 < len ? source.charCodeAt(i + 1) : 0;
+        if (c2 === 47) {
+          const nl = source.indexOf('\n', i + 2);
+          i = nl === -1 ? len : nl + 1;
+          continue;
         }
-        prevSig = q;
-        continue;
-      }
-      if (ch === '`') {
-        i++;
-        let depth = 0;
-        while (i < len) {
-          if (source[i] === '\\') { i += 2; continue; }
-          if (source[i] === '$' && source[i + 1] === '{') { depth++; i += 2; continue; }
-          if (source[i] === '}' && depth > 0) { depth--; i++; continue; }
-          if (source[i] === '`' && depth === 0) { i++; break; }
-          i++;
+        if (c2 === 42) {
+          const end = source.indexOf('*/', i + 2);
+          i = end === -1 ? len : end + 2;
+          continue;
         }
-        prevSig = '`';
+        i += 1;
         continue;
       }
-      if (
-        prevSig !== '.' &&
-        ch === 'r' &&
-        source.startsWith('require', i) &&
-        (i === 0 || !/[A-Za-z0-9_$]/.test(source[i - 1])) &&
-        (i + 7 >= len || !/[A-Za-z0-9_$]/.test(source[i + 7]))
-      ) {
+
+      // i === nReq
+      let p = i - 1;
+      while (p >= 0) {
+        const pc = source.charCodeAt(p);
+        if (pc === 32 || pc === 9 || pc === 13 || pc === 10) { p--; continue; }
+        break;
+      }
+      const prevDot = p >= 0 && source.charCodeAt(p) === 46;
+      const beforeOk = i === 0 || !isIdentChar(source.charCodeAt(i - 1));
+      const afterOk = i + 7 >= len || !isIdentChar(source.charCodeAt(i + 7));
+      if (!prevDot && beforeOk && afterOk) {
         let j = i + 7;
-        while (j < len && (source[j] === ' ' || source[j] === '\t' || source[j] === '\r' || source[j] === '\n')) j++;
-        if (source[j] === '(') {
+        while (j < len) {
+          const jc = source.charCodeAt(j);
+          if (jc === 32 || jc === 9 || jc === 13 || jc === 10) { j++; continue; }
+          break;
+        }
+        if (j < len && source.charCodeAt(j) === 40) {
           j++;
-          while (j < len && (source[j] === ' ' || source[j] === '\t' || source[j] === '\r' || source[j] === '\n')) j++;
-          const q = source[j];
+          while (j < len) {
+            const jc = source.charCodeAt(j);
+            if (jc === 32 || jc === 9 || jc === 13 || jc === 10) { j++; continue; }
+            break;
+          }
+          const q = j < len ? source[j] : '';
           if (q === '\'' || q === '"') {
             j++;
             let spec = '';
             let ok = false;
             while (j < len) {
-              if (source[j] === '\\' && j + 1 < len) {
+              const ch = source[j];
+              if (ch === '\\' && j + 1 < len) {
                 spec += source[j + 1];
                 j += 2;
                 continue;
               }
-              if (source[j] === q) {
+              if (ch === q) {
                 j++;
                 ok = true;
                 break;
               }
-              if (source[j] === '\n') break;
-              spec += source[j];
+              if (ch === '\n') break;
+              spec += ch;
               j++;
             }
             if (ok) {
-              while (j < len && (source[j] === ' ' || source[j] === '\t' || source[j] === '\r' || source[j] === '\n')) j++;
-              if (source[j] === ')') {
+              while (j < len) {
+                const jc = source.charCodeAt(j);
+                if (jc === 32 || jc === 9 || jc === 13 || jc === 10) { j++; continue; }
+                break;
+              }
+              if (j < len && source.charCodeAt(j) === 41) {
                 if (spec.length > 0 && !out.includes(spec)) out.push(spec);
                 i = j + 1;
-                prevSig = ')';
                 continue;
               }
             }
           }
         }
-        i += 7;
-        prevSig = 'e';
-        continue;
       }
-      prevSig = ch;
-      i++;
+      i += 7;
     }
     return out;
   }

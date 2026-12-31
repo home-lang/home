@@ -122,6 +122,30 @@ pub const SourceMap = struct {
         self.gen_scan_col = 0;
     }
 
+    /// Move the generated-text cursor across text inserted at the given mark, so
+    /// the next mapping reads on from here instead of from the first byte.
+    /// `last_len` is the UTF-16 length of the inserted text's last line.
+    pub fn shiftGeneratedCursor(
+        self: *SourceMap,
+        mark_byte: usize,
+        mark_line: u32,
+        mark_col: u32,
+        inserted_len: usize,
+        added_lines: u32,
+        last_len: u32,
+    ) void {
+        if (self.gen_scan_offset < mark_byte) return;
+        self.gen_scan_offset += inserted_len;
+        if (self.gen_scan_line > mark_line) {
+            self.gen_scan_line += added_lines;
+        } else if (added_lines > 0) {
+            self.gen_scan_line += added_lines;
+            self.gen_scan_col = self.gen_scan_col - mark_col + last_len;
+        } else {
+            self.gen_scan_col += last_len;
+        }
+    }
+
     pub fn addSourcePosition(self: *SourceMap, generated: []const u8, source: []const u8, source_offset: usize, source_index: u32) !void {
         // Advance generated-text cursor incrementally (O(1) amortized) when generated grows monotonically.
         if (generated.len < self.gen_scan_offset) {
@@ -719,4 +743,31 @@ test "SourceMap: VLQ handles minInt(i32), malformed shift overflow, and null sou
     var parsed = try std.json.parseFromSlice(std.json.Value, T.allocator, json, .{});
     defer parsed.deinit();
     try T.expect(parsed.value.object.get("sourcesContent").?.array.items[0] == .null);
+}
+
+test "SourceMap: a splice before the cursor keeps generated positions exact" {
+    const source = "a\nb\nc\n";
+    const Case = struct { before: []const u8, mark: usize, inserted: []const u8, tail: []const u8 };
+    const cases = [_]Case{
+        .{ .before = "function f() {\n  return 1;\n", .mark = 15, .inserted = "  var _a;\n", .tail = "}\n" },
+        .{ .before = "x => { return 1;", .mark = 7, .inserted = "var _a; ", .tail = " }" },
+        .{ .before = "x => { return 1;", .mark = 7, .inserted = "var _\u{e9};\r\nvar \u{1f600}; ", .tail = " }" },
+        .{ .before = "ab", .mark = 2, .inserted = "var _a;\n", .tail = "c" },
+    };
+    for (cases) |case| {
+        var sm = SourceMap.init(T.allocator, "shift.js");
+        defer sm.deinit();
+        const idx = try sm.addSource("shift.ts", source);
+        try sm.addSourcePosition(case.before, source, 2, idx);
+        const mark = SourceMap.textPosition(case.before, case.mark);
+        const shape = SourceMap.textPosition(case.inserted, case.inserted.len);
+        sm.shiftGeneratedCursor(case.mark, mark.line, mark.col, case.inserted.len, shape.line, shape.col);
+        const after = try std.mem.concat(T.allocator, u8, &.{ case.before[0..case.mark], case.inserted, case.before[case.mark..], case.tail });
+        defer T.allocator.free(after);
+        try sm.addSourcePosition(after, source, 4, idx);
+        const last = sm.mappings.items[sm.mappings.items.len - 1];
+        const expected = SourceMap.textPosition(after, after.len);
+        try T.expectEqual(expected.line, last.gen_line);
+        try T.expectEqual(expected.col, last.gen_col);
+    }
 }
