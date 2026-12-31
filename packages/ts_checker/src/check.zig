@@ -26924,8 +26924,8 @@ pub const Checker = struct {
             else
                 assignment_node;
             if (try self.jsDocTypeForLeadingNode(anchor)) |jsdoc_t| return jsdoc_t;
-            if (try self.explicitExpandoReceiverMemberType(a.target)) |member_t| return member_t;
         }
+        if (try self.explicitExpandoReceiverMemberType(a.target)) |member_t| return member_t;
         const value_t = self.hir.typeOf(a.value);
         return if (value_t == types.Primitive.none or value_t == types.Primitive.unknown)
             try self.checkExpression(a.value)
@@ -26944,8 +26944,10 @@ pub const Checker = struct {
         const variable = hir_mod.varDeclOf(self.hir, declaration);
         const declared_t = if (variable.type_annotation != hir_mod.none_node_id)
             try self.lowerValueTypeAnnotation(object_id.name, variable.type_annotation)
+        else if (self.sourceHasCheckJsDirective())
+            (try self.jsDocTypeForLeadingNode(declaration)) orelse return null
         else
-            (try self.jsDocTypeForLeadingNode(declaration)) orelse return null;
+            return null;
         if (try self.lookupObjectMember(declared_t, member.name)) |member_t| return member_t;
         if (self.varDeclHasReactFunctionComponentType(declaration)) {
             const member_text = self.string_interner.get(member.name);
