@@ -8,6 +8,9 @@ permissions:
   actions: read
 jobs:
   pages:
+    strategy:
+      fail-fast: false
+      matrix: { part: [time, script, native] }
     runs-on: macos-latest
     timeout-minutes: 30
     env: { GH_TOKEN: '${{ github.token }}' }
@@ -17,19 +20,39 @@ jobs:
         with: { bun-version: 1.3.14 }
       - name: Get Home and Buddy
         run: |
-          gh run download 52696793521 -R home-lang/home -n home-macos-latest -D "$RUNNER_TEMP/new"
+          gh run download 53022493550 -R home-lang/home -n home-macos-latest -D "$RUNNER_TEMP/new"
           curl -fsSL -o "$RUNNER_TEMP/buddy.dmg" "$(gh api repos/stacksjs/harness/releases/tags/v0.1.1 -q '.assets[]|select(.name|endswith(".dmg"))|.browser_download_url')"
           hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/dmg" "$RUNNER_TEMP/buddy.dmg"
           cp -R "$RUNNER_TEMP/dmg/Buddy.app" "$RUNNER_TEMP/Buddy.app"; hdiutil detach -quiet "$RUNNER_TEMP/dmg"
           chmod +x "$RUNNER_TEMP/new/home"; echo "APP=$RUNNER_TEMP/Buddy.app" >> "$GITHUB_ENV"; echo "NEW=$RUNNER_TEMP/new/home" >> "$GITHUB_ENV"
           mkdir -p /private/tmp/claude-501/s/029791756348/scratchpad/seed/project
           sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; ls "$RUNNER_TEMP/Buddy.app/Contents/Resources" "$RUNNER_TEMP/Buddy.app/Contents/MacOS"
-      - name: Pages
+      - run: HOME_BE_TOOL=1 "$NEW" --config=/dev/null --no-env-file t/tail.mjs
+      - name: Time
+        if: matrix.part == 'time'
         run: |
-          export HOME_BE_TOOL=1 TURNS=1; mkdir -p "$RUNNER_TEMP/out"
-          SAVE="$RUNNER_TEMP/out/bun" t/pages.sh bun 4911 cold "$(which bun)"
-          SAVE="$RUNNER_TEMP/out/home" t/pages.sh home 4912 cold "$NEW" --config=/dev/null --no-env-file
-          SAVE="$RUNNER_TEMP/out/nojit" t/pages.sh nojit 4913 cold env ZIG_JS_JIT=0 "$NEW" --config=/dev/null --no-env-file
-          cp "$RUNNER_TEMP"/*-cold.log "$RUNNER_TEMP/out/"; ls -la "$RUNNER_TEMP/out"
+          export HOME_BE_TOOL=1 TURNS=3; mkdir -p "$RUNNER_TEMP/out"
+          for n in 1 2; do
+            SAVE="$RUNNER_TEMP/out/bun$n" t/pages.sh bun$n 491$n cold "$(which bun)"
+            SAVE="$RUNNER_TEMP/out/home$n" t/pages.sh home$n 492$n cold "$NEW" --config=/dev/null --no-env-file
+          done
+      - name: Profile
+        if: matrix.part != 'time'
+        run: |
+          export HOME_BE_TOOL=1; mkdir -p "$RUNNER_TEMP/out"; T=$PWD/t; O=$RUNNER_TEMP/out
+          for from in 0 1; do
+            D=$RUNNER_TEMP/data-$from; mkdir -p "$D/database"; gunzip -c "$T/seed.sqlite.gz" > "$D/database/stacks.sqlite"
+            cd "$APP/Contents/Resources/app"
+            export HARNESS_DATA_DIR=$D HARNESS_PORT=494$from MAIN=$PWD/packages/server/bundle/main.js OUT=$O/p$from.json IV=5000 FROM=$from HARNESS_DESKTOP_QUIET=1 CRAFT_BIN=$APP/Contents/MacOS/craft-runtime
+            if [ ${{ matrix.part }} = script ]; then
+              PAGES=/s/1450304136,/s/1433526517 perl -e 'alarm shift; exec @ARGV' 300 "$NEW" --config=/dev/null --no-env-file "$T/pmain.mjs" > "$O/p$from.log" 2>&1 || true
+            elif [ $from = 0 ]; then
+              PAGES=/s/1450304136,/s/1433526517,/s/1416748898,/s/1534192231 perl -e 'alarm shift; exec @ARGV' 240 "$NEW" --config=/dev/null --no-env-file "$T/ptime.mjs" > "$O/n.log" 2>&1 & p=$!
+              for k in 1 2 3 4 5 6; do sleep 3; sudo sample $p 4 -file "$O/n$k.txt" > /dev/null 2>&1 || true; done; wait $p || true
+            fi
+          done; grep -ah PAGE "$O"/*.log | cut -c1-120; ls -la "$O"
+      - if: always()
+        run: cp "$RUNNER_TEMP"/*-cold.log "$RUNNER_TEMP/out/" 2>/dev/null || true
       - uses: actions/upload-artifact@v4
-        with: { name: pages, path: '${{ runner.temp }}/out', retention-days: 5 }
+        if: always()
+        with: { name: 'pages-${{ matrix.part }}', path: '${{ runner.temp }}/out', retention-days: 5 }
