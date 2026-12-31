@@ -42,6 +42,7 @@ pub const builtins = if (is_windows) struct {} else @import("tool_builtins.zig")
 pub const ffi = if (is_windows) struct {} else @import("tool_ffi.zig");
 pub const yaml = @import("tool_yaml.zig");
 pub const modules = @import("tool_modules.zig");
+pub const emit_cache = @import("tool_emit_cache.zig");
 pub const rejections = @import("tool_rejections.zig");
 pub const evaluate = @import("evaluate.zig");
 pub const extern_fns = @import("extern_fns.zig");

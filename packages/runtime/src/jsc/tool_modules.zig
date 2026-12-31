@@ -7,6 +7,7 @@
 const std = @import("std");
 const bun = @import("bun");
 const callback = @import("callback.zig");
+const emit_cache = @import("tool_emit_cache.zig");
 const evaluate = @import("evaluate.zig");
 const extern_fns = @import("extern_fns.zig");
 const opaques = @import("opaques.zig");
@@ -32,6 +33,7 @@ const TranspileModuleOut = extern struct {
     source_map_len: usize = 0,
     is_esm: u8 = 0,
     top_await: u8 = 0,
+    diagnosed: u8 = 0,
 };
 
 const TranspileBundleModuleOut = extern struct {
@@ -423,18 +425,21 @@ fn resolveModule(allocator: std.mem.Allocator, specifier: []const u8, parent_pat
     return resolvePackage(allocator, specifier, parent_dir, mode, conditions);
 }
 
-fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8, meta_binding: *?[]u8, module_binding: *?[]u8, import_binding: *?[]u8, dynamic_binding: *?[]u8, eval_deps_binding: *?[]u8, is_esm: *bool, top_await: *bool, static_imports: *?[]u8, source_map: *?[]u8) ?[]u8 {
-    meta_binding.* = null;
-    module_binding.* = null;
-    import_binding.* = null;
-    dynamic_binding.* = null;
-    eval_deps_binding.* = null;
-    is_esm.* = false;
-    top_await.* = false;
-    static_imports.* = null;
-    source_map.* = null;
-    if (std.mem.eql(u8, std.fs.path.extension(path), ".json"))
-        return allocator.dupe(u8, source) catch null;
+/// How many modules this process has added to the cache of emitted ones.
+var emits_stored: std.atomic.Value(usize) = .init(0);
+
+fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8) ?emit_cache.Module {
+    if (std.mem.eql(u8, std.fs.path.extension(path), ".json")) return .{
+        .emitted = allocator.dupe(u8, source) catch return null,
+        .texts = @splat(null),
+        .is_esm = false,
+        .top_await = false,
+    };
+    var directory_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const directory = if (source.len >= emit_cache.min_source_len) emit_cache.directory(&directory_buffer, "home-js-emit") else null;
+    const key = if (directory != null) emit_cache.keyOf(g_io, source, path) else null;
+    if (key) |*known| if (emit_cache.load(allocator, g_io, directory.?, known)) |module| return module;
+
     var out: TranspileModuleOut = .{};
     if (home_tsc_transpile_module(source.ptr, source.len, path.ptr, path.len, &out) != 0) return null;
     defer {
@@ -447,17 +452,52 @@ fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8
         home_tsc_free_bytes(out.static_imports_ptr, out.static_imports_len);
         home_tsc_free_bytes(out.source_map_ptr, out.source_map_len);
     }
-    const emitted_p = out.emitted_ptr orelse return null;
-    is_esm.* = out.is_esm != 0;
-    top_await.* = out.top_await != 0;
-    if (out.meta_ptr) |p| meta_binding.* = allocator.dupe(u8, p[0..out.meta_len]) catch return null;
-    if (out.module_ptr) |p| module_binding.* = allocator.dupe(u8, p[0..out.module_len]) catch return null;
-    if (out.import_ptr) |p| import_binding.* = allocator.dupe(u8, p[0..out.import_len]) catch return null;
-    if (out.dynamic_ptr) |p| dynamic_binding.* = allocator.dupe(u8, p[0..out.dynamic_len]) catch return null;
-    if (out.eval_deps_ptr) |p| eval_deps_binding.* = allocator.dupe(u8, p[0..out.eval_deps_len]) catch return null;
-    if (out.static_imports_ptr) |p| static_imports.* = allocator.dupe(u8, p[0..out.static_imports_len]) catch return null;
-    if (out.source_map_ptr) |p| source_map.* = allocator.dupe(u8, p[0..out.source_map_len]) catch return null;
-    return allocator.dupe(u8, emitted_p[0..out.emitted_len]) catch null;
+    const emitted = out.emitted_ptr orelse return null;
+    // In the order of `emit_cache.Module.Text`.
+    const texts = [_]?[]const u8{
+        if (out.meta_ptr) |p| p[0..out.meta_len] else null,
+        if (out.module_ptr) |p| p[0..out.module_len] else null,
+        if (out.import_ptr) |p| p[0..out.import_len] else null,
+        if (out.dynamic_ptr) |p| p[0..out.dynamic_len] else null,
+        if (out.eval_deps_ptr) |p| p[0..out.eval_deps_len] else null,
+        if (out.static_imports_ptr) |p| p[0..out.static_imports_len] else null,
+        if (out.source_map_ptr) |p| p[0..out.source_map_len] else null,
+    };
+    var module: emit_cache.Module = .{
+        .emitted = allocator.dupe(u8, emitted[0..out.emitted_len]) catch return null,
+        .texts = @splat(null),
+        .is_esm = out.is_esm != 0,
+        .top_await = out.top_await != 0,
+    };
+    for (texts, &module.texts) |maybe, *text| {
+        const bytes = maybe orelse continue;
+        text.* = allocator.dupe(u8, bytes) catch {
+            module.deinit(allocator);
+            return null;
+        };
+    }
+    // A module that was reported on is reported on by each run.
+    if (key) |*wanted| if (out.diagnosed == 0) {
+        const tidy = emits_stored.fetchAdd(1, .monotonic) % 64 == 0;
+        emit_cache.store(allocator, g_io, directory.?, wanted, module, if (tidy) .{} else null);
+    };
+    return module;
+}
+
+/// What the loader has to know of an emitted module besides its source.
+fn setEmitted(c: *JSContextRef, object: *JSObject, module: emit_cache.Module) void {
+    const names = [_]struct { emit_cache.Module.Text, [:0]const u8 }{
+        .{ .source_map, "sourceMap" },
+        .{ .meta, "metaBinding" },
+        .{ .module, "moduleBinding" },
+        .{ .import, "importBinding" },
+        .{ .dynamic, "dynamicImportBinding" },
+        .{ .eval_deps, "evalDepsBinding" },
+        .{ .static_imports, "staticImports" },
+    };
+    for (names) |entry| if (module.text(entry[0])) |text| setProperty(c, object, entry[1], stringValue(c, text));
+    setProperty(c, object, "esModule", extern_fns.JSValueMakeBoolean(c, module.is_esm));
+    setProperty(c, object, "topLevelAwait", extern_fns.JSValueMakeBoolean(c, module.top_await));
 }
 
 fn resolveModuleNative(
@@ -529,39 +569,15 @@ fn resolveModuleNative(
     const source = std.Io.Dir.cwd().readFileAlloc(g_io, path, allocator, std.Io.Limit.unlimited) catch
         return extern_fns.JSValueMakeNull(c);
     defer allocator.free(source);
-    var meta_binding: ?[]u8 = null;
-    var module_binding: ?[]u8 = null;
-    var import_binding: ?[]u8 = null;
-    var dynamic_binding: ?[]u8 = null;
-    var eval_deps_binding: ?[]u8 = null;
-    defer if (eval_deps_binding) |name| allocator.free(name);
-    defer if (dynamic_binding) |name| allocator.free(name);
-    defer if (import_binding) |name| allocator.free(name);
-    var is_esm = false;
-    var top_await = false;
-    var static_imports: ?[]u8 = null;
-    var source_map: ?[]u8 = null;
-    defer if (static_imports) |json| allocator.free(json);
-    defer if (source_map) |sm| allocator.free(sm);
-    defer if (meta_binding) |name| allocator.free(name);
-    defer if (module_binding) |name| allocator.free(name);
-    const emitted = emitModule(allocator, source, path, &meta_binding, &module_binding, &import_binding, &dynamic_binding, &eval_deps_binding, &is_esm, &top_await, &static_imports, &source_map) orelse return extern_fns.JSValueMakeNull(c);
-    defer allocator.free(emitted);
+    const module = emitModule(allocator, source, path) orelse return extern_fns.JSValueMakeNull(c);
+    defer module.deinit(allocator);
 
     const object = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
     setProperty(c, object, "path", stringValue(c, path));
-    setProperty(c, object, "source", stringValue(c, emitted));
+    setProperty(c, object, "source", stringValue(c, module.emitted));
     // Disk modules load originalSource lazily on stack-excerpt formatting in
     // tool_inspect.js instead of pinning every loaded file's raw text in the JS heap.
-    if (source_map) |sm| setProperty(c, object, "sourceMap", stringValue(c, sm));
-    if (meta_binding) |name| setProperty(c, object, "metaBinding", stringValue(c, name));
-    if (module_binding) |name| setProperty(c, object, "moduleBinding", stringValue(c, name));
-    if (import_binding) |name| setProperty(c, object, "importBinding", stringValue(c, name));
-    if (dynamic_binding) |name| setProperty(c, object, "dynamicImportBinding", stringValue(c, name));
-    if (eval_deps_binding) |name| setProperty(c, object, "evalDepsBinding", stringValue(c, name));
-    setProperty(c, object, "esModule", extern_fns.JSValueMakeBoolean(c, is_esm));
-    setProperty(c, object, "topLevelAwait", extern_fns.JSValueMakeBoolean(c, top_await));
-    if (static_imports) |json| setProperty(c, object, "staticImports", stringValue(c, json));
+    setEmitted(c, object, module);
     setProperty(c, object, "format", stringValue(c, if (std.mem.eql(u8, std.fs.path.extension(path), ".json")) "json" else "commonjs"));
     return @ptrCast(object);
 }
@@ -652,37 +668,13 @@ fn transpileVirtualModuleNative(
     defer allocator.free(source);
     const path = valueToOwnedUtf8(c, arguments[1].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
     defer allocator.free(path);
-    var meta_binding: ?[]u8 = null;
-    var module_binding: ?[]u8 = null;
-    var import_binding: ?[]u8 = null;
-    var dynamic_binding: ?[]u8 = null;
-    var eval_deps_binding: ?[]u8 = null;
-    defer if (eval_deps_binding) |name| allocator.free(name);
-    defer if (dynamic_binding) |name| allocator.free(name);
-    defer if (import_binding) |name| allocator.free(name);
-    defer if (meta_binding) |name| allocator.free(name);
-    defer if (module_binding) |name| allocator.free(name);
-    var is_esm = false;
-    var top_await = false;
-    var static_imports: ?[]u8 = null;
-    var source_map: ?[]u8 = null;
-    defer if (static_imports) |json| allocator.free(json);
-    defer if (source_map) |sm| allocator.free(sm);
-    const emitted = emitModule(allocator, source, path, &meta_binding, &module_binding, &import_binding, &dynamic_binding, &eval_deps_binding, &is_esm, &top_await, &static_imports, &source_map) orelse return extern_fns.JSValueMakeNull(c);
-    defer allocator.free(emitted);
+    const module = emitModule(allocator, source, path) orelse return extern_fns.JSValueMakeNull(c);
+    defer module.deinit(allocator);
     const object = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
     setProperty(c, object, "path", stringValue(c, path));
-    setProperty(c, object, "source", stringValue(c, emitted));
+    setProperty(c, object, "source", stringValue(c, module.emitted));
     setProperty(c, object, "originalSource", stringValue(c, source));
-    if (source_map) |sm| setProperty(c, object, "sourceMap", stringValue(c, sm));
-    if (meta_binding) |name| setProperty(c, object, "metaBinding", stringValue(c, name));
-    if (module_binding) |name| setProperty(c, object, "moduleBinding", stringValue(c, name));
-    if (import_binding) |name| setProperty(c, object, "importBinding", stringValue(c, name));
-    if (dynamic_binding) |name| setProperty(c, object, "dynamicImportBinding", stringValue(c, name));
-    if (eval_deps_binding) |name| setProperty(c, object, "evalDepsBinding", stringValue(c, name));
-    setProperty(c, object, "esModule", extern_fns.JSValueMakeBoolean(c, is_esm));
-    setProperty(c, object, "topLevelAwait", extern_fns.JSValueMakeBoolean(c, top_await));
-    if (static_imports) |json| setProperty(c, object, "staticImports", stringValue(c, json));
+    setEmitted(c, object, module);
     setProperty(c, object, "format", stringValue(c, "commonjs"));
     return @ptrCast(object);
 }
