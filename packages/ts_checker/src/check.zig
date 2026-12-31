@@ -37313,10 +37313,15 @@ pub const Checker = struct {
             },
             .object_property => {
                 const property = hir_mod.objectPropertyOf(self.hir, parent);
-                if (property.value != expr_node or property.is_computed) return null;
+                if (property.value != expr_node) return null;
                 const object_node = self.hir.parentOf(parent);
                 if (object_node == hir_mod.none_node_id) return null;
                 const owner_kind = self.hir.kindOf(object_node);
+                if (property.is_computed) {
+                    if (owner_kind != .object_literal) return null;
+                    const object_target = (try self.contextualTargetTypeForExpression(object_node)) orelse return null;
+                    return try self.contextualObjectLiteralPropertyTarget(object_target, parent);
+                }
                 if ((owner_kind == .class_decl or owner_kind == .class_expr) and property.type_annotation != hir_mod.none_node_id) {
                     // `private cache: Map<string, number> = new Map()`
                     return try self.lowererLowerWithTypeParams(property.type_annotation);
@@ -39193,6 +39198,16 @@ pub const Checker = struct {
         if (self.functionIsAccessorSetter(fn_node)) return true;
         if (self.checkJsPrototypeObjectLiteralAssignmentOwnerNameForFunction(fn_node) != null) return false;
         var cur = self.hir.parentOf(fn_node);
+        if (cur != hir_mod.none_node_id and self.hir.kindOf(cur) == .object_property and hir_mod.objectPropertyOf(self.hir, cur).is_computed) {
+            const object_node = self.hir.parentOf(cur);
+            if (object_node != hir_mod.none_node_id and self.hir.kindOf(object_node) == .object_literal) {
+                if (try self.contextualTargetTypeForExpression(object_node)) |object_t| {
+                    if (try self.contextualObjectLiteralPropertyTarget(object_t, cur)) |member_t| {
+                        return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, member_t)) != null;
+                    }
+                }
+            }
+        }
         var prev = fn_node;
         var contextual_member_name: ?hir_mod.StringId = null;
         while (cur != hir_mod.none_node_id) : ({
@@ -44818,6 +44833,11 @@ pub const Checker = struct {
                         // context and is handled conservatively below.
                         const narrowed_object_target = self.subtractNullUndefined(object_target) catch object_target;
                         if (narrowed_object_target >= self.interner.pool.typeCount()) break :blk null;
+                        if (property.is_computed) {
+                            const member_t = (try self.contextualObjectLiteralPropertyTarget(narrowed_object_target, parent)) orelse break :blk null;
+                            const parameter_t = (try self.contextualParameterTypeForFunctionParam(node, p, member_t)) orelse break :blk null;
+                            break :blk if (self.containsEscapingContextualTypeParameterAtNode(parameter_t, node)) null else parameter_t;
+                        }
                         if (self.interner.pool.flagsOf(narrowed_object_target).is_union) {
                             break :blk try self.unionObjectMethodParameterType(object_node, parent, node, p, narrowed_object_target);
                         }
@@ -181342,12 +181362,7 @@ pub const Checker = struct {
             const property = hir_mod.objectPropertyOf(self.hir, property_node);
             const value_kind = self.hir.kindOf(property.value);
             if (value_kind != .fn_decl and value_kind != .fn_expr and value_kind != .arrow_fn) continue;
-            // `{ [Symbol.toPrimitive]: hint => 1 }` has a known name too.
-            const name = (if (property.is_computed)
-                try self.classMemberNameFromPropertyKey(property.key, true)
-            else
-                self.propertyNameFromKeyNode(property.key)) orelse continue;
-            const member_t = (try self.contextualObjectLiteralMemberTarget(target_t, name)) orelse continue;
+            const member_t = (try self.contextualObjectLiteralPropertyTarget(target_t, property_node)) orelse continue;
             const signature = self.firstSignatureType(member_t) orelse continue;
             const val_t = self.hir.typeOf(property.value);
             const sig_matches = val_t == signature or
@@ -184629,6 +184644,55 @@ pub const Checker = struct {
             }
             value_index += 1;
         }
+    }
+
+    /// What `target_t` says about one property of an object literal, whether its key is a name or computed.
+    fn contextualObjectLiteralPropertyTarget(self: *Checker, target_t: TypeId, property_node: NodeId) CheckError!?TypeId {
+        const property = hir_mod.objectPropertyOf(self.hir, property_node);
+        if (property.is_computed) {
+            if (try self.contextualComputedMemberTarget(target_t, try self.checkExpression(property.key))) |member_t| return member_t;
+            // `{ [Symbol.toPrimitive]: hint => 1 }` has a known name too.
+            const name = try self.classMemberNameFromPropertyKey(property.key, true) orelse return null;
+            return try self.contextualObjectLiteralMemberTarget(target_t, name);
+        }
+        const name = self.propertyNameFromKeyNode(property.key) orelse return null;
+        return try self.contextualObjectLiteralMemberTarget(target_t, name);
+    }
+
+    fn contextualComputedMemberTarget(self: *Checker, reference_t: TypeId, key_t: TypeId) CheckError!?TypeId {
+        if (key_t >= self.interner.pool.typeCount()) return null;
+        if (try self.propertyNameFromLiteralType(key_t)) |name| return try self.contextualObjectLiteralMemberTarget(reference_t, name);
+        if (reference_t < types.Primitive.first_dynamic or reference_t >= self.interner.pool.typeCount()) return null;
+        const object_t = try self.resolveGenericType(reference_t);
+        if (object_t < types.Primitive.first_dynamic or object_t >= self.interner.pool.typeCount()) return null;
+        if (self.interner.isDirectTypeParameter(object_t)) {
+            const constraint = self.resolveBaseConstraint(object_t) orelse return null;
+            return try self.contextualComputedMemberTarget(constraint, key_t);
+        }
+        const flags = self.interner.pool.flagsOf(object_t);
+        if (flags.is_union or flags.is_intersection) {
+            const members = try self.gpa.dupe(TypeId, if (flags.is_union) self.interner.unionMembers(object_t) else self.interner.intersectionMembers(object_t));
+            defer self.gpa.free(members);
+            for (members) |member| {
+                if (try self.contextualComputedMemberTarget(member, key_t)) |target_t| return target_t;
+            }
+            return null;
+        }
+        if (!flags.is_object_type) return null;
+        const key_flags = self.interner.pool.flagsOf(key_t);
+        if (key_flags.is_unique_symbol) {
+            if (self.objectMemberForUniqueSymbolKey(object_t, key_t)) |member| return member.type;
+            if (try self.wellKnownSymbolMemberType(object_t, key_t)) |member_t| return member_t;
+        }
+        // A key known only by its type is covered by the index signature that accepts it.
+        var index_t = types.Primitive.none;
+        if (try self.computedPropertyKeyTypeIsSymbolLike(key_t)) {
+            index_t = self.interner.objectSymbolIndex(object_t);
+        } else {
+            if (self.computedPropertyKeyTypeIsNumberLike(key_t)) index_t = self.interner.objectNumberIndex(object_t);
+            if (index_t == types.Primitive.none) index_t = self.interner.objectStringIndex(object_t);
+        }
+        return if (index_t == types.Primitive.none) null else index_t;
     }
 
     fn contextualObjectLiteralMemberTarget(self: *Checker, reference_t: TypeId, name: hir_mod.StringId) CheckError!?TypeId {
