@@ -241,4 +241,5 @@ test "string manipulation - trim" {
     defer allocator.destroy(result);
 
     try std.testing.expectEqualStrings("hello", result.Literal.string);
+    allocator.free(@constCast(result.Literal.string));
 }
