@@ -4382,7 +4382,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
     };
     const makeInnerHasher = (alg, hmacKey) => (hmacKey !== undefined && hmacKey !== null
       ? builtins.crypto.createHmac(alg, hmacKey)
-      : builtins.crypto.createHash(alg));
+      : (builtins.crypto.__home_plain_hash || builtins.crypto.createHash)(alg));
     class CompatCryptoHasher {
       constructor(algorithm, hmacKey) {
         this._alg = String(algorithm);
