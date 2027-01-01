@@ -402,6 +402,7 @@ pub const Host = struct {
         active = self;
         installConstants(self.ctx, global);
         callback.registerCallback(self.ctx, global, "__home_tool_fs_operation", operation);
+        callback.registerCallback(self.ctx, global, "__home_tool_fs_stat", statFields);
         callback.registerCallback(self.ctx, global, "__home_tool_fd_operation", descriptorOperation);
         callback.registerCallback(self.ctx, global, "__home_tool_dir_open", dirOpen);
         callback.registerCallback(self.ctx, global, "__home_tool_dir_read", dirRead);
@@ -925,34 +926,128 @@ fn operation(
     } else if (std.mem.eql(u8, op, "stat") or std.mem.eql(u8, op, "lstat")) {
         const path_z = allocator.dupeSentinel(u8, path, 0) catch |err| return failure(c, object, err);
         defer allocator.free(path_z);
-        const native_linux = builtin.os.tag == .linux;
-        var stat: if (native_linux) std.os.linux.Statx else std.c.Stat = undefined;
-        const flags: u32 = if (std.mem.eql(u8, op, "lstat")) std.c.AT.SYMLINK_NOFOLLOW else 0;
-        // Dir.statFile folds ENOTDIR into ENOENT. Preserve the kernel errno
-        // before applying Node's distinct stat/lstat throwIfNoEntry policies.
-        const statx_mask: if (native_linux) std.os.linux.STATX else void = if (native_linux) blk: {
-            var m = std.os.linux.STATX.BASIC_STATS;
-            m.BTIME = true;
-            break :blk m;
-        } else {};
-        while (true) {
-            const result = if (native_linux)
-                std.c.statx(std.c.AT.FDCWD, path_z, flags, statx_mask, &stat)
-            else
-                std.c.fstatat(std.c.AT.FDCWD, path_z, &stat, flags);
-            const err = std.posix.errno(result);
-            if (err == .SUCCESS) break;
-            if (err != .INTR) return nativeFailure(c, object, err, op);
-        }
-        if (native_linux) {
-            const available: u32 = @bitCast(stat.mask);
-            const required: u32 = @bitCast(std.os.linux.STATX.BASIC_STATS);
-            if (available & required != required) return failure(c, object, error.Unsupported);
+        var stat: DescriptorStat = undefined;
+        switch (pathStat(path_z, std.mem.eql(u8, op, "lstat"), &stat)) {
+            .ok => {},
+            .err => |err| return nativeFailure(c, object, err, op),
+            .unsupported => return failure(c, object, error.Unsupported),
         }
         populateStatObject(c, object, stat);
     } else return failure(c, object, error.Unsupported);
     return @ptrCast(object);
 }
+
+/// Dir.statFile folds ENOTDIR into ENOENT. Preserve the kernel errno
+/// before applying Node's distinct stat/lstat throwIfNoEntry policies.
+fn pathStat(path: [:0]const u8, no_follow: bool, result: *DescriptorStat) CopyResult {
+    const native_linux = builtin.os.tag == .linux;
+    const flags: u32 = if (no_follow) std.c.AT.SYMLINK_NOFOLLOW else 0;
+    while (true) {
+        const status = if (native_linux) blk: {
+            var fields = std.os.linux.STATX.BASIC_STATS;
+            fields.BTIME = true;
+            break :blk std.c.statx(std.c.AT.FDCWD, path, flags, fields, result);
+        } else std.c.fstatat(std.c.AT.FDCWD, path, result, flags);
+        const err = std.posix.errno(status);
+        if (err == .SUCCESS) break;
+        if (err != .INTR) return .{ .err = err };
+    }
+    if (native_linux) {
+        const available: u32 = @bitCast(result.mask);
+        const required: u32 = @bitCast(std.os.linux.STATX.BASIC_STATS);
+        if (available & required != required) return .unsupported;
+    }
+    return .ok;
+}
+
+const stat_fields = 17;
+
+/// Write a path's status to the Float64Array given, and return undefined, or
+/// what went wrong as `operation` does. Building an object here would take a
+/// call into the engine for every one of its properties.
+fn statFields(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (count < 3 or args[0] == null or args[2] == null) return statFailure(c, .unsupported, "stat");
+    const no_follow = api.JSValueToBoolean(c, args[1]);
+    const name: []const u8 = if (no_follow) "lstat" else "stat";
+    const allocator = std.heap.smp_allocator;
+    const path = string(c, args[0], allocator) orelse return statFailure(c, .unsupported, name);
+    defer allocator.free(path);
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return statFailure(c, .unsupported, name);
+    const path_z = allocator.dupeSentinel(u8, path, 0) catch return statFailure(c, .unsupported, name);
+    defer allocator.free(path_z);
+    var stat: DescriptorStat = undefined;
+    const outcome = pathStat(path_z, no_follow, &stat);
+    if (outcome != .ok) return statFailure(c, outcome, name);
+
+    const target: *types.JSObject = @ptrCast(args[2].?);
+    if (api.JSObjectGetTypedArrayLength(c, target, null) < stat_fields) return statFailure(c, .unsupported, name);
+    const bytes = api.JSObjectGetTypedArrayBytesPtr(c, target, null) orelse return statFailure(c, .unsupported, name);
+    const fields: *[stat_fields]f64 = @ptrCast(@alignCast(bytes));
+    const times = statTimes(stat);
+    fields.* = .{
+        statDevice(stat),
+        @floatFromInt(stat.mode),
+        @floatFromInt(stat.nlink),
+        @floatFromInt(stat.uid),
+        @floatFromInt(stat.gid),
+        @floatFromInt(stat.blksize),
+        @floatFromInt(stat.ino),
+        @floatFromInt(stat.size),
+        @floatFromInt(stat.blocks),
+        @floatFromInt(times.access.sec),
+        @floatFromInt(times.access.nsec),
+        @floatFromInt(times.modify.sec),
+        @floatFromInt(times.modify.nsec),
+        @floatFromInt(times.change.sec),
+        @floatFromInt(times.change.nsec),
+        @floatFromInt(times.birth.sec),
+        @floatFromInt(times.birth.nsec),
+    };
+    return api.JSValueMakeUndefined(c);
+}
+
+fn statFailure(c: *types.JSContextRef, outcome: CopyResult, name: []const u8) ?*types.JSValue {
+    const object = api.JSObjectMake(c, null, null) orelse return api.JSValueMakeNull(c);
+    api.JSValueProtect(c, @ptrCast(object));
+    defer api.JSValueUnprotect(c, @ptrCast(object));
+    return switch (outcome) {
+        .err => |err| nativeFailure(c, object, err, name),
+        else => failure(c, object, error.Unsupported),
+    };
+}
+
+fn statDevice(stat: DescriptorStat) f64 {
+    return if (builtin.os.tag == .linux)
+        @floatFromInt((@as(u64, stat.dev_major) << 20) | @as(u64, stat.dev_minor))
+    else
+        @floatFromInt(stat.dev);
+}
+
+fn statTimes(stat: DescriptorStat) StatTimes {
+    if (builtin.os.tag == .linux) return .{
+        .access = stat.atime,
+        .modify = stat.mtime,
+        .change = stat.ctime,
+        .birth = if (stat.mask.BTIME) stat.btime else stat.ctime,
+    };
+    return .{
+        .access = stat.atime(),
+        .modify = stat.mtime(),
+        .change = stat.ctime(),
+        .birth = if (builtin.os.tag == .macos) stat.birthtime() else stat.ctime(),
+    };
+}
+
+const StatTime = if (builtin.os.tag == .linux) @FieldType(DescriptorStat, "atime") else std.c.timespec;
+const StatTimes = struct { access: StatTime, modify: StatTime, change: StatTime, birth: StatTime };
 
 fn populateStatObject(c: *types.JSContextRef, object: *types.JSObject, stat: DescriptorStat) void {
     const native_linux = builtin.os.tag == .linux;
@@ -971,23 +1066,11 @@ fn populateStatObject(c: *types.JSContextRef, object: *types.JSObject, stat: Des
         std.fmt.bufPrint(&identity_buffer, "{d}:{d}:{d}", .{ stat.dev_major, stat.dev_minor, stat.ino }) catch unreachable
     else
         std.fmt.bufPrint(&identity_buffer, "{d}:{d}", .{ stat.dev, stat.ino }) catch unreachable;
-    const dev_num: f64 = if (native_linux)
-        @floatFromInt((@as(u64, stat.dev_major) << 20) | @as(u64, stat.dev_minor))
-    else
-        @floatFromInt(stat.dev);
-    const mtime_ts = if (native_linux) stat.mtime else stat.mtime();
-    const ctime_ts = if (native_linux) stat.ctime else stat.ctime();
-    const atime_ts = if (native_linux) stat.atime else stat.atime();
-    const btime_ts = if (native_linux)
-        (if (stat.mask.BTIME) stat.btime else ctime_ts)
-    else if (builtin.os.tag == .macos)
-        stat.birthtime()
-    else
-        ctime_ts;
+    const times = statTimes(stat);
     var ns_buf: [48]u8 = undefined;
     set(c, object, "identity", text(c, identity));
     set(c, object, "kind", text(c, @tagName(kind)));
-    set(c, object, "dev", api.JSValueMakeNumber(c, dev_num));
+    set(c, object, "dev", api.JSValueMakeNumber(c, statDevice(stat)));
     set(c, object, "mode", api.JSValueMakeNumber(c, @floatFromInt(stat.mode)));
     set(c, object, "size", api.JSValueMakeNumber(c, @floatFromInt(stat.size)));
     set(c, object, "ino", api.JSValueMakeNumber(c, @floatFromInt(stat.ino)));
@@ -996,14 +1079,14 @@ fn populateStatObject(c: *types.JSContextRef, object: *types.JSObject, stat: Des
     set(c, object, "gid", api.JSValueMakeNumber(c, @floatFromInt(stat.gid)));
     set(c, object, "blksize", api.JSValueMakeNumber(c, @floatFromInt(stat.blksize)));
     set(c, object, "blocks", api.JSValueMakeNumber(c, @floatFromInt(stat.blocks)));
-    set(c, object, "mtimeMs", api.JSValueMakeNumber(c, statTimeMillis(mtime_ts)));
-    set(c, object, "ctimeMs", api.JSValueMakeNumber(c, statTimeMillis(ctime_ts)));
-    set(c, object, "atimeMs", api.JSValueMakeNumber(c, statTimeMillis(atime_ts)));
-    set(c, object, "birthtimeMs", api.JSValueMakeNumber(c, statTimeMillis(btime_ts)));
-    set(c, object, "_mtimeNs", text(c, statTimeNanosString(&ns_buf, mtime_ts)));
-    set(c, object, "_ctimeNs", text(c, statTimeNanosString(&ns_buf, ctime_ts)));
-    set(c, object, "_atimeNs", text(c, statTimeNanosString(&ns_buf, atime_ts)));
-    set(c, object, "_birthtimeNs", text(c, statTimeNanosString(&ns_buf, btime_ts)));
+    set(c, object, "mtimeMs", api.JSValueMakeNumber(c, statTimeMillis(times.modify)));
+    set(c, object, "ctimeMs", api.JSValueMakeNumber(c, statTimeMillis(times.change)));
+    set(c, object, "atimeMs", api.JSValueMakeNumber(c, statTimeMillis(times.access)));
+    set(c, object, "birthtimeMs", api.JSValueMakeNumber(c, statTimeMillis(times.birth)));
+    set(c, object, "_mtimeNs", text(c, statTimeNanosString(&ns_buf, times.modify)));
+    set(c, object, "_ctimeNs", text(c, statTimeNanosString(&ns_buf, times.change)));
+    set(c, object, "_atimeNs", text(c, statTimeNanosString(&ns_buf, times.access)));
+    set(c, object, "_birthtimeNs", text(c, statTimeNanosString(&ns_buf, times.birth)));
 }
 
 fn statTimeNanosString(buf: *[48]u8, time: anytype) []const u8 {
