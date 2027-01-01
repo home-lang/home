@@ -20,9 +20,9 @@ jobs:
         with: { bun-version: 1.4.4 }
       - name: Get Home, the released app and today's Buddy
         run: |
-          gh run download 53085108573 -R home-lang/home -n home-macos-latest -D "$RUNNER_TEMP/new" & a=$!
+          gh run download 53090603768 -R home-lang/home -n home-macos-latest -D "$RUNNER_TEMP/new" & a=$!
           curl -fsSL -o "$RUNNER_TEMP/buddy.dmg" https://github.com/stacksjs/harness/releases/download/v0.1.2/Buddy-0.1.2.dmg & b=$!
-          (git clone -q https://github.com/stacksjs/buddy.git "$RUNNER_TEMP/buddy"; cd "$RUNNER_TEMP/buddy"; git checkout -q 17a829e32d77128e3a8e0866862bb9b015a7e71a; git log -1 --oneline; bun install --ignore-scripts --frozen-lockfile 2>&1 | tail -3) & c=$!
+          (git clone -q https://github.com/stacksjs/buddy.git "$RUNNER_TEMP/buddy"; cd "$RUNNER_TEMP/buddy"; git checkout -q 6fdd7419698b0dc62b12ab398a0d4cd4e41743f2; git log -1 --oneline; bun install --ignore-scripts --frozen-lockfile 2>&1 | tail -3) & c=$!
           wait $a; wait $b; wait $c; chmod +x "$RUNNER_TEMP/new/home"; echo "NEW=$RUNNER_TEMP/new/home" >> "$GITHUB_ENV"
           mkdir "$RUNNER_TEMP/dmg"; hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/dmg" "$RUNNER_TEMP/buddy.dmg"; cp -R "$RUNNER_TEMP/dmg/Buddy.app" "$RUNNER_TEMP/Buddy.app"; hdiutil detach -quiet "$RUNNER_TEMP/dmg"
           OLD=$(find "$RUNNER_TEMP/Buddy.app" -type f -name bun -perm +111 | head -1); echo "OLDBUN=$OLD" >> "$GITHUB_ENV"; "$OLD" --version; ls "$RUNNER_TEMP/Buddy.app/Contents/Resources" "$RUNNER_TEMP/Buddy.app/Contents/Resources/app"
