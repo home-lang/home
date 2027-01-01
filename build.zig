@@ -1915,6 +1915,11 @@ pub fn build(b: *std.Build) void {
             run_file_status.addArgs(&.{ "run", "packages/runtime/test/tool_modules/file_status.mjs" });
             run_file_status.expectStdOutEqual("OK file status and hashes\n");
             home_runtime_smoke_step.dependOn(&run_file_status.step);
+
+            const run_read_text = b.addRunArtifact(exe);
+            run_read_text.addArgs(&.{ "run", "packages/runtime/test/tool_modules/read_text.mjs" });
+            run_read_text.expectStdOutEqual("OK files read as text\n");
+            home_runtime_smoke_step.dependOn(&run_read_text.step);
         }
         const run_home_tool_exports = b.addRunArtifact(exe);
         run_home_tool_exports.setCwd(b.path("packages/runtime/test/tool_modules/package_exports"));
