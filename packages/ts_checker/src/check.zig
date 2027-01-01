@@ -43101,9 +43101,6 @@ pub const Checker = struct {
         return null;
     }
 
-    /// What iterating `lists[k]` with a generic key reads: the constraint of
-    /// the lookup. A type parameter and a deferred conditional type read
-    /// their constraints the same way.
     /// The element of `{ [K in keyof A]: Box<A[K]> }` where `A` is an array or
     /// tuple still to be decided: mapping over an array gives an array.
     fn mappedArrayElement(self: *Checker, t: TypeId) CheckError!?TypeId {
@@ -43123,6 +43120,9 @@ pub const Checker = struct {
         return self.mappedArrayElement(spread_t);
     }
 
+    /// What iterating `lists[k]` with a generic key reads: the constraint of
+    /// the lookup. A type parameter and a deferred conditional type read
+    /// their constraints the same way.
     fn iterableLookupConstraint(self: *Checker, t: TypeId) ?TypeId {
         if (t >= self.interner.pool.typeCount()) return null;
         if (self.interner.isDirectTypeParameter(t)) return self.resolveBaseConstraint(t);
@@ -127926,6 +127926,8 @@ pub const Checker = struct {
             if (elems.items.len == 0) return if (members.len == 0) types.Primitive.none else types.Primitive.never;
             return self.interner.internUnion(elems.items) catch return error.OutOfMemory;
         }
+        if (try self.spreadMappedElement(obj_t)) |element| return element;
+        if (try self.mappedArrayElement(obj_t)) |element| return element;
         return self.interner.objectNumberIndex(obj_t);
     }
 
@@ -129296,6 +129298,10 @@ pub const Checker = struct {
                 if (try self.lookupArrayLikePrototypeMember(member, name)) |member_t| return member_t;
             }
             return null;
+        }
+        if (try self.mappedArrayElement(t)) |element| {
+            const array_t = self.interner.internArrayType(self.string_interner, element) catch return error.OutOfMemory;
+            return self.lookupArrayLikePrototypeMember(array_t, name);
         }
         if (!flags.is_object_type) return null;
         if (try self.isIteratorObjectType(t)) return try self.iteratorHelperMember(t, name);
@@ -340539,5 +340545,18 @@ test "checker: a generic callback whose constraint the argument misses is reject
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: elements of a tuple mapped over a type parameter have their members" {
+    const b = try newBoundSetup(
+        \\interface Tok<T> { name: string; v?: T } type ToksOf<A extends unknown[]> = { [K in keyof A]: Tok<A[K]> }; function reg<A extends unknown[]>(deps: [...ToksOf<A>], f: (...a: A) => void) { deps.map(d => d.name.trim()); }
+        \\function reg2<A extends unknown[]>(deps: ToksOf<A>) { deps.map(d => d.zip); }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
