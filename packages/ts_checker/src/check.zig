@@ -43703,7 +43703,10 @@ pub const Checker = struct {
         }
         if (!flags.is_object_type) return false;
         const next_id = self.string_interner.intern("next") catch return false;
-        return self.interner.objectMember(t, next_id) != null;
+        const next_t = self.interner.objectMember(t, next_id) orelse return false;
+        // A linked list's `next: Node | null` does not make it an iterator.
+        return next_t == types.Primitive.any or next_t == types.Primitive.unknown or
+            self.firstSignatureType(next_t) != null;
     }
 
     fn iterableProtocolElementType(self: *Checker, t: TypeId) CheckError!?TypeId {
@@ -340784,6 +340787,19 @@ test "checker: a class that refers to itself keeps the types of its members" {
     const b = try newBoundSetup(
         \\class P { static inst?: P; static of(n: number): P { return new P(n); } static async load(): Promise<P> { return P.of(1); } next: P | null = null; count = 1; constructor(public n: number) {} name(): string { return ""; } clone(): P { return this; } kids(): P[] { return []; } } P.of(1).clone().name().trim(); P.of(1).next?.next?.count.toFixed(); P.of(1).kids().map(k => k.name().trim());
         \\P.of(1).clone().kids()[0].name().zip;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a next field does not make a class an iterator" {
+    const b = try newBoundSetup(
+        \\class N { next: N | null = null; v = 1; *[Symbol.iterator](): Generator<N> { let c: N | null = this; while (c) { yield c; c = c.next; } } } for (const n of new N()) n.v.toFixed(); [...new N()].length;
+        \\for (const n of new N()) n.v.zip;
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
