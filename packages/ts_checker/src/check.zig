@@ -161809,10 +161809,19 @@ pub const Checker = struct {
         return true;
     }
 
+    /// `Array.isArray(x)` proves `any[]`, which a `readonly string[]` is not:
+    /// it becomes `any[]` where the test holds and is still there where the
+    /// test fails.
+    fn readonlyArrayAsAnyArray(self: *Checker, t: TypeId) CheckError!?TypeId {
+        if (self.compactReadonlyArrayElement(t) == null) return null;
+        return self.interner.internArrayType(self.string_interner, types.Primitive.any) catch return error.OutOfMemory;
+    }
+
     fn narrowArrayPredicateType(self: *Checker, current: TypeId, when_true: bool) CheckError!?TypeId {
         const flags = self.interner.pool.flagsOf(current);
         if (!flags.is_union) {
             if (self.interner.objectNumberIndex(current) == types.Primitive.none) return null;
+            if (try self.readonlyArrayAsAnyArray(current)) |any_array| return if (when_true) any_array else current;
             return if (when_true) current else types.Primitive.never;
         }
 
@@ -161820,9 +161829,16 @@ pub const Checker = struct {
         defer arrays.deinit(self.gpa);
         var non_arrays: std.ArrayListUnmanaged(TypeId) = .empty;
         defer non_arrays.deinit(self.gpa);
-        for (self.interner.unionMembers(current)) |member| {
+        const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(current));
+        defer self.gpa.free(members);
+        for (members) |member| {
             if (self.interner.objectNumberIndex(member) != types.Primitive.none) {
-                try arrays.append(self.gpa, member);
+                if (try self.readonlyArrayAsAnyArray(member)) |any_array| {
+                    try arrays.append(self.gpa, any_array);
+                    try non_arrays.append(self.gpa, member);
+                } else {
+                    try arrays.append(self.gpa, member);
+                }
             } else {
                 try non_arrays.append(self.gpa, member);
             }
@@ -340650,5 +340666,18 @@ test "checker: an alias over a chain of lookups keeps its keys" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: Array.isArray tells a readonly array from the rest of a union" {
+    const b = try newBoundSetup(
+        \\declare const v: string | readonly number[]; if (Array.isArray(v)) { v.length; } declare function f(x: readonly string[] | { a: 1 }): void; function g(x: readonly string[] | string) { if (!Array.isArray(x)) return x.length; x.push(1); return x.map(y => y); }
+        \\function h(x: readonly string[] | { a: 1 }) { if (Array.isArray(x)) x.zip; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
