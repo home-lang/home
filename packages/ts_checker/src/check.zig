@@ -90659,7 +90659,9 @@ pub const Checker = struct {
                     }
                     return t;
                 }
-                if (self.lowerBuiltinObjectType(name_str)) |t| return t;
+                if (!self.fileDeclaresLibraryObject(type_node, id.name)) {
+                    if (self.lowerBuiltinObjectType(name_str)) |t| return t;
+                }
                 if (self.type_names.get(id.name)) |t| return t;
                 if (self.programGlobalType(id.name)) |t| {
                     if (!self.visibleTypeDeclarationExistsAt(type_node, id.name)) return t;
@@ -91103,7 +91105,7 @@ pub const Checker = struct {
                                 std.mem.eql(u8, name_str, "Element") or
                                 std.mem.eql(u8, name_str, "Image") or
                                 std.mem.eql(u8, name_str, "Array"));
-                        if (!is_special_builtin and !self.namespaceTypeRefIsCrossVirtualSectionOnly(type_node, r.name)) {
+                        if ((!is_special_builtin or self.fileDeclaresLibraryObject(type_node, r.name)) and !self.namespaceTypeRefIsCrossVirtualSectionOnly(type_node, r.name)) {
                             return t;
                         }
                     }
@@ -91170,7 +91172,9 @@ pub const Checker = struct {
                         });
                         return self.recordUnmodeledAny(type_node);
                     }
-                    if (self.lowerBuiltinObjectType(name_str)) |t| return t;
+                    if (!self.fileDeclaresLibraryObject(type_node, r.name)) {
+                        if (self.lowerBuiltinObjectType(name_str)) |t| return t;
+                    }
                     if (self.namespaceTypeRefIsCrossVirtualSectionOnly(type_node, r.name)) {
                         if (self.classDeclInAnyVirtualSection(r.name) != null) return types.Primitive.any;
                         try self.reportCannotFindNameOnce(type_node, r.name);
@@ -99115,9 +99119,39 @@ pub const Checker = struct {
         .{"Animation"}, .{"Document"}, .{"Element"}, .{"Event"}, .{"HTMLElement"}, .{"Node"}, .{"Window"}, .{"Worker"},
     });
 
+    /// Whether this declaration file is the library that declares `name`, so
+    /// that its own references mean the declaration and not the built-in model.
+    /// The checker finds `Object`, `Function` and the wrappers of primitives
+    /// by their models. The DOM has none once lib.dom.d.ts is selected.
+    fn fileDeclaresLibraryObject(self: *Checker, anchor: NodeId, name: hir_mod.StringId) bool {
+        if (self.resolved_library_selection == null or !self.whole_file_is_declaration_file) return false;
+        const text = self.string_interner.get(name);
+        if (!builtin_object_type_name_set.has(text) or wrapper_interface_names.has(text) or dom_object_type_names.has(text)) return false;
+        const declaration = self.findVisibleNamedTypeDecl(anchor, name) orelse return false;
+        return self.hir.kindOf(declaration) == .interface_decl and self.typeParamNodesOfDecl(declaration).len == 0;
+    }
+
+    /// The global `name` when several files declare it, which a reference to
+    /// it means too: see `preparedProgramGlobalTypeReference`.
+    fn mergedProgramObjectType(self: *Checker, name: []const u8) CheckError!?TypeId {
+        if (self.resolved_library_selection == null or wrapper_interface_names.has(name)) return null;
+        const declaration = self.globalNamespaceDeclaration(name) orelse return null;
+        if (!declaration.cross_file_merge or declaration.declaration.parameters.len != 0) return null;
+        const reference = self.programDeclarationReferenceWithDefer(declaration.declaration, &.{}, &.{}, true) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnsupportedProgramType => return null,
+        };
+        const t = try self.resolveGenericType(reference);
+        // Narrowing and messages find a built-in type by its name.
+        if (t != reference and !self.builtin_object_names.contains(t))
+            try self.builtin_object_names.put(self.gpa, t, self.string_interner.get(self.string_interner.intern(name) catch return error.OutOfMemory));
+        return t;
+    }
+
     /// `name` as another file's declaration means it: the built-in model, or
     /// the program's own global once lib.dom.d.ts has replaced that model.
     fn globalObjectType(self: *Checker, name: []const u8) CheckError!?TypeId {
+        if (try self.mergedProgramObjectType(name)) |t| return t;
         if (self.lowerBuiltinObjectType(name)) |t| return t;
         return self.programGlobalType(self.string_interner.intern(name) catch return error.OutOfMemory);
     }
@@ -178670,6 +178704,9 @@ pub const Checker = struct {
         if (self.isThisTypeParameter(constraint)) {
             constraint = self.typeParameterConstraint(constraint) orelse constraint;
         }
+        // `ArrayBufferLike` is as unresolved as the declaring file left it.
+        if (constraint < self.interner.pool.typeCount() and self.interner.pool.flagsOf(constraint).is_indexed_access)
+            constraint = try self.resolveImportedDefault(constraint);
         if (constraint == types.Primitive.any or constraint == types.Primitive.unknown) return;
         if (constraint == arg_t) return;
         if (self.thisTypeArgumentOwnerReachesConstraint(arg_node, constraint_param, param_t)) return;

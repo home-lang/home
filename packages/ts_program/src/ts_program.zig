@@ -35169,6 +35169,17 @@ fn expectSplitLibraryDiagnostics(symbol_library: []const u8, entry_source: []con
     try T.expectEqualStrings(expected, try std.mem.join(arena.allocator(), "\n", actual.items));
 }
 
+test "Program: a library interface in several files is one type in each of them" {
+    try expectSplitLibraryDiagnostics(
+        \\interface Symbol { toString(): string } interface SymbolConstructor { readonly toStringTag: unique symbol; readonly hasInstance: unique symbol }
+        \\declare var Symbol: SymbolConstructor;
+        \\interface Function { [Symbol.hasInstance](value: any): boolean }
+        \\interface ArrayBuffer { readonly [Symbol.toStringTag]: "ArrayBuffer" }
+        \\
+    , "declare const b: ArrayBuffer; const c: ArrayBufferLike = b.slice(); const d: ArrayBuffer = c;",
+        "lib.es2015.iterable.d.ts(2): TS2344: Type 'Number' does not satisfy the constraint 'ArrayBufferLike'.");
+}
+
 test "Program: an index signature in another file is named in its conflicts" {
     try expectSplitLibraryDiagnostics(
         \\interface Symbol { toString(): string }
