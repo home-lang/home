@@ -952,6 +952,11 @@ const GlobalReferenceNames = struct {
                         const name = hir_mod_ns.identifierOf(hir, node).name;
                         const mask = if (namesOneGlobal(compilation, node, name)) value_mask else value_mask | namespace_mask;
                         try result.add(gpa, name, mask);
+                        if (globalThisNamedObjectCheck(compilation, node, name)) |object_type| {
+                            for (hir_mod_ns.objectTypeMembers(hir, object_type)) |member| {
+                                try result.add(gpa, hir_mod_ns.interfaceMemberOf(hir, member).name, value_mask | namespace_mask);
+                            }
+                        }
                         if (!is_decl and std.mem.eql(u8, compilation.interner.get(name), "arguments")) {
                             result.implicit_roots.boxed_core = true;
                         }
@@ -1098,10 +1103,42 @@ const GlobalReferenceNames = struct {
         return result;
     }
 
-    /// `globalThis.name` and `globalThis as any` do not look at the global
+    /// Returns the object type of `typeof globalThis extends { k1: T1, ... }`
+    /// when every member is a static named property (no index, computed, call,
+    /// or construct signatures). Such a conditional check can only observe
+    /// those named properties on `globalThis`, not the full global namespace.
+    fn globalThisNamedObjectCheck(
+        compilation: *const ts_driver.Compilation,
+        node: hir_mod_ns.NodeId,
+        name: hir_mod_ns.StringId,
+    ) ?hir_mod_ns.NodeId {
+        if (!std.mem.eql(u8, compilation.interner.get(name), "globalThis")) return null;
+        const hir = &compilation.hir;
+        const parent = hir.parentOf(node);
+        if (parent == hir_mod_ns.none_node_id or hir.kindOf(parent) != .typeof_type) return null;
+        if (hir_mod_ns.typeofTypeOf(hir, parent).operand != node) return null;
+        const grandparent = hir.parentOf(parent);
+        if (grandparent == hir_mod_ns.none_node_id or hir.kindOf(grandparent) != .conditional_type) return null;
+        const cond = hir_mod_ns.conditionalTypeOf(hir, grandparent);
+        if (cond.check != parent or cond.extends == hir_mod_ns.none_node_id) return null;
+        if (hir.kindOf(cond.extends) != .object_type) return null;
+        for (hir_mod_ns.objectTypeMembers(hir, cond.extends)) |member| {
+            if (hir.kindOf(member) != .interface_member) return null;
+            const payload = hir_mod_ns.interfaceMemberOf(hir, member);
+            if (payload.name == 0) return null;
+            if (hir_mod_ns.interfaceMemberKeyExpr(hir, member) != hir_mod_ns.none_node_id) return null;
+            const member_name = compilation.interner.get(payload.name);
+            if (std.mem.eql(u8, member_name, "__call") or std.mem.eql(u8, member_name, "__construct")) return null;
+        }
+        return cond.extends;
+    }
+
+    /// `globalThis.name`, `globalThis as any`, and
+    /// `typeof globalThis extends { k1: T1, ... }` do not look at the global
     /// object as a whole, so the file needs no other global for them.
     fn namesOneGlobal(compilation: *const ts_driver.Compilation, node: hir_mod_ns.NodeId, name: hir_mod_ns.StringId) bool {
         if (!std.mem.eql(u8, compilation.interner.get(name), "globalThis")) return false;
+        if (globalThisNamedObjectCheck(compilation, node, name) != null) return true;
         const hir = &compilation.hir;
         const parent = hir.parentOf(node);
         if (parent == hir_mod_ns.none_node_id) return false;
@@ -2121,6 +2158,7 @@ pub const Program = struct {
                 const scope = symbol.parent_scope orelse continue;
                 if (scope == c.module.root) {
                     if (external_module) continue;
+                    if (symbolIsOnlyGlobalWrapper(c, symbol)) continue;
                 } else if (!boundScopeIsGlobalAugmentation(c, scope)) continue;
                 for ([_]binder.Binder.Space{ .value, .type, .namespace }) |space| {
                     const map = switch (space) {
@@ -2178,6 +2216,17 @@ pub const Program = struct {
         // the namespace keyword and does not augment the program scope.
         return std.mem.eql(u8, c.interner.get(name), "global") and
             c.hir.spanOf(node).start == c.hir.spanOf(namespace.name).start;
+    }
+
+    /// `declare global {}` blocks are scope containers rather than a global
+    /// binding named `global`; declarations inside the block are bound in that
+    /// augmentation scope and collected via `boundScopeIsGlobalAugmentation`.
+    fn symbolIsOnlyGlobalWrapper(c: *const ts_driver.Compilation, symbol: *const binder.Symbol) bool {
+        if (symbol.decls.items.len == 0) return false;
+        for (symbol.decls.items) |decl| {
+            if (!namespaceDeclarationIsGlobalAugmentation(c, decl)) return false;
+        }
+        return true;
     }
 
     fn symbolIsOnlyQuotedModules(c: *const ts_driver.Compilation, symbol: *const binder.Symbol) bool {
@@ -2238,10 +2287,15 @@ pub const Program = struct {
         var node: hir_mod_ns.NodeId = 1;
         while (node < compilation.hir.nodeCount()) : (node += 1) {
             switch (compilation.hir.kindOf(node)) {
-                .identifier => if (key.space != .type and
-                    hir_mod_ns.identifierOf(&compilation.hir, node).name == key.name and
-                    identifierIsValueReference(&compilation.hir, node) and
-                    !(key.space == .namespace and GlobalReferenceNames.namesOneGlobal(compilation, node, key.name))) return true,
+                .identifier => if (key.space != .type and identifierIsValueReference(&compilation.hir, node)) {
+                    const name = hir_mod_ns.identifierOf(&compilation.hir, node).name;
+                    if (name == key.name and !(key.space == .namespace and GlobalReferenceNames.namesOneGlobal(compilation, node, name))) return true;
+                    if (GlobalReferenceNames.globalThisNamedObjectCheck(compilation, node, name)) |object_type| {
+                        for (hir_mod_ns.objectTypeMembers(&compilation.hir, object_type)) |member| {
+                            if (hir_mod_ns.interfaceMemberOf(&compilation.hir, member).name == key.name) return true;
+                        }
+                    }
+                },
                 .type_ref => if (key.space != .value and
                     hir_mod_ns.typeRefOf(&compilation.hir, node).name == key.name) return true,
                 .member_access => if (key.space != .type) {
@@ -34919,4 +34973,78 @@ test "Program: a global type's default argument resolves an alias over a merged 
         },
         &.{"a.ts(5,7): TS2322"},
     );
+}
+
+test "Program: typeof globalThis extends static object type narrows global references" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    const narrowed_src =
+        \\type Probe = typeof globalThis extends { ReadableStream: infer T; onmessage: any } ? T : never;
+        \\export type { Probe };
+    ;
+    const wide_src =
+        \\type All = typeof globalThis extends { [k: string]: any } ? true : false;
+        \\export type { All };
+    ;
+    try vfs.addFile("/proj/narrowed.d.ts", narrowed_src);
+    try vfs.addFile("/proj/wide.d.ts", wide_src);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    const narrowed_id = try p.add("/proj/narrowed.d.ts", narrowed_src);
+    const wide_id = try p.add("/proj/wide.d.ts", wide_src);
+    try p.compileAll(.{ .bind_only = true });
+
+    const narrowed_file = p.fileById(narrowed_id);
+    const narrowed_interner = &narrowed_file.compilation.?.interner;
+    var narrowed_refs = GlobalReferenceNames.init(T.allocator, narrowed_file);
+    defer narrowed_refs.deinit(T.allocator);
+    const gt_id = narrowed_interner.lookup("globalThis").?;
+    const rs_id = narrowed_interner.lookup("ReadableStream").?;
+    const om_id = narrowed_interner.lookup("onmessage").?;
+    try T.expect(!narrowed_refs.contains(narrowed_file, .{ .name = gt_id, .space = .namespace }));
+    try T.expect(narrowed_refs.contains(narrowed_file, .{ .name = gt_id, .space = .value }));
+    try T.expect(narrowed_refs.contains(narrowed_file, .{ .name = rs_id, .space = .value }));
+    try T.expect(narrowed_refs.contains(narrowed_file, .{ .name = om_id, .space = .value }));
+    try T.expect(!Program.fileReferencesGlobalName(narrowed_file, .{ .name = gt_id, .space = .namespace }));
+    try T.expect(Program.fileReferencesGlobalName(narrowed_file, .{ .name = rs_id, .space = .value }));
+
+    const wide_file = p.fileById(wide_id);
+    const wide_interner = &wide_file.compilation.?.interner;
+    var wide_refs = GlobalReferenceNames.init(T.allocator, wide_file);
+    defer wide_refs.deinit(T.allocator);
+    const wide_gt_id = wide_interner.lookup("globalThis").?;
+    try T.expect(wide_refs.contains(wide_file, .{ .name = wide_gt_id, .space = .namespace }));
+}
+
+test "Program: declare global wrapper does not register a bogus global symbol while keeping inner augmentations" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    const empty_wrapper_src = "declare global {}\n";
+    const aug_src = "declare global { var customFlag: number; }\n";
+    try vfs.addFile("/proj/empty.d.ts", empty_wrapper_src);
+    try vfs.addFile("/proj/aug.d.ts", aug_src);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    const empty_id = try p.add("/proj/empty.d.ts", empty_wrapper_src);
+    const aug_id = try p.add("/proj/aug.d.ts", aug_src);
+    try p.compileAll(.{ .bind_only = true });
+
+    var globals = try p.collectBoundGlobals();
+    defer globals.deinit(T.allocator);
+
+    const empty_file = p.fileById(empty_id);
+    const aug_file = p.fileById(aug_id);
+    try T.expect(!globals.contributor_files.contains(empty_file));
+    try T.expect(!globals.type_owner_files.contains(empty_file));
+    try T.expect(globals.contributor_files.contains(aug_file));
+    try T.expect(globals.type_owner_files.contains(aug_file));
+    if (aug_file.compilation.?.interner.lookup("global")) |global_id| {
+        try T.expectEqual(@as(usize, 0), globals.lookup(global_id, .namespace).len);
+    }
+    const flag_id = aug_file.compilation.?.interner.lookup("customFlag").?;
+    try T.expectEqual(@as(usize, 1), globals.lookup(flag_id, .value).len);
 }
