@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v6
-        with: { ref: a775c429592f1e06c71f3ccb52754509bc667d63 }
+        with: { ref: 95ca8ef78deffbd43d90a2141b8f6875e7ede6d9 }
       - uses: actions/checkout@v6
         with: { repository: zig-utils/zig-js, ref: af6f36ffaf5c33a9858406fee5b4962f067d5e68, path: deps/zig-js }
       - uses: actions/checkout@v6
