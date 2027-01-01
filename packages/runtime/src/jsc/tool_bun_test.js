@@ -226,7 +226,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   function afterEach(fn) { currentSuite.afterEach.push(fn); }
   function onTestFinished(fn) {
     if (currentTestIsConcurrent) {
-      throw new Error('onTestFinished cannot be called in a concurrent test');
+      throw new Error('Cannot call onTestFinished() here. It cannot be called inside a concurrent test. Use test.serial or remove test.concurrent.');
     }
     if (currentTestFinishedHooks === null) {
       throw new Error('onTestFinished must be called inside a test');
@@ -1128,7 +1128,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     for (let i = 0; i < entries.length; i++) {
       const [k, v] = entries[i];
       if (typeof v !== 'function' || /^class\b/.test(Function.prototype.toString.call(v))) {
-        throw new TypeError(`expect.extend: \`${k}\` is not a valid matcher`);
+        throw new TypeError(`expect.extend: \`${k}\` is not a valid matcher. Must be a function, is "${typeof v}"`);
       }
     }
     if (matchers && typeof matchers === 'object') {
@@ -1142,6 +1142,15 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
                 return Boolean(res && res.pass);
               },
               k,
+            );
+          }
+          if (expect.not && !(k in expect.not)) {
+            expect.not[k] = (...expectedArgs) => asymmetric(
+              actual => {
+                const res = v.call({ isNot: true, equals: isDeepStrictEqual, utils: {} }, actual, ...expectedArgs);
+                return !Boolean(res && res.pass);
+              },
+              `Not${k}`,
             );
           }
         }

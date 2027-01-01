@@ -13545,7 +13545,7 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
       if (Array.isArray(argv)) {
         for (let i = 0; i < argv.length; i++) {
           if (String(argv[i]).includes('\0')) {
-            const e = new TypeError(`The argument 'cmd[${i}]' must be a string without null bytes.`);
+            const e = new TypeError(`The argument 'args[${i}]' must be a string without null bytes.`);
             e.code = 'ERR_INVALID_ARG_VALUE';
             throw e;
           }
@@ -13559,7 +13559,7 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
       if (opts && opts.env && typeof opts.env === 'object') {
         for (const [ek, ev] of Object.entries(opts.env)) {
           if (String(ek).includes('\0') || (ev !== undefined && ev !== null && String(ev).includes('\0'))) {
-            const e = new TypeError("The argument 'env' must not contain null bytes.");
+            const e = new TypeError("The argument 'env' must be a string without null bytes.");
             e.code = 'ERR_INVALID_ARG_VALUE';
             throw e;
           }

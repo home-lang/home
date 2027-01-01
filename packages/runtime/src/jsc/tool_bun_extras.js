@@ -1413,7 +1413,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     else throw new TypeError('Bun.spawnSync expects a command array or options object with cmd');
     for (let i = 0; i < argv.length; i++) {
       if (String(argv[i]).includes('\0')) {
-        const e = new TypeError(`The argument 'cmd[${i}]' must be a string without null bytes.`);
+        const e = new TypeError(`The argument 'args[${i}]' must be a string without null bytes.`);
         e.code = 'ERR_INVALID_ARG_VALUE';
         throw e;
       }
@@ -1426,7 +1426,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     if (options && options.env && typeof options.env === 'object') {
       for (const [ek, ev] of Object.entries(options.env)) {
         if (String(ek).includes('\0') || (ev !== undefined && ev !== null && String(ev).includes('\0'))) {
-          const e = new TypeError("The argument 'env' must not contain null bytes.");
+          const e = new TypeError("The argument 'env' must be a string without null bytes.");
           e.code = 'ERR_INVALID_ARG_VALUE';
           throw e;
         }
@@ -1727,7 +1727,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     }
     static parse(cookieStr) {
       const rawStr = String(cookieStr || '');
-      if (/[^\x09\x20-\x7e]/.test(rawStr)) {
+      if (/[\x00\r\n\u2028\u2029]|[^\x00-\x7f]/.test(rawStr)) {
         throw new TypeError('Invalid cookie string: invalid characters are not allowed');
       }
       const str = rawStr.trim();
@@ -1918,19 +1918,27 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       throws: defaults && defaults.throws !== undefined ? defaults.throws : true,
       quiet: defaults && defaults.quiet !== undefined ? defaults.quiet : false,
     };
+    function assertNoShellNull(val) {
+      if (typeof val === 'string' && val.includes('\0')) {
+        const e = new TypeError("The argument 'args' must be a string without null bytes.");
+        e.code = 'ERR_INVALID_ARG_VALUE';
+        throw e;
+      }
+    }
     function buildCmd(strings, values) {
-      if (typeof strings === 'string') return strings;
+      if (typeof strings === 'string') { assertNoShellNull(strings); return strings; }
       let out = '';
       for (let i = 0; i < strings.length; i++) {
+        assertNoShellNull(strings[i]);
         out += strings[i];
         if (i < values.length) {
           const v = values[i];
-          if (v && typeof v === 'object' && typeof v.raw === 'string') out += v.raw;
-          else if (Buffer.isBuffer(v)) out += shellEscape(v.toString('utf8'));
-          else if (v instanceof Uint8Array) out += shellEscape(Buffer.from(v).toString('utf8'));
-          else if (v && typeof v === 'object' && Buffer.isBuffer(v.stdout) && typeof v.text === 'function') out += shellEscape(v.text());
-          else if (Array.isArray(v)) out += v.map(shellEscape).join(' ');
-          else if (v !== null && v !== undefined) out += shellEscape(v);
+          if (v && typeof v === 'object' && typeof v.raw === 'string') { assertNoShellNull(v.raw); out += v.raw; }
+          else if (Buffer.isBuffer(v)) { const s = v.toString('utf8'); assertNoShellNull(s); out += shellEscape(s); }
+          else if (v instanceof Uint8Array) { const s = Buffer.from(v).toString('utf8'); assertNoShellNull(s); out += shellEscape(s); }
+          else if (v && typeof v === 'object' && Buffer.isBuffer(v.stdout) && typeof v.text === 'function') { const s = v.text(); assertNoShellNull(s); out += shellEscape(s); }
+          else if (Array.isArray(v)) { for (let ai = 0; ai < v.length; ai++) assertNoShellNull(String(v[ai])); out += v.map(shellEscape).join(' '); }
+          else if (v !== null && v !== undefined) { assertNoShellNull(String(v)); out += shellEscape(v); }
         }
       }
       return out;
@@ -3568,7 +3576,16 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       if (range) hdrs.range = range;
       const resp = await this._client._request('GET', this.name, { headers: hdrs, opts: this._opts });
       if (!resp.ok && resp.status !== 206) {
-        throw new S3Error(`S3 GET ${this.name} failed with status ${resp.status}`, 'ERR_S3_REQUEST_FAILED', this.name, resp.status);
+        let errCode = 'UnknownError';
+        let errMsg = `S3 GET ${this.name} failed with status ${resp.status}`;
+        try {
+          const bodyTxt = await resp.text();
+          const cm = /<Code>([^<]+)<\/Code>/.exec(bodyTxt);
+          if (cm && cm[1]) errCode = cm[1];
+          const mm = /<Message>([^<]+)<\/Message>/.exec(bodyTxt);
+          if (mm && mm[1]) errMsg = mm[1];
+        } catch {}
+        throw new S3Error(errMsg, errCode, this.name, resp.status);
       }
       return resp;
     }
