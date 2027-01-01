@@ -1255,8 +1255,11 @@ const ActualDiagnosticLine = struct {
     code: u32,
     order: usize,
     text: []u8,
+    in_library: bool = false,
 
     fn lessThan(_: void, a: ActualDiagnosticLine, b: ActualDiagnosticLine) bool {
+        // tsgo keeps its libraries under `bundled://`, after every test path.
+        if (a.in_library != b.in_library) return b.in_library;
         const file_order = std.mem.order(u8, a.file, b.file);
         if (file_order != .eq) return file_order == .lt;
         if (a.file.len == 0) {
@@ -1721,6 +1724,8 @@ fn freeStringSet(gpa: std.mem.Allocator, set: *std.StringHashMapUnmanaged(void))
 fn shouldRouteThroughProgram(c: Case) bool {
     const source = if (c.raw_source.len > 0) c.raw_source else c.source;
     if (std.mem.indexOf(u8, source, "/.lib/") != null or directiveValue(source, "libFiles") != null) return true;
+    // Only a program holds the library files such a fixture asks to check.
+    if (directiveValueIs(source, "skipDefaultLibCheck", "false")) return true;
     if (c.raw_source.len == 0) return false;
     var lines = std.mem.splitScalar(u8, c.raw_source, '\n');
     while (lines.next()) |line| {
@@ -5179,7 +5184,7 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
                 .message = if (exact_mode) diagnosticHeaderMessage(message) else message,
                 .span_len = d.span_len,
             };
-            const formatted = try ts_diagnostics.formatDefault(gpa, fdiag);
+            var formatted = try ts_diagnostics.formatDefault(gpa, fdiag);
             if (exact_mode) {
                 const gop = try seen_keys.getOrPut(gpa, formatted);
                 if (gop.found_existing) {
@@ -5188,7 +5193,16 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
                 }
                 gop.key_ptr.* = try gpa.dupe(u8, formatted);
             }
+            const in_library = !d.is_global and std.mem.startsWith(u8, pf.path, bundled_library_vfs_root ++ "/");
+            if (in_library) {
+                // Baselines name a library file without its folder or position.
+                const located = formatted;
+                defer gpa.free(located);
+                const position_end = std.mem.indexOf(u8, located, "): ") orelse located.len;
+                formatted = try std.fmt.allocPrint(gpa, "{s}(--,--{s}", .{ std.fs.path.basename(pf.path), located[position_end..] });
+            }
             try actual_lines.append(gpa, .{
+                .in_library = in_library,
                 .file = if (d.is_global) "" else pf.diag_path,
                 .line = diag_line,
                 .col = diag_col,
@@ -56833,4 +56847,27 @@ test "conformance: runOwnedCorpus rejects expects-error fixture with no diagnost
     const stats = try runOwnedCorpus(T.allocator, owned, &results);
     try T.expectEqual(@as(u32, 0), stats.passed);
     try T.expectEqual(@as(u32, 1), stats.failed);
+}
+
+test "conformance: a fixture that checks the default library reports its errors" {
+    const source =
+        \\// @target: es5
+        \\// @lib: es5
+        \\// @skipDefaultLibCheck: false
+        \\interface Date { [key: string]: Date; }
+        \\const wrong: number = "";
+    ;
+    const case = Case{
+        .name = "libraryErrors",
+        .source = source,
+        .raw_source = source,
+        .path = "libraryErrors.ts",
+        .expected_errors = "",
+    };
+    const result = try run(T.allocator, case);
+    defer if (result.detail.len > 0) T.allocator.free(result.detail);
+    try T.expectEqual(Outcome.failed, result.outcome);
+    const own = std.mem.indexOf(u8, result.detail, "+ libraryErrors.ts(2,7): error TS2322:") orelse return error.TestUnexpectedResult;
+    const library = std.mem.indexOf(u8, result.detail, "+ lib.es5.d.ts(--,--): error TS2411: Property 'toString' of type '() => string' is not assignable to 'string' index type 'Date'.") orelse return error.TestUnexpectedResult;
+    try T.expect(own < library);
 }
