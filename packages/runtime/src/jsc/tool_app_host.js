@@ -2939,6 +2939,14 @@
       const wrapStdWrite = (streamObj, fd) => {
         const origWrite = streamObj.write.bind(streamObj);
         streamObj._homeBinaryWrite = true;
+        if (typeof streamObj[Symbol.asyncIterator] !== 'function') {
+          streamObj[Symbol.asyncIterator] = function () {
+            return {
+              next() { return Promise.resolve({ done: true, value: undefined }); },
+              [Symbol.asyncIterator]() { return this; },
+            };
+          };
+        }
         streamObj.write = function (chunk, encoding, cb) {
           if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
           if (chunk instanceof Uint8Array || ArrayBuffer.isView(chunk)) {

@@ -788,6 +788,18 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       toStartWith(prefix) { check(typeof actual === 'string' && actual.startsWith(prefix), () => `Expected ${fmt(actual)} to start with ${fmt(prefix)}`); },
       toEndWith(suffix) { check(typeof actual === 'string' && actual.endsWith(suffix), () => `Expected ${fmt(actual)} to end with ${fmt(suffix)}`); },
       toInclude(substr) { check(typeof actual === 'string' && actual.includes(substr), () => `Expected ${fmt(actual)} to include ${fmt(substr)}`); },
+      toIncludeRepeated(substr, times) {
+        const sub = String(substr);
+        let count = 0;
+        if (typeof actual === 'string' && sub.length > 0) {
+          let pos = 0;
+          while ((pos = actual.indexOf(sub, pos)) !== -1) {
+            count++;
+            pos += sub.length;
+          }
+        }
+        check(typeof actual === 'string' && count === times, () => `Expected ${fmt(actual)} to include ${fmt(sub)} ${times} times, got ${count}`);
+      },
       toBeInstanceOf(ctor) { check(actual instanceof ctor, () => `Expected ${fmt(actual)} to be instance of ${ctor && ctor.name}`); },
       toBeArray() { check(Array.isArray(actual), () => `Expected ${fmt(actual)} to be an array`); },
       toBeString() { check(typeof actual === 'string', () => `Expected ${fmt(actual)} to be a string`); },

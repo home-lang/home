@@ -15,7 +15,8 @@
     if (result === null) throw new Error('Native YAML parsing failed');
     const graph = JSON.parse(result);
     if (graph.kind) {
-      const error = graph.kind === 'SyntaxError' ? new SyntaxError(graph.message)
+      const msg = graph.kind === 'SyntaxError' && !String(graph.message).includes('YAML Parse error') ? `YAML Parse error: ${graph.message}` : graph.message;
+      const error = graph.kind === 'SyntaxError' ? new SyntaxError(msg)
         : graph.kind === 'RangeError' ? new RangeError(graph.message) : new Error(graph.message);
       if (graph.kind === 'ERR_HOME_UNSUPPORTED') error.code = graph.kind;
       throw error;

@@ -285,6 +285,12 @@ globalThis.__home_tool_tty_factory = function(tty, sizeOf, fs, writeDescriptor, 
       callback(error);
     }
     getWindowSize() { return [this.columns, this.rows]; }
+    [Symbol.asyncIterator]() {
+      return {
+        next() { return Promise.resolve({ done: true, value: undefined }); },
+        [Symbol.asyncIterator]() { return this; },
+      };
+    }
     _refreshSize() {
       const fd = owned.get(this);
       if (fd === undefined) return;

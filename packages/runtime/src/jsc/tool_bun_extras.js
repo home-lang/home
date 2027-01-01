@@ -2426,6 +2426,8 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       }
       for (const dh of docHandlers) if (typeof dh.text === 'function') dh.text(chunk);
       out += chunk._before + (chunk._replaced !== null ? chunk._replaced : text) + chunk._after;
+      chunk.removed = undefined;
+      chunk.lastInTextNode = undefined;
     }
 
     function isMarkupStart(idx) {
@@ -3272,8 +3274,11 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       const canonicalReq = `${method}\n${canonicalUri}\n${canonicalQuery}\n${canonicalHeaders}\nhost\nUNSIGNED-PAYLOAD`;
       const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonicalReq)}`;
       const signature = hmacSha256(kSigning, stringToSign).toString('hex');
+      const finalPairs = qPairs.concat([['X-Amz-Signature', signature]]);
+      finalPairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)));
+      const finalQuery = finalPairs.map(([k, v]) => `${awsUriEncode(k)}=${awsUriEncode(v)}`).join('&');
       return {
-        url: `${u.origin}${u.pathname}?${canonicalQuery}&X-Amz-Signature=${signature}`,
+        url: `${u.origin}${u.pathname}?${finalQuery}`,
         signature,
         amzDate,
       };
@@ -3360,6 +3365,20 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     }
     return val;
   }
+  function validateS3HeaderOpts(opts) {
+    if (!opts || typeof opts !== 'object') return;
+    for (const field of ['contentDisposition', 'contentEncoding', 'acl']) {
+      if (opts[field] !== undefined && opts[field] !== null) {
+        const s = String(opts[field]);
+        if (/[\r\n]/.test(s)) {
+          throw new Error(`${field} must not contain newline characters (CR/LF)`);
+        }
+      }
+    }
+    if (opts.type !== undefined && opts.type !== null && /[\r\n]/.test(String(opts.type))) {
+      throw new Error('type must not contain newline characters (CR/LF)');
+    }
+  }
   function sanitizeS3Type(rawType) {
     if (rawType === undefined || rawType === null) return undefined;
     const t = String(rawType);
@@ -3378,6 +3397,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       }
       const safeOpts = opts && typeof opts === 'object' ? Object.assign({}, opts) : {};
       validateS3StorageClass(safeOpts.storageClass);
+      validateS3HeaderOpts(safeOpts);
       const cleanType = sanitizeS3Type(safeOpts.type);
       if (safeOpts.type !== undefined) {
         if (cleanType === undefined) delete safeOpts.type;
@@ -3439,14 +3459,16 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         },
       });
     }
-    async write(data, opts) {
+    write(data, opts) {
       const merged = Object.assign({}, this._opts, opts);
       validateS3StorageClass(merged.storageClass);
+      validateS3HeaderOpts(merged);
       return this._client.write(this.name, data, merged);
     }
     writer(writerOpts = {}) {
       const merged = Object.assign({}, this._opts, writerOpts);
       validateS3StorageClass(merged.storageClass);
+      validateS3HeaderOpts(merged);
       const self = this;
       const chunks = [];
       let total = 0;
@@ -3469,6 +3491,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
             const initXml = await initResp.text();
             const mUid = /<UploadId>([^<]+)<\/UploadId>/.exec(initXml);
             const uploadId = mUid ? mUid[1] : '';
+            if (!uploadId || /[\s\x00-\x1f\x7f]/.test(uploadId)) {
+              throw new S3Error('Failed to initiate multipart upload: invalid UploadId', 'ERR_S3_UPLOAD_FAILED', self.name);
+            }
             const etags = [];
             let partNum = 1;
             for (let off = 0; off < full.byteLength; off += partSize) {
@@ -3535,6 +3560,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         throw new TypeError('S3 key must be a non-empty string');
       }
       return new S3Client(opts).write(key, data, opts);
+    }
+    static presign(key, opts = {}) {
+      return new S3Client(opts).presign(key, opts);
     }
     _resolveUrl(key, opts = {}, query = null) {
       const bucket = opts.bucket || this.bucket;
@@ -3603,7 +3631,12 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       return globalThis.fetch(signed.url, fetchOpts);
     }
     file(key, opts) { return new S3File(this, key, opts); }
-    async write(key, data, opts = {}) {
+    write(key, data, opts = {}) {
+      validateS3HeaderOpts(opts);
+      validateS3StorageClass(opts && opts.storageClass);
+      return this._writeAsync(key, data, opts);
+    }
+    async _writeAsync(key, data, opts = {}) {
       let bodyBuf;
       let inferredType = null;
       if (typeof data === 'string') {
@@ -3628,6 +3661,8 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       const validOptType = sanitizeS3Type(opts.type);
       if (validOptType || inferredType) headers['content-type'] = validOptType || inferredType;
       if (opts.acl) headers['x-amz-acl'] = opts.acl;
+      if (opts.contentDisposition) headers['content-disposition'] = String(opts.contentDisposition);
+      if (opts.contentEncoding) headers['content-encoding'] = String(opts.contentEncoding);
       const resp = await this._request('PUT', key, { body: bodyBuf, headers, opts });
       if (!resp.ok) throw new S3Error(`S3 PUT ${key} failed with status ${resp.status}`, 'ERR_S3_REQUEST_FAILED', key, resp.status);
       return bodyBuf.byteLength;
@@ -3680,6 +3715,13 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       const presignQuery = {};
       if (opts.requestPayer === true || (opts.requestPayer === undefined && this.requestPayer === true)) {
         presignQuery['x-amz-request-payer'] = 'requester';
+      }
+      const scPresign = validateS3StorageClass(opts.storageClass !== undefined ? opts.storageClass : this.storageClass);
+      if (scPresign) {
+        presignQuery['x-amz-storage-class'] = scPresign;
+      }
+      if (opts.acl) {
+        presignQuery['X-Amz-Acl'] = String(opts.acl);
       }
       const targetUrl = this._resolveUrl(key, opts, Object.keys(presignQuery).length > 0 ? presignQuery : null);
       return signAwsV4({

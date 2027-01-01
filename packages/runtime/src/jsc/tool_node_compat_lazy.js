@@ -13938,6 +13938,9 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
           s.bodyBlob = is.bodyBlob || null;
         }
         s.signal = (init && init.signal) || is.signal || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
+        s.cache = (init && init.cache !== undefined) ? String(init.cache) : (is.cache || 'default');
+        s.mode = (init && init.mode !== undefined) ? String(init.mode) : (is.mode || 'cors');
+        s.redirect = (init && init.redirect !== undefined) ? String(init.redirect) : (is.redirect || 'follow');
       } else {
         s.url = typeof input === 'string' ? input : (input && input.href ? String(input.href) : String(input));
         s.method = (init && init.method ? String(init.method) : 'GET').toUpperCase();
@@ -13946,12 +13949,18 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
           assignBody(init.body);
         }
         s.signal = (init && init.signal) || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
+        s.cache = (init && init.cache !== undefined) ? String(init.cache) : 'default';
+        s.mode = (init && init.mode !== undefined) ? String(init.mode) : 'cors';
+        s.redirect = (init && init.redirect !== undefined) ? String(init.redirect) : 'follow';
       }
     }
     get url() { return getReqState(this).url; }
     get method() { return getReqState(this).method; }
     get headers() { return getReqState(this).headers; }
     get signal() { return getReqState(this).signal; }
+    get cache() { return getReqState(this).cache; }
+    get mode() { return getReqState(this).mode; }
+    get redirect() { return getReqState(this).redirect; }
     get bodyUsed() {
       const s = getReqState(this);
       if (s.bodyUsed) return true;
@@ -14053,6 +14062,9 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
         headers: s.headers,
         body: s.bodyBytes ? s.bodyBytes.slice() : null,
         signal: s.signal,
+        cache: s.cache,
+        mode: s.mode,
+        redirect: s.redirect,
       });
       const rs = getReqState(r);
       if (s.bodyFormData) {
