@@ -139030,6 +139030,7 @@ pub const Checker = struct {
                         try self.inferDescriptorLikeReturnTypeParameter(effective_callee_t, arg_types.items, &call_subs);
                         try self.inferDefaultedParametersFromExpectedType(node, effective_callee_t, &call_subs);
                         try self.refineRepeatedDirectInferences(param_ts, args, arg_types.items, &call_subs);
+                        try self.widenNullishDirectInferences(param_ts, args, &call_subs);
                         if (self.interner.signatureReturn(effective_callee_t)) |raw_return_t| {
                             failed_contextual_generic_return_inference = try self.callHasFailedContextualGenericReturnInference(
                                 param_ts,
@@ -197587,6 +197588,7 @@ pub const Checker = struct {
         }
         try self.applyParameterlessCallbackConstraintFallback(sig, param_ts, args, subs);
         try self.refineRepeatedDirectInferences(param_ts, args, arg_types, subs);
+        try self.widenNullishDirectInferences(param_ts, args, subs);
         try self.inferDescriptorLikeReturnTypeParameter(sig, arg_types, subs);
         try self.applyKeyofInferenceCandidates(keyof_context.binders, keyof_candidates.items, subs);
     }
@@ -197738,6 +197740,28 @@ pub const Checker = struct {
             }) continue;
             try subs.put(self.gpa, return_t, constraint);
             if (resolved_return != return_t) try subs.put(self.gpa, resolved_return, constraint);
+        }
+    }
+
+    /// Without strict null checks a type parameter inferred from a literal takes
+    /// its widened type: `[any]` for `[undefined]`.
+    fn widenNullishDirectInferences(
+        self: *Checker,
+        param_ts: []const TypeId,
+        args: []const NodeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!void {
+        if (self.strict_flags.strict_null_checks) return;
+        const count = @min(param_ts.len, args.len);
+        for (param_ts[0..count], args[0..count]) |type_param, arg| {
+            if (!self.interner.isDirectTypeParameter(type_param)) continue;
+            switch (self.hir.kindOf(arg)) {
+                .array_literal, .object_literal => {},
+                else => continue,
+            }
+            const inferred = subs.get(type_param) orelse continue;
+            const widened = try self.widenNullishInitializer(arg, inferred);
+            if (widened != inferred) try subs.put(self.gpa, type_param, widened);
         }
     }
 
@@ -221716,7 +221740,24 @@ pub const Checker = struct {
         ) catch return error.OutOfMemory;
     }
 
+    fn widenNullishTupleLiteral(self: *Checker, node: NodeId, t: TypeId) CheckError!TypeId {
+        const elements = hir_mod.arrayLiteralElements(self.hir, node);
+        const element_types = try self.gpa.alloc(TypeId, elements.len);
+        defer self.gpa.free(element_types);
+        var changed = false;
+        for (elements, element_types, 0..) |element, *element_t, index| {
+            if (element != hir_mod.none_node_id and self.hir.kindOf(element) == .spread) return t;
+            var buffer: [20]u8 = undefined;
+            const name = self.string_interner.intern(std.fmt.bufPrint(&buffer, "{d}", .{index}) catch unreachable) catch return error.OutOfMemory;
+            const current = self.interner.objectMember(t, name) orelse return t;
+            element_t.* = try self.widenNullishInitializer(element, current);
+            if (element_t.* != current) changed = true;
+        }
+        return if (changed) try self.internTupleFromTypes(element_types, false) else t;
+    }
+
     fn widenNullishArrayLiteral(self: *Checker, node: NodeId, t: TypeId) CheckError!TypeId {
+        if (t < self.interner.pool.typeCount() and self.isActualTupleType(t)) return try self.widenNullishTupleLiteral(node, t);
         if (t >= self.interner.pool.typeCount() or
             self.isTupleShapedTarget(t) or self.interner.objectNumberIndex(t) == types.Primitive.none) return t;
         const elements = hir_mod.arrayLiteralElements(self.hir, node);
@@ -341128,6 +341169,17 @@ test "checker: JSX inference keeps the literals its constraint asks for" {
     b.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
     try b.checker.checkSourceFile(b.root);
     try expectOnlyDiagnosticOnLine(b, 4);
+}
+
+test "checker: undefined in a tuple argument widens without strict null checks" {
+    const b = try newBoundSetup(
+        \\declare function foo<T extends [any]>(x: T): T; var y = foo([undefined]); y = [""];
+        \\const wrong: number = y;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
 
 test "checker: a type assertion gives nested callbacks their parameter types" {
