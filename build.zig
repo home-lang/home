@@ -1905,6 +1905,11 @@ pub fn build(b: *std.Build) void {
             run_utf8_encoding.addArgs(&.{ "run", "packages/runtime/test/tool_modules/utf8_encoding.mjs" });
             run_utf8_encoding.expectStdOutEqual("OK text encoded as UTF-8\n");
             home_runtime_smoke_step.dependOn(&run_utf8_encoding.step);
+
+            const run_escape_html = b.addRunArtifact(exe);
+            run_escape_html.addArgs(&.{ "run", "packages/runtime/test/tool_modules/escape_html.mjs" });
+            run_escape_html.expectStdOutEqual("OK text escaped for HTML\n");
+            home_runtime_smoke_step.dependOn(&run_escape_html.step);
         }
         const run_home_tool_exports = b.addRunArtifact(exe);
         run_home_tool_exports.setCwd(b.path("packages/runtime/test/tool_modules/package_exports"));

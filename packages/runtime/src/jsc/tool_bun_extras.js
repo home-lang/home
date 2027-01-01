@@ -50,24 +50,15 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   };
 
   bunApi.escapeHTML = function escapeHTML(value) {
-    const s = String(value);
-    let out = '';
-    let last = 0;
-    for (let i = 0; i < s.length; i++) {
-      const code = s.charCodeAt(i);
-      let esc = null;
-      if (code === 38) esc = '&amp;';
-      else if (code === 60) esc = '&lt;';
-      else if (code === 62) esc = '&gt;';
-      else if (code === 34) esc = '&quot;';
-      else if (code === 39) esc = '&#x27;';
-      if (esc !== null) {
-        if (i > last) out += s.slice(last, i);
-        out += esc;
-        last = i + 1;
-      }
-    }
-    return last === 0 ? s : out + s.slice(last);
+    // A page escapes every value it shows, and most hold none of these. Both
+    // calls read the text natively, so nothing is looked at one by one here.
+    let s = String(value);
+    if (s.includes('&')) s = s.replaceAll('&', '&amp;');
+    if (s.includes('<')) s = s.replaceAll('<', '&lt;');
+    if (s.includes('>')) s = s.replaceAll('>', '&gt;');
+    if (s.includes('"')) s = s.replaceAll('"', '&quot;');
+    if (s.includes("'")) s = s.replaceAll("'", '&#x27;');
+    return s;
   };
 
   // Shared ANSI escape scanner + Unicode grapheme/width engine
