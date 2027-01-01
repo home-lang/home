@@ -178,10 +178,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let refd = true;
       const entry = { inner, kind, numericId };
       const wrapper = kind === 'immediate' ? new Immediate() : new Timeout();
+      const nowTimerMs = (typeof globalThis.performance === 'object' && globalThis.performance && typeof globalThis.performance.now === 'function')
+        ? Math.max(1, Math.trunc(globalThis.performance.now()) + 1)
+        : Date.now();
       Object.assign(wrapper, {
         _destroyed: false,
         _cleared: false,
         _idleTimeout: kind === 'immediate' ? -1 : effDelay,
+        ...(kind === 'immediate' ? {} : { _idleStart: nowTimerMs }),
         _onTimeout: fn,
         _repeat: kind === 'interval' ? effDelay : null,
         close() {

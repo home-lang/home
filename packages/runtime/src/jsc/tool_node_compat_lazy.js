@@ -11854,25 +11854,48 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
             if (cs && !cloned.headers.has('content-type') && cs.implicitContentType) {
               cloned.headers.set('content-type', cs.implicitContentType.replace(';charset=', '; charset='));
             }
+            let fileStat = null;
+            if (cs && typeof cs.homeFilePath === 'string' && cs.homeFilePath.length > 0) {
+              if (!target.__homeStaticStat) {
+                const fsMod = builtins.fs || builtins['node:fs'];
+                if (fsMod && typeof fsMod.statSync === 'function') {
+                  try {
+                    const st = fsMod.statSync(cs.homeFilePath);
+                    target.__homeStaticStat = { size: Number(st.size) || 0, mtimeMs: Number(st.mtimeMs) || Date.now() };
+                  } catch {}
+                }
+              }
+              fileStat = target.__homeStaticStat || null;
+              if (fileStat && !cloned.headers.has('last-modified')) {
+                cloned.headers.set('last-modified', new Date(fileStat.mtimeMs).toUTCString());
+              }
+            }
             let etag = cloned.headers.get('etag');
             if (!etag) {
               if (!target.__homeStaticEtag) {
-                const rawBytes = cs && cs.bodyBytes instanceof Uint8Array ? cs.bodyBytes : new Uint8Array(0);
-                let h1 = 0x811c9dc5;
-                let h2 = 0x01000193;
-                for (let bi = 0; bi < rawBytes.length; bi++) {
-                  h1 = Math.imul(h1 ^ rawBytes[bi], 0x01000193) >>> 0;
-                  h2 = Math.imul(h2 ^ ((rawBytes[bi] + bi) & 0xff), 0x01000193) >>> 0;
+                if (fileStat) {
+                  const h1 = (Math.floor(fileStat.mtimeMs) >>> 0).toString(16).padStart(8, '0');
+                  const h2 = (fileStat.size >>> 0).toString(16).padStart(8, '0');
+                  target.__homeStaticEtag = `"${h1}${h2}"`;
+                } else {
+                  const rawBytes = cs && cs.bodyBytes instanceof Uint8Array ? cs.bodyBytes : new Uint8Array(0);
+                  let h1 = 0x811c9dc5;
+                  let h2 = 0x01000193;
+                  for (let bi = 0; bi < rawBytes.length; bi++) {
+                    h1 = Math.imul(h1 ^ rawBytes[bi], 0x01000193) >>> 0;
+                    h2 = Math.imul(h2 ^ ((rawBytes[bi] + bi) & 0xff), 0x01000193) >>> 0;
+                  }
+                  target.__homeStaticEtag = `"${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}"`;
                 }
-                target.__homeStaticEtag = `"${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}"`;
               }
               etag = target.__homeStaticEtag;
               cloned.headers.set('etag', etag);
             }
             const reqMethod = String(req.method || 'GET').toUpperCase();
-            if ((reqMethod === 'GET' || reqMethod === 'HEAD') && cloned.status === 200 && etag) {
+            if ((reqMethod === 'GET' || reqMethod === 'HEAD') && cloned.status === 200) {
               const inm = req.headers.get('if-none-match');
-              if (inm) {
+              let notModified = false;
+              if (inm && etag) {
                 const stripWeak = (tag) => {
                   const t = tag.trim();
                   if (t.startsWith('W/"') && t.endsWith('"') && t.length >= 4) return t.slice(2);
@@ -11881,26 +11904,43 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
                 };
                 const targetTag = stripWeak(etag);
                 const trimmedInm = inm.trim();
-                let matched = trimmedInm === '*';
-                if (!matched && targetTag !== null) {
+                notModified = trimmedInm === '*';
+                if (!notModified && targetTag !== null) {
                   const parts = trimmedInm.split(',');
                   for (let pi = 0; pi < parts.length; pi++) {
                     const cand = stripWeak(parts[pi]);
                     if (cand !== null && cand === targetTag) {
-                      matched = true;
+                      notModified = true;
                       break;
                     }
                   }
                 }
-                if (matched) {
-                  const h304 = new HeadersCtor();
-                  h304.set('etag', etag);
-                  for (const keep of ['cache-control', 'content-location', 'date', 'expires', 'vary']) {
-                    const v = cloned.headers.get(keep);
-                    if (v !== null) h304.set(keep, v);
+              } else if (!inm) {
+                const ims = req.headers.get('if-modified-since');
+                const lmHdr = cloned.headers.get('last-modified');
+                if (ims && lmHdr) {
+                  const imsMs = Date.parse(ims);
+                  const lmMs = Date.parse(lmHdr);
+                  if (Number.isFinite(imsMs) && Number.isFinite(lmMs) && Math.floor(lmMs / 1000) <= Math.floor(imsMs / 1000)) {
+                    notModified = true;
                   }
-                  return applyResponseCookies(req, new HomeResponse(null, { status: 304, headers: h304 }));
                 }
+              }
+              if (notModified) {
+                const h304 = new HeadersCtor();
+                if (etag) h304.set('etag', etag);
+                for (const keep of ['cache-control', 'content-location', 'date', 'expires', 'last-modified', 'vary']) {
+                  const v = cloned.headers.get(keep);
+                  if (v !== null) h304.set(keep, v);
+                }
+                return applyResponseCookies(req, new HomeResponse(null, { status: 304, headers: h304 }));
+              }
+              if (reqMethod === 'HEAD') {
+                if (!cloned.headers.has('content-length')) {
+                  const len = fileStat ? fileStat.size : (cs && cs.bodyBytes instanceof Uint8Array ? cs.bodyBytes.byteLength : 0);
+                  cloned.headers.set('content-length', String(len));
+                }
+                return applyResponseCookies(req, new HomeResponse(null, { status: cloned.status, statusText: cloned.statusText, headers: cloned.headers }));
               }
             }
             return applyResponseCookies(req, cloned);
@@ -12188,7 +12228,9 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
     const actualPort = unixPath ? undefined : rawHandle;
 
     const displayHost = explicitHostname || 'localhost';
+    const urlHost = displayHost.includes(':') && !displayHost.startsWith('[') ? `[${displayHost}]` : displayHost;
     const urlScheme = hasTls ? 'https' : 'http';
+    let cachedServerUrl = null;
     const server = {
       port: actualPort,
       hostname: unixPath ? undefined : displayHost,
@@ -12196,19 +12238,25 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
       unix: unixPath || undefined,
       id: options.id !== undefined ? String(options.id) : (unixPath || `${displayHost}:${actualPort}`),
       get url() {
+        if (cachedServerUrl !== null) return cachedServerUrl;
         if (unixPath) {
           if (typeof URL === 'function') {
             if (unixPath.startsWith('\0')) {
-              return new URL(`abstract://${unixPath.slice(1)}/`);
+              cachedServerUrl = new URL(`abstract://${unixPath.slice(1)}/`);
+              return cachedServerUrl;
             }
             if (!unixPath.startsWith('/') && !unixPath.startsWith('.')) {
-              return new URL(`unix://${unixPath}`);
+              cachedServerUrl = new URL(`unix://${unixPath}`);
+              return cachedServerUrl;
             }
-            return new URL(`${urlScheme}://localhost/`);
+            cachedServerUrl = new URL(`${urlScheme}://localhost/`);
+            return cachedServerUrl;
           }
-          return `${urlScheme}://localhost/`;
+          cachedServerUrl = `${urlScheme}://localhost/`;
+          return cachedServerUrl;
         }
-        return typeof URL === 'function' ? new URL(`${urlScheme}://${displayHost}:${actualPort}/`) : `${urlScheme}://${displayHost}:${actualPort}/`;
+        cachedServerUrl = typeof URL === 'function' ? new URL(`${urlScheme}://${urlHost}:${actualPort}/`) : `${urlScheme}://${urlHost}:${actualPort}/`;
+        return cachedServerUrl;
       },
       development: Boolean(options.development),
       get pendingRequests() { return pendingReqs.size; },
@@ -14556,11 +14604,25 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
       return new Response(JSON.stringify(data), opts);
     }
     static redirect(url, status) {
-      const code = status === undefined ? 302 : Number(status);
-      if (code !== 301 && code !== 302 && code !== 303 && code !== 307 && code !== 308) {
-        throw new RangeError(`Invalid redirect status code: ${status}`);
+      let code = 302;
+      let extraHeaders;
+      if (status !== undefined && status !== null) {
+        if (typeof status === 'object') {
+          if (status.status !== undefined) code = Number(status.status);
+          extraHeaders = status.headers;
+        } else if (typeof status === 'number') {
+          code = status;
+        } else {
+          const parsed = Number(status);
+          if (!Number.isNaN(parsed)) code = parsed;
+        }
       }
-      return new Response(null, { status: code, headers: { location: String(url) } });
+      if (code !== 301 && code !== 302 && code !== 303 && code !== 307 && code !== 308) {
+        throw new RangeError(`Invalid redirect status code: ${code}`);
+      }
+      const h = new HeadersCtor(extraHeaders);
+      h.set('location', String(url));
+      return new Response(null, { status: code, headers: h });
     }
     static error() {
       const r = new Response(null);
@@ -14817,7 +14879,7 @@ globalThis.__home_tool_init_app_bunfile = function(deps) {
       return new BunFile(p, mimeForPath(p));
     };
 
-    const _bunWrite = async function bunWrite(dest, data) {
+    const _bunWrite = async function bunWrite(dest, data, options) {
       let bytes;
       if (data && typeof data === 'object' && typeof data.__homeFilePath === 'string') {
         bytes = readFileZeroCopy(data.__homeFilePath);
@@ -14836,14 +14898,22 @@ globalThis.__home_tool_init_app_bunfile = function(deps) {
         return fdWriteFrom(dest, bytes, 0, bytes.byteLength);
       }
       const p = normalizeBunFilePath(dest);
+      const createPath = !options || typeof options !== 'object' || options.createPath !== false;
+      const modeOpt = options && typeof options === 'object' && typeof options.mode === 'number' ? options.mode : undefined;
+      let written;
       try {
-        return writeFileZeroCopy(p, bytes, false);
+        written = writeFileZeroCopy(p, bytes, false);
       } catch (err) {
+        if (!createPath) throw err;
         if (pathMod) {
           try { fs.mkdirSync(pathMod.dirname(p), { recursive: true }); } catch {}
         }
-        return writeFileZeroCopy(p, bytes, false);
+        written = writeFileZeroCopy(p, bytes, false);
       }
+      if (modeOpt !== undefined && fs && typeof fs.chmodSync === 'function') {
+        try { fs.chmodSync(p, modeOpt); } catch {}
+      }
+      return written;
     };
 
 

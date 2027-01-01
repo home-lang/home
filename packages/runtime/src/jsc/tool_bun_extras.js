@@ -1703,7 +1703,11 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       return out;
     }
     static parse(cookieStr) {
-      const str = String(cookieStr || '').trim();
+      const rawStr = String(cookieStr || '');
+      if (/[\x00-\x1f\x7f\u2028\u2029]/.test(rawStr)) {
+        throw new TypeError('Invalid cookie string: control characters are not allowed');
+      }
+      const str = rawStr.trim();
       const parts = str.split(';').map(p => p.trim()).filter(Boolean);
       if (parts.length === 0) throw new TypeError('Empty cookie string');
       const eq = parts[0].indexOf('=');
