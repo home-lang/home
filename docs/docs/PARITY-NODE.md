@@ -5,7 +5,7 @@ description: Live Node.js compatibility pass rates across the official Node.js t
 
 # Node.js Compatibility
 
-_Automatically updated on 2027-01-01 02:16 UTC against commit `a718f1537` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
+_Automatically updated on 2027-01-01 03:19 UTC against commit `9dda1a26c` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
 
 > **Overall Node.js Test Parity:** **97.2%** runnable pass rate (2,925 / 3,008 runnable tests) · **93.4%** overall 100%-denominator progress (2,925 / 3,133 total, 125 skipped) `█████████░`
 >

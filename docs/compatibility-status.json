@@ -1,6 +1,6 @@
 {
-  "generated_at": "2027-01-01 02:16 UTC",
-  "git_sha": "a718f1537",
+  "generated_at": "2027-01-01 03:19 UTC",
+  "git_sha": "9dda1a26c",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -553,12 +553,12 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 127,
+      "passed": 138,
       "skipped": 15,
-      "failed": 286,
-      "pass_rate_pct": 30.75,
-      "coverage_pct": 29.67,
-      "elapsed_sec": 299.8,
+      "failed": 275,
+      "pass_rate_pct": 33.41,
+      "coverage_pct": 32.24,
+      "elapsed_sec": 307.8,
       "categories": {
         "(root)": {
           "passed": 3,
@@ -657,20 +657,20 @@
           "coverage_pct": 0.0
         },
         "glob": {
-          "passed": 2,
+          "passed": 4,
           "skipped": 0,
-          "failed": 4,
+          "failed": 2,
           "total": 6,
-          "pass_rate_pct": 33.3,
-          "coverage_pct": 33.3
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "http": {
-          "passed": 9,
+          "passed": 13,
           "skipped": 2,
-          "failed": 37,
+          "failed": 33,
           "total": 48,
-          "pass_rate_pct": 19.6,
-          "coverage_pct": 18.8
+          "pass_rate_pct": 28.3,
+          "coverage_pct": 27.1
         },
         "image": {
           "passed": 0,
@@ -697,12 +697,12 @@
           "coverage_pct": 0.0
         },
         "io": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 33.3,
-          "coverage_pct": 33.3
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "jsc": {
           "passed": 3,
@@ -753,12 +753,12 @@
           "coverage_pct": 50.0
         },
         "net": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 1,
-          "failed": 4,
+          "failed": 3,
           "total": 5,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 25.0,
+          "coverage_pct": 20.0
         },
         "patch": {
           "passed": 0,
@@ -809,12 +809,12 @@
           "coverage_pct": 19.4
         },
         "s3": {
-          "passed": 4,
+          "passed": 6,
           "skipped": 1,
-          "failed": 6,
+          "failed": 4,
           "total": 11,
-          "pass_rate_pct": 40.0,
-          "coverage_pct": 36.4
+          "pass_rate_pct": 60.0,
+          "coverage_pct": 54.5
         },
         "shell": {
           "passed": 9,
@@ -905,12 +905,12 @@
           "coverage_pct": 0.0
         },
         "util": {
-          "passed": 23,
+          "passed": 24,
           "skipped": 1,
-          "failed": 32,
+          "failed": 31,
           "total": 56,
-          "pass_rate_pct": 41.8,
-          "coverage_pct": 41.1
+          "pass_rate_pct": 43.6,
+          "coverage_pct": 42.9
         },
         "wasm": {
           "passed": 0,
@@ -948,11 +948,15 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 64
+          "count": 65
         },
         {
           "error": "Error: Expected function to throw",
-          "count": 10
+          "count": 7
+        },
+        {
+          "error": "Error: Inline snapshot mismatch:",
+          "count": 7
         },
         {
           "error": "Uncaught uncaughtException: TypeError: Cannot destructure property 'minifyTest' from null or undefined value",
@@ -960,10 +964,6 @@
         },
         {
           "error": "Error: Expected 1 to be 0",
-          "count": 6
-        },
-        {
-          "error": "Error: Inline snapshot mismatch:",
           "count": 6
         },
         {
@@ -1019,7 +1019,7 @@
           "count": 1
         },
         {
-          "error": "AggregateError: Cannot resolve \"default\" from \"/tmp/yaml-build-api_uROCox/input.js\"",
+          "error": "AggregateError: Cannot resolve \"default\" from \"/tmp/yaml-build-api_4vJkKG/input.js\"",
           "count": 1
         },
         {
@@ -1033,12 +1033,12 @@
     "web": {
       "name": "web",
       "total": 151,
-      "passed": 65,
+      "passed": 66,
       "skipped": 6,
-      "failed": 80,
-      "pass_rate_pct": 44.83,
-      "coverage_pct": 43.05,
-      "elapsed_sec": 133.9,
+      "failed": 79,
+      "pass_rate_pct": 45.52,
+      "coverage_pct": 43.71,
+      "elapsed_sec": 132.2,
       "categories": {
         "(root)": {
           "passed": 2,
@@ -1089,12 +1089,12 @@
           "coverage_pct": 75.0
         },
         "fetch": {
-          "passed": 23,
+          "passed": 24,
           "skipped": 2,
-          "failed": 36,
+          "failed": 35,
           "total": 61,
-          "pass_rate_pct": 39.0,
-          "coverage_pct": 37.7
+          "pass_rate_pct": 40.7,
+          "coverage_pct": 39.3
         },
         "html": {
           "passed": 2,
@@ -1180,7 +1180,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 28
+          "count": 27
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1215,10 +1215,6 @@
           "count": 1
         },
         {
-          "error": "Error: Expected thrown error (\"blob.write is not a function. (In 'blob.write(\\\"test.txt\\\")', 'blob.write' is undefined)\"",
-          "count": 1
-        },
-        {
           "error": "Error: Expected '' to be '{\"oddText\":\"hi\",\"oddJson\":42,\"alignedText\":\"hi\"}'",
           "count": 1
         },
@@ -1235,7 +1231,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected '' to be 'gzip'",
+          "error": "Error: The ArrayBufferView's byte length (614400) exceeds the number of bytes of entropy available via this API (65536).",
           "count": 1
         },
         {
@@ -1251,11 +1247,15 @@
           "count": 1
         },
         {
-          "error": "Error: Expected '42924' to be '42908'",
+          "error": "Error: Expected '57700' to be '57698'",
           "count": 1
         },
         {
           "error": "Error: Expected 2 to be 0",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 'Uncaught uncaughtException: TypeError: fetch failed: HttpHeadersOversize\\n' +",
           "count": 1
         }
       ],
@@ -2829,12 +2829,12 @@
     "bun_regression": {
       "name": "bun_regression",
       "total": 396,
-      "passed": 176,
+      "passed": 189,
       "skipped": 18,
-      "failed": 202,
-      "pass_rate_pct": 46.56,
-      "coverage_pct": 44.44,
-      "elapsed_sec": 109.0,
+      "failed": 189,
+      "pass_rate_pct": 50.0,
+      "coverage_pct": 47.73,
+      "elapsed_sec": 110.4,
       "categories": {
         "(root)": {
           "passed": 2,
@@ -2845,26 +2845,30 @@
           "coverage_pct": 100.0
         },
         "issue": {
-          "passed": 174,
+          "passed": 187,
           "skipped": 18,
-          "failed": 202,
+          "failed": 189,
           "total": 394,
-          "pass_rate_pct": 46.3,
-          "coverage_pct": 44.2
+          "pass_rate_pct": 49.7,
+          "coverage_pct": 47.5
         }
       },
       "top_errors": [
         {
           "error": "Error: Expected 1 to be 0",
-          "count": 21
-        },
-        {
-          "error": "TIMEOUT (6.0s)",
-          "count": 12
+          "count": 22
         },
         {
           "error": "Error: Inline snapshot mismatch:",
           "count": 12
+        },
+        {
+          "error": "TIMEOUT (6.0s)",
+          "count": 11
+        },
+        {
+          "error": "Error: Expected function to throw",
+          "count": 3
         },
         {
           "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '<path>'",
@@ -2887,19 +2891,11 @@
           "count": 3
         },
         {
-          "error": "Error: Expected function to throw",
-          "count": 2
-        },
-        {
           "error": "Uncaught uncaughtException: Error: Cannot find package 'node-fetch' from '<path>'",
           "count": 2
         },
         {
           "error": "Uncaught uncaughtException: Error: Cannot find module '@grpc/grpc-js' from '<path>'",
-          "count": 2
-        },
-        {
-          "error": "Error: Expected 0 to be 1",
           "count": 2
         },
         {
@@ -2915,10 +2911,6 @@
           "count": 2
         },
         {
-          "error": "Error: Expected [",
-          "count": 2
-        },
-        {
           "error": "Error: Expected 'error: Script not found \"install\"\\n' to contain 'registry.npmjs.org'",
           "count": 1
         },
@@ -2931,7 +2923,15 @@
           "count": 1
         },
         {
-          "error": "Error: Expected NOT: Expected 'thread 1130015 panic: attempt to unwrap error: Utf8InvalidStartByte\\n' +",
+          "error": "Error: Expected NOT: Expected 'thread 1246351 panic: attempt to unwrap error: Utf8InvalidStartByte\\n' +",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 'error: Script not found \"install\"' to contain 'warn: Duplicate dependency'",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 'error: Script not found \"install\"\\n' to contain 'Saved lockfile'",
           "count": 1
         }
       ],
