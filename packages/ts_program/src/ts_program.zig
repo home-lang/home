@@ -32894,6 +32894,42 @@ test "Program: public installed libraries check aggregate library dependencies b
     }
 }
 
+test "Program: async callbacks are checked against the value of a library promise" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+        \\{"compilerOptions":{"lib":["ES2020"],"strict":true,"noEmit":true,"target":"ESNext"}}
+    );
+    cfg.file_path = "/tsconfig.json";
+    var fs = ts_resolver.VirtualFs.init(T.allocator);
+    defer fs.deinit();
+    try fs.addFile("/libs/lib.es2020.d.ts", configured_library_globals ++
+        \\
+        \\interface PromiseLike<T> { then<R = T>(onfulfilled?: ((value: T) => R | PromiseLike<R>) | null): PromiseLike<R>; }
+        \\interface Promise<T> { then<R = T>(onfulfilled?: ((value: T) => R | PromiseLike<R>) | null): Promise<R>; }
+        \\
+    );
+    var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    const entry_source =
+        \\type Load = () => Promise<{ ok: true; n?: number }>;
+        \\const a: Load = async () => ({ ok: true });
+        \\const b: Load = async () => { return { ok: true, n: 1 }; };
+        \\const c: Load = async () => { throw 1; };
+        \\class Loader { load: Load = async () => { throw 1; }; }
+        \\const d: Load = async () => ({ ok: false });
+        \\export {};
+    ;
+    const entry = try program.add("/entry.ts", entry_source);
+    _ = try program.loadImportClosure(.{ .pub_tsconfig = &cfg, .strict = true, .no_emit = true, .default_library_path = "/libs" });
+    const c = program.fileById(entry).compilation.?;
+    try T.expectEqual(@as(usize, 1), c.diagnostics.items.len);
+    try T.expectEqual(@as(u32, 2322), c.diagnostics.items[0].code);
+    try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, entry_source, "({ ok: false })").?)), c.diagnostics.items[0].pos);
+}
+
 test "Program interop #786: .ts importing .home and .d.hm type-checks calls and emits HM1001 on mismatch" {
     var vfs = ts_resolver.VirtualFs.init(T.allocator);
     defer vfs.deinit();

@@ -24935,7 +24935,7 @@ pub const Checker = struct {
                         self.containsFreeTypeParameter(return_t)) null else sig;
                 } else null;
                 contextual_sig = if (candidate_sig) |sig|
-                    if ((!f.flags.is_async or self.typeContainsPromisePayload(self.interner.signatureReturn(sig) orelse types.Primitive.none)) and
+                    if ((!f.flags.is_async or self.typeAwaitsToValue(self.interner.signatureReturn(sig) orelse types.Primitive.none)) and
                         try self.functionExpressionParametersAssignableToTarget(self.hir.typeOf(node), sig))
                         sig
                     else
@@ -25045,7 +25045,10 @@ pub const Checker = struct {
                         try self.functionExpressionAssignableToSignatureTarget(f.body, body_expr_t, declared)) and
                     !(try self.checkerAssignableTo(body_expr_t, declared)))
                 {
-                    if (!(self.hir.kindOf(f.body) == .conditional and
+                    if (f.flags.is_async and self.current_function_return_sig != null) {
+                        const target_t = self.interner.signatureReturn(self.current_function_return_sig.?) orelse declared;
+                        try self.reportAsyncBodyMismatch(node, body_expr_t, target_t);
+                    } else if (!(self.hir.kindOf(f.body) == .conditional and
                         try self.reportReturnedValueMismatch(f.body, f.body, body_expr_t, declared)) and
                         !try self.tryReportArrayLiteralTupleReturnElementMismatch(f.body, declared) and
                         !(self.hir.kindOf(f.body) == .array_literal and
@@ -39131,6 +39134,12 @@ pub const Checker = struct {
         }
         const contextual = try self.contextualReturnTypeForFunctionKind(fn_node, function.flags.is_async) orelse return null;
         return if (function.flags.is_async) self.evalAwaited(contextual) else contextual;
+    }
+
+    /// Whether an `async` body supplies the value of `t`, which may be the
+    /// library's own `Promise<T>` as well as the built-in model.
+    fn typeAwaitsToValue(self: *Checker, t: TypeId) bool {
+        return self.typeContainsPromisePayload(t) or self.evalAwaited(t) != t;
     }
 
     fn typeContainsPromisePayload(self: *Checker, t: TypeId) bool {
@@ -147176,9 +147185,19 @@ pub const Checker = struct {
                 body_t != types.Primitive.unknown and
                 !body_assignable)
             {
+                if (f.flags.is_async) return self.reportAsyncBodyMismatch(fn_node, body_t, contextual_ret_t);
+                if (self.hir.kindOf(f.body) == .object_literal) {
+                    const reported = self.diagnostics.items.len;
+                    if (try self.tryReportObjectLiteralReturnMismatch(f.body, body_t, ret_t, .{ .owner = fn_node, .expression_source = true })) {
+                        self.dropRepeatedDiagnosticsFrom(reported);
+                        return;
+                    }
+                }
                 const diagnostic_source = try self.diagnosticExpressionSourceTypeForTarget(f.body, body_t, ret_t);
-                const src_text = (try self.simpleDiagnosticTypeName(diagnostic_source)) orelse "type";
-                const target_text = (try self.simpleDiagnosticTypeName(ret_t)) orelse "type";
+                const src_text = (try self.allocSimpleTypeName(diagnostic_source)) orelse
+                    (try self.allocObjectTypeShapeWithUndefined(diagnostic_source)) orelse "type";
+                const target_text = (try self.allocSimpleTypeName(ret_t)) orelse
+                    (try self.allocObjectTypeShapeWithUndefined(ret_t)) orelse "type";
                 const msg = try std.fmt.allocPrint(
                     self.diag_arena.allocator(),
                     "Type '{s}' is not assignable to type '{s}'.",
@@ -147205,6 +147224,34 @@ pub const Checker = struct {
                 }
             }
         }
+    }
+
+    /// `async () => value` against a contextual `() => Promise<T>`: the promise
+    /// it returns is the mismatch, reported at the body.
+    fn reportAsyncBodyMismatch(self: *Checker, fn_node: NodeId, body_t: TypeId, target_t: TypeId) CheckError!void {
+        const f = hir_mod.fnDeclOf(self.hir, fn_node);
+        const value_t = try self.diagnosticExpressionSourceTypeForTarget(f.body, self.evalAwaited(body_t), self.evalAwaited(target_t));
+        const reported = self.diagnostics.items.len;
+        try self.reportTypeNotAssignable(f.body, try self.buildStructuralPromise(value_t), target_t, "Type is not assignable to function return type.");
+        for (self.diagnostics.items[reported..]) |*diagnostic| {
+            diagnostic.return_relation_owner = fn_node;
+            if (f.flags.is_arrow) diagnostic.pos = f.body_start;
+        }
+        self.dropRepeatedDiagnosticsFrom(reported);
+    }
+
+    /// A callback body can be checked more than once.
+    fn dropRepeatedDiagnosticsFrom(self: *Checker, start: usize) void {
+        var kept = start;
+        next: for (self.diagnostics.items[start..]) |diagnostic| {
+            for (self.diagnostics.items[0..kept]) |earlier| {
+                if (earlier.node == diagnostic.node and earlier.code == diagnostic.code and
+                    std.mem.eql(u8, earlier.message, diagnostic.message)) continue :next;
+            }
+            self.diagnostics.items[kept] = diagnostic;
+            kept += 1;
+        }
+        self.diagnostics.shrinkRetainingCapacity(kept);
     }
 
     fn clearCachedTypesWithin(self: *Checker, root: NodeId) void {
@@ -215105,10 +215152,15 @@ pub const Checker = struct {
         {
             return false;
         }
-        if (self.promisePayloadType(source_ret) != null and
-            try self.contextualPromiseMembersAssignable(source_ret, target_ret))
-        {
-            return true;
+        if (self.promisePayloadType(source_ret)) |source_value| {
+            // `then` compares its callbacks in both directions, which would
+            // let `Promise<{ ok: false }>` through as `Promise<{ ok: true }>`.
+            const target_value = self.evalAwaited(target_ret);
+            if (target_value != target_ret) {
+                if (!self.containsFreeTypeParameter(source_value) and !self.containsFreeTypeParameter(target_value))
+                    return self.checkerAssignableTo(source_value, target_value);
+            }
+            if (try self.contextualPromiseMembersAssignable(source_ret, target_ret)) return true;
         }
         // The members of an array or a dictionary leave out its elements.
         if ((self.interner.objectNumberIndex(target_ret) != types.Primitive.none or
