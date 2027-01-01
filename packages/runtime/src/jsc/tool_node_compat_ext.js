@@ -4578,8 +4578,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const fixedAuth = m[2].replace(/<\u00AD*\u0338/g, '\u226E').replace(/>\u00AD*\u0338/g, '\u226F');
       return fixedAuth === m[2] ? raw : m[1] + fixedAuth + m[3];
     };
+    // A web address whose host is plain letters, digits, dots and hyphens. Only
+    // hexadecimal and Punycode hosts need a closer look among those.
+    const plainWebAddress = /^https?:\/\/[a-zA-Z0-9.-]+(?::[0-9]*)?(?:[/?#]|$)/;
     const hasInvalidXnHost = (raw) => {
       if (typeof raw !== 'string') return false;
+      if (plainWebAddress.test(raw) && !/^https?:\/\/[^/?#]*(?:0x|xn--)/i.test(raw)) return false;
       const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)/.exec(raw);
       const scheme = m ? m[1].toLowerCase() : '';
       const isSpecialScheme = scheme === 'http' || scheme === 'https' || scheme === 'ws' || scheme === 'wss' || scheme === 'ftp' || scheme === 'file';
