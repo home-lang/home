@@ -81386,14 +81386,18 @@ pub const Checker = struct {
     /// prose for fixtures like
     /// `interfaceWithStringIndexerHidingBaseTypeIndexer.ts(13,5)`
     /// and `interfaceWithStringIndexerHidingBaseTypeIndexer3.ts(13,5)`.
-    fn declaredIndexMemberTypeName(self: *Checker, decl_node: NodeId) ?[]const u8 {
+    /// The declared type as written, for a type query or, with `references`,
+    /// for the plain name of a type.
+    fn declaredIndexMemberTypeName(self: *Checker, decl_node: NodeId, references: bool) ?[]const u8 {
         if (!self.nodeBelongsToCurrentHir(decl_node)) return null;
         const type_node = switch (self.hir.kindOf(decl_node)) {
             .interface_member => hir_mod.interfaceMemberOf(self.hir, decl_node).type_node,
             .index_signature => hir_mod.indexSignatureOf(self.hir, decl_node).value_type,
             else => return null,
         };
-        if (type_node == hir_mod.none_node_id or self.hir.kindOf(type_node) != .typeof_type) return null;
+        if (type_node == hir_mod.none_node_id) return null;
+        const is_named = self.hir.kindOf(type_node) == .type_ref and hir_mod.typeRefOf(self.hir, type_node).args_len == 0;
+        if (self.hir.kindOf(type_node) != .typeof_type and !(references and is_named)) return null;
         const source_text = std.mem.trim(u8, self.nodeSourceTextOrEmpty(type_node), " \t\r\n");
         return if (source_text.len == 0) null else source_text;
     }
@@ -81421,6 +81425,60 @@ pub const Checker = struct {
         return saw_number;
     }
 
+    fn indexTypeDiagnosticText(self: *Checker, index_type: TypeId, index_decl: NodeId) CheckError!?[]const u8 {
+        if (self.declaredIndexMemberTypeName(index_decl, false)) |name| return name;
+        if (try self.normalizedIndexTypeDiagnosticName(index_type)) |name| return name;
+        if (try self.allocObjectTypeShape(index_type)) |shape| return shape;
+        if (self.interner.isSignature(index_type)) {
+            if (try self.allocCallSignatureFnTypeName(index_type, null)) |name| return name;
+        }
+        return self.declaredIndexMemberTypeName(index_decl, true);
+    }
+
+    /// `(v: Object) => boolean` for a method of an interface, as written.
+    fn writtenMethodTypeText(self: *Checker, member: NodeId) CheckError!?[]const u8 {
+        if (!self.nodeBelongsToCurrentHir(member) or self.hir.kindOf(member) != .interface_member) return null;
+        const type_node = hir_mod.interfaceMemberOf(self.hir, member).type_node;
+        if (type_node == hir_mod.none_node_id or self.hir.kindOf(type_node) != .fn_type) return null;
+        const signature = hir_mod.fnTypeOf(self.hir, type_node);
+        if (signature.type_params_len != 0 or signature.return_type == hir_mod.none_node_id) return null;
+        const arena = self.diag_arena.allocator();
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        try text.append(arena, '(');
+        for (self.hir.childSlice(signature.params_start, signature.params_len), 0..) |parameter, i| {
+            if (i != 0) try text.appendSlice(arena, ", ");
+            try text.appendSlice(arena, std.mem.trim(u8, self.nodeSourceTextOrEmpty(parameter), " \t\r\n"));
+        }
+        try text.appendSlice(arena, ") => ");
+        try text.appendSlice(arena, std.mem.trim(u8, self.nodeSourceTextOrEmpty(signature.return_type), " \t\r\n"));
+        return text.items;
+    }
+
+    /// The plain name that another file's part of the global interface gives
+    /// the type of its index signature.
+    fn programIndexTypeText(self: *Checker, member: NodeId, index_kind: []const u8) ?[]const u8 {
+        if (!self.nodeBelongsToCurrentHir(member) or self.hir.kindOf(member) != .interface_member) return null;
+        const interface_node = self.hir.parentOf(member);
+        if (interface_node == hir_mod.none_node_id or self.hir.kindOf(interface_node) != .interface_decl or
+            !self.declarationIsRootStatement(interface_node)) return null;
+        const name = hir_mod.interfaceOf(self.hir, interface_node).name;
+        if (name == hir_mod.none_node_id or self.hir.kindOf(name) != .identifier) return null;
+        const declaration = self.globalNamespaceDeclaration(self.string_interner.get(hir_mod.identifierOf(self.hir, name).name)) orelse return null;
+        if (!declaration.cross_file_merge) return null;
+        const body = declaration.declaration.interface_own_body orelse return null;
+        if (body.* != .indexed_object) return null;
+        const key_t = if (std.mem.eql(u8, index_kind, "number")) types.Primitive.number_t else if (std.mem.eql(u8, index_kind, "symbol")) types.Primitive.symbol_t else types.Primitive.string_t;
+        for (body.indexed_object.indices) |index| {
+            if (index.key.* != .primitive or index.key.primitive != key_t) continue;
+            return switch (index.value.*) {
+                .builtin_object => |text| text,
+                .reference => |reference| if (reference.arguments.len == 0) reference.declaration.name else null,
+                else => null,
+            };
+        }
+        return null;
+    }
+
     fn formatPropertyNotAssignableToIndexType(
         self: *Checker,
         prop_str: []const u8,
@@ -81443,23 +81501,16 @@ pub const Checker = struct {
                     if (std.mem.eql(u8, n, "number")) break :blk n;
                 }
             }
-            if (self.declaredIndexMemberTypeName(prop_decl)) |n| break :blk n;
+            if (self.declaredIndexMemberTypeName(prop_decl, false)) |n| break :blk n;
             if (try self.simpleDiagnosticTypeName(prop_type)) |n| break :blk n;
             if (try self.allocObjectTypeShape(prop_type)) |s| break :blk s;
             if (self.interner.isSignature(prop_type)) {
                 if (try self.allocCallSignatureFnTypeName(prop_type, null)) |s| break :blk s;
             }
-            break :blk null;
+            break :blk self.declaredIndexMemberTypeName(prop_decl, true) orelse try self.writtenMethodTypeText(prop_decl);
         };
-        const index_type_text: ?[]const u8 = blk: {
-            if (self.declaredIndexMemberTypeName(index_decl)) |n| break :blk n;
-            if (try self.normalizedIndexTypeDiagnosticName(index_type)) |n| break :blk n;
-            if (try self.allocObjectTypeShape(index_type)) |s| break :blk s;
-            if (self.interner.isSignature(index_type)) {
-                if (try self.allocCallSignatureFnTypeName(index_type, null)) |s| break :blk s;
-            }
-            break :blk null;
-        };
+        const index_type_text = try self.indexTypeDiagnosticText(index_type, index_decl) orelse
+            self.programIndexTypeText(prop_decl, index_kind);
         if (prop_type_text != null and index_type_text != null) {
             return try std.fmt.allocPrint(
                 self.diag_arena.allocator(),
