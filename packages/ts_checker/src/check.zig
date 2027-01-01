@@ -39440,7 +39440,8 @@ pub const Checker = struct {
                     if (assertion.type_node == hir_mod.none_node_id) return false;
                     const asserted_t = try self.lowererLowerWithTypeParams(assertion.type_node);
                     if (self.typeIsAnyLike(asserted_t)) return false;
-                    return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, asserted_t)) != null;
+                    const context_t = (try self.castContextForExpression(fn_node)) orelse asserted_t;
+                    return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, context_t)) != null;
                 },
                 .class_expr, .class_decl => {
                     const member_name = contextual_member_name orelse return false;
@@ -44793,6 +44794,10 @@ pub const Checker = struct {
             null
         else
             try self.jsDocContextualSignatureForFunction(node);
+        const cast_context_sig = if (jsdoc_context_sig != null or params.len == 0 or self.jsxFunctionHasCompleteParameterAnnotations(node))
+            null
+        else
+            try self.castContextualSignature(node);
         const has_jsdoc_type_tag = if (has_jsdoc_in_file) try self.jsDocFunctionHasTypeTag(node) else false;
         var has_rest_param = false;
         var explicit_this_t: TypeId = types.Primitive.none;
@@ -44947,6 +44952,7 @@ pub const Checker = struct {
             else
                 null;
             const jsdoc_context_param_t: ?TypeId = if (!has_anno and !has_jsdoc_param_type and !is_this_param) blk: {
+                if (cast_context_sig) |sig| break :blk try self.contextualParameterTypeForFunctionParam(node, p, sig);
                 const sig = jsdoc_context_sig orelse break :blk null;
                 const sig_params = self.interner.signatureParams(sig);
                 if (value_param_index >= sig_params.len) break :blk null;
@@ -114420,24 +114426,8 @@ pub const Checker = struct {
         var result_t = base_t;
         var found = false;
         while (true) {
-            var open_after = wrapper_start;
-            while (open_after > 0 and std.ascii.isWhitespace(src[open_after - 1])) : (open_after -= 1) {}
-            if (open_after == 0 or src[open_after - 1] != '(') break;
-            const open_pos = open_after - 1;
-
-            var close_pos = wrapper_end;
-            while (close_pos < src.len and std.ascii.isWhitespace(src[close_pos])) : (close_pos += 1) {}
-            if (close_pos >= src.len or src[close_pos] != ')') break;
-            const matching_close = sourceMatchingParen(src, open_pos) orelse break;
-            if (matching_close != close_pos) break;
-
-            var comment_end = open_pos;
-            while (comment_end > 0 and std.ascii.isWhitespace(src[comment_end - 1])) : (comment_end -= 1) {}
-            if (comment_end < 2 or !std.mem.eql(u8, src[comment_end - 2 .. comment_end], "*/")) break;
-            const body_end = comment_end - 2;
-            const comment_start = std.mem.lastIndexOf(u8, src[0..body_end], "/**") orelse break;
-            const body = src[comment_start + 3 .. body_end];
-            const tags = ts_parser.jsdoc.parse(self.gpa, body) catch break;
+            const wrapper = jsDocCastWrapper(src, wrapper_start, wrapper_end) orelse break;
+            const tags = ts_parser.jsdoc.parse(self.gpa, wrapper.body) catch break;
             defer self.gpa.free(tags);
 
             var cast_t: ?TypeId = null;
@@ -114482,10 +114472,103 @@ pub const Checker = struct {
                 result_t = target_t;
                 found = true;
             } else if (!found) break;
-            wrapper_start = comment_start;
-            wrapper_end = close_pos + 1;
+            wrapper_start = wrapper.start;
+            wrapper_end = wrapper.end;
         }
         return if (found) result_t else null;
+    }
+
+    const JsDocCastWrapper = struct { start: usize, end: usize, body: []const u8 };
+
+    /// The `/** ... */( )` written directly around `src[start..end]`.
+    fn jsDocCastWrapper(src: []const u8, start: usize, end: usize) ?JsDocCastWrapper {
+        var open_after = start;
+        while (open_after > 0 and std.ascii.isWhitespace(src[open_after - 1])) : (open_after -= 1) {}
+        if (open_after == 0 or src[open_after - 1] != '(') return null;
+        const open_pos = open_after - 1;
+
+        var comment_end = open_pos;
+        while (comment_end > 0 and std.ascii.isWhitespace(src[comment_end - 1])) : (comment_end -= 1) {}
+        if (comment_end < 2 or !std.mem.eql(u8, src[comment_end - 2 .. comment_end], "*/")) return null;
+
+        var close_pos = end;
+        while (close_pos < src.len and std.ascii.isWhitespace(src[close_pos])) : (close_pos += 1) {}
+        if (close_pos >= src.len or src[close_pos] != ')') return null;
+        const matching_close = sourceMatchingParen(src, open_pos) orelse return null;
+        if (matching_close != close_pos) return null;
+
+        const body_end = comment_end - 2;
+        const comment_start = std.mem.lastIndexOf(u8, src[0..body_end], "/**") orelse return null;
+        return .{ .start = comment_start, .end = close_pos + 1, .body = src[comment_start + 3 .. body_end] };
+    }
+
+    /// The type a cast gives the expression inside it, or the part of that
+    /// type which a property or element of the cast literal is read against:
+    /// `{ run: x => x.length } as { run(x: string): number }`.
+    fn castContextForExpression(self: *Checker, node: NodeId) CheckError!?TypeId {
+        if (try self.jsDocCastContext(node)) |cast_t| return cast_t;
+        const parent = self.hir.parentOf(node);
+        if (parent == hir_mod.none_node_id) return null;
+        switch (self.hir.kindOf(parent)) {
+            .as_expr, .type_assertion => {
+                const assertion = hir_mod.asExpressionOf(self.hir, parent);
+                if (assertion.expr != node or assertion.type_node == hir_mod.none_node_id or self.isAsConstMarker(assertion.type_node)) return null;
+                const target_t = try self.lowererLowerWithTypeParams(assertion.type_node);
+                return if (self.typeIsAnyLike(target_t)) null else target_t;
+            },
+            .conditional => {
+                const conditional = hir_mod.conditionalOf(self.hir, parent);
+                if (conditional.then_branch != node and conditional.else_branch != node) return null;
+                return try self.castContextForExpression(parent);
+            },
+            .object_property => {
+                const property = hir_mod.objectPropertyOf(self.hir, parent);
+                if (property.value != node or property.is_computed) return null;
+                const object_node = self.hir.parentOf(parent);
+                if (object_node == hir_mod.none_node_id or self.hir.kindOf(object_node) != .object_literal) return null;
+                const object_t = (try self.castContextForExpression(object_node)) orelse return null;
+                const name = self.propertyNameFromKeyNode(property.key) orelse return null;
+                return try self.contextualObjectLiteralMemberTarget(object_t, name);
+            },
+            .array_literal => {
+                const array_t = (try self.castContextForExpression(parent)) orelse return null;
+                const element_t = try self.contextualArrayElementType(array_t);
+                return if (element_t == types.Primitive.none) null else element_t;
+            },
+            else => return null,
+        }
+    }
+
+    fn castContextualSignature(self: *Checker, node: NodeId) CheckError!?TypeId {
+        const cast_t = (try self.castContextForExpression(node)) orelse return null;
+        if (self.typeIsBuiltinFunctionObject(cast_t) or self.callableSignatureCount(cast_t) != 1) return null;
+        return self.firstSignatureType(cast_t);
+    }
+
+    /// The type of a JSDoc cast written directly around `node`:
+    /// `/** @type {(x: string) => void} */(x => x.length)`.
+    fn jsDocCastContext(self: *Checker, node: NodeId) CheckError!?TypeId {
+        if (!self.sourceHasCheckJsDirective()) return null;
+        if (self.source_has_virtual_sections and !self.virtualSectionIsJsLike(node)) return null;
+        const src = self.source orelse return null;
+        const span = self.hir.spanOf(node);
+        if (span.start < span.end and span.end <= src.len) {
+            if (jsDocCastWrapper(src, span.start, span.end)) |wrapper| {
+                const tags = ts_parser.jsdoc.parse(self.gpa, wrapper.body) catch return null;
+                defer self.gpa.free(tags);
+                for (tags) |tag| {
+                    if (tag.kind != .type_tag or tag.type_text.len == 0) continue;
+                    const type_text = jsDocTrimOuterParens(std.mem.trim(u8, tag.type_text, " \t\r\n"));
+                    if (std.mem.eql(u8, type_text, "const") or jsDocTypeTextIsPredicate(type_text)) return null;
+                    // The cast itself reports what is wrong with its type.
+                    const reported = self.diagnostics.items.len;
+                    defer self.diagnostics.shrinkRetainingCapacity(reported);
+                    const cast_t = (try self.jsDocTypeTextToTypeAt(src, tag.type_text, node)) orelse return null;
+                    return if (self.typeIsAnyLike(cast_t)) null else cast_t;
+                }
+            }
+        }
+        return null;
     }
 
     fn inlineJsDocCastTypeForMemberReceiver(
@@ -114612,6 +114695,7 @@ pub const Checker = struct {
             if (jsDocHasTemplateTypeTagCombination(tags)) return null;
         }
         if (try self.jsDocSatisfiesContextualSignatureForFunction(node)) |sig| return sig;
+        if (try self.castContextualSignature(node)) |sig| return sig;
         const jsdoc_node = blk: {
             const parent = self.hir.parentOf(node);
             if (parent == hir_mod.none_node_id) break :blk node;
@@ -340958,6 +341042,19 @@ test "checker: an interface merged with a class decides how many type arguments 
         \\interface Part<P = {}, S = {}, SS = any> extends Life<P, S, SS> { } declare class Part<P, S> { props: P; state: S }
         \\declare class Pure<P = {}, S = {}, SS = any> extends Part<P, S, SS> { } declare const part: Part<{}, {}, 1>;
         \\declare const wrong: Part<{}, {}, 1, 2>;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 4);
+}
+
+test "checker: a type assertion gives nested callbacks their parameter types" {
+    const b = try newBoundSetup(
+        \\interface B { doer: (x: string) => void } declare const flag: boolean;
+        \\const a = { doer: q => q.length } as B; const c = <B>{ doer: q => q.length }; const d = [q => q.length] as ((x: string) => void)[];
+        \\const e = { b: { doer: q => q.length } } as { b: B }; const f = { doer(q) { q.length; } } as B; const g = { doer: flag ? q => q.length : r => r.length } as B;
+        \\const wrong = { doer: q => q.nope } as B;
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
