@@ -103735,9 +103735,29 @@ pub const Checker = struct {
                 }) orelse return null;
                 if (self.declarationVisibleAt(decl, node)) return decl;
             },
+            .for_of_stmt, .for_in_stmt => return self.loopVariableBinding(hir_mod.forInOf(self.hir, scope_node).target, node, name),
+            .for_stmt => return self.loopVariableBinding(hir_mod.forStmtOf(self.hir, scope_node).init, node, name),
             else => {},
         }
         return null;
+    }
+
+    /// The `k` of `for (const k of keys)`, where `node` reads it.
+    fn loopVariableBinding(self: *Checker, declaration: NodeId, node: NodeId, name: hir_mod.StringId) ?NodeId {
+        if (declaration == hir_mod.none_node_id) return null;
+        switch (self.hir.kindOf(declaration)) {
+            .const_decl, .let_decl => {},
+            // `for (let i = 0, n = 1; …)`.
+            .block_stmt => {
+                for (hir_mod.blockStmts(self.hir, declaration)) |statement| {
+                    if (self.loopVariableBinding(statement, node, name)) |found| return found;
+                }
+                return null;
+            },
+            else => return null,
+        }
+        if (!self.bindingPatternDeclaresName(hir_mod.varDeclOf(self.hir, declaration).name, name)) return null;
+        return if (self.declarationVisibleAt(declaration, node)) declaration else null;
     }
 
     fn nearestScopedValueBinding(self: *Checker, node: NodeId, name: hir_mod.StringId) ?NodeId {
@@ -340571,5 +340591,18 @@ test "checker: a callback parameter that accepts void may be left out by its cal
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a function made in a loop sees the loop variable narrowed" {
+    const b = try newBoundSetup(
+        \\const pick = function <T>(ks: (keyof T | ((x: T) => unknown))[]) { const out: ((x: T) => unknown)[] = []; for (const k of ks) { const f = typeof k === "function" ? k : (x: T) => x[k]; out.push(f); } return out; }; declare const fs: (string | (() => number))[];
+        \\for (const k of fs) { const g = typeof k === "function" ? k : () => k.zip; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
