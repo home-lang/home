@@ -38,6 +38,26 @@ globalThis.__home_tool_init_ws = function(deps) {
       return u;
     }
 
+    const WS_DEFLATE_TAIL = Buffer.from([0x00, 0x00, 0xff, 0xff]);
+    function wsDeflatePayload(buf) {
+      const zm = builtins['node:zlib'] || builtins.zlib;
+      if (!zm || typeof zm.deflateRawSync !== 'function') return null;
+      const out = Buffer.from(zm.deflateRawSync(buf));
+      if (out.byteLength >= 4 && out[out.byteLength - 4] === 0 && out[out.byteLength - 3] === 0 && out[out.byteLength - 2] === 0xff && out[out.byteLength - 1] === 0xff) {
+        return out.subarray(0, out.byteLength - 4);
+      }
+      return out;
+    }
+    function wsInflatePayload(buf) {
+      const zm = builtins['node:zlib'] || builtins.zlib;
+      if (!zm || typeof zm.inflateRawSync !== 'function') return buf;
+      try {
+        return Buffer.from(zm.inflateRawSync(Buffer.concat([buf, WS_DEFLATE_TAIL])));
+      } catch {
+        return Buffer.from(zm.inflateRawSync(buf));
+      }
+    }
+
     function protocolList(input) {
       const list = input === undefined || input === null ? [] : Array.isArray(input) ? input.map(String) : [String(input)];
       const seen = new Set();
@@ -163,7 +183,7 @@ globalThis.__home_tool_init_ws = function(deps) {
           if (state.ending) return;
           const lines = [`GET ${(u.pathname || '/') + (u.search || '')} HTTP/1.1`];
           if (!headers.has('host')) lines.push(`Host: ${u.host}`);
-          lines.push('Upgrade: websocket', 'Connection: Upgrade', `Sec-WebSocket-Key: ${key}`, 'Sec-WebSocket-Version: 13');
+          lines.push('Upgrade: websocket', 'Connection: Upgrade', `Sec-WebSocket-Key: ${key}`, 'Sec-WebSocket-Version: 13', 'Sec-WebSocket-Extensions: permessage-deflate');
           if (protocols.length > 0) lines.push(`Sec-WebSocket-Protocol: ${protocols.join(', ')}`);
           if ((u.username || u.password) && !headers.has('authorization')) {
             lines.push(`Authorization: Basic ${Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString('base64')}`);
@@ -179,6 +199,7 @@ globalThis.__home_tool_init_ws = function(deps) {
 
         let fragOpcode = 0;
         let fragChunks = [];
+        let fragCompressed = false;
         const expectedAccept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
 
         sock.on('data', (chunk) => {
@@ -225,6 +246,7 @@ globalThis.__home_tool_init_ws = function(deps) {
           while (!state.ending && rxLen >= 2) {
             const b0 = peekRxByte(0), b1 = peekRxByte(1);
             const fin = (b0 & 0x80) !== 0;
+            const rsv1 = (b0 & 0x40) !== 0;
             const opcode = b0 & 0x0f;
             const masked = (b1 & 0x80) !== 0;
             let len = b1 & 0x7f;
@@ -271,17 +293,24 @@ globalThis.__home_tool_init_ws = function(deps) {
             } else if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
               let finalOpcode = opcode;
               let finalPayload = payload;
+              let isCompressed = rsv1;
               if (opcode !== 0x0 && !fin) {
                 fragOpcode = opcode;
                 fragChunks = [payload];
+                fragCompressed = rsv1;
                 continue;
               } else if (opcode === 0x0) {
                 fragChunks.push(payload);
                 if (!fin) continue;
                 finalOpcode = fragOpcode || 0x2;
                 finalPayload = Buffer.concat(fragChunks);
+                isCompressed = fragCompressed;
                 fragOpcode = 0;
                 fragChunks = [];
+                fragCompressed = false;
+              }
+              if (isCompressed && state.extensions.toLowerCase().includes('permessage-deflate')) {
+                try { finalPayload = wsInflatePayload(finalPayload); } catch {}
               }
               enqueue(() => {
                 if (state.readyState !== 1) return;
@@ -452,16 +481,17 @@ globalThis.__home_tool_init_ws = function(deps) {
       500: 'Internal Server Error', 502: 'Bad Gateway', 503: 'Service Unavailable',
     };
 
-    function encodeServerWsFrame(opcode, payloadBuf) {
+    function encodeServerWsFrame(opcode, payloadBuf, rsv1 = false) {
       const len = payloadBuf.byteLength;
+      const b0 = (rsv1 ? 0xc0 : 0x80) | opcode;
       let header;
       if (len < 126) {
-        header = Buffer.from([0x80 | opcode, len]);
+        header = Buffer.from([b0, len]);
       } else if (len < 65536) {
-        header = Buffer.from([0x80 | opcode, 126, (len >> 8) & 0xff, len & 0xff]);
+        header = Buffer.from([b0, 126, (len >> 8) & 0xff, len & 0xff]);
       } else {
         header = Buffer.alloc(10);
-        header[0] = 0x80 | opcode;
+        header[0] = b0;
         header[1] = 127;
         header.writeBigUInt64BE(BigInt(len), 2);
       }
@@ -531,12 +561,17 @@ globalThis.__home_tool_init_ws = function(deps) {
         const sock = taken.socket;
 
         const accept = cryptoMod.createHash('sha1').update(key.trim() + WS_GUID).digest('base64');
+        const clientExt = String(header('sec-websocket-extensions') || '').toLowerCase();
+        const deflateEnabled = Boolean(handler.perMessageDeflate) && clientExt.includes('permessage-deflate');
         const lines = [
           'HTTP/1.1 101 Switching Protocols',
           'Upgrade: websocket',
           'Connection: Upgrade',
           `Sec-WebSocket-Accept: ${accept}`,
         ];
+        if (deflateEnabled) {
+          lines.push('Sec-WebSocket-Extensions: permessage-deflate');
+        }
         const extra = options && options.headers;
         if (extra && typeof extra.forEach === 'function') extra.forEach((v, k) => lines.push(`${k}: ${v}`));
         else if (extra && typeof extra === 'object') {
@@ -559,6 +594,7 @@ globalThis.__home_tool_init_ws = function(deps) {
         let buf = Buffer.from(taken.rest);
         let fragOpcode = 0;
         let fragChunks = [];
+        let fragCompressed = false;
 
         const finishClose = (code, reason) => {
           if (closed) return;
@@ -577,12 +613,20 @@ globalThis.__home_tool_init_ws = function(deps) {
         };
         // As in Bun: the size when it went out, -1 when it is waiting for the
         // reader, and 0 when it was dropped.
-        const sendFrame = (opcode, payload) => {
+        const sendFrame = (opcode, payload, compress = false) => {
           if (closed || ws.readyState !== 1 || sock.destroyed) return 0;
           const limit = handler.backpressureLimit === undefined ? 16 * 1024 * 1024 : Number(handler.backpressureLimit);
           if (sock.writableLength > limit) return 0;
-          sock.write(encodeServerWsFrame(opcode, payload));
-          if (sock.writableLength === 0) return payload.byteLength;
+          let wirePayload = payload;
+          let rsv1 = false;
+          if (deflateEnabled && compress === true && (opcode === 0x1 || opcode === 0x2) && payload.byteLength > 0) {
+            try {
+              const def = wsDeflatePayload(payload);
+              if (def) { wirePayload = def; rsv1 = true; }
+            } catch {}
+          }
+          sock.write(encodeServerWsFrame(opcode, wirePayload, rsv1));
+          if (sock.writableLength === 0) return wirePayload.byteLength;
           blocked = true;
           return -1;
         };
@@ -593,9 +637,9 @@ globalThis.__home_tool_init_ws = function(deps) {
           binaryType: 'nodebuffer',
           remoteAddress: sock.remoteAddress || '127.0.0.1',
           get subscriptions() { return Array.from(joined); },
-          send(data) { return sendFrame(isBinary(data) ? 0x2 : 0x1, bytesOf(data)); },
-          sendText(text) { return sendFrame(0x1, bytesOf(String(text))); },
-          sendBinary(bytes) { return sendFrame(0x2, bytesOf(bytes)); },
+          send(data, compress) { return sendFrame(isBinary(data) ? 0x2 : 0x1, bytesOf(data), compress); },
+          sendText(text, compress) { return sendFrame(0x1, bytesOf(String(text)), compress); },
+          sendBinary(bytes, compress) { return sendFrame(0x2, bytesOf(bytes), compress); },
           ping(data) { return sendFrame(0x9, data === undefined ? Buffer.alloc(0) : bytesOf(data)); },
           pong(data) { return sendFrame(0xA, data === undefined ? Buffer.alloc(0) : bytesOf(data)); },
           getBufferedAmount() { return sock.writableLength; },
@@ -641,6 +685,7 @@ globalThis.__home_tool_init_ws = function(deps) {
         function readFrames() {
           while (!closed && buf.byteLength >= 2) {
             const fin = (buf[0] & 0x80) !== 0;
+            const rsv1 = (buf[0] & 0x40) !== 0;
             const opcode = buf[0] & 0x0f;
             const masked = (buf[1] & 0x80) !== 0;
             let len = buf[1] & 0x7f;
@@ -680,11 +725,17 @@ globalThis.__home_tool_init_ws = function(deps) {
               if (opcode !== 0x0) {
                 fragOpcode = opcode;
                 fragChunks = [];
+                fragCompressed = rsv1;
               }
               fragChunks.push(payload);
               if (!fin) continue;
-              const whole = fragChunks.length === 1 ? payload : Buffer.concat(fragChunks);
+              let whole = fragChunks.length === 1 ? payload : Buffer.concat(fragChunks);
+              const isCompressed = fragCompressed;
               fragChunks = [];
+              fragCompressed = false;
+              if (isCompressed && deflateEnabled) {
+                try { whole = wsInflatePayload(whole); } catch {}
+              }
               call('message', ws, fragOpcode === 0x1 ? whole.toString('utf8') : typed(whole));
               // Bun runs the promise jobs of one message before the next one.
               if (!closed && buf.byteLength >= 2) {

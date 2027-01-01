@@ -3939,6 +3939,23 @@ globalThis.__home_tool_install_net_dgram = function(builtins, isAppMode) {
         getSession() {
           return typeof netSock.getSession === 'function' ? netSock.getSession() : (netSock._session || null);
         },
+        getPeerX509Certificate() {
+          if (typeof netSock.getPeerX509Certificate === 'function') return netSock.getPeerX509Certificate();
+          return undefined;
+        },
+        getX509Certificate() {
+          if (typeof netSock.getX509Certificate === 'function') return netSock.getX509Certificate();
+          if (typeof netSock.getCertificate === 'function') {
+            const c = netSock.getCertificate();
+            if (c && c.raw) {
+              const cr = builtins['node:crypto'] || builtins.crypto;
+              if (cr && typeof cr.X509Certificate === 'function') return new cr.X509Certificate(c.raw);
+            }
+          }
+          return undefined;
+        },
+        [Symbol.dispose]() { this.end(); },
+        async [Symbol.asyncDispose]() { this.end(); },
         write(chunk, offset, length) {
           let buf = toBytes(chunk);
           if (typeof offset === 'number') {

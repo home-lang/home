@@ -916,8 +916,45 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       if (compress === 'gzip' || (compress && typeof compress === 'object')) {
         if (!(raw.byteLength >= 2 && raw[0] === 0x1f && raw[1] === 0x8b)) {
           const reqLevel = this._options.level;
-          const gzOpts = reqLevel !== undefined ? { level: Math.min(9, Math.max(1, reqLevel)) } : undefined;
-          raw = new Uint8Array(gzOpts && typeof bunApi.gzipSync === 'function' ? bunApi.gzipSync(raw, gzOpts) : zlibApi.gzipSync(raw));
+          if (reqLevel === 1) {
+            const crcVal = (zlibApi && typeof zlibApi.crc32 === 'function') ? (zlibApi.crc32(raw) >>> 0) : (() => {
+              let c = 0xffffffff;
+              for (let i = 0; i < raw.byteLength; i++) {
+                c ^= raw[i];
+                for (let b = 0; b < 8; b++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+              }
+              return (c ^ 0xffffffff) >>> 0;
+            })();
+            const maxBlk = 65535;
+            const nBlks = Math.max(1, Math.ceil(raw.byteLength / maxBlk));
+            const out = new Uint8Array(10 + raw.byteLength + nBlks * 5 + 8);
+            out.set([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xff], 0);
+            let op = 10;
+            let ip = 0;
+            for (let bi = 0; bi < nBlks; bi++) {
+              const blen = Math.min(maxBlk, raw.byteLength - ip);
+              const isLast = (bi === nBlks - 1) ? 1 : 0;
+              out[op++] = isLast;
+              out[op++] = blen & 0xff;
+              out[op++] = (blen >>> 8) & 0xff;
+              const nlen = (~blen) & 0xffff;
+              out[op++] = nlen & 0xff;
+              out[op++] = (nlen >>> 8) & 0xff;
+              if (blen > 0) { out.set(raw.subarray(ip, ip + blen), op); op += blen; ip += blen; }
+            }
+            out[op++] = crcVal & 0xff;
+            out[op++] = (crcVal >>> 8) & 0xff;
+            out[op++] = (crcVal >>> 16) & 0xff;
+            out[op++] = (crcVal >>> 24) & 0xff;
+            const isz = raw.byteLength >>> 0;
+            out[op++] = isz & 0xff;
+            out[op++] = (isz >>> 8) & 0xff;
+            out[op++] = (isz >>> 16) & 0xff;
+            out[op++] = (isz >>> 24) & 0xff;
+            raw = out;
+          } else {
+            raw = new Uint8Array(zlibApi.gzipSync(raw));
+          }
         }
       }
       return raw;
@@ -3556,7 +3593,11 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       if (!Number.isFinite(expiresIn) || expiresIn < 1 || expiresIn > 604800) {
         throw new S3Error('S3 presign expiresIn must be between 1 and 604800 seconds', 'ERR_S3_INVALID_EXPIRES');
       }
-      const targetUrl = this._resolveUrl(key, opts);
+      const presignQuery = {};
+      if (opts.requestPayer === true || (opts.requestPayer === undefined && this.requestPayer === true)) {
+        presignQuery['x-amz-request-payer'] = 'requester';
+      }
+      const targetUrl = this._resolveUrl(key, opts, Object.keys(presignQuery).length > 0 ? presignQuery : null);
       return signAwsV4({
         method,
         url: targetUrl,

@@ -9,6 +9,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     name: '',
     tests: [],
     suites: [],
+    items: [],
     beforeAll: [],
     afterAll: [],
     beforeEach: [],
@@ -57,6 +58,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     };
     if (entry.only) hasOnly = true;
     currentSuite.tests.push(entry);
+    currentSuite.items.push({ kind: 'test', entry });
   }
 
   function makeEach(registerFn) {
@@ -151,6 +153,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         name: String(name),
         tests: [],
         suites: [],
+        items: [],
         beforeAll: [],
         afterAll: [],
         beforeEach: [],
@@ -161,6 +164,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       };
       if (suite.only) hasOnly = true;
       currentSuite.suites.push(suite);
+      currentSuite.items.push({ kind: 'suite', suite });
       if (base.todo) return;
       const prev = currentSuite;
       currentSuite = suite;
@@ -1313,39 +1317,46 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       const isTestConcurrent = (t) => canRunConcurrently && (t.concurrent !== undefined ? t.concurrent : effectiveConcurrent);
 
       try {
-        let ti = 0;
-        while (ti < suite.tests.length) {
-          const t = suite.tests[ti];
+        const items = suite.items;
+        let ii = 0;
+        while (ii < items.length) {
           if (stats.bailed) break;
+          const node = items[ii];
+          if (node.kind === 'suite') {
+            ii++;
+            await runSuite(node.suite, fullPrefix, fullSnapPrefix, myBeforeEach, myAfterEach, effectiveOnly, effectiveSkip, effectiveConcurrent);
+            continue;
+          }
+          const t = node.entry;
           const label = fullPrefix ? `${fullPrefix} > ${t.name}` : t.name;
           if (nameRegex && !nameRegex.test(label)) {
             stats.filtered++;
-            ti++;
+            ii++;
             continue;
           }
           if (t.todo && !runTodo) {
             stats.todo++;
             stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'todo', durationMs: 0 });
-            ti++;
+            ii++;
             continue;
           }
           if (effectiveSkip || t.skip || (hasOnly && !effectiveOnly && !t.only)) {
             stats.skip++;
             stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'skip', durationMs: 0 });
-            ti++;
+            ii++;
             continue;
           }
           if (isTestConcurrent(t)) {
             const batch = [];
-            while (ti < suite.tests.length) {
-              const cand = suite.tests[ti];
+            while (ii < items.length && items[ii].kind === 'test') {
+              const cand = items[ii].entry;
               const candLabel = fullPrefix ? `${fullPrefix} > ${cand.name}` : cand.name;
-              if (nameRegex && !nameRegex.test(candLabel)) { stats.filtered++; ti++; continue; }
-              if (cand.todo && !runTodo) { stats.todo++; stats.cases.push({ classname: fullPrefix || 'root', name: cand.name, status: 'todo', durationMs: 0 }); ti++; continue; }
-              if (effectiveSkip || cand.skip || (hasOnly && !effectiveOnly && !cand.only)) { stats.skip++; stats.cases.push({ classname: fullPrefix || 'root', name: cand.name, status: 'skip', durationMs: 0 }); ti++; continue; }
+              if (nameRegex && !nameRegex.test(candLabel)) { stats.filtered++; ii++; continue; }
+              if (cand.todo && !runTodo) { stats.todo++; stats.cases.push({ classname: fullPrefix || 'root', name: cand.name, status: 'todo', durationMs: 0 }); ii++; continue; }
+              if (effectiveSkip || cand.skip || (hasOnly && !effectiveOnly && !cand.only)) { stats.skip++; stats.cases.push({ classname: fullPrefix || 'root', name: cand.name, status: 'skip', durationMs: 0 }); ii++; continue; }
               if (!isTestConcurrent(cand)) break;
               batch.push(cand);
-              ti++;
+              ii++;
             }
             const MAX_CONC = 6;
             let nextIdx = 0;
@@ -1362,13 +1373,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
             continue;
           }
           await runSingleTest(t);
-          ti++;
-        }
-
-        for (let ci = 0; ci < suite.suites.length; ci++) {
-          const child = suite.suites[ci];
-          if (stats.bailed) break;
-          await runSuite(child, fullPrefix, fullSnapPrefix, myBeforeEach, myAfterEach, effectiveOnly, effectiveSkip, effectiveConcurrent);
+          ii++;
         }
       } finally {
         if (!effectiveSkip) {

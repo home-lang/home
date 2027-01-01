@@ -15891,6 +15891,9 @@ globalThis.__home_tool_init_bun_jsc = function(ctx) {
         if (typeof val === 'string') return 24 + val.length * 2;
         if (ArrayBuffer.isView(val)) return 64 + val.byteLength;
         if (val instanceof ArrayBuffer) return 32 + val.byteLength;
+        if (val && typeof val === 'object' && typeof val.getEntries === 'function') {
+          try { return 64 + val.getEntries().length * 96; } catch {}
+        }
         return 64;
       },
       serialize(val) {

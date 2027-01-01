@@ -761,14 +761,32 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
               const dirName = (!isEval && pathModSab && typeof pathModSab.dirname === 'function') ? pathModSab.dirname(target) : '';
               // eslint-disable-next-line no-new-func
               const fn = new Function('require', 'process', '__filename', '__dirname', 'postMessage', rawCode);
+              let pendingInProc = pendingCopy.length;
+              const maybeFinishInProc = () => {
+                if (selfWorker._terminated || inSyncEval || pendingInProc > 0) return;
+                if (inProcPort.listenerCount('message') > 0) return;
+                setImmediate(() => {
+                  if (selfWorker._terminated || inSyncEval || pendingInProc > 0) return;
+                  if (inProcPort.listenerCount('message') > 0) return;
+                  selfWorker._terminated = true;
+                  selfWorker._exitCode = 0;
+                  selfWorker.threadId = -1;
+                  activeWorkers.delete(selfWorker);
+                  emitInWorkerCtx('exit', 0);
+                });
+              };
+              selfWorker._maybeFinishInProc = maybeFinishInProc;
               fn(scopedRequire, scopedProcess, isEval ? '[worker eval]' : target, dirName, inProcPort.postMessage.bind(inProcPort));
               inSyncEval = false;
               for (let i = 0; i < pendingCopy.length; i++) {
                 const msgItem = pendingCopy[i];
                 queueMicrotask(() => {
+                  pendingInProc--;
                   if (!selfWorker._terminated) inProcPort.emit('message', msgItem);
+                  maybeFinishInProc();
                 });
               }
+              maybeFinishInProc();
             } catch (err) {
               inSyncEval = false;
               if (err === kWorkerExit) return;
@@ -916,6 +934,7 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
           const port = this._inProcessPort;
           queueMicrotask(() => {
             if (!this._terminated) port.emit('message', cloned);
+            if (typeof this._maybeFinishInProc === 'function') this._maybeFinishInProc();
           });
         } else if (this._child && this._child.stdin && typeof this._child.stdin.write === 'function') {
           try {
