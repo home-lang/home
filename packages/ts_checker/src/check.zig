@@ -86929,6 +86929,13 @@ pub const Checker = struct {
         // TS2456. TypeScript does not add TS2314 for the same bare node.
         if (supplied == 0 and self.genericAliasReferenceIsDirectCircularBody(node, name)) return false;
         if (self.programGlobalAcceptsTypeArgCount(node, name, supplied)) return false;
+        // Another declaration that merges with this one can take more, and is
+        // then the one to count against.
+        if (supplied > 0) {
+            if (self.findVisibleNamedTypeDecl(node, name)) |decl| {
+                if (self.typeParamNodesForArgCount(decl, supplied).len > info.params.len) return false;
+            }
+        }
         if (self.genericAliasHasInvalidRangeTypeArgCount(info, supplied)) {
             try self.reportGenericTypeRequiresBetweenArgs(node, name, info);
             return true;
@@ -87055,6 +87062,37 @@ pub const Checker = struct {
             },
             else => &[_]NodeId{},
         };
+    }
+
+    /// The type parameters that a reference with `supplied` arguments counts
+    /// against. Merged declarations may differ in trailing parameters that
+    /// have defaults, and then the longest list counts:
+    /// `interface Component<P = {}, S = {}, SS = any>` with `class Component<P, S>`.
+    fn typeParamNodesForArgCount(self: *Checker, decl: NodeId, supplied: usize) []const NodeId {
+        const own = self.typeParamNodesOfDecl(decl);
+        if (own.len == 0 or !self.classExtendsHasInvalidBaseTypeArgCount(own, supplied)) return own;
+        const name = switch (self.hir.kindOf(decl)) {
+            .class_decl, .interface_decl => self.declarationName(decl) orelse return own,
+            else => return own,
+        };
+        const scope = self.nearestDeclarationScope(decl);
+        if (scope == hir_mod.none_node_id) return own;
+        const statements = switch (self.hir.kindOf(scope)) {
+            .block_stmt => hir_mod.blockStmts(self.hir, scope),
+            .namespace_decl, .module_decl => hir_mod.namespaceBody(self.hir, scope),
+            else => return own,
+        };
+        var longest = own;
+        for (statements) |statement| {
+            const other = self.unwrapExportDecl(statement);
+            if (other == hir_mod.none_node_id or other == decl) continue;
+            if (self.hir.kindOf(other) != .class_decl and self.hir.kindOf(other) != .interface_decl) continue;
+            if ((self.declarationName(other) orelse continue) != name) continue;
+            const params = self.typeParamNodesOfDecl(other);
+            if (params.len > longest.len or
+                (params.len == longest.len and self.declTypeParamsHaveRangeTypeArgCount(params))) longest = params;
+        }
+        return longest;
     }
 
     /// True when `name` matches a declaration type parameter or a conditional
@@ -87943,7 +87981,7 @@ pub const Checker = struct {
                 return;
             }
         }
-        const params = self.typeParamNodesOfDecl(decl);
+        const params = self.typeParamNodesForArgCount(decl, resolved.supplied);
         if (self.hir.kindOf(extends_expr) == .type_ref and
             resolved.supplied > 0 and
             self.classExtendsHasInvalidBaseTypeArgCount(params, resolved.supplied))
@@ -90780,7 +90818,7 @@ pub const Checker = struct {
                 }
                 if (!self.nameHasEnclosingTypeParameter(r.name, type_node)) {
                     if (self.findVisibleNamedTypeDecl(type_node, r.name)) |decl| {
-                        const params = self.typeParamNodesOfDecl(decl);
+                        const params = self.typeParamNodesForArgCount(decl, r.args_len);
                         if (self.declTypeParamsHaveInvalidRangeTypeArgCount(params, r.args_len)) {
                             try self.reportDeclGenericTypeRequiresBetweenArgs(type_node, r.name, params);
                         }
@@ -93421,7 +93459,7 @@ pub const Checker = struct {
         {
             try self.preRegisterClassInstanceShape(decl);
         }
-        const params = self.typeParamNodesOfDecl(decl);
+        const params = self.typeParamNodesForArgCount(decl, r.args_len);
         if (decl_kind == .interface_decl or
             (decl_kind == .type_alias_decl and
                 (self.local_alias_definitions.contains(decl) or self.generic_container_aliases_active.contains(decl))))
@@ -340859,4 +340897,17 @@ test "checker: an optional parameter in the type of a class field leaves the fie
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .strict_property_initialization = true, .no_implicit_any = true, .strict_function_types = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: an interface merged with a class decides how many type arguments fit" {
+    const b = try newBoundSetup(
+        \\interface Life<P, S, SS = any> { did?(p: P, s: S, ss?: SS): void }
+        \\interface Part<P = {}, S = {}, SS = any> extends Life<P, S, SS> { } declare class Part<P, S> { props: P; state: S }
+        \\declare class Pure<P = {}, S = {}, SS = any> extends Part<P, S, SS> { } declare const part: Part<{}, {}, 1>;
+        \\declare const wrong: Part<{}, {}, 1, 2>;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 4);
 }
