@@ -1,6 +1,6 @@
 // Actual system lookup only. Record queries, custom resolvers and sockets are
 // separate host contracts and are deliberately not advertised here.
-globalThis.__home_tool_dns_factory = function(nativeLookup, schedule, isIP) {
+globalThis.__home_tool_dns_factory = function(nativeLookup, schedule, isIP, background) {
   'use strict';
   const NativePromise = Promise, parse = JSON.parse, apply = Reflect.apply;
   const charCode = String.prototype.charCodeAt, indexOf = String.prototype.indexOf;
@@ -34,11 +34,8 @@ globalThis.__home_tool_dns_factory = function(nativeLookup, schedule, isIP) {
       if (!hostname) { reject(error(TypeError, 'ERR_INVALID_ARG_VALUE', 'hostname must be a non-empty string')); return; }
       const matched = isIP(hostname);
       if (matched) { const record = { address: hostname, family: matched }; resolve(all ? [record] : record); return; }
-      // A real referenced owner task retains the promise and async context.
-      // libc may block this task; this adapter does not claim a libuv pool.
-      schedule(function() {
+      function finish(raw) {
         try {
-          const raw = nativeLookup(hostname, family, hints);
           if (typeof raw !== 'string') throw error(Error, 'ERR_HOME_DNS_HOST', 'Native lookup did not return an owned result');
           const answer = parse(raw);
           if (answer.host_error) unsupported(`Home system lookup: ${answer.host_error}`);
@@ -57,7 +54,12 @@ globalThis.__home_tool_dns_factory = function(nativeLookup, schedule, isIP) {
           }
           resolve(all ? records : records[0]);
         } catch (e) { reject(e); }
-      }, 0);
+      }
+      const inBackground = background && background();
+      if (inBackground && inBackground(hostname, family, hints, finish)) return;
+      // A real referenced owner task retains the promise and async context.
+      // Without a host that runs threads, libc may block this task.
+      schedule(function() { finish(nativeLookup(hostname, family, hints)); }, 0);
     });
   }
   return { lookup };

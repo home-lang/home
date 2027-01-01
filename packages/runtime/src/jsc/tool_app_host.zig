@@ -24,6 +24,7 @@ const types = @import("opaques.zig");
 const callback = @import("callback.zig");
 const evaluate = @import("evaluate.zig");
 const buffer_native = @import("tool_buffer_native.zig");
+const dns = @import("tool_dns.zig");
 const timers_mod = @import("tool_timers.zig");
 const tool_sockets = @import("tool_sockets.zig");
 const tls_serve = @import("tool_tls_serve.zig");
@@ -1584,6 +1585,8 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_iconv_decode", iconvDecodeNative);
 
         // Zero-copy filesystem & OS primitives
+        callback.registerCallback(self.ctx, global, "__home_app_dns_start", dnsStartNative);
+        callback.registerCallback(self.ctx, global, "__home_app_dns_take", dnsTakeNative);
         callback.registerCallback(self.ctx, global, "__home_app_fs_read_into", fsReadIntoNative);
         callback.registerCallback(self.ctx, global, "__home_app_fs_read_text", fsReadTextNative);
         callback.registerCallback(self.ctx, global, "__home_app_fs_write_from", fsWriteFromNative);
@@ -4020,6 +4023,18 @@ fn fsReadIntoNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         total += @intCast(n);
     }
     return api.JSValueMakeNumber(cx, @floatFromInt(total));
+}
+
+/// Args: (hostname, family, flags). Starts a name lookup on another thread.
+fn dnsStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    return dns.start(ctx orelse return null, argc, argv, wakeEventLoop);
+}
+
+/// Args: (id). What that lookup found, or undefined while it is still running.
+fn dnsTakeNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 1) return api.JSValueMakeNull(cx);
+    return dns.take(cx, @intFromFloat(@max(0, api.JSValueToNumber(cx, argv[0], null))));
 }
 
 /// The size of a regular file. Null for anything else, and for a file

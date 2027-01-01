@@ -1920,6 +1920,11 @@ pub fn build(b: *std.Build) void {
             run_read_text.addArgs(&.{ "run", "packages/runtime/test/tool_modules/read_text.mjs" });
             run_read_text.expectStdOutEqual("OK files read as text\n");
             home_runtime_smoke_step.dependOn(&run_read_text.step);
+
+            const run_background_lookup = b.addRunArtifact(exe);
+            run_background_lookup.addArgs(&.{ "run", "packages/runtime/test/tool_modules/background_lookup.mjs" });
+            run_background_lookup.expectStdOutEqual("OK names looked up in the background\n");
+            home_runtime_smoke_step.dependOn(&run_background_lookup.step);
         }
         const run_home_tool_exports = b.addRunArtifact(exe);
         run_home_tool_exports.setCwd(b.path("packages/runtime/test/tool_modules/package_exports"));
