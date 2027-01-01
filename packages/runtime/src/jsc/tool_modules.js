@@ -576,7 +576,10 @@
     }
     return out;
   }
+  // Every character encodeFileURLSegment leaves alone, and the slash between segments.
+  const plainFilePath = /^[!$&-;=@-Z_a-z]*$/;
   function fileURL(path) {
+    if (!isWindows && plainFilePath.test(path)) return `file://${path}`;
     if (isWindows) {
       // `C:\dir\a.ts` is `file:///C:/dir/a.ts`; `\\host\share` is `file://host/share`.
       const parts = path.replace(/\\/g, '/').split('/');
