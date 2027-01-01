@@ -287,6 +287,8 @@
   };
   const nativeFs = globalThis.__home_tool_fs_operation;
   delete globalThis.__home_tool_fs_operation;
+  const nativeStat = globalThis.__home_tool_fs_stat;
+  delete globalThis.__home_tool_fs_stat;
   const nativeFd = globalThis.__home_tool_fd_operation;
   delete globalThis.__home_tool_fd_operation;
   const fsIsView = ArrayBuffer.isView.bind(ArrayBuffer);
@@ -329,18 +331,19 @@
     path = filePath(path);
     const result = nativeFs(operation, path, recursive, force, mode);
     if (result === null) throw new Error('Native filesystem operation failed');
-    if (result.error) {
-      const desc = FS_ERRNO_DESC[result.error];
-      const prefix = desc ? `${result.error}: ${desc}, ` : `${result.error}: `;
-      const syscallName = result.syscall || operation;
-      const error = new Error(`${prefix}${syscallName} '${path}'${result.detail ? ` (${result.detail})` : ''}`);
-      error.code = result.error;
-      error.syscall = syscallName;
-      if (result.errno !== undefined) error.errno = result.errno;
-      error.path = path;
-      throw error;
-    }
+    if (result.error) throw fsOperationError(result, operation, path);
     return result;
+  }
+  function fsOperationError(result, operation, path) {
+    const desc = FS_ERRNO_DESC[result.error];
+    const prefix = desc ? `${result.error}: ${desc}, ` : `${result.error}: `;
+    const syscallName = result.syscall || operation;
+    const error = new Error(`${prefix}${syscallName} '${path}'${result.detail ? ` (${result.detail})` : ''}`);
+    error.code = result.error;
+    error.syscall = syscallName;
+    if (result.errno !== undefined) error.errno = result.errno;
+    error.path = path;
+    return error;
   }
   // https://nodejs.org/api/process.html#processchdirdirectory
   // Available only in this owner-thread repository tool, with real OS state.
@@ -737,7 +740,11 @@
   fs.X_OK = 1;
 
   const STAT_RAW_NS_SYM = Symbol.for('home.fs.statRawNs');
+  // Seconds and nanoseconds of each time, for whoever asks for more than milliseconds.
+  const STAT_TIMES_SYM = Symbol('home.fs.statTimes');
   function statReadNs(obj, field, msField) {
+    const times = obj && obj[STAT_TIMES_SYM];
+    if (times) return BigInt(times[field * 2]) * 1000000000n + BigInt(times[field * 2 + 1]);
     const raw = obj && obj[STAT_RAW_NS_SYM];
     if (raw && raw[field] !== undefined) {
       return typeof raw[field] === 'bigint' ? raw[field] : BigInt(raw[field]);
@@ -775,6 +782,18 @@
         return undefined;
       },
     });
+  }
+  // What the last stat call wrote: the fields below, then the times in the order
+  // of access, modification, change and birth. Read before anything else can run.
+  const statFields = new Float64Array(17);
+  function statMs(at) { return statFields[at] * 1000 + statFields[at + 1] / 1000000; }
+  function readStats() {
+    const f = statFields;
+    const stats = new Stats(f[0], f[1], f[2], f[3], f[4], 0, f[5], f[6], f[7], f[8], statMs(9), statMs(11), statMs(13), statMs(15));
+    Object.defineProperty(stats, STAT_TIMES_SYM, {
+      value: [f[9], f[10], f[11], f[12], f[13], f[14], f[15], f[16]], enumerable: false, configurable: true, writable: true,
+    });
+    return stats;
   }
   function statResult(result, asBigInt) {
     const rawA = result._atimeNs;
@@ -816,10 +835,7 @@
       if (rawA !== undefined || rawM !== undefined) {
         result[STAT_RAW_NS_SYM] = [rawA, rawM, rawC, rawB];
       }
-      result.mtime = new Date(Math.trunc(result.mtimeMs || 0));
-      result.ctime = new Date(Math.trunc(result.ctimeMs || 0));
-      result.atime = new Date(Math.trunc(result.atimeMs || 0));
-      result.birthtime = new Date(Math.trunc(result.birthtimeMs || 0));
+      // The dates are made when they are read: see Stats.prototype.
     }
     return result;
   }
@@ -1036,13 +1052,22 @@
     options = fsOptions(options, ['bigint', 'throwIfNoEntry']);
     const asBigInt = booleanFsOption(options, 'bigint');
     booleanFsOption(options, 'throwIfNoEntry');
-    try { return statResult(fsOperation(operation, path, false, false), asBigInt); }
-    catch (error) {
-      // Node statSync suppresses ENOTDIR as well as ENOENT when requested;
-      // lstatSync preserves ENOTDIR. Never hide permissions, loops or refusals.
-      if (options.throwIfNoEntry === false && (error.code === 'ENOENT' || (operation === 'stat' && error.code === 'ENOTDIR'))) return undefined;
-      throw error;
-    }
+    path = filePath(path);
+    const failed = nativeStat(path, operation === 'lstat', statFields);
+    if (failed === undefined) return asBigInt ? statResult(bigStatSource(), true) : readStats();
+    if (failed === null) throw new Error('Native filesystem operation failed');
+    // Node statSync suppresses ENOTDIR as well as ENOENT when requested;
+    // lstatSync preserves ENOTDIR. Never hide permissions, loops or refusals.
+    if (options.throwIfNoEntry === false && (failed.error === 'ENOENT' || (operation === 'stat' && failed.error === 'ENOTDIR'))) return undefined;
+    throw fsOperationError(failed, operation, path);
+  }
+  function bigStatSource() {
+    const stats = readStats();
+    stats._atimeNs = String(statReadNs(stats, 0));
+    stats._mtimeNs = String(statReadNs(stats, 1));
+    stats._ctimeNs = String(statReadNs(stats, 2));
+    stats._birthtimeNs = String(statReadNs(stats, 3));
+    return stats;
   }
   fs.statSync = function(path, options) { return syncStat('stat', path, options); };
   fs.lstatSync = function(path, options) { return syncStat('lstat', path, options); };
@@ -1289,7 +1314,7 @@
     },
     stat: async function(path, options) {
       fsOptions(options, []);
-      return statResult(fsOperation('stat', path, false, false));
+      return syncStat('stat', path);
     },
   };
   fs.promises = fsPromises;
