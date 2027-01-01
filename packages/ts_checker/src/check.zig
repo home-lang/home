@@ -50601,6 +50601,7 @@ pub const Checker = struct {
         try self.reportCircularClassFieldInitializers(members, &temporaries.instance_field_initializers, &temporaries.static_field_initializers);
 
         var open_definition: TypeId = types.Primitive.none;
+        var unfinished_instance_t: TypeId = types.Primitive.none;
         if (class_name_scope) {
             const cid = hir_mod.identifierOf(self.hir, c.name);
             const partial_instance_t = self.interner.internObjectTypeWithIndexAndSymbol(
@@ -50615,6 +50616,7 @@ pub const Checker = struct {
                 static_number_idx,
                 static_symbol_idx,
             ) catch return error.OutOfMemory;
+            unfinished_instance_t = partial_instance_t;
             try self.class_name_by_instance.put(self.gpa, partial_instance_t, cid.name);
             try self.class_instance_types.put(self.gpa, cid.name, partial_instance_t);
             try self.class_name_by_static.put(self.gpa, partial_static_t, cid.name);
@@ -52660,6 +52662,11 @@ pub const Checker = struct {
             }
             try self.putTypeName(cid.name, final_instance_t);
             try self.class_instance_types.put(self.gpa, cid.name, final_instance_t);
+            // `static create(): C` was read while the members of `C` were
+            // still `any`. A generic class refers to itself by definition.
+            if (unfinished_instance_t != types.Primitive.none and class_param_ids.items.len == 0) {
+                try self.recursive_interface_targets.put(self.gpa, unfinished_instance_t, final_instance_t);
+            }
             if (class_param_ids.items.len > 0) {
                 // Class parameters use the completed instance shape for the
                 // same variance inference already applied to interfaces and
@@ -139288,7 +139295,7 @@ pub const Checker = struct {
                         obj_t = self.subtractNullUndefined(obj_t) catch obj_t;
                     }
                 } else if (member_is_optional_chain) {
-                    obj_t = self.subtractNullUndefined(obj_t) catch obj_t;
+                    obj_t = self.resolvedRecursiveInterfaceType(self.subtractNullUndefined(obj_t) catch obj_t);
                 }
                 if (obj_t == types.Primitive.unknown and self.hir.kindOf(m.object) == .identifier) {
                     if (try self.pendingAnnotatedIdentifierType(m.object)) |annotated_t| {
@@ -340770,5 +340777,18 @@ test "checker: a returned function is checked by its own body" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a class that refers to itself keeps the types of its members" {
+    const b = try newBoundSetup(
+        \\class P { static inst?: P; static of(n: number): P { return new P(n); } static async load(): Promise<P> { return P.of(1); } next: P | null = null; count = 1; constructor(public n: number) {} name(): string { return ""; } clone(): P { return this; } kids(): P[] { return []; } } P.of(1).clone().name().trim(); P.of(1).next?.next?.count.toFixed(); P.of(1).kids().map(k => k.name().trim());
+        \\P.of(1).clone().kids()[0].name().zip;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
