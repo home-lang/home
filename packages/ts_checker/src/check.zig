@@ -13203,6 +13203,13 @@ pub const Checker = struct {
                             try self.tryReportArrayLiteralTupleReturnElementMismatch(r.value, declared))
                         {
                             emitted_nullish_return_mismatch = true;
+                        } else if (self.hir.kindOf(r.value) == .array_literal and
+                            try self.expressionNodeAssignableToTarget(r.value, ret_t, declared))
+                        {
+                            // The literal's elements fit the declared type, even
+                            // where its widened type does not: `[["a", 1]]` as
+                            // `[string, number][]`.
+                            try self.checkArrayLiteralContextualElements(r.value, declared);
                         } else if (try self.contextualReturnArrayElementMismatch(ret_t, declared) or
                             try self.contextualReturnTypeParameterConstraintMismatch(ret_t, declared))
                         {
@@ -110645,6 +110652,18 @@ pub const Checker = struct {
         return false;
     }
 
+    /// `rows = [["a", 1]]` for `rows: [string, number][]`: the inner literals
+    /// are tuples in that position, though their own type is an array.
+    fn nestedArrayLiteralAssignableToTarget(self: *Checker, value_node: NodeId, value_t: TypeId, target_t: TypeId) CheckError!bool {
+        if (self.hir.kindOf(value_node) != .array_literal or self.isTupleShapedTarget(target_t)) return false;
+        const has_nested = for (hir_mod.arrayLiteralElements(self.hir, value_node)) |element| {
+            if (element != hir_mod.none_node_id and self.hir.kindOf(element) == .array_literal) break true;
+        } else false;
+        if (!has_nested or !try self.expressionNodeAssignableToTarget(value_node, value_t, target_t)) return false;
+        try self.checkArrayLiteralContextualElements(value_node, target_t);
+        return true;
+    }
+
     fn expressionNodeAssignableToTarget(self: *Checker, value_node: NodeId, value_t: TypeId, target_t: TypeId) CheckError!bool {
         if (try self.literalExpressionAssignableToTarget(value_node, target_t)) return true;
         if (self.hir.kindOf(value_node) == .array_literal) {
@@ -136792,6 +136811,8 @@ pub const Checker = struct {
                             try self.sourceAssignableToEnumTarget(a.value, assignment_check_value_t, target_enum)
                         else if (try self.sameGenericFunctionArgumentAnnotationMismatch(a.value, a.target))
                             false
+                        else if (try self.nestedArrayLiteralAssignableToTarget(a.value, assignment_check_value_t, target_t))
+                            true
                         else if (try self.arrayElementAssignmentResult(assignment_check_value_t, target_t)) |array_ok|
                             array_ok
                         else if (!try self.assignmentExpressionPredicatesAssignable(a.value, a.target, assignment_check_value_t, target_t))
@@ -341060,4 +341081,16 @@ test "checker: a type assertion gives nested callbacks their parameter types" {
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 4);
+}
+
+test "checker: nested array literals take the wanted tuple when returned or assigned" {
+    const b = try newBoundSetup(
+        \\type Row = [string, { x?: number; y?: number }]; function rows(): Array<Row> { return [["a", { x: 1 }], ["b", { y: 2 }]]; }
+        \\class C { set v(value: Row[]) {} get v(): Row[] { return [["a", { x: 1 }], ["b", { y: 2 }]]; } } let kept: Row[] = []; kept = [["a", { x: 1 }], ["b", { y: 2 }]];
+        \\function wrong(): Row[] { return [["a", { x: "s" }], ["b", { y: 2 }]]; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
