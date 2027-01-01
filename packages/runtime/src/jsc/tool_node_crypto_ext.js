@@ -382,6 +382,7 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
   }
 
   function concatChunks(chunks) {
+    if (chunks.length === 1) return chunks[0];
     let total = 0;
     for (let i = 0; i < chunks.length; i++) total += chunks[i].byteLength;
     const merged = new Uint8Array(total);
@@ -429,7 +430,11 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
     argError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView.${cryptoRecv(val)}`);
   }
 
-  cryptoApi.createHash = function createHash(algorithm, options) {
+  cryptoApi.createHash = function createHash(algorithm, options) { return makeHash(algorithm, options, true); };
+  // For those who only add bytes and ask for the digest: making a stream of it
+  // takes longer than hashing a page of text.
+  Object.defineProperty(cryptoApi, '__home_plain_hash', { value: algorithm => makeHash(algorithm, undefined, false) });
+  function makeHash(algorithm, options, asStream) {
     if (typeof algorithm !== 'string') argError('ERR_INVALID_ARG_TYPE', `The "algorithm" argument must be of type string.${cryptoRecv(algorithm)}`);
     if (options !== undefined && (options === null || typeof options !== 'object')) {
       argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(options)}`);
@@ -443,7 +448,7 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       }
     }
     const norm = algorithm.toLowerCase();
-    const TransformCtor = builtins.stream && builtins.stream.Transform;
+    const TransformCtor = asStream && builtins.stream && builtins.stream.Transform;
     const algId = ALG_MAP[norm];
     if (!algId) {
       const err = new Error('Digest method not supported');
@@ -503,7 +508,8 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
         throw e;
       }
       const bytes = toBytes(data, inputEncoding);
-      chunks.push(new Uint8Array(bytes));
+      // Text was made into bytes just now, and nobody else can change those.
+      chunks.push(typeof data === 'string' ? bytes : new Uint8Array(bytes));
       return hashObj;
     };
     hashObj.digest = function digest(encoding) {
@@ -531,12 +537,12 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
     };
     hashObj.copy = function copy(copyOpts) {
       if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
-      const forked = cryptoApi.createHash(algorithm, copyOpts !== undefined ? copyOpts : options);
+      const forked = makeHash(algorithm, copyOpts !== undefined ? copyOpts : options, asStream);
       for (const c of chunks) forked.update(c);
       return forked;
     };
     return hashObj;
-  };
+  }
 
   cryptoApi.createHmac = function createHmac(algorithm, key, options) {
     if (typeof algorithm !== 'string') {
