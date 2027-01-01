@@ -173289,7 +173289,33 @@ pub const Checker = struct {
         return self.builtinMapLikeInstanceType(key_t, value_t, false);
     }
 
+    /// `forEach(callbackfn: (value, key, map: Map<K, V>) => void, thisArg?: any)`.
+    /// `collection_t` is what the callback's third parameter receives.
+    fn collectionForEachSignature(
+        self: *Checker,
+        value_t: TypeId,
+        key_t: TypeId,
+        collection_t: TypeId,
+        names: []const []const u8,
+    ) CheckError!TypeId {
+        const callback = self.interner.internSignature(&.{ value_t, key_t, collection_t }, types.Primitive.void_t, false) catch return error.OutOfMemory;
+        if (!self.signature_param_names.contains(callback)) {
+            const owned = try self.gpa.alloc(hir_mod.StringId, names.len);
+            errdefer self.gpa.free(owned);
+            for (names, owned) |name, *id| id.* = self.string_interner.intern(name) catch return error.OutOfMemory;
+            try self.signature_param_names.put(self.gpa, callback, owned);
+        }
+        const signature = self.interner.internSignature(&.{ callback, types.Primitive.any }, types.Primitive.void_t, false) catch return error.OutOfMemory;
+        try self.recordSignatureMinArgs(signature, &.{ false, true });
+        return signature;
+    }
+
     fn builtinMapLikeInstanceType(self: *Checker, key_t: TypeId, value_t: TypeId, is_readonly: bool) CheckError!TypeId {
+        const received_t = try self.builtinMapLikeInstance(key_t, value_t, is_readonly, types.Primitive.any);
+        return self.builtinMapLikeInstance(key_t, value_t, is_readonly, received_t);
+    }
+
+    fn builtinMapLikeInstance(self: *Checker, key_t: TypeId, value_t: TypeId, is_readonly: bool, received_t: TypeId) CheckError!TypeId {
         // `Map<K, V>` iterates mutable `[K, V]` entry tuples. Preserve that
         // identity so positional destructuring keeps `K` and `V` separate
         // through array spreads and contextual callbacks.
@@ -173326,10 +173352,7 @@ pub const Checker = struct {
         // `set(k, v): this` — return `this` so chained `.set(...).set(...)`
         // resolves; modeled as `any` (the actual return is the Map itself).
         const sig_set = self.interner.internSignature(&[_]TypeId{ key_t, value_t }, types.Primitive.any, false) catch return error.OutOfMemory;
-        // `forEach(cb: (value: V, key: K, map: Map<K,V>) => void): void` —
-        // modeled with the loose 2-param head `(value, key) => void`.
-        const for_each_cb = self.interner.internSignature(&[_]TypeId{ value_t, key_t }, types.Primitive.void_t, false) catch return error.OutOfMemory;
-        const sig_for_each = self.interner.internSignature(&[_]TypeId{for_each_cb}, types.Primitive.void_t, false) catch return error.OutOfMemory;
+        const sig_for_each = try self.collectionForEachSignature(value_t, key_t, received_t, &.{ "value", "key", "map" });
         try map_members.append(self.gpa, .{ .name = self.string_interner.intern("get") catch return error.OutOfMemory, .type = sig_get, .is_optional = false, .is_readonly = false, .is_method = true });
         try map_members.append(self.gpa, .{ .name = self.string_interner.intern("has") catch return error.OutOfMemory, .type = sig_has, .is_optional = false, .is_readonly = false, .is_method = true });
         if (!is_readonly) {
@@ -173354,6 +173377,11 @@ pub const Checker = struct {
     }
 
     fn builtinSetLikeInstanceType(self: *Checker, value_t: TypeId, is_readonly: bool) CheckError!TypeId {
+        const received_t = try self.builtinSetLikeInstance(value_t, is_readonly, types.Primitive.any);
+        return self.builtinSetLikeInstance(value_t, is_readonly, received_t);
+    }
+
+    fn builtinSetLikeInstance(self: *Checker, value_t: TypeId, is_readonly: bool, received_t: TypeId) CheckError!TypeId {
         // `Set<T>` iterates `[T, T]` entry tuples, the same shape `Map` uses.
         // Building the members by hand left the tuple unrecorded, so it
         // rendered with a trailing rest element.
@@ -173377,8 +173405,7 @@ pub const Checker = struct {
         const sig_add = self.interner.internSignature(&[_]TypeId{value_t}, types.Primitive.any, false) catch return error.OutOfMemory;
         const sig_has = self.interner.internSignature(&[_]TypeId{value_t}, types.Primitive.boolean_t, false) catch return error.OutOfMemory;
         const sig_clear = self.interner.internSignature(&[_]TypeId{}, types.Primitive.void_t, false) catch return error.OutOfMemory;
-        const for_each_cb = self.interner.internSignature(&[_]TypeId{ value_t, value_t }, types.Primitive.void_t, false) catch return error.OutOfMemory;
-        const sig_for_each = self.interner.internSignature(&[_]TypeId{for_each_cb}, types.Primitive.void_t, false) catch return error.OutOfMemory;
+        const sig_for_each = try self.collectionForEachSignature(value_t, value_t, received_t, &.{ "value", "value2", "set" });
         try members.append(self.gpa, .{ .name = self.string_interner.intern("has") catch return error.OutOfMemory, .type = sig_has, .is_optional = false, .is_readonly = false, .is_method = true });
         if (!is_readonly) {
             try members.append(self.gpa, .{ .name = self.string_interner.intern("add") catch return error.OutOfMemory, .type = sig_add, .is_optional = false, .is_readonly = false, .is_method = true });
@@ -340673,6 +340700,19 @@ test "checker: Array.isArray tells a readonly array from the rest of a union" {
     const b = try newBoundSetup(
         \\declare const v: string | readonly number[]; if (Array.isArray(v)) { v.length; } declare function f(x: readonly string[] | { a: 1 }): void; function g(x: readonly string[] | string) { if (!Array.isArray(x)) return x.length; x.push(1); return x.map(y => y); }
         \\function h(x: readonly string[] | { a: 1 }) { if (Array.isArray(x)) x.zip; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: forEach on a map or set passes the collection" {
+    const b = try newBoundSetup(
+        \\const s = new Set([1]); s.forEach((v, k, all) => { v.toFixed(); k.toFixed(); all.has(v); }); new Map([["a", 1]]).forEach((v, k, m) => { m.get(k)?.toFixed(); }, {}); declare function first<T>(xs: ReadonlySet<T>): T; first(s).toFixed(); declare function vals<K, V>(m: ReadonlyMap<K, V>): V[]; vals(new Map([["a", 1]]))[0].toFixed();
+        \\s.forEach((v, k, all) => all.zip);
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
