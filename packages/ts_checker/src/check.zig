@@ -340721,3 +340721,16 @@ test "checker: forEach on a map or set passes the collection" {
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
+
+test "checker: a method with an optional any parameter fits one without it" {
+    const b = try newBoundSetup(
+        \\interface Each<T> { forEach(cb: (v: T, k: T, s: ReadonlySet<T>) => void): void } declare const s: Set<number>; const a: Each<number> = s; const b: { forEach(cb: (v: number) => void): void } = s;
+        \\const c: Each<string> = s;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}

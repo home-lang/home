@@ -3580,6 +3580,11 @@ pub const Engine = struct {
                 !self.typeIncludesVoid(sp[source_required - 1])) break;
             source_required -= 1;
         }
+        // `forEach(cb, thisArg?: any)`: `any` alone does not say that the
+        // argument may be left out.
+        if (self.signature_metadata) |owner| if (owner.minimum_arguments) |minimum| {
+            if (minimum(owner.context, source)) |declared| source_required = @min(source_required, declared);
+        };
         // An unexpanded array rest on the target gives it an unbounded
         // effective parameter count. This is tsc's
         // `hasEffectiveRestParameter(target)` arity guard: a fixed source
