@@ -127,6 +127,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       serial: { get() { return serFn || (serFn = derive({ concurrent: false })); }, configurable: true },
     });
     fn.if = function(cond) { return cond ? fn : fn.skip; };
+    fn.concurrentIf = function(cond) { return cond ? fn.concurrent : fn.skip; };
     fn.skipIf = function(cond) { return cond ? fn.skip : fn; };
     fn.todoIf = function(cond) { return cond ? fn.todo : fn; };
     fn.failingIf = function(cond) { return cond ? fn.failing : fn; };
@@ -853,7 +854,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         };
         let threw = false, err, ret;
         try { ret = actual(); } catch (e) { threw = true; err = e; }
-        if (!threw && ret && typeof ret.then === 'function' && actual && actual.constructor && actual.constructor.name === 'AsyncFunction') {
+        if (!threw && ret && typeof ret.then === 'function' && (!negated || (actual && actual.constructor && actual.constructor.name === 'AsyncFunction'))) {
           const p = ret.then(
             () => { check(false, 'Expected function to throw'); },
             (e) => { matchThrown(e); },

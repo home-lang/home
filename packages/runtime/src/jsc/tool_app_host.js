@@ -1511,11 +1511,17 @@
           if (respUrl) {
             try { respUrl = new globalThis.URL(respUrl).href; } catch {}
           }
+          let startUrl = f.url || '';
+          if (startUrl) {
+            try { startUrl = new globalThis.URL(startUrl).href; } catch {}
+          }
+          const respRedirected = Boolean(res.redirected) || (Boolean(res.url) && Boolean(respUrl) && Boolean(startUrl) && respUrl !== startUrl);
           const resp = new (ensureAppRequestResponse().HomeResponse)(finalBody, {
             status: respStatus,
             statusText: respStatusText,
             headers: hdrs,
             url: respUrl,
+            redirected: respRedirected,
           });
           if (res.bodyFile) {
             const rs = ensureAppRequestResponse().getRespState(resp);

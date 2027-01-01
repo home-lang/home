@@ -749,6 +749,7 @@ globalThis.__home_tool_init_qs_puny_dc = function(deps) {
           if (arguments.length < 1) {
             argError('ERR_MISSING_ARGS', 'The "domain" argument must be specified');
           }
+          if (domain === null || domain === undefined) return domain;
           return idnaConvert(domain, false);
         };
       }
@@ -757,6 +758,7 @@ globalThis.__home_tool_init_qs_puny_dc = function(deps) {
           if (arguments.length < 1) {
             argError('ERR_MISSING_ARGS', 'The "domain" argument must be specified');
           }
+          if (domain === null || domain === undefined) return domain;
           return idnaConvert(domain, true);
         };
       }

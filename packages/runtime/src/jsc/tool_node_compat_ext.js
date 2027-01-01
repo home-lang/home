@@ -1794,6 +1794,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (arguments.length < 1) {
           throw nodeErr('ERR_MISSING_ARGS', 'The "domain" argument must be specified', TypeError);
         }
+        if (domain === null || domain === undefined) return domain;
         if (typeof domain === 'string' && domain.includes(':')) return '';
         const p = builtins.punycode;
         return p && typeof p._idnaConvert === 'function' ? p._idnaConvert(domain, false) : '';
@@ -1802,6 +1803,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (arguments.length < 1) {
           throw nodeErr('ERR_MISSING_ARGS', 'The "domain" argument must be specified', TypeError);
         }
+        if (domain === null || domain === undefined) return domain;
         if (typeof domain === 'string' && domain.includes(':')) return '';
         const p = builtins.punycode;
         return p && typeof p._idnaConvert === 'function' ? p._idnaConvert(domain, true) : '';
@@ -1814,11 +1816,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const origToASCII = urlMod.domainToASCII;
       const origToUnicode = urlMod.domainToUnicode;
       urlMod.domainToASCII = function domainToASCII(domain) {
+        if (arguments.length >= 1 && (domain === null || domain === undefined)) return domain;
         if (arguments.length >= 1 && typeof domain === 'string' && domain.includes(':')) return '';
         return origToASCII.apply(this, arguments);
       };
       if (typeof origToUnicode === 'function') {
         urlMod.domainToUnicode = function domainToUnicode(domain) {
+          if (arguments.length >= 1 && (domain === null || domain === undefined)) return domain;
           if (arguments.length >= 1 && typeof domain === 'string' && domain.includes(':')) return '';
           return origToUnicode.apply(this, arguments);
         };

@@ -1013,6 +1013,18 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
     globalThis.PerformanceMeasure = PerformanceMeasure;
     if (typeof globalThis.EventTarget === 'function' && perfProto && !(perf instanceof globalThis.EventTarget)) {
       try { Object.setPrototypeOf(perfProto, globalThis.EventTarget.prototype); } catch {}
+      try {
+        const perfEt = new globalThis.EventTarget();
+        perf.addEventListener = function addEventListener(type, listener, options) {
+          return perfEt.addEventListener(type, listener, options);
+        };
+        perf.removeEventListener = function removeEventListener(type, listener, options) {
+          return perfEt.removeEventListener(type, listener, options);
+        };
+        perf.dispatchEvent = function dispatchEvent(ev) {
+          return perfEt.dispatchEvent(ev);
+        };
+      } catch {}
     }
 
     class PerformanceResourceTiming {
@@ -6702,7 +6714,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
     };
     const btoaSpec = function btoa(input) {
       if (arguments.length < 1) {
-        throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
+        throw nodeErr('ERR_MISSING_ARGS', 'btoa requires 1 argument (a string)', TypeError);
       }
       if (typeof input === 'symbol') {
         throw new TypeError('Cannot convert a Symbol value to a string');
@@ -9555,7 +9567,8 @@ globalThis.__home_tool_make_redis_client = function(BufferCtor, builtins) {
         }
         const isUnix = proto === 'redis+unix:' || proto === 'valkey+unix:' || proto === 'redis+tls+unix:' || proto === 'valkey+tls+unix:' || proto === 'unix:';
         const useTls = proto === 'rediss:' || proto === 'valkeys:' || proto === 'redis+tls:' || proto === 'valkey+tls:' || proto === 'redis+tls+unix:' || proto === 'valkey+tls+unix:' || Boolean(opts.tls);
-        const host = parsed.hostname || '127.0.0.1';
+        let host = parsed.hostname || '127.0.0.1';
+        if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
         let port = 6379;
         if (!isUnix) {
           if (parsed.port !== '') {
@@ -11825,6 +11838,55 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
             if (cs && !cloned.headers.has('content-type') && cs.implicitContentType) {
               cloned.headers.set('content-type', cs.implicitContentType.replace(';charset=', '; charset='));
             }
+            let etag = cloned.headers.get('etag');
+            if (!etag) {
+              if (!target.__homeStaticEtag) {
+                const rawBytes = cs && cs.bodyBytes instanceof Uint8Array ? cs.bodyBytes : new Uint8Array(0);
+                let h1 = 0x811c9dc5;
+                let h2 = 0x01000193;
+                for (let bi = 0; bi < rawBytes.length; bi++) {
+                  h1 = Math.imul(h1 ^ rawBytes[bi], 0x01000193) >>> 0;
+                  h2 = Math.imul(h2 ^ ((rawBytes[bi] + bi) & 0xff), 0x01000193) >>> 0;
+                }
+                target.__homeStaticEtag = `"${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}"`;
+              }
+              etag = target.__homeStaticEtag;
+              cloned.headers.set('etag', etag);
+            }
+            const reqMethod = String(req.method || 'GET').toUpperCase();
+            if ((reqMethod === 'GET' || reqMethod === 'HEAD') && etag) {
+              const inm = req.headers.get('if-none-match');
+              if (inm) {
+                const stripWeak = (tag) => {
+                  const t = tag.trim();
+                  if (t.startsWith('W/"') && t.endsWith('"') && t.length >= 4) return t.slice(2);
+                  if (t.startsWith('"') && t.endsWith('"') && t.length >= 2) return t;
+                  return null;
+                };
+                const targetTag = stripWeak(etag);
+                const trimmedInm = inm.trim();
+                let matched = trimmedInm === '*';
+                if (!matched && targetTag !== null) {
+                  const parts = trimmedInm.split(',');
+                  for (let pi = 0; pi < parts.length; pi++) {
+                    const cand = stripWeak(parts[pi]);
+                    if (cand !== null && cand === targetTag) {
+                      matched = true;
+                      break;
+                    }
+                  }
+                }
+                if (matched) {
+                  const h304 = new HeadersCtor();
+                  h304.set('etag', etag);
+                  for (const keep of ['cache-control', 'content-location', 'date', 'expires', 'vary']) {
+                    const v = cloned.headers.get(keep);
+                    if (v !== null) h304.set(keep, v);
+                  }
+                  return applyResponseCookies(req, new HomeResponse(null, { status: 304, headers: h304 }));
+                }
+              }
+            }
             return applyResponseCookies(req, cloned);
           }
           if (typeof target === 'function') {
@@ -12075,11 +12137,31 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
     const hasTls = tlsList.length > 0;
     // Its contexts have to last until the server has them.
     const secure = hasTls ? builtins.tls[Symbol.for('home.tls.internals')].serveOptions(tlsList) : undefined;
+    if (unixPath && !unixPath.startsWith('\0')) {
+      const maxSunPath = (globalThis.process && globalThis.process.platform === 'darwin') ? 103 : 107;
+      if (encodeUtf8(unixPath).byteLength > maxSunPath) {
+        const err = new Error(`Failed to start unix server on ${unixPath}: socket path is too long (ENAMETOOLONG)`);
+        err.code = 'ENAMETOOLONG';
+        throw err;
+      }
+    }
     const rawHandle = unixPath
       ? (typeof httpServeUnix === 'function' ? httpServeUnix(unixPath, onHttpRequest, secure && secure.text) : null)
       : httpServe(hostname, requestedPort, onHttpRequest, secure && secure.text);
 
     if (rawHandle === null || rawHandle === undefined) {
+      if (unixPath && !unixPath.startsWith('\0')) {
+        const fsMod = builtins.fs || builtins['node:fs'];
+        const pathMod = builtins.path || builtins['node:path'];
+        if (fsMod && pathMod && typeof fsMod.existsSync === 'function' && typeof pathMod.dirname === 'function') {
+          const parent = pathMod.dirname(unixPath);
+          if (parent && !fsMod.existsSync(parent)) {
+            const err = new Error(`Failed to start unix server on ${unixPath}: no such file or directory`);
+            err.code = 'ENOENT';
+            throw err;
+          }
+        }
+      }
       const err = new Error(unixPath
         ? `Failed to start unix server on ${unixPath}`
         : `Failed to start server on ${hostname}:${requestedPort}`);
@@ -12100,6 +12182,9 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
       get url() {
         if (unixPath) {
           if (typeof URL === 'function') {
+            if (unixPath.startsWith('\0')) {
+              return new URL(`${urlScheme}://localhost/`);
+            }
             if (!unixPath.startsWith('/') && !unixPath.startsWith('.')) {
               return new URL(`unix://${unixPath}`);
             }
@@ -13934,7 +14019,19 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
   const requestState = new WeakMap();
   function getReqState(req) {
     const s = requestState.get(req);
-    if (!s) throw new TypeError('Invalid Request receiver');
+    if (!s) {
+      let msg = 'Expected this to be instanceof Request';
+      if (req === null) msg += ', but received null';
+      else if (typeof req === 'string') msg += `, but received type string ('${req}')`;
+      else if (typeof req === 'number' || typeof req === 'boolean') msg += `, but received type ${typeof req} (${req})`;
+      else if (typeof req === 'bigint') msg += `, but received type bigint (${req}n)`;
+      else if (typeof req === 'symbol') msg += `, but received type symbol (${String(req)})`;
+      else if (typeof req === 'function') msg += `, but received function ${req.name}`;
+      else if (req !== undefined) msg += `, but received an instance of ${(req.constructor && req.constructor.name) || 'Object'}`;
+      const err = new TypeError(msg);
+      err.code = 'ERR_INVALID_THIS';
+      throw err;
+    }
     return s;
   }
 
@@ -15631,19 +15728,35 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
     const origHas = OrigHeaders.prototype.has;
     const origDelete = OrigHeaders.prototype.delete;
     const origForEach = OrigHeaders.prototype.forEach;
+    const reformatHeaderErr = (err, name, value) => {
+      const m = err && typeof err.message === 'string' ? err.message : '';
+      if (m.includes('Invalid header name') || m.includes('invalid header name')) {
+        throw new TypeError(`Invalid header name: '${String(name)}'`);
+      }
+      if (m.includes('Invalid header value') || m.includes('invalid header value')) {
+        throw new TypeError(`Header '${String(name)}' has invalid value: '${String(value)}'`);
+      }
+      throw err;
+    };
     OrigHeaders.prototype.append = function append(name, value) {
       checkHdrRecv(this);
       if (arguments.length < 2) throw new TypeError("Failed to execute 'append' on 'Headers': 2 arguments required");
       if (String(name).toLowerCase() === 'cookie' && this.has('cookie')) {
-        origSet.call(this, 'cookie', origGet.call(this, 'cookie') + '; ' + String(value));
+        try {
+          origSet.call(this, 'cookie', origGet.call(this, 'cookie') + '; ' + String(value));
+        } catch (e) { reformatHeaderErr(e, name, value); }
         return;
       }
-      return origAppend.call(this, name, value);
+      try {
+        return origAppend.call(this, name, value);
+      } catch (e) { reformatHeaderErr(e, name, value); }
     };
     OrigHeaders.prototype.set = function set(name, value) {
       checkHdrRecv(this);
       if (arguments.length < 2) throw new TypeError("Failed to execute 'set' on 'Headers': 2 arguments required");
-      return origSet.call(this, name, value);
+      try {
+        return origSet.call(this, name, value);
+      } catch (e) { reformatHeaderErr(e, name, value); }
     };
     OrigHeaders.prototype.get = function get(name) {
       checkHdrRecv(this);

@@ -206,10 +206,10 @@
     const state = { closed: false };
     const symbols = {};
     for (const [name, def] of Object.entries(symbolsDef)) {
-      if (!def || typeof def !== 'object') throw invalidArg(`Invalid symbol definition for "${name}"`);
+      if (!def || typeof def !== 'object') throw invalidArg(`Expected an object for symbol "${name}" in linkSymbols`);
       const fnAddr = typeof def.ptr === 'bigint' ? Number(def.ptr) : Number(def.ptr);
       if (!fnAddr || !Number.isFinite(fnAddr) || fnAddr <= 0) {
-        throw invalidArg(`Symbol "${name}" requires a valid non-null ptr`);
+        throw invalidArg(`Symbol "${name}" requires a valid non-null "ptr" field in linkSymbols (you must provide a "ptr" field with the function pointer)`);
       }
       const argCodes = (Array.isArray(def.args) ? def.args : []).map(resolveTypeCode);
       const retCode = def.returns === undefined ? FFIType.void : resolveTypeCode(def.returns);
@@ -407,7 +407,15 @@
     return dlopen(outPath, options.symbols);
   }
 
-  function viewSource() {
+  function viewSource(symbolsDef) {
+    if (!symbolsDef || typeof symbolsDef !== 'object') {
+      throw invalidArg('Expected an object for viewSource symbols');
+    }
+    for (const [name, def] of Object.entries(symbolsDef)) {
+      if (!def || typeof def !== 'object') {
+        throw invalidArg(`Expected an object for symbol "${name}"`);
+      }
+    }
     throw unsupported('Home bun:ffi viewSource is not implemented');
   }
 
