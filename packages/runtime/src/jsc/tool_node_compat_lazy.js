@@ -11571,7 +11571,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
     if (!options || (typeof options.fetch !== 'function' && !hasRoutes)) {
       throw new TypeError('Bun.serve requires a fetch(request) handler');
     }
-    const unixPath = typeof options.unix === 'string' && options.unix.length > 0 ? options.unix : null;
+    const unixPath = options.unix !== undefined && options.unix !== null && String(options.unix).length > 0 ? String(options.unix) : null;
     const hostname = options.hostname || '0.0.0.0';
     const requestedPort = options.port !== undefined ? Number(options.port) : 3000;
     const baseFetchHandler = typeof options.fetch === 'function'
@@ -11856,6 +11856,14 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
       if (item === null || typeof item !== 'object') throw new TypeError('TLSOptions must be an object');
       return Object.keys(item).some(name => item[name] !== undefined);
     });
+    if (Array.isArray(options.tls) && tlsList.length > 1) {
+      for (let i = 0; i < tlsList.length; i++) {
+        const sn = tlsList[i].serverName;
+        if (typeof sn !== 'string' || sn.length === 0) {
+          throw new TypeError('SNI tls object must have a serverName');
+        }
+      }
+    }
     const hasTls = tlsList.length > 0;
     // Its contexts have to last until the server has them.
     const secure = hasTls ? builtins.tls[Symbol.for('home.tls.internals')].serveOptions(tlsList) : undefined;
@@ -11879,9 +11887,18 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
       port: actualPort,
       hostname: unixPath ? undefined : hostname,
       unix: unixPath || undefined,
-      url: unixPath
-        ? (typeof URL === 'function' ? new URL(`${urlScheme}://localhost/`) : `${urlScheme}://localhost/`)
-        : (typeof URL === 'function' ? new URL(`${urlScheme}://${displayHost}:${actualPort}/`) : `${urlScheme}://${displayHost}:${actualPort}/`),
+      get url() {
+        if (unixPath) {
+          if (typeof URL === 'function') {
+            if (!unixPath.startsWith('/') && !unixPath.startsWith('.')) {
+              return new URL(`unix://${unixPath}`);
+            }
+            return new URL(`${urlScheme}://localhost/`);
+          }
+          return `${urlScheme}://localhost/`;
+        }
+        return typeof URL === 'function' ? new URL(`${urlScheme}://${displayHost}:${actualPort}/`) : `${urlScheme}://${displayHost}:${actualPort}/`;
+      },
       development: Boolean(options.development),
       get pendingRequests() { return pendingReqs.size; },
       abortPendingRequests() {

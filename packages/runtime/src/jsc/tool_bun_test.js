@@ -1400,9 +1400,12 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   let fakePerfStart = 0;
 
   function FakeDate(...args) {
-    if (!(this instanceof FakeDate)) return new realTimers.Date(Math.floor(fakeNow)).toString();
-    if (args.length === 0) return new realTimers.Date(Math.floor(fakeNow));
-    return new realTimers.Date(...args);
+    if (!new.target) return new realTimers.Date(Math.floor(fakeNow)).toString();
+    const inst = args.length === 0 ? new realTimers.Date(Math.floor(fakeNow)) : new realTimers.Date(...args);
+    if (new.target !== FakeDate && new.target.prototype) {
+      Object.setPrototypeOf(inst, new.target.prototype);
+    }
+    return inst;
   }
   FakeDate.prototype = realTimers.Date.prototype;
   FakeDate.now = () => Math.floor(fakeNow);

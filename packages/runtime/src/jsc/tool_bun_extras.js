@@ -1005,6 +1005,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   // PATH executable lookup
   bunApi.which = function which(bin, opts) {
     if (typeof bin !== 'string' || bin.length === 0) return null;
+    if (bin.length > 4096) throw new Error('bin path is too long');
     const cwd = (opts && opts.cwd) || process.cwd();
     const pathEnv = (opts && typeof opts.PATH === 'string') ? opts.PATH : (process.env.PATH || '');
     if (bin.includes('/')) {
@@ -1535,6 +1536,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   }
   class Cookie {
     constructor(nameOrOpts, value, options) {
+      if (arguments.length === 1 && typeof nameOrOpts === 'string' && nameOrOpts.includes('=')) {
+        return Cookie.parse(nameOrOpts);
+      }
       let opts;
       if (nameOrOpts && typeof nameOrOpts === 'object' && !(nameOrOpts instanceof Cookie)) {
         opts = nameOrOpts;
