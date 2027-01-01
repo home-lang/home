@@ -38,7 +38,7 @@ fn stringValue(ctx: *JSContextRef, text: []const u8) ?*JSValue {
 }
 
 fn setProperty(ctx: *JSContextRef, object: *JSObject, name: []const u8, value: ?*JSValue) void {
-    const allocator = std.heap.page_allocator;
+    const allocator = std.heap.smp_allocator;
     const name_z = bun.dupeZ(allocator, u8, name) catch return;
     defer allocator.free(name_z);
     const string = extern_fns.JSStringCreateWithUTF8CString(name_z.ptr) orelse return;
@@ -59,7 +59,7 @@ fn readTextFileNative(
     _ = exception;
     const c = ctx orelse return null;
     if (argument_count == 0 or arguments[0] == null) return extern_fns.JSValueMakeNull(c);
-    const allocator = std.heap.page_allocator;
+    const allocator = std.heap.smp_allocator;
     const path = valueToOwnedUtf8(c, arguments[0].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
     defer allocator.free(path);
     const contents = std.Io.Dir.cwd().readFileAlloc(g_io, path, allocator, std.Io.Limit.unlimited) catch
@@ -81,7 +81,7 @@ fn writeTextFileNative(
     _ = exception;
     const c = ctx orelse return null;
     if (argument_count < 2 or arguments[0] == null or arguments[1] == null) return extern_fns.JSValueMakeBoolean(c, false);
-    const allocator = std.heap.page_allocator;
+    const allocator = std.heap.smp_allocator;
     const path = valueToOwnedUtf8(c, arguments[0].?, allocator) orelse return extern_fns.JSValueMakeBoolean(c, false);
     defer allocator.free(path);
     const contents = valueToOwnedUtf8(c, arguments[1].?, allocator) orelse return extern_fns.JSValueMakeBoolean(c, false);
@@ -104,7 +104,7 @@ fn readFileHexNative(
     _ = exception;
     const c = ctx orelse return null;
     if (argument_count == 0 or arguments[0] == null) return extern_fns.JSValueMakeNull(c);
-    const allocator = std.heap.page_allocator;
+    const allocator = std.heap.smp_allocator;
     const path = valueToOwnedUtf8(c, arguments[0].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
     defer allocator.free(path);
     const contents = std.Io.Dir.cwd().readFileAlloc(g_io, path, allocator, std.Io.Limit.unlimited) catch
@@ -142,7 +142,7 @@ fn writeFileHexNative(
     _ = exception;
     const c = ctx orelse return null;
     if (argument_count < 2 or arguments[0] == null or arguments[1] == null) return extern_fns.JSValueMakeBoolean(c, false);
-    const allocator = std.heap.page_allocator;
+    const allocator = std.heap.smp_allocator;
     const path = valueToOwnedUtf8(c, arguments[0].?, allocator) orelse return extern_fns.JSValueMakeBoolean(c, false);
     defer allocator.free(path);
     const encoded = valueToOwnedUtf8(c, arguments[1].?, allocator) orelse return extern_fns.JSValueMakeBoolean(c, false);
@@ -173,7 +173,7 @@ fn fileExistsNative(
     _ = exception;
     const c = ctx orelse return null;
     if (argument_count == 0 or arguments[0] == null) return extern_fns.JSValueMakeBoolean(c, false);
-    const allocator = std.heap.page_allocator;
+    const allocator = std.heap.smp_allocator;
     const path = valueToOwnedUtf8(c, arguments[0].?, allocator) orelse return extern_fns.JSValueMakeBoolean(c, false);
     defer allocator.free(path);
     std.Io.Dir.cwd().access(g_io, path, .{}) catch return extern_fns.JSValueMakeBoolean(c, false);
