@@ -55883,8 +55883,10 @@ test "conformance: baseline-aware type-relationship survey" {
     );
 
     try T.expectEqual(@as(usize, specs.len), cats.len);
-    try T.expectEqual(@as(u32, 586), combined.total());
-    try T.expectEqual(@as(u32, 586), combined.passed);
+    try T.expectEqual(@as(u32, 591), combined.total());
+    try T.expectEqual(@as(u32, 0), combined.failed);
+    // tsgo's own runner skips these nine at the pinned revision.
+    try T.expectEqual(@as(u32, 9), combined.skipped);
 }
 
 // The repository-owned tsgo pin is the default parity source. Override with
