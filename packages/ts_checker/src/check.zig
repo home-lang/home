@@ -190010,7 +190010,17 @@ pub const Checker = struct {
             const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.typeEntirelyNumberIndexLike(constraint);
         }
-        return flags.is_number;
+        if (flags.is_number) return true;
+        // A number index also takes `${number}` and numeric string literals
+        // (tsgo `isApplicableIndexType`).
+        if (self.interner.templateLiteralPayloadOrNull(t) != null) {
+            const texts = self.interner.templateLiteralTexts(t);
+            const parts = self.interner.templateLiteralTypes(t);
+            for (texts) |text| if (self.string_interner.get(text).len != 0) return false;
+            return parts.len == 1 and parts[0] == types.Primitive.number_t;
+        }
+        const literal = self.stringLiteralValueFromType(t) orelse return false;
+        return self.isNumericStringId(literal);
     }
 
     fn typeMaybeBigintLike(self: *Checker, t: TypeId) bool {
@@ -341143,4 +341153,15 @@ test "checker: nested array literals take the wanted tuple when returned or assi
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a numeric string template indexes an array" {
+    const b = try newBoundSetup(
+        \\function read(a: boolean[], x: `${number}`, y: number | `${number}`) { const p: boolean = a[x]; const q: boolean = a[y]; const r: boolean[][`${number}`] = true; }
+        \\function wrong(a: boolean[], x: `${number}`) { const p: string = a[x]; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
