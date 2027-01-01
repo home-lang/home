@@ -1461,92 +1461,71 @@ test "Server #808: slow client never blocks fast clients and streaming >8KB bodi
     try testing.expect(std.mem.endsWith(u8, stream_resp, "\r\n\r\n65536"));
 }
 
-test "Server #808: multi-core SO_REUSEPORT throughput scales >= 3x at 4 cores" {
+test "Server #808: four workers serve four requests at the same time" {
     const testing = std.testing;
-    const cpus = std.Thread.getCpuCount() catch 1;
-    if (cpus < 4) return error.SkipZigTest;
 
-    const Bench = struct {
-        fn workHandler(_: *Request, res: *Response) !void {
-            // Deterministic lightweight per-request compute (simulates template/JSON/auth work)
-            // so core scaling is measured cleanly above loopback kernel overhead.
-            var h: u64 = 0xcbf29ce484222325;
-            var k: u64 = 0;
-            while (k < 80_000) : (k += 1) {
-                h = (h ^ k) *% 0x100000001b3;
+    // Every handler waits until `wanted` of them are running together, which
+    // one event loop can never do. Requests per second would measure what else
+    // the machine is doing as well.
+    const Rendezvous = struct {
+        const patience_ms = 10_000;
+        var wanted: usize = 1;
+        var running: std.atomic.Value(usize) = .init(0);
+        var peak: std.atomic.Value(usize) = .init(0);
+
+        fn handler(_: *Request, res: *Response) !void {
+            _ = peak.fetchMax(running.fetchAdd(1, .acq_rel) + 1, .acq_rel);
+            defer _ = running.fetchSub(1, .acq_rel);
+            var waited: usize = 0;
+            while (peak.load(.acquire) < wanted and waited < patience_ms) : (waited += 1) {
+                const pause: std.c.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
+                _ = std.c.nanosleep(&pause, null);
             }
-            var out: [32]u8 = undefined;
-            const body = try std.fmt.bufPrint(&out, "{x}", .{h});
-            try res.send(body);
+            try res.send("ok");
         }
 
         fn serverMain(s: *Server) void {
             s.listenAndServe() catch {};
         }
 
-        fn clientMain(port: u16, requests: usize, ok_count: *std.atomic.Value(usize)) void {
-            const fd = testConnectTcp(port) catch return;
-            defer _ = c_sock.close(fd);
-            var rx_buf: [1024]u8 = undefined;
-            var done: usize = 0;
-            var r: usize = 0;
-            while (r < requests) : (r += 1) {
-                testWriteAll(fd, "GET /work HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n") catch break;
-                var total: usize = 0;
-                while (total < rx_buf.len) {
-                    const n = c_sock.read(fd, rx_buf[total..].ptr, rx_buf.len - total);
-                    if (n <= 0) break;
-                    total += @intCast(n);
-                    if (std.mem.indexOf(u8, rx_buf[0..total], "\r\n\r\n")) |hdr_end| {
-                        if (total >= hdr_end + 4 + 1) break;
-                    }
-                }
-                if (std.mem.indexOf(u8, rx_buf[0..total], "200 OK") != null) done += 1;
-            }
-            _ = ok_count.fetchAdd(done, .monotonic);
-        }
+        /// The most handlers that ran at once with this many workers.
+        fn measure(workers: usize) !usize {
+            wanted = workers;
+            running.store(0, .release);
+            peak.store(0, .release);
 
-        fn measureRps(alloc: std.mem.Allocator, workers: usize, total_clients: usize, reqs_per_client: usize) !f64 {
-            var s = try Server.init(alloc);
+            var s = try Server.init(testing.allocator);
             defer s.deinit();
             s.setWorkerCount(workers);
             try s.setAddress("127.0.0.1", 0);
-            try s.get("/work", workHandler);
-
+            try s.get("/work", handler);
             const st = try std.Thread.spawn(.{}, serverMain, .{&s});
             defer {
                 s.stop();
                 st.join();
             }
             if (!s.waitReady(2000)) return error.ServerNotReady;
-            const port = s.getBoundPort();
 
-            var ok_count = std.atomic.Value(usize).init(0);
-            const clients = try alloc.alloc(std.Thread, total_clients);
-            defer alloc.free(clients);
-
-            var t0: std.c.timespec = undefined;
-            var t1: std.c.timespec = undefined;
-            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t0);
-            for (clients) |*ct| {
-                ct.* = try std.Thread.spawn(.{}, clientMain, .{ port, reqs_per_client, &ok_count });
+            // Linux spreads connections over the listeners by hash, so this
+            // many leave a worker without one less than once in a million runs.
+            var clients: [64]c_int = undefined;
+            var connected: usize = 0;
+            defer for (clients[0..connected]) |fd| {
+                _ = c_sock.close(fd);
+            };
+            while (connected < clients.len) : (connected += 1) clients[connected] = try testConnectTcp(s.getBoundPort());
+            for (clients) |fd| try testWriteAll(fd, "GET /work HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            for (clients) |fd| {
+                const response = try testReadHttpResponse(testing.allocator, fd);
+                defer testing.allocator.free(response);
+                try testing.expect(std.mem.indexOf(u8, response, "200 OK") != null);
             }
-            for (clients) |ct| ct.join();
-            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t1);
-
-            const expected = total_clients * reqs_per_client;
-            try testing.expectEqual(expected, ok_count.load(.acquire));
-
-            const elapsed_ns = @max(@as(i128, 1), (@as(i128, t1.sec) - @as(i128, t0.sec)) * 1_000_000_000 + (@as(i128, t1.nsec) - @as(i128, t0.nsec)));
-            return @as(f64, @floatFromInt(expected)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0);
+            return peak.load(.acquire);
         }
     };
 
-    const rps_1 = try Bench.measureRps(testing.allocator, 1, 8, 200);
-    const rps_4 = try Bench.measureRps(testing.allocator, 4, 8, 200);
-    const scaling = rps_4 / rps_1;
-    std.debug.print("\n[http #808] 1-core={d:.1} req/s, 4-core={d:.1} req/s -> scaling={d:.2}x\n", .{ rps_1, rps_4, scaling });
-    try testing.expect(scaling >= 3.0);
+    try testing.expectEqual(@as(usize, 1), try Rendezvous.measure(1));
+    try testing.expectEqual(@as(usize, 4), try Rendezvous.measure(4));
 }
 
 test "MIME types" {
