@@ -5,7 +5,7 @@ description: Live per-category pass counts across the complete upstream TypeScri
 
 # Compatibility & 100% Coverage Roadmap
 
-_Generated on 2027-01-01 03:19 UTC against commit `9dda1a26c` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
+_Generated on 2027-01-01 03:29 UTC against commit `020bec67e` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
 
 > **100% honest accounting:** Every upstream test suite required for true 100% compatibility is included in the denominator — including suites we have not wired yet (such as TypeScript `fourslash/`, Bun `napi/`, or Node.js `http2`/`tls`/`dgram`/`cluster`). Platform or environment skips (`1..0 # Skipped:`, Windows/Linux-only guards, or Bun `*.test.*` files with `0 pass`) are reported strictly under **Skipped** and are **never** counted as passing.
 
@@ -15,7 +15,7 @@ _Generated on 2027-01-01 03:19 UTC against commit `9dda1a26c` (`zig-js@0.2.4`) d
 |---|---:|---:|---:|---:|---:|---|
 | **TypeScript** (`tsc` / `tsgo` + LSP) | 5,522 | 354 | 5,241 | 10,763 | **53.1%** (wired) | `█████░░░░░` **51.3%** |
 | **Node.js** (`nodejs/node` + Bun `js/node`) | 2,925 | 125 | 208 | 3,133 | **97.2%** | `█████████░` **93.4%** |
-| **Bun** (all 17 Bun suites) | 348 | 65 | 1,036 | 1,384 | **26.4%** | `███░░░░░░░` **25.1%** |
+| **Bun** (all 17 Bun suites) | 354 | 66 | 1,030 | 1,384 | **26.9%** | `███░░░░░░░` **25.6%** |
 | **Web Platform** (`js/web`) | 66 | 6 | 85 | 151 | **45.5%** | `████░░░░░░` **43.7%** |
 
 ## 1. TypeScript Compatibility Roadmap
@@ -265,14 +265,14 @@ _Generated on 2027-01-01 03:19 UTC against commit `9dda1a26c` (`zig-js@0.2.4`) d
 | **Bun Third-Party Ecosystem (js/third_party/)** | `packages/runtime/test/test/js/third_party/**` | 0 | 2 | 118 | 120 | **0.0%** | `░░░░░░░░░░` 0.0% |
 | **Bun Bundler (bundler/)** | `packages/runtime/test/test/bundler/**` | 4 | 0 | 88 | 92 | **4.3%** | `░░░░░░░░░░` 4.3% |
 | **Bun N-API (napi/)** | `packages/runtime/test/test/napi/**` | 0 | 0 | 60 | 60 | **0.0%** | `░░░░░░░░░░` 0.0% |
-| **Bun SQL (js/sql/)** | `packages/runtime/test/test/js/sql/**` | 4 | 13 | 18 | 35 | **18.2%** | `█░░░░░░░░░` 11.4% |
+| **Bun SQL (js/sql/)** | `packages/runtime/test/test/js/sql/**` | 5 | 14 | 16 | 35 | **23.8%** | `█░░░░░░░░░` 14.3% |
 | **Bun Bake / DevServer (bake/)** | `packages/runtime/test/test/bake/**` | 1 | 0 | 23 | 24 | **4.2%** | `░░░░░░░░░░` 4.2% |
 | **Bun Integration (integration/)** | `packages/runtime/test/test/integration/**` | 2 | 1 | 18 | 21 | **10.0%** | `█░░░░░░░░░` 9.5% |
-| **Bun Deno Compat (js/deno/)** | `packages/runtime/test/test/js/deno/**` | 3 | 1 | 12 | 16 | **20.0%** | `██░░░░░░░░` 18.8% |
+| **Bun Deno Compat (js/deno/)** | `packages/runtime/test/test/js/deno/**` | 7 | 1 | 8 | 16 | **46.7%** | `████░░░░░░` 43.8% |
 | **Bun Valkey / Redis (js/valkey/)** | `packages/runtime/test/test/js/valkey/**` | 0 | 11 | 4 | 15 | **0.0%** | `░░░░░░░░░░` 0.0% |
 | **Bun Internals (internal/)** | `packages/runtime/test/test/internal/**` | 0 | 1 | 13 | 14 | **0.0%** | `░░░░░░░░░░` 0.0% |
 | **Bun First-Party (js/first_party/)** | `packages/runtime/test/test/js/first_party/**` | 0 | 0 | 5 | 5 | **0.0%** | `░░░░░░░░░░` 0.0% |
-| **Bun Workerd Compat (js/workerd/)** | `packages/runtime/test/test/js/workerd/**` | 0 | 0 | 3 | 3 | **0.0%** | `░░░░░░░░░░` 0.0% |
+| **Bun Workerd Compat (js/workerd/)** | `packages/runtime/test/test/js/workerd/**` | 1 | 0 | 2 | 3 | **33.3%** | `███░░░░░░░` 33.3% |
 | **Bun JUnit Reporter (js/junit-reporter/)** | `packages/runtime/test/test/js/junit-reporter/**` | 0 | 0 | 1 | 1 | **0.0%** | `░░░░░░░░░░` 0.0% |
 | **Bun V8 C++ API (v8/)** | `packages/runtime/test/test/v8/**` | 0 | 0 | 1 | 1 | **0.0%** | `░░░░░░░░░░` 0.0% |
 | **Bun Config (config/)** | `packages/runtime/test/test/config/**` | 0 | 0 | 1 | 1 | **0.0%** | `░░░░░░░░░░` 0.0% |

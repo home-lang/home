@@ -1,6 +1,6 @@
 {
-  "generated_at": "2027-01-01 03:19 UTC",
-  "git_sha": "9dda1a26c",
+  "generated_at": "2027-01-01 03:29 UTC",
+  "git_sha": "020bec67e",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -3773,57 +3773,85 @@
     "bun_sql": {
       "name": "bun_sql",
       "total": 35,
-      "passed": 4,
-      "skipped": 13,
-      "failed": 18,
-      "pass_rate_pct": 18.18,
-      "coverage_pct": 11.43,
-      "elapsed_sec": 0.9,
+      "passed": 5,
+      "skipped": 14,
+      "failed": 16,
+      "pass_rate_pct": 23.81,
+      "coverage_pct": 14.29,
+      "elapsed_sec": 8.3,
       "categories": {
         "(root)": {
-          "passed": 4,
-          "skipped": 13,
-          "failed": 18,
+          "passed": 5,
+          "skipped": 14,
+          "failed": 16,
           "total": 35,
-          "pass_rate_pct": 18.2,
-          "coverage_pct": 11.4
+          "pass_rate_pct": 23.8,
+          "coverage_pct": 14.3
         }
       },
       "top_errors": [
         {
-          "error": "TypeError: net.createServer is not a function. (In 'net.createServer(onSocket)', 'net.createServer' is undefined)",
-          "count": 10
-        },
-        {
-          "error": "TypeError: undefined is not a constructor (evaluating 'new SQL(undefined, { adapter: \"sqlite\", filename: \":memory:\" })')",
+          "error": "Error: Expected 'postgres' to be 'sqlite'",
           "count": 1
         },
         {
-          "error": "TypeError: undefined is not a constructor (evaluating 'new SQL(\"sqlite://:memory:\")')",
+          "error": "Error: Expected 'urlhost' to be 'explicithost'",
           "count": 1
         },
         {
-          "error": "TypeError: undefined is not a constructor (evaluating 'new SQL(\"mysql://urluser:urlpass@urlhost:3306/urldb\", { hostname:",
+          "error": "Error: Native network driver for adapter \"postgres\" requires a reachable postgres server at 127.0.0.1:40665",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
+          "error": "Error: Native network driver for adapter \"postgres\" requires a reachable postgres server at 127.0.0.1:32791",
           "count": 1
         },
         {
-          "error": "TypeError: undefined is not a constructor (evaluating 'new SQL(url)')",
+          "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new SQL(\"sqlite://:memory:\")')",
+          "error": "TypeError: SQLite can only bind strings, numbers, bigints, booleans, null and binary views",
           "count": 1
         },
         {
-          "error": "TypeError: undefined is not a constructor (evaluating 'new SQL({ ...base, username: \"u\" })')",
+          "error": "Error: Expected { err: { code: 'ERR_SQL_CONNECT' }, sawAuthSwitchResponse: false } to equal { err: { code: 'ERR_MYSQL_MI",
           "count": 1
         },
         {
-          "error": "Error: Expected \"\" to be \"onclose: ERR_MYSQL_CONNECTION_CLOSED\\nuncaught: boom from onclose\\nclosed\\nquery rejected: ERR",
+          "error": "stdout: '{\"code\":\"ERR_SQL_CONNECT\",\"name\":\"SQLError\"}',",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected { code: 'ERR_SQL_CONNECT' } to equal { code: 'ERR_MYSQL_UNEXPECTED_PACKET' }",
+          "count": 1
+        },
+        {
+          "error": "'query rejected: ERR_MYSQL_CONNECTION_CLOSED\\n'",
+          "count": 1
+        },
+        {
+          "error": "TIMEOUT (6.0s)",
+          "count": 1
+        },
+        {
+          "error": "Error: near \"?\": syntax error",
+          "count": 1
+        },
+        {
+          "error": "'FULL_ROW_ERROR ERR_SQL_CONNECT\\n' +",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 'sqlite' to be 'postgres'",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected <Buffer > to equal <Buffer 00 00 00 08 04 d2 16 2f>",
+          "count": 1
+        },
+        {
+          "error": "TypeError: db.connect is not a function. (In 'db.connect()', 'db.connect' is undefined)",
           "count": 1
         }
       ],
@@ -3898,7 +3926,7 @@
       "failed": 18,
       "pass_rate_pct": 10.0,
       "coverage_pct": 9.52,
-      "elapsed_sec": 3.5,
+      "elapsed_sec": 3.6,
       "categories": {
         "bun-lambda": {
           "passed": 0,
@@ -4007,55 +4035,55 @@
       },
       "top_errors": [
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module reflect-metadata from <path>",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'reflect-metadata' from '<path>'",
           "count": 4
-        },
-        {
-          "error": "home-tool (zig-js): TypeError: Cannot destructure property 'parseLockfile' from null or undefined value",
-          "count": 2
         },
         {
           "error": "Error: Expected 1 to be 0",
           "count": 2
         },
         {
-          "error": "home-tool (zig-js): Error: cannot emit module <path>",
+          "error": "Uncaught uncaughtException: TypeError: Cannot destructure property 'parseLockfile' from null or undefined value",
+          "count": 2
+        },
+        {
+          "error": "Error: ENOENT: no such file or directory, stat '<path>'",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module jsdom from <path>",
+          "error": "Error: Expected 'http://localhost/' to start with 'unix://'",
           "count": 1
         },
         {
-          "error": "Error: ENOENT: stat '<path>'",
+          "error": "Error: Expected 'error: Script not found \"install\"\\n' to contain 'Saved lockfile'",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module mysql2/promise from <path>",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'jsdom' from '<path>'",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module p-queue from <path>",
+          "error": "Uncaught uncaughtException: Error: Cannot find module 'mysql2/promise' from '<path>'",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module sass from <path>",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'p-queue' from '<path>'",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module sharp from <path>",
+          "error": "Uncaught uncaughtException: Error: Cannot find module '../../../' from '<path>'",
           "count": 1
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'sass' from '<path>'",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: ENOENT: stat '<path>'",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'sharp' from '<path>'",
           "count": 1
         },
         {
-          "error": "TIMEOUT (3.5s)",
+          "error": "Uncaught uncaughtException: Error: ENOENT: no such file or directory, stat '<path>'",
           "count": 1
         }
       ],
@@ -4065,12 +4093,12 @@
     "bun_deno": {
       "name": "bun_deno",
       "total": 16,
-      "passed": 3,
+      "passed": 7,
       "skipped": 1,
-      "failed": 12,
-      "pass_rate_pct": 20.0,
-      "coverage_pct": 18.75,
-      "elapsed_sec": 0.3,
+      "failed": 8,
+      "pass_rate_pct": 46.67,
+      "coverage_pct": 43.75,
+      "elapsed_sec": 5.1,
       "categories": {
         "abort": {
           "passed": 1,
@@ -4105,12 +4133,12 @@
           "coverage_pct": 33.3
         },
         "fetch": {
-          "passed": 0,
+          "passed": 3,
           "skipped": 0,
-          "failed": 5,
+          "failed": 2,
           "total": 5,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 60.0,
+          "coverage_pct": 60.0
         },
         "performance": {
           "passed": 0,
@@ -4121,12 +4149,12 @@
           "coverage_pct": 0.0
         },
         "url": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 2,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "v8": {
           "passed": 0,
@@ -4143,11 +4171,7 @@
           "count": 2
         },
         {
-          "error": "TypeError: ReadableStream Request body requires duplex",
-          "count": 2
-        },
-        {
-          "error": "Error: Expected \"\u0089\u0095\u009f\u00bf\" to equal \"\u2030\u2022\u0178\u00bf\"",
+          "error": "Error: Expected '[object Object]' to equal '[object TextDecoder]'",
           "count": 1
         },
         {
@@ -4155,27 +4179,19 @@
           "count": 1
         },
         {
-          "error": "TypeError: blob.stream is not a function. (In 'blob.stream()', 'blob.stream' is undefined)",
-          "count": 1
-        },
-        {
-          "error": "Error: Unsupported SubtleCrypto key format: jwk",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected null to equal \"2\"",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected 1 to equal 2",
-          "count": 1
-        },
-        {
-          "error": "TypeError: Invalid URL",
+          "error": "Error: Expected [",
           "count": 1
         },
         {
           "error": "Error: Expected false to be truthy",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 'file:///b' to equal 'file:///C:/b'",
+          "count": 1
+        },
+        {
+          "error": "Error: Unsupported key export format: spki",
           "count": 1
         }
       ],
@@ -4190,7 +4206,7 @@
       "failed": 4,
       "pass_rate_pct": 0.0,
       "coverage_pct": 0.0,
-      "elapsed_sec": 3.7,
+      "elapsed_sec": 8.5,
       "categories": {
         "(root)": {
           "passed": 0,
@@ -4227,19 +4243,15 @@
       },
       "top_errors": [
         {
-          "error": "Error: Expected \"\" to contain \"OK:\"",
+          "error": "TIMEOUT (6.0s)",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected 'ERROR: should have thrown\\n' to contain 'OK:'",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module node:tls from <path>",
-          "count": 1
-        },
-        {
-          "error": "TypeError: net.createServer is not a function. (In 'net.createServer((socket) => {",
-          "count": 1
-        },
-        {
-          "error": "TIMEOUT (3.5s)",
+          "error": "TypeError: Invalid URL format: unsupported protocol redis+tls+unix:",
           "count": 1
         }
       ],
@@ -4254,7 +4266,7 @@
       "failed": 13,
       "pass_rate_pct": 0.0,
       "coverage_pct": 0.0,
-      "elapsed_sec": 0.2,
+      "elapsed_sec": 1.2,
       "categories": {
         "(root)": {
           "passed": 0,
@@ -4267,39 +4279,39 @@
       },
       "top_errors": [
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module ../../scripts/glob-sources.ts from <path>",
+          "error": "Uncaught uncaughtException: Error: Cannot find module '../../scripts/glob-sources.ts' from '<path>'",
           "count": 3
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module ../../scripts/build/config.ts from <path>",
+          "error": "Uncaught uncaughtException: Error: Cannot find module '../../scripts/build/config.ts' from '<path>'",
           "count": 2
         },
         {
-          "error": "TypeError: undefined is not an object (evaluating 'bindgen.requiredAndOptionalArg')",
+          "error": "TypeError: undefined is not an object (evaluating '__home_cjs_import_2_0.bindgen.requiredAndOptionalArg')",
           "count": 1
         },
         {
-          "error": "TypeError: linearFifoOrderedRemoveProbe is not a function. (In 'linearFifoOrderedRemoveProbe(1)', 'linearFifoOrderedRemo",
+          "error": "TypeError: undefined is not a constructor (evaluating 'new __home_cjs_import_2_0.Dequeue()')",
           "count": 1
         },
         {
-          "error": "TypeError: undefined is not a constructor (evaluating 'new Dequeue()')",
+          "error": "TypeError: (0, __home_cjs_import_2_0.highlightJavaScript) is not a function. (In '(0, __home_cjs_import_2_0.highlightJav",
           "count": 1
         },
         {
-          "error": "TypeError: highlighter is not a function. (In 'highlighter(\"`can do ${123} ${'123'} ${`123`}`\")', 'highlighter' is undef",
+          "error": "TypeError: (0, __home_cjs_import_2_0.linearFifoOrderedRemoveProbe) is not a function. (In '(0, __home_cjs_import_2_0.lin",
           "count": 1
         },
         {
-          "error": "TypeError: Bun.build is not a function. (In 'Bun.build({ entrypoints: [`${dir}/input.css`], outdir: dir })', 'Bun.build'",
+          "error": "AggregateError: Bun.build CSS bundling is not implemented: /tmp/int-from-float-fractional_SgWFXI/input.css",
           "count": 1
         },
         {
-          "error": "TypeError: escapePowershell is not a function. (In 'escapePowershell(\"foo\")', 'escapePowershell' is undefined)",
+          "error": "TypeError: (0, __home_cjs_import_2_0.escapePowershell) is not a function. (In '(0, __home_cjs_import_2_0.escapePowershel",
           "count": 1
         },
         {
-          "error": "Error: ENOENT: readdir '<path>' (FileNotFound)",
+          "error": "Error: ENOENT: no such file or directory, readdir '<path>' (FileNotFound)",
           "count": 1
         },
         {
@@ -4318,7 +4330,7 @@
       "failed": 5,
       "pass_rate_pct": 0.0,
       "coverage_pct": 0.0,
-      "elapsed_sec": 0.4,
+      "elapsed_sec": 1.1,
       "categories": {
         "undici": {
           "passed": 0,
@@ -4347,23 +4359,19 @@
       },
       "top_errors": [
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module utf-8-validate from <path>",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '<path>'",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected [class Response] {",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module ws from <path>",
+          "error": "Error: Expected thrown error (Invalid IP address: null) to match 'redirected too many times'",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module tls from <path>",
-          "count": 1
-        },
-        {
-          "error": "home-tool (zig-js): TypeError: The superclass is not a constructor.",
-          "count": 1
-        },
-        {
-          "error": "TypeError: The superclass is not a constructor.",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'utf-8-validate' from '<path>'",
           "count": 1
         }
       ],
@@ -4373,33 +4381,29 @@
     "bun_workerd": {
       "name": "bun_workerd",
       "total": 3,
-      "passed": 0,
+      "passed": 1,
       "skipped": 0,
-      "failed": 3,
-      "pass_rate_pct": 0.0,
-      "coverage_pct": 0.0,
-      "elapsed_sec": 0.2,
+      "failed": 2,
+      "pass_rate_pct": 33.33,
+      "coverage_pct": 33.33,
+      "elapsed_sec": 2.7,
       "categories": {
         "(root)": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 3,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
         }
       },
       "top_errors": [
         {
-          "error": "ReferenceError: Can't find variable: HTMLRewriter",
+          "error": "Uncaught unhandledRejection: Error: boom",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): RangeError: Readable byte streams are not implemented",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected \"home-tool (zig-js): ReferenceError: Can't find variable: HTMLRewriter\" to be \"\"",
+          "error": "Uncaught unhandledRejection: Error: test",
           "count": 1
         }
       ],
@@ -4408,34 +4412,6 @@
     },
     "bun_junit": {
       "name": "bun_junit",
-      "total": 1,
-      "passed": 0,
-      "skipped": 0,
-      "failed": 1,
-      "pass_rate_pct": 0.0,
-      "coverage_pct": 0.0,
-      "elapsed_sec": 0.1,
-      "categories": {
-        "(root)": {
-          "passed": 0,
-          "skipped": 0,
-          "failed": 1,
-          "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
-        }
-      },
-      "top_errors": [
-        {
-          "error": "home-tool (zig-js): Error: cannot resolve module xml2js from <path>",
-          "count": 1
-        }
-      ],
-      "title": "Bun JUnit Reporter (js/junit-reporter/)",
-      "source": "packages/runtime/test/test/js/junit-reporter/**"
-    },
-    "bun_v8": {
-      "name": "bun_v8",
       "total": 1,
       "passed": 0,
       "skipped": 0,
@@ -4455,7 +4431,35 @@
       },
       "top_errors": [
         {
-          "error": "home-tool (zig-js): TypeError: describe.skipIf(!canBuildNodeAddons()).todoIf is not a function. (In 'describe.skipIf(!ca",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'xml2js' from '<path>'",
+          "count": 1
+        }
+      ],
+      "title": "Bun JUnit Reporter (js/junit-reporter/)",
+      "source": "packages/runtime/test/test/js/junit-reporter/**"
+    },
+    "bun_v8": {
+      "name": "bun_v8",
+      "total": 1,
+      "passed": 0,
+      "skipped": 0,
+      "failed": 1,
+      "pass_rate_pct": 0.0,
+      "coverage_pct": 0.0,
+      "elapsed_sec": 0.4,
+      "categories": {
+        "(root)": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "Uncaught uncaughtException: Error: install failed: 1",
           "count": 1
         }
       ],
@@ -4470,7 +4474,7 @@
       "failed": 1,
       "pass_rate_pct": 0.0,
       "coverage_pct": 0.0,
-      "elapsed_sec": 0.6,
+      "elapsed_sec": 2.1,
       "categories": {
         "bunfig": {
           "passed": 0,
