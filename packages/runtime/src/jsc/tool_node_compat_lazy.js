@@ -6696,7 +6696,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
         s = s.replace(/==?$/, '');
       }
       if (s.length % 4 === 1 || /[^+/0-9A-Za-z]/.test(s)) {
-        throw makeInvalidCharDomErr('Invalid character');
+        throw makeInvalidCharDomErr('The string contains invalid characters.');
       }
       const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
       let out = '';
@@ -6723,7 +6723,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
       const bytes = Buffer.allocUnsafe(s.length);
       for (let i = 0; i < s.length; i++) {
         const c = s.charCodeAt(i);
-        if (c > 0xff) throw makeInvalidCharDomErr('Invalid character');
+        if (c > 0xff) throw makeInvalidCharDomErr('The string contains invalid characters.');
         bytes[i] = c;
       }
       return bytes.toString('base64');
@@ -7925,7 +7925,9 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
           total += u8.byteLength;
         }
       } finally {
-        try { reader.releaseLock(); } catch {}
+        if (!stream || !stream.__homeBodyWatched) {
+          try { reader.releaseLock(); } catch {}
+        }
       }
       const out = new Uint8Array(total);
       let off = 0;
@@ -9287,7 +9289,9 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
           }
         }
       } finally {
-        try { reader.releaseLock(); } catch {}
+        if (!stream || !stream.__homeBodyWatched) {
+          try { reader.releaseLock(); } catch {}
+        }
       }
       const outBytes = new Uint8Array(total);
       let off = 0;
@@ -11350,6 +11354,10 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
       let pendingBodyAsync = null;
       let pendingBodyStream = null;
       if (input && typeof input === 'object' && (typeof input.url === 'string' || (typeof URL === 'function' && input.url instanceof URL))) {
+        if (input.bodyUsed === true) {
+          reject(new TypeError('Request body is already used'));
+          return;
+        }
         url = typeof input.url === 'string' ? input.url : input.url.href;
         if (input.method) method = String(input.method).toUpperCase();
         if (input.headers) reqHeaders = new HeadersCtor(input.headers);
@@ -11488,6 +11496,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
             }
             if (next.origin !== target.origin) {
               for (const name of ['authorization', 'cookie', 'proxy-authorization', 'host']) sentHeaders.delete(name);
+              if (unixSocketPath) unixSocketPath = null;
             }
             target = next;
             try { return send(); } catch (error) { return fail(error); }
@@ -11597,7 +11606,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         // Packaged apps have no node:tls. There, the native client encrypts, with the certificates of the system.
         const secure = /^https:/i.test(url);
         const options = secure && init && init.tls && typeof init.tls === 'object' && Object.keys(init.tls).length > 0;
-        if (proxyUrl || options || compressSpec || (secure && (unixSocketPath || builtins.tls?.[Symbol.for('home.tls.internals')]))) {
+        if (proxyUrl || options || compressSpec || (unixSocketPath && !unixSocketPath.startsWith('\0')) || (secure && (unixSocketPath || builtins.tls?.[Symbol.for('home.tls.internals')]))) {
           startNodeFetch();
           return;
         }
@@ -11854,7 +11863,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
               cloned.headers.set('etag', etag);
             }
             const reqMethod = String(req.method || 'GET').toUpperCase();
-            if ((reqMethod === 'GET' || reqMethod === 'HEAD') && etag) {
+            if ((reqMethod === 'GET' || reqMethod === 'HEAD') && cloned.status === 200 && etag) {
               const inm = req.headers.get('if-none-match');
               if (inm) {
                 const stripWeak = (tag) => {
@@ -12183,7 +12192,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         if (unixPath) {
           if (typeof URL === 'function') {
             if (unixPath.startsWith('\0')) {
-              return new URL(`${urlScheme}://localhost/`);
+              return new URL(`abstract://${unixPath.slice(1)}/`);
             }
             if (!unixPath.startsWith('/') && !unixPath.startsWith('.')) {
               return new URL(`unix://${unixPath}`);
@@ -14005,7 +14014,9 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
           if (step.value !== undefined && step.value !== null) chunks.push(toUint8(step.value));
         }
       } finally {
-        try { reader.releaseLock(); } catch {}
+        if (!stream || !stream.__homeBodyWatched) {
+          try { reader.releaseLock(); } catch {}
+        }
       }
       return concatUint8(chunks);
     }
@@ -15870,7 +15881,28 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
           return inst;
         }
       }
-      const inst = init === undefined ? new OrigHeaders() : new OrigHeaders(init);
+      let inst;
+      try {
+        inst = init === undefined ? new OrigHeaders() : new OrigHeaders(init);
+      } catch (e) {
+        if (init && typeof init === 'object' && !(init instanceof OrigHeaders)) {
+          inst = new OrigHeaders();
+          if (typeof init[Symbol.iterator] === 'function') {
+            for (const pair of init) {
+              if (!pair || typeof pair !== 'object') throw e;
+              const arr = Array.from(pair);
+              if (arr.length !== 2) throw e;
+              inst.append(arr[0], arr[1]);
+            }
+          } else {
+            for (const [k, v] of Object.entries(init)) {
+              inst.append(k, v);
+            }
+          }
+        } else {
+          throw e;
+        }
+      }
       if (new.target !== WrappedHeaders && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
         Object.setPrototypeOf(inst, new.target.prototype);
       }

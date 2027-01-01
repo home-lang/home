@@ -2765,6 +2765,36 @@
   // -------------------------------------------------------------------------
 
   const bunApi = globalThis.Bun || (globalThis.Bun = {});
+  if (!Object.getOwnPropertyDescriptor(bunApi, Symbol.toStringTag)) {
+    Object.defineProperty(bunApi, Symbol.toStringTag, { value: 'Bun', configurable: true });
+  }
+  if (!Object.getOwnPropertyDescriptor(bunApi, 'FFI')) {
+    Object.defineProperty(bunApi, 'FFI', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        const mod = builtins['bun:ffi'];
+        if (mod && typeof mod === 'object') {
+          const val = {
+            viewSource: mod.viewSource,
+            dlopen: mod.dlopen,
+            linkSymbols: mod.linkSymbols,
+            toBuffer: mod.toBuffer,
+            toArrayBuffer: mod.toArrayBuffer,
+            CString: mod.CString,
+            ptr: mod.ptr,
+            read: mod.read,
+          };
+          Object.defineProperty(bunApi, 'FFI', { value: val, writable: true, enumerable: true, configurable: true });
+          return val;
+        }
+        return undefined;
+      },
+      set(v) {
+        Object.defineProperty(bunApi, 'FFI', { value: v, writable: true, enumerable: true, configurable: true });
+      },
+    });
+  }
   bunApi.serve = serve;
   if (typeof globalThis.Home === 'object' && globalThis.Home) {
     globalThis.Home.serve = serve;

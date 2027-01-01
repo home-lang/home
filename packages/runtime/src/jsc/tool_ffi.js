@@ -209,7 +209,7 @@
       if (!def || typeof def !== 'object') throw invalidArg(`Expected an object for symbol "${name}" in linkSymbols`);
       const fnAddr = typeof def.ptr === 'bigint' ? Number(def.ptr) : Number(def.ptr);
       if (!fnAddr || !Number.isFinite(fnAddr) || fnAddr <= 0) {
-        throw invalidArg(`Symbol "${name}" requires a valid non-null "ptr" field in linkSymbols (you must provide a "ptr" field with the function pointer)`);
+        throw invalidArg(`Symbol "${name}" in linkSymbols: you must provide a "ptr" field with the memory address of the native function.`);
       }
       const argCodes = (Array.isArray(def.args) ? def.args : []).map(resolveTypeCode);
       const retCode = def.returns === undefined ? FFIType.void : resolveTypeCode(def.returns);
