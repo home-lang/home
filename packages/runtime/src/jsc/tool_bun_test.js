@@ -784,7 +784,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         check(ok, () => `Expected ${fmt(actual)} to match ${fmt(pattern)}`);
       },
       toMatchObject(subset) {
-        check(matchSubset(actual, subset), () => `Expected ${fmt(actual)} to match object ${fmt(subset)}`);
+        const ok = subset && subset[ASYM] ? Boolean(subset.match(actual)) : matchSubset(actual, subset);
+        check(ok, () => `Expected ${fmt(actual)} to match object ${fmt(subset)}`);
       },
       toStartWith(prefix) { check(typeof actual === 'string' && actual.startsWith(prefix), () => `Expected ${fmt(actual)} to start with ${fmt(prefix)}`); },
       toEndWith(suffix) { check(typeof actual === 'string' && actual.endsWith(suffix), () => `Expected ${fmt(actual)} to end with ${fmt(suffix)}`); },
@@ -1096,8 +1097,18 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     return buildMatchers(actual, false, customMessage);
   }
   expect.extend = function extend(matchers) {
+    if (!matchers || typeof matchers !== 'object') {
+      throw new TypeError('expect.extend requires an object of matchers');
+    }
+    const entries = Object.entries(matchers);
+    for (let i = 0; i < entries.length; i++) {
+      const [k, v] = entries[i];
+      if (typeof v !== 'function' || /^class\b/.test(Function.prototype.toString.call(v))) {
+        throw new TypeError(`expect.extend: \`${k}\` is not a valid matcher`);
+      }
+    }
     if (matchers && typeof matchers === 'object') {
-      for (const [k, v] of Object.entries(matchers)) {
+      for (const [k, v] of entries) {
         if (typeof v === 'function') {
           customMatchers[k] = v;
           if (!(k in expect)) {

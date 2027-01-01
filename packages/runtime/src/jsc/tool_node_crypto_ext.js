@@ -484,8 +484,24 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       }))
       : {};
     hashObj[kHashBrand] = true;
+    const hashHandle = {
+      update(self, data, enc) {
+        if (this !== hashHandle) argError('ERR_INVALID_THIS', 'Value of "this" must be of type Hash');
+        return hashObj.update(data, enc);
+      },
+      digest(enc) {
+        if (this !== hashHandle) argError('ERR_INVALID_THIS', 'Value of "this" must be of type Hash');
+        return hashObj.digest(enc);
+      },
+    };
+    hashObj[Symbol('kHandle')] = hashHandle;
     hashObj.update = function update(data, inputEncoding) {
       if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
+      if (ArrayBuffer.isView(data) && data.buffer && data.buffer.detached) {
+        const e = new TypeError('Buffer is already detached');
+        e.code = 'ERR_INVALID_STATE';
+        throw e;
+      }
       const bytes = toBytes(data, inputEncoding);
       chunks.push(new Uint8Array(bytes));
       return hashObj;
@@ -568,6 +584,11 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
     hmacObj[Symbol('kHandle')] = hmacHandle;
     hmacObj.update = function update(data, inputEncoding) {
       if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
+      if (ArrayBuffer.isView(data) && data.buffer && data.buffer.detached) {
+        const e = new TypeError('Buffer is already detached');
+        e.code = 'ERR_INVALID_STATE';
+        throw e;
+      }
       chunks.push(new Uint8Array(toBytes(data, inputEncoding)));
       return hmacObj;
     };

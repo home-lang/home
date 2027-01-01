@@ -2273,8 +2273,8 @@
         return origWriteFileSync(targetPath, data, opts);
       };
       if (fsPromises) {
-        fsPromises.readFile = async function readFile(p, opts) { return fs.readFileSync(p, opts); };
-        fsPromises.writeFile = async function writeFile(p, data, opts) { fs.writeFileSync(p, data, opts); };
+        fsPromises.readFile = async function readFile(p, opts) { await Promise.resolve(); return fs.readFileSync(p, opts); };
+        fsPromises.writeFile = async function writeFile(p, data, opts) { await Promise.resolve(); fs.writeFileSync(p, data, opts); };
       }
     }
   }

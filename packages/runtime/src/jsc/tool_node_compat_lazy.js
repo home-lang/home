@@ -6364,6 +6364,12 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
           const depth = this.getColorDepth(env);
           return count <= Math.pow(2, depth);
         }
+        [Symbol.asyncIterator]() {
+          return {
+            next() { return Promise.resolve({ done: true, value: undefined }); },
+            [Symbol.asyncIterator]() { return this; },
+          };
+        }
       }
       if (typeof OrigWriteStream === 'function') {
         if (typeof OrigWriteStream.prototype.getColorDepth === 'function') {
@@ -9289,7 +9295,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
           }
         }
       } finally {
-        if (!stream || !stream.__homeBodyWatched) {
+        if (!res.body || !res.body.__homeBodyWatched) {
           try { reader.releaseLock(); } catch {}
         }
       }
@@ -11606,7 +11612,8 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         // Packaged apps have no node:tls. There, the native client encrypts, with the certificates of the system.
         const secure = /^https:/i.test(url);
         const options = secure && init && init.tls && typeof init.tls === 'object' && Object.keys(init.tls).length > 0;
-        if (proxyUrl || options || compressSpec || (unixSocketPath && !unixSocketPath.startsWith('\0')) || (secure && (unixSocketPath || builtins.tls?.[Symbol.for('home.tls.internals')]))) {
+        const isStdMethod = method === 'GET' || method === 'HEAD' || method === 'POST' || method === 'PUT' || method === 'DELETE' || method === 'CONNECT' || method === 'OPTIONS' || method === 'TRACE' || method === 'PATCH';
+        if (!isStdMethod || proxyUrl || options || compressSpec || (unixSocketPath && !unixSocketPath.startsWith('\0')) || (secure && (unixSocketPath || builtins.tls?.[Symbol.for('home.tls.internals')]))) {
           startNodeFetch();
           return;
         }
@@ -15739,13 +15746,21 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
     const origHas = OrigHeaders.prototype.has;
     const origDelete = OrigHeaders.prototype.delete;
     const origForEach = OrigHeaders.prototype.forEach;
+    const isValidHeaderToken = (s) => /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(s);
     const reformatHeaderErr = (err, name, value) => {
       const m = err && typeof err.message === 'string' ? err.message : '';
+      const nameStr = String(name);
       if (m.includes('Invalid header name') || m.includes('invalid header name')) {
-        throw new TypeError(`Invalid header name: '${String(name)}'`);
+        throw new TypeError(`Invalid header name: '${nameStr}'`);
       }
       if (m.includes('Invalid header value') || m.includes('invalid header value')) {
-        throw new TypeError(`Header '${String(name)}' has invalid value: '${String(value)}'`);
+        throw new TypeError(`Header '${nameStr}' has invalid value: '${String(value)}'`);
+      }
+      if (m.includes('ByteString')) {
+        if (!isValidHeaderToken(nameStr)) {
+          throw new TypeError(`Invalid header name: '${nameStr}'`);
+        }
+        throw new TypeError(`Header '${nameStr}' has invalid value: '${String(value)}'`);
       }
       throw err;
     };
