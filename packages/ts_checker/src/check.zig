@@ -29814,25 +29814,6 @@ pub const Checker = struct {
         return false;
     }
 
-    /// Scan a class member's source span for the optional-property
-    /// `?:` modifier (e.g. `x?: number`). The HIR currently doesn't
-    /// surface the optional bit on class fields, so we re-scan the
-    /// source. Optional fields implicitly include `undefined` and
-    /// must not trigger TS2564 (`property has no initializer`).
-    fn classFieldHasOptionalToken(self: *Checker, node: NodeId) bool {
-        const src = self.source orelse return false;
-        const span = self.hir.spanOf(node);
-        if (span.start >= src.len) return false;
-        const end = @min(src.len, @as(usize, span.end));
-        var i: usize = span.start;
-        while (i < end) : (i += 1) {
-            const ch = src[i];
-            if (ch == '=' or ch == '{') return false;
-            if (ch == '?' and i + 1 < end and src[i + 1] == ':') return true;
-        }
-        return false;
-    }
-
     fn memberSourceLooksMethod(self: *Checker, node: NodeId) bool {
         const src = self.source orelse return false;
         const span = self.hir.spanOf(node);
@@ -50349,7 +50330,7 @@ pub const Checker = struct {
                 if (self.hir.kindOf(m) != .object_property) continue;
                 const op = hir_mod.objectPropertyOf(self.hir, m);
                 if (op.is_static or op.type_annotation == hir_mod.none_node_id or op.value != hir_mod.none_node_id) continue;
-                if (self.classFieldHasOptionalToken(m) or self.classFieldHasDefiniteAssertion(m)) continue;
+                if (op.is_optional or self.classFieldHasDefiniteAssertion(m)) continue;
                 if (op.is_abstract) continue;
                 if (self.classMemberSourceHasModifierBeforeKey(m, op.key, "declare")) continue;
                 if (!self.strictPropertyInitializationChecksField(m, op.key, op.is_computed)) continue;
@@ -51548,7 +51529,7 @@ pub const Checker = struct {
                             !self.typeAnnotationContainsUnresolvedRef(op.type_annotation) and
                             op.value == hir_mod.none_node_id and
                             !self.classFieldHasDefiniteAssertion(m) and
-                            !self.classFieldHasOptionalToken(m) and
+                            !op.is_optional and
                             !op.is_abstract and
                             !self.classMemberSourceHasModifierBeforeKey(m, op.key, "declare") and
                             !self.classNodeIsInsideAmbientDeclaredModule(node) and
@@ -52154,7 +52135,7 @@ pub const Checker = struct {
                         !self.typeExplicitlyIncludesUndefined(field_t) and
                         !self.classFieldTypeIsAnyOrUnknown(field_t) and
                         !self.classFieldHasDefiniteAssertion(m) and
-                        !self.classFieldHasOptionalToken(m) and
+                        !op.is_optional and
                         !is_abstract_property and
                         !is_declared_property and
                         !self.classNodeIsInsideAmbientDeclaredModule(node) and
@@ -52242,7 +52223,7 @@ pub const Checker = struct {
                     const field_member: types.ObjectMember = .{
                         .name = member_name,
                         .type = effective_field_t,
-                        .is_optional = self.classFieldHasOptionalToken(m),
+                        .is_optional = op.is_optional,
                         .is_readonly = is_field_readonly,
                         .is_method = false,
                         .visibility = switch (op.visibility) {
@@ -340866,4 +340847,16 @@ test "checker: a next field does not make a class an iterator" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an optional parameter in the type of a class field leaves the field required" {
+    const b = try newBoundSetup(
+        \\declare class P { static bar: (x: string, y?: number) => void; run: (x: string, y?: number) => void; gone?: (x: string) => void }
+        \\declare const p: P; const a: (x: string) => void = P.bar; const c: (x: string) => void = p.run; p.run("a"); P.bar("a", 1);
+        \\class Q { run: (x: string, y?: number) => void; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .strict_property_initialization = true, .no_implicit_any = true, .strict_function_types = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
