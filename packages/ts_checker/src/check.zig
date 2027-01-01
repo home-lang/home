@@ -4990,6 +4990,13 @@ const PendingInterfaces = struct {
 
 const ProgramIndexListMap = std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u32));
 
+// Zig allows a struct 1,000 compile-time steps for all of its field types
+// together, and every table type written out in `Checker` spends some. A name
+// spends them only once.
+const NodeSet = std.AutoHashMapUnmanaged(NodeId, void);
+const TypeSet = std.AutoHashMapUnmanaged(TypeId, void);
+const NameSet = std.AutoHashMapUnmanaged(hir_mod.StringId, void);
+
 pub const Checker = struct {
     const JsDocDeclaredTypeParameterKey = struct { declaration: NodeId, name: hir_mod.StringId };
     gpa: std.mem.Allocator,
@@ -5057,7 +5064,7 @@ pub const Checker = struct {
     /// eliminate repeated O(N) scans over `blockStmts(hir, root)` and `0..hir.nodeCount()`.
     hir_index_root: NodeId = hir_mod.none_node_id,
     root_import_decls: std.ArrayListUnmanaged(NodeId) = .empty,
-    root_import_local_names: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
+    root_import_local_names: NameSet = .empty,
     /// Imports visible inside each `declare module "..."` body that has its
     /// own: that body's declarations first, then the file's top-level ones.
     module_import_decls: ModuleImportDecls = .empty,
@@ -5077,9 +5084,9 @@ pub const Checker = struct {
     hir_namespace_by_first: std.AutoHashMapUnmanaged(hir_mod.StringId, std.ArrayListUnmanaged(NodeId)) = .empty,
     hir_object_pattern_call_var_decls: std.ArrayListUnmanaged(NodeId) = .empty,
     hir_write_nodes: std.ArrayListUnmanaged(NodeId) = .empty,
-    hir_namespace_names: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
-    hir_ambient_namespace_names: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
-    hir_class_or_iface_names: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
+    hir_namespace_names: NameSet = .empty,
+    hir_ambient_namespace_names: NameSet = .empty,
+    hir_class_or_iface_names: NameSet = .empty,
     root_ext_module_cached: bool = false,
     root_ext_module_marker_count: u32 = 0,
     root_ext_module_single_marker: NodeId = hir_mod.none_node_id,
@@ -5164,11 +5171,11 @@ pub const Checker = struct {
     /// signature-only or inference walks must not replace it with diagnostics
     /// produced without the target signature.
     contextual_function_check_depth: usize = 0,
-    resolved_contextual_parameters: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    resolved_contextual_parameters: NodeSet = .empty,
     /// Exact member nodes successfully resolved through a branch/call-site
     /// flow narrow. Later provisional passes must not resurrect TS2339 for
     /// those same accesses.
-    resolved_flow_member_accesses: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    resolved_flow_member_accesses: NodeSet = .empty,
     /// Source-order CheckJS CommonJS export assignment flow for
     /// `exports.x` and `module.exports.x`. Unlike branch narrows, these
     /// must also work at file scope where `narrow_scopes` is empty.
@@ -5446,7 +5453,7 @@ pub const Checker = struct {
     /// Monotonic membership proves never-registered TypeIds cannot occur in
     /// `type_names`. Rebinding may leave obsolete IDs, which only cause an
     /// extra full scan. This has the same lifetime as the type-name table.
-    registered_named_type_ids: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    registered_named_type_ids: TypeSet = .empty,
     registered_named_type_ids_complete: bool = true,
     /// Most-recent `interface_decl` node that registered a type under
     /// each name. Lets the interface-merge logic in
@@ -5466,11 +5473,11 @@ pub const Checker = struct {
     /// array-rest tuple, e.g. `[...Recur<T>[number][]]`. tsgo resolves the
     /// synthetic `Array<...>` arguments eagerly and carries that recursion
     /// state into return and call instantiation diagnostics.
-    recursive_indexed_access_aliases: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
+    recursive_indexed_access_aliases: NameSet = .empty,
     /// Recursive mapped/indexed aliases whose base-constraint computation
     /// can exhaust the relation stack. Kept separate from ordinary recursive
     /// mapped aliases because only this shape participates in TS2321.
-    recursive_mapped_index_aliases: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
+    recursive_mapped_index_aliases: NameSet = .empty,
     /// Generic interface declaration -> independent instantiation metadata.
     /// Bare-name generic_aliases entries are intentionally last-wins, while
     /// namespace-local declarations with the same name must remain distinct.
@@ -5553,7 +5560,7 @@ pub const Checker = struct {
     /// Type-reference nodes that have already emitted TS2589 for a
     /// detected infinite alias cycle, so each cyclic instantiation site
     /// reports at most once even though it may be re-lowered many times.
-    reported_deep_instantiation_nodes: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    reported_deep_instantiation_nodes: NodeSet = .empty,
     /// Type-reference / tuple / array nodes whose type-argument (or
     /// element) lowering is currently in flight. Re-entering the same
     /// node while it is marked means the reference's type arguments
@@ -5562,10 +5569,10 @@ pub const Checker = struct {
     /// emit TS4109 / TS4110. Scoped to argument lowering ONLY (cleared
     /// before body instantiation) so legitimate body-recursive types
     /// like `type List<T> = { next: List<T> }` are unaffected.
-    type_arg_lower_in_progress: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    type_arg_lower_in_progress: NodeSet = .empty,
     /// Nodes that have already reported TS4109 / TS4110, so a cyclic
     /// site lowered many times reports at most once.
-    reported_circular_type_arg_nodes: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    reported_circular_type_arg_nodes: NodeSet = .empty,
     /// tsc's `typeResolutions` stack: the chain of (target, kind)
     /// resolutions currently in flight, with each entry's running
     /// cycle-free `result`. Drives `pushTypeResolution` /
@@ -5629,7 +5636,7 @@ pub const Checker = struct {
     /// eagerly rather than via tsc's lazy `pushTypeResolution` stack, so
     /// this in-progress set + the context stack reconstruct the same
     /// circularity signal.
-    alias_lower_in_progress: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
+    alias_lower_in_progress: NameSet = .empty,
     /// Names whose value-type is currently being resolved for a `typeof X`
     /// query. A self-referential annotation like `var a: { foo: typeof a }`
     /// re-enters the same `typeof a` lowering while computing `a`'s type;
@@ -5638,7 +5645,7 @@ pub const Checker = struct {
     /// instantiation-depth limit and emit a spurious TS2589. When a query
     /// re-enters for a name already in this set, break the cycle to `any`
     /// (no diagnostic) — matching tsc's empty baseline for these fixtures.
-    typeof_query_in_progress: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
+    typeof_query_in_progress: NameSet = .empty,
     /// Stack of in-flight type-argument / tuple-element lowering
     /// contexts. Each entry anchors a potential TS4109 (`name` set, the
     /// referenced generic) / TS4110 (`name` null, a tuple/array). The
@@ -5661,11 +5668,11 @@ pub const Checker = struct {
     /// Object-type-literal nodes whose index-signature member compatibility
     /// (TS2411) has already been checked, so the lowerer — which may lower the
     /// same `{ … }` annotation many times — emits each diagnostic once.
-    object_index_compat_checked: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    object_index_compat_checked: NodeSet = .empty,
     /// Object-type-literal nodes whose duplicate property declaration
     /// compatibility (TS2717) has already been checked. The lowerer can visit
     /// the same written type literal through multiple resolution paths.
-    object_property_merge_checked: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    object_property_merge_checked: NodeSet = .empty,
     /// Re-entrancy depth for `allocSimpleTypeName`; a defensive cap so
     /// rendering a (possibly still deep) type for a diagnostic can
     /// never overflow the native stack even if evaluation produced a
@@ -5678,12 +5685,12 @@ pub const Checker = struct {
     /// Charge returned text as well as graph visits before a parent copies it.
     type_name_bytes: usize = 0,
     /// Active structural displays must terminate when their TypeId recurs.
-    type_name_in_progress: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    type_name_in_progress: TypeSet = .empty,
     /// Types currently being expanded as signature parameter/return
     /// constituents. Recursive array aliases can point their numeric
     /// index back to the same type, so diagnostic rendering needs the
     /// same cycle protection as ordinary type-name allocation.
-    signature_constituent_display_in_progress: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    signature_constituent_display_in_progress: TypeSet = .empty,
     /// Value names whose declared annotation is currently being lowered.
     /// `typeof` queries can legally participate in recursive value
     /// shapes; this guard keeps mutual annotations from re-entering
@@ -6105,7 +6112,7 @@ pub const Checker = struct {
     /// tsc's `pushTypeResolution`/`popTypeResolution` circularity guard.
     interface_lower_in_progress: std.AutoHashMapUnmanaged(NodeId, void),
     pending_interfaces: PendingInterfaces = .{},
-    primary_checked_interfaces: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    primary_checked_interfaces: NodeSet = .empty,
     /// Cycle guard for `importEqualsTargetHasRuntimeValue`. An
     /// `import x = ns.member` whose target resolution loops back to the
     /// same import (e.g. `import string = test.istring` aliasing the
@@ -6179,7 +6186,7 @@ pub const Checker = struct {
     /// Source nodes where the checker deliberately substituted its internal
     /// `unmodeled` any-like type. This records origins rather than scanning
     /// propagated types, so one recovery does not produce a diagnostic cascade.
-    unmodeled_any_sites: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    unmodeled_any_sites: NodeSet = .empty,
     /// When true, the checker additionally emits `.suggestion`-category
     /// implicit-any diagnostics (TS7043-TS7050, "a better type may be
     /// inferred from usage"). These mirror tsc's
@@ -6194,18 +6201,18 @@ pub const Checker = struct {
     /// Tuple syntax lowers to object types for relation compatibility.
     /// Keep a side table of those real tuple origins so diagnostic-only
     /// paths don't mistake plain `{ 0; 1; length }` objects for tuples.
-    tuple_origin_types: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    tuple_origin_types: TypeSet = .empty,
     /// Array syntax and mapped-array instantiation also lower to structural
     /// object types. Preserve their origin so diagnostics don't mistake
     /// custom `{ length; [n: number] }` interfaces for real arrays.
-    array_origin_types: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    array_origin_types: TypeSet = .empty,
     /// Active conditional FlatArray element checks. Recursive array element
     /// types can re-enter while constructing the readonly target shape.
-    flat_array_element_in_progress: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    flat_array_element_in_progress: TypeSet = .empty,
     /// Object-literal unions widened through TypeScript's normalization pass.
     /// Relation diagnostics use this to retain whole-union ownership unless
     /// every branch rejects the same present source property.
-    normalized_object_literal_unions: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    normalized_object_literal_unions: TypeSet = .empty,
     /// Exact element type of an unbounded trailing tuple rest. The object
     /// representation's number index is the union of every tuple element,
     /// but a literal index beyond the fixed prefix resolves specifically to
@@ -6223,7 +6230,7 @@ pub const Checker = struct {
     /// interned TypeId across recursive conditional instantiations, so tuple
     /// pattern metadata must keep the binder symbolic while true-branch uses
     /// still substitute to the captured type.
-    infer_type_parameters: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    infer_type_parameters: TypeSet = .empty,
     /// Active/visited structural-inference pairs within a top-level inference
     /// pass. Prevents cyclic and DAG-expanding generic types (such as Zod's
     /// recursive schema signatures) from revisiting the same `(param, arg)`
@@ -6326,7 +6333,7 @@ pub const Checker = struct {
     /// Generic aliases materialized from JSDoc typedefs. Subsequent
     /// instantiations can reuse the registered generic body and run the
     /// normal substitution/constraint path instead of reparsing the typedef.
-    jsdoc_generic_typedef_aliases: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
+    jsdoc_generic_typedef_aliases: NameSet = .empty,
     /// Resolved non-generic JSDoc typedef object shapes in a physical source.
     /// These are immutable, but the same alias is commonly referenced from
     /// callbacks, constraints, parameters, and variable annotations.
@@ -6404,26 +6411,26 @@ pub const Checker = struct {
     source_may_have_protected_member: bool = false,
     visible_named_type_decls: std.AutoHashMapUnmanaged(VisibleNamedTypeKey, NodeId) = .empty,
     visible_type_alias_decls: std.AutoHashMapUnmanaged(VisibleNamedTypeKey, NodeId) = .empty,
-    indexed_named_type_containers: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    indexed_named_type_containers: NodeSet = .empty,
     visible_same_name_value_decls: std.AutoHashMapUnmanaged(VisibleNamedTypeKey, NodeId) = .empty,
-    indexed_same_name_value_containers: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    indexed_same_name_value_containers: NodeSet = .empty,
     /// Names handled by resolveValueDeclInStmt but omitted from the existing
     /// simple-value index: patterns, classes, imports, and loop bindings. When
     /// both indexes are complete, a miss in both proves a statement scan
     /// cannot find the requested value name.
     additional_resolvable_value_decl_names: std.AutoHashMapUnmanaged(VisibleNamedTypeKey, void) = .empty,
-    indexed_additional_resolvable_value_containers: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
-    source_var_declaration_names: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
+    indexed_additional_resolvable_value_containers: NodeSet = .empty,
+    source_var_declaration_names: NameSet = .empty,
     source_var_declarations_indexed: bool = false,
     visible_namespace_decls: std.AutoHashMapUnmanaged(VisibleNamedTypeKey, NodeId) = .empty,
-    indexed_namespace_containers: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
-    containers_with_dotted_namespace_decls: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    indexed_namespace_containers: NodeSet = .empty,
+    containers_with_dotted_namespace_decls: NodeSet = .empty,
     interface_merge_predecessor: std.AutoHashMapUnmanaged(NodeId, NodeId) = .empty,
     /// First simple variable declaration per lexical statement container.
     /// Annotation lookup uses source order, so indexing that first binding
     /// avoids rescanning large blocks for every later identifier read.
     visible_annotated_value_decls: std.AutoHashMapUnmanaged(VisibleAnnotatedValueKey, NodeId) = .empty,
-    indexed_annotated_value_containers: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    indexed_annotated_value_containers: NodeSet = .empty,
     /// Successful heritage resolution is immutable for a checked source node.
     /// Cache only successes so forward and recovery paths can still resolve
     /// after later declarations have been registered.
@@ -6591,7 +6598,7 @@ pub const Checker = struct {
     /// Callback signatures synthesized from program-level module
     /// augmentations. Arguments targeting these signatures need the same
     /// contextual recheck as source-declared generic method callbacks.
-    module_augmentation_callback_signatures: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    module_augmentation_callback_signatures: TypeSet = .empty,
     /// Canonical merged shapes for interfaces contributed by both a module
     /// export and a relative module augmentation.
     module_augmented_interface_types: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
@@ -6609,7 +6616,7 @@ pub const Checker = struct {
     program_declaration_this_types: std.HashMapUnmanaged(*const ProgramClassSchema.Declaration, TypeId, ProgramDeclarationContext, 80) = .empty,
     program_contextual_declarations: std.AutoHashMapUnmanaged(*const ProgramClassSchema.Declaration, *const ProgramClassSchema.Declaration) = .empty,
     program_contextual_declarations_active: std.AutoHashMapUnmanaged(*const ProgramClassSchema.Declaration, void) = .empty,
-    program_contextual_types: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    program_contextual_types: TypeSet = .empty,
     program_contextual_type_origins: std.AutoHashMapUnmanaged(TypeId, *const ProgramContextualTypeOrigin) = .empty,
     /// Member reads whose value type is `any` but whose receiver has a
     /// contextual-only Program projection for that member. The projection is
@@ -6623,7 +6630,7 @@ pub const Checker = struct {
     /// Type parameters owned by source declarations transferred through the
     /// Program schema. They have no node in the importing checker's HIR, so
     /// provenance must travel with their TypeId instead.
-    program_declaration_type_parameters: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    program_declaration_type_parameters: TypeSet = .empty,
     /// The `T` of an imported `{ [K in keyof T]: ... }` whose `keyof T` was
     /// already reduced to key names. Those names cannot say which properties
     /// are optional or readonly, and a mapping over plain names must not copy
@@ -6632,7 +6639,7 @@ pub const Checker = struct {
     /// Operational tuple shapes lowered from source-owned Program schemas.
     /// These lack a consumer HIR annotation, so rest-call relation checks use
     /// this provenance instead of syntax-only tuple handling.
-    program_schema_tuple_types: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    program_schema_tuple_types: TypeSet = .empty,
     /// Display-only names for Program generic definitions and the concrete
     /// zero-argument object types resolved from them. These never participate
     /// in consumer name lookup or structural identity.
@@ -6681,9 +6688,9 @@ pub const Checker = struct {
     /// was checked, or whose own check has started.
     early_declarations: std.AutoHashMapUnmanaged(NodeId, EarlyDeclaration) = .empty,
     early_declaration_depth: u8 = 0,
-    generic_expansion_active: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    generic_expansion_active: TypeSet = .empty,
     local_alias_definitions: std.AutoHashMapUnmanaged(NodeId, LocalAliasDefinition) = .empty,
-    generic_container_aliases_active: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    generic_container_aliases_active: NodeSet = .empty,
     local_alias_origins: std.AutoHashMapUnmanaged(TypeId, NodeId) = .empty,
     /// Re-entry depth of `nonNullableBaseConstraint`'s nested-access walk.
     non_nullable_constraint_depth: u8 = 0,
@@ -6703,11 +6710,11 @@ pub const Checker = struct {
     /// comparisons do not repeatedly resolve and allocate the same path.
     program_import_resolutions: std.AutoHashMapUnmanaged(ProgramImportResolutionKey, ProgramImportResolution) = .empty,
     free_type_parameter_pending: std.ArrayListUnmanaged(TypeId) = .empty,
-    free_type_parameter_visited: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    free_type_parameter_visited: TypeSet = .empty,
     this_type_parameter_pending: std.ArrayListUnmanaged(TypeId) = .empty,
-    this_type_parameter_visited: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    this_type_parameter_visited: TypeSet = .empty,
     conditional_type_pending: std.ArrayListUnmanaged(TypeId) = .empty,
-    conditional_type_visited: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    conditional_type_visited: TypeSet = .empty,
     program_exported_values: []const ProgramExportedValue = &.{},
     program_exported_values_by_path: ProgramIndexListMap = .empty,
     program_exported_values_indexed: bool = false,
