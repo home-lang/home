@@ -96,6 +96,11 @@ jobs:
           ref: v1.3.1
           path: pantry/zlib
 
+      # The runtime tests link the compression libraries of the system.
+      - name: Install compression libraries (Linux)
+        if: matrix.native && matrix.platform == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y libbrotli-dev libzstd-dev zlib1g-dev
+
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
