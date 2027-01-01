@@ -3369,7 +3369,7 @@
           delete globalThis.__home_tool_bun_test_factory;
         }
         if (typeof factory === 'function') {
-          fullBunTest = factory(baseBunTest, nodeExtras.isDeepEqual, nodeExtras.isDeepStrictEqual, nodeExtras.inspectValue);
+          fullBunTest = factory(baseBunTest, nodeExtras.isDeepEqual, nodeExtras.isDeepStrictEqual, nodeExtras.inspectValue, utilApi && utilApi.types && utilApi.types.isProxy);
           runTestsFn = fullBunTest.__runAllTests;
           nodeTestApi = fullBunTest.__nodeTest;
           delete fullBunTest.__runAllTests;
@@ -3381,7 +3381,7 @@
         Object.defineProperty(builtins, 'bun:test', { value: fullBunTest, writable: true, enumerable: true, configurable: true });
         Object.defineProperty(builtins, 'node:test', { value: nodeTestApi, writable: true, enumerable: true, configurable: true });
         Object.defineProperty(builtins, 'test', { value: nodeTestApi, writable: true, enumerable: true, configurable: true });
-        const bunTestGlobals = ['describe', 'xdescribe', 'test', 'xtest', 'it', 'xit', 'expect', 'beforeAll', 'afterAll', 'beforeEach', 'afterEach', 'jest', 'vi', 'setDefaultTimeout'];
+        const bunTestGlobals = ['describe', 'xdescribe', 'test', 'xtest', 'it', 'xit', 'expect', 'beforeAll', 'afterAll', 'beforeEach', 'afterEach', 'onTestFinished', 'jest', 'vi', 'setDefaultTimeout'];
         for (let i = 0; i < bunTestGlobals.length; i++) {
           const k = bunTestGlobals[i];
           if (globalThis[k] === undefined) globalThis[k] = fullBunTest[k];

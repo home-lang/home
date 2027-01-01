@@ -3009,6 +3009,7 @@
       bunApi.which = function bunWhich(command, opts) {
         const cmd = String(command || '');
         if (!cmd) return null;
+        if (cmd.length > 4096) throw new Error('bin path is too long');
         const pathMod = builtins['node:path'] || builtins.path;
         const isExecFile = (p) => {
           try {

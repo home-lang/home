@@ -1,7 +1,8 @@
 // Full bun:test runner and Jest/Bun-compatible expect() matcher engine for `home-tool test`.
 // Only activates when globalThis.__home_tool_test_mode === true so `home-tool run` preserves
 // the strict `{ mock, spyOn }` function-mocks profile contract verbatim.
-globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDeepStrictEqual, inspectValue) {
+globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDeepStrictEqual, inspectValue, isProxyFn) {
+  const isProxyVal = (v) => Boolean(typeof isProxyFn === 'function' && v && (typeof v === 'object' || typeof v === 'function') && isProxyFn(v));
   'use strict';
 
   const rootSuite = {
@@ -28,7 +29,20 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     return defaultTimeoutOverride;
   }
 
+  function parseTestRetryRepeats(rawOpts) {
+    if (!rawOpts || typeof rawOpts !== 'object') return { retry: 0, repeats: 0 };
+    const hasRetry = rawOpts.retry !== undefined;
+    const hasRepeats = rawOpts.repeats !== undefined;
+    if (hasRetry && hasRepeats) {
+      throw new Error('Cannot set both retry and repeats');
+    }
+    const retry = hasRetry && typeof rawOpts.retry === 'number' && rawOpts.retry > 0 ? Math.floor(rawOpts.retry) : 0;
+    const repeats = hasRepeats && typeof rawOpts.repeats === 'number' && rawOpts.repeats > 0 ? Math.floor(rawOpts.repeats) : 0;
+    return { retry, repeats };
+  }
+
   function addTest(name, fn, opts) {
+    const rr = parseTestRetryRepeats(opts);
     const entry = {
       name: String(name),
       fn,
@@ -38,6 +52,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       failing: Boolean(opts && opts.failing),
       concurrent: (opts && opts.concurrent !== undefined) ? Boolean(opts.concurrent) : undefined,
       timeout: (opts && opts.timeout !== undefined) ? opts.timeout : defaultTimeoutOverride,
+      retry: rr.retry,
+      repeats: rr.repeats,
     };
     if (entry.only) hasOnly = true;
     currentSuite.tests.push(entry);
@@ -85,6 +101,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           skip: Boolean(base.skip || o.skip),
           todo: Boolean(base.todo || o.todo),
           only: Boolean(base.only || o.only),
+          retry: o.retry,
+          repeats: o.repeats,
           timeout: resolveDeclaredTimeout(o),
         });
         return;
@@ -93,7 +111,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         addTest(name, null, { ...base, todo: true });
         return;
       }
-      addTest(name, body, { ...base, timeout: resolveDeclaredTimeout(_timeout) });
+      const extraOpts = (_timeout && typeof _timeout === 'object') ? { retry: _timeout.retry, repeats: _timeout.repeats } : {};
+      addTest(name, body, { ...base, ...extraOpts, timeout: resolveDeclaredTimeout(_timeout) });
     }
     const derive = (extra) => makeTestFn({ ...base, ...extra });
     let skipFn, onlyFn, todoFn, failingFn, concFn, serFn;
@@ -171,10 +190,22 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   const describe = makeDescribe({});
   const xdescribe = describe.skip;
 
+  let currentTestFinishedHooks = null;
   function beforeAll(fn) { currentSuite.beforeAll.push(fn); }
-  function afterAll(fn) { currentSuite.afterAll.push(fn); }
+  function afterAll(fn) {
+    if (currentTestFinishedHooks !== null) {
+      if (typeof fn === 'function') currentTestFinishedHooks.push(fn);
+      return;
+    }
+    currentSuite.afterAll.push(fn);
+  }
   function beforeEach(fn) { currentSuite.beforeEach.push(fn); }
   function afterEach(fn) { currentSuite.afterEach.push(fn); }
+  function onTestFinished(fn) {
+    if (typeof fn === 'function' && currentTestFinishedHooks !== null) {
+      currentTestFinishedHooks.push(fn);
+    }
+  }
 
   // ---- Asymmetric matchers ----
   const ASYM = Symbol('home.asymmetricMatcher');
@@ -1080,13 +1111,13 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     return v instanceof ctor;
   }, `Any<${ctor && ctor.name}>`);
   expect.objectContaining = obj => asymmetric(v => matchSubset(v, obj), `ObjectContaining`);
-  expect.arrayContaining = arr => asymmetric(v => Array.isArray(v) && arr.every(item => v.some(el => matchEqual(el, item, false))), `ArrayContaining`);
+  expect.arrayContaining = arr => asymmetric(v => !isProxyVal(v) && !isProxyVal(arr) && Array.isArray(v) && Array.isArray(arr) && arr.every(item => v.some(el => matchEqual(el, item, false))), `ArrayContaining`);
   expect.stringContaining = s => asymmetric(v => typeof v === 'string' && v.includes(s), `StringContaining(${s})`);
   expect.stringMatching = p => asymmetric(v => typeof v === 'string' && (p instanceof RegExp ? p.test(v) : v.includes(p)), `StringMatching`);
   expect.closeTo = (n, digits = 2) => asymmetric(v => typeof v === 'number' && Math.abs(v - n) < Math.pow(10, -digits) / 2, `CloseTo(${n})`);
   expect.not = {
     objectContaining: obj => asymmetric(v => !matchSubset(v, obj), 'NotObjectContaining'),
-    arrayContaining: arr => asymmetric(v => !(Array.isArray(v) && arr.every(item => v.some(el => matchEqual(el, item, false)))), 'NotArrayContaining'),
+    arrayContaining: arr => asymmetric(v => !(!isProxyVal(v) && !isProxyVal(arr) && Array.isArray(v) && Array.isArray(arr) && arr.every(item => v.some(el => matchEqual(el, item, false)))), 'NotArrayContaining'),
     stringContaining: s => asymmetric(v => !(typeof v === 'string' && v.includes(s)), `NotStringContaining(${s})`),
     stringMatching: p => asymmetric(v => !(typeof v === 'string' && (p instanceof RegExp ? p.test(v) : v.includes(p))), 'NotStringMatching'),
   };
@@ -1202,50 +1233,75 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
 
       const runSingleTest = async (t) => {
         const label = fullPrefix ? `${fullPrefix} > ${t.name}` : t.name;
+        const totalRepeats = 1 + (t.repeats || 0);
+        const maxAttempts = 1 + (t.retry || 0);
         for (let runIdx = 0; runIdx < rerunEach; runIdx++) {
           if (stats.bailed) break;
           const caseStart = nowReal();
-          try {
-            for (let hi = 0; hi < myBeforeEach.length; hi++) await invokeHookOrTest(myBeforeEach[hi]);
-            assertionCount = 0;
-            expectedAssertionCount = null;
-            requireAtLeastOneAssertion = false;
-            pendingExpectations = [];
-            currentTestSnapBase = fullSnapPrefix ? `${fullSnapPrefix} ${t.name}` : t.name;
-            try {
-              if (typeof globalThis.__home_post_microtask_flush === 'function') {
-                globalThis.__home_post_microtask_flush();
+          let finalErr = null;
+          let succeeded = false;
+          for (let rep = 0; rep < totalRepeats; rep++) {
+            let repOk = false;
+            let repErr = null;
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+              const finishedHooks = [];
+              try {
+                for (let hi = 0; hi < myBeforeEach.length; hi++) await invokeHookOrTest(myBeforeEach[hi]);
+                assertionCount = 0;
+                expectedAssertionCount = null;
+                requireAtLeastOneAssertion = false;
+                pendingExpectations = [];
+                currentTestSnapBase = fullSnapPrefix ? `${fullSnapPrefix} ${t.name}` : t.name;
+                currentTestFinishedHooks = finishedHooks;
+                try {
+                  if (typeof globalThis.__home_post_microtask_flush === 'function') {
+                    globalThis.__home_post_microtask_flush();
+                  }
+                  if (typeof t.fn === 'function') await invokeWithTimeout(t.fn, t.timeout);
+                  if (pendingExpectations.length > 0) {
+                    const pending = pendingExpectations.splice(0);
+                    await Promise.all(pending);
+                  }
+                  if (expectedAssertionCount !== null && assertionCount !== expectedAssertionCount) {
+                    throw new Error(`Expected ${expectedAssertionCount} assertions, got ${assertionCount}`);
+                  }
+                  if (requireAtLeastOneAssertion && assertionCount === 0) {
+                    throw new Error('Expected at least one assertion to be called');
+                  }
+                  if (t.failing) throw new Error('Expected failing test to fail, but it passed');
+                } finally {
+                  currentTestFinishedHooks = null;
+                  currentTestSnapBase = '';
+                  for (let fi = 0; fi < finishedHooks.length; fi++) await invokeHookOrTest(finishedHooks[fi]);
+                  for (let hi = 0; hi < myAfterEach.length; hi++) await invokeHookOrTest(myAfterEach[hi]);
+                }
+                repOk = true;
+                repErr = null;
+                break;
+              } catch (err) {
+                repErr = err;
               }
-              if (typeof t.fn === 'function') await invokeWithTimeout(t.fn, t.timeout);
-              if (pendingExpectations.length > 0) {
-                const pending = pendingExpectations.splice(0);
-                await Promise.all(pending);
-              }
-              if (expectedAssertionCount !== null && assertionCount !== expectedAssertionCount) {
-                throw new Error(`Expected ${expectedAssertionCount} assertions, got ${assertionCount}`);
-              }
-              if (requireAtLeastOneAssertion && assertionCount === 0) {
-                throw new Error('Expected at least one assertion to be called');
-              }
-              if (t.failing) throw new Error('Expected failing test to fail, but it passed');
-            } finally {
-              currentTestSnapBase = '';
-              for (let hi = 0; hi < myAfterEach.length; hi++) await invokeHookOrTest(myAfterEach[hi]);
             }
+            if (!repOk) {
+              finalErr = repErr;
+              succeeded = false;
+              break;
+            }
+            succeeded = true;
+          }
+          if (succeeded) {
             stats.pass++;
             stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: nowReal() - caseStart });
-          } catch (err) {
-            if (t.failing) {
-              stats.pass++;
-              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: nowReal() - caseStart });
-            } else {
-              stats.fail++;
-              const msg = err && err.stack ? err.stack : String(err);
-              stats.failures.push({ label, error: msg });
-              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'fail', durationMs: nowReal() - caseStart, error: msg });
-              if (bailLimit > 0 && stats.fail >= bailLimit) stats.bailed = true;
-              console.error(`FAIL ${label}\n  ${msg}`);
-            }
+          } else if (t.failing) {
+            stats.pass++;
+            stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: nowReal() - caseStart });
+          } else {
+            stats.fail++;
+            const msg = finalErr && finalErr.stack ? finalErr.stack : String(finalErr);
+            stats.failures.push({ label, error: msg });
+            stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'fail', durationMs: nowReal() - caseStart, error: msg });
+            if (bailLimit > 0 && stats.fail >= bailLimit) stats.bailed = true;
+            console.error(`FAIL ${label}\n  ${msg}`);
           }
           if (typeof realTimers.setImmediate === 'function' && ((stats.pass + stats.fail) & 7) === 7) {
             await new Promise(resolve => realTimers.setImmediate(resolve));
@@ -2088,6 +2144,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     afterAll,
     beforeEach,
     afterEach,
+    onTestFinished,
     setDefaultTimeout,
     setSystemTime: jestApi.setSystemTime,
     __nodeTest: nodeTest,

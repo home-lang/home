@@ -796,6 +796,10 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     if (data.byteLength >= 2 && data[0] === 0x1f && data[1] === 0x8b && zlibApi && typeof zlibApi.gunzipSync === 'function') {
       data = new Uint8Array(zlibApi.gunzipSync(data));
     }
+    if (data.byteLength === 0) return [];
+    if (data.byteLength < 512) {
+      throw new Error('Invalid or truncated tar archive');
+    }
     const entries = [];
     let offset = 0;
     let nextLongName = null;
@@ -805,11 +809,25 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       let allZero = true;
       for (let i = 0; i < 512; i++) { if (hdr[i] !== 0) { allZero = false; break; } }
       if (allZero) break;
+      const storedChk = tarReadOctal(hdr, 148, 8);
+      let uSum = 0;
+      let sSum = 0;
+      for (let i = 0; i < 512; i++) {
+        const b = (i >= 148 && i < 156) ? 32 : hdr[i];
+        uSum += b;
+        sSum += (b > 127 ? b - 256 : b);
+      }
+      if (!Number.isFinite(storedChk) || (storedChk !== uSum && storedChk !== sSum)) {
+        throw new Error('Invalid tar archive header checksum');
+      }
       offset += 512;
       const typeFlag = hdr[156];
       const size = tarReadOctal(hdr, 124, 12);
+      if (!Number.isFinite(size) || size < 0 || offset + size > data.byteLength) {
+        throw new Error('Truncated tar archive entry');
+      }
       const mtime = tarReadOctal(hdr, 136, 12);
-      const content = data.slice(offset, Math.min(data.byteLength, offset + size));
+      const content = data.slice(offset, offset + size);
       offset += Math.ceil(size / 512) * 512;
       if (typeFlag === 76) { // GNU LongName 'L'
         nextLongName = tarReadString(content, 0, content.byteLength);
@@ -847,7 +865,22 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     if (val instanceof ArrayBuffer) return new Uint8Array(val).slice();
     if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength).slice();
     if (val && typeof val.arrayBuffer === 'function') return new Uint8Array(await val.arrayBuffer());
-    return encodeUtf8(String(value));
+    return textEncArchive.encode(String(val));
+  }
+  function snapshotArchiveInput(input) {
+    if (input instanceof Uint8Array) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength).slice();
+    if (input instanceof ArrayBuffer) return new Uint8Array(input).slice();
+    if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength).slice();
+    if (input && typeof input.arrayBuffer === 'function') return input;
+    const snap = new Map();
+    const iter = input instanceof Map ? input.entries() : Object.entries(input);
+    for (const [k, v] of iter) {
+      if (v instanceof Uint8Array) snap.set(k, new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice());
+      else if (v instanceof ArrayBuffer) snap.set(k, new Uint8Array(v).slice());
+      else if (ArrayBuffer.isView(v)) snap.set(k, new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice());
+      else snap.set(k, v);
+    }
+    return snap;
   }
   bunApi.Archive = class Archive {
     constructor(input, options) {
@@ -861,7 +894,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
           throw new RangeError(`Invalid gzip compression level: ${lvl} (must be 1-12)`);
         }
       }
-      this._input = input;
+      this._input = snapshotArchiveInput(input);
       this._options = opts;
     }
     async _materialize() {
@@ -884,7 +917,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         if (!(raw.byteLength >= 2 && raw[0] === 0x1f && raw[1] === 0x8b)) {
           const reqLevel = this._options.level;
           const gzOpts = reqLevel !== undefined ? { level: Math.min(9, Math.max(1, reqLevel)) } : undefined;
-          raw = new Uint8Array(gzOpts ? zlibApi.gzipSync(raw, gzOpts) : zlibApi.gzipSync(raw));
+          raw = new Uint8Array(gzOpts && typeof bunApi.gzipSync === 'function' ? bunApi.gzipSync(raw, gzOpts) : zlibApi.gzipSync(raw));
         }
       }
       return raw;
@@ -897,6 +930,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       return new Blob([b]);
     }
     async files(pattern) {
+      if (pattern !== undefined && typeof pattern !== 'string' && !Array.isArray(pattern)) {
+        throw new TypeError('Archive.files() pattern must be a string or array of strings');
+      }
       const raw = await this._materialize();
       const entries = tarDecodeEntries(raw);
       const map = new Map();
@@ -927,6 +963,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       return map;
     }
     async extract(targetDir, options) {
+      if (arguments.length < 1 || typeof targetDir !== 'string' || targetDir.length === 0) {
+        throw new TypeError('Archive.extract() requires a non-empty target directory path');
+      }
       const raw = await this._materialize();
       const entries = tarDecodeEntries(raw);
       const base = posixPath.resolve(String(targetDir));
@@ -952,7 +991,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
           if (!posOk || negGlobs.some(g => g.match(entry.name) || g.match(norm))) continue;
         }
         const clean = entry.name.replace(/^\/+/, '');
+        if (clean.length > 4096) continue;
         const dest = posixPath.resolve(base, clean);
+        if (dest.length > 4096) continue;
         if (dest !== base && !dest.startsWith(base + posixPath.sep)) {
           throw new Error(`Refusing to extract path outside target directory: ${entry.name}`);
         }
@@ -3250,16 +3291,34 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     };
   }
 
+  function sanitizeS3Type(rawType) {
+    if (rawType === undefined || rawType === null) return undefined;
+    const t = String(rawType);
+    if (/[\r\n]/.test(t)) {
+      throw new Error('type must not contain newline characters (CR/LF)');
+    }
+    if (/[\x00-\x1f\x7f]/.test(t)) {
+      return undefined;
+    }
+    return t;
+  }
   class S3File {
     constructor(client, key, opts = {}) {
       if (typeof key !== 'string' || key.length === 0) {
         throw new S3Error('S3 object key must be a non-empty string', 'ERR_S3_INVALID_PATH');
       }
+      const safeOpts = opts && typeof opts === 'object' ? Object.assign({}, opts) : {};
+      const cleanType = sanitizeS3Type(safeOpts.type);
+      if (safeOpts.type !== undefined) {
+        if (cleanType === undefined) delete safeOpts.type;
+        else safeOpts.type = cleanType;
+      }
       this._client = client;
       this.name = key.replace(/^\/+/, '');
-      this._opts = opts;
-      this._offset = opts._offset || 0;
-      this._end = opts._end;
+      this.type = cleanType || 'application/octet-stream';
+      this._opts = safeOpts;
+      this._offset = safeOpts._offset || 0;
+      this._end = safeOpts._end;
     }
     slice(start = 0, end) {
       const s = Math.max(0, Math.trunc(Number(start) || 0));
@@ -3333,15 +3392,33 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
 
   class S3Client {
     constructor(options = {}) {
+      const opts = options && typeof options === 'object' ? options : {};
       const env = (globalThis.process && globalThis.process.env) || {};
-      this.accessKeyId = options.accessKeyId || env.S3_ACCESS_KEY_ID || env.AWS_ACCESS_KEY_ID || '';
-      this.secretAccessKey = options.secretAccessKey || env.S3_SECRET_ACCESS_KEY || env.AWS_SECRET_ACCESS_KEY || '';
-      this.sessionToken = options.sessionToken || env.S3_SESSION_TOKEN || env.AWS_SESSION_TOKEN || undefined;
-      this.region = options.region || env.S3_REGION || env.AWS_REGION || 'us-east-1';
-      this.bucket = options.bucket || env.S3_BUCKET || env.AWS_BUCKET || '';
-      this.endpoint = options.endpoint || env.S3_ENDPOINT || env.AWS_ENDPOINT || null;
-      this.virtualHostedStyle = Boolean(options.virtualHostedStyle);
-      this.proxy = options.proxy;
+      this.accessKeyId = opts.accessKeyId || env.S3_ACCESS_KEY_ID || env.AWS_ACCESS_KEY_ID || '';
+      this.secretAccessKey = opts.secretAccessKey || env.S3_SECRET_ACCESS_KEY || env.AWS_SECRET_ACCESS_KEY || '';
+      this.sessionToken = opts.sessionToken || env.S3_SESSION_TOKEN || env.AWS_SESSION_TOKEN || undefined;
+      this.region = opts.region || env.S3_REGION || env.AWS_REGION || 'us-east-1';
+      this.bucket = opts.bucket || env.S3_BUCKET || env.AWS_BUCKET || '';
+      this.endpoint = opts.endpoint || env.S3_ENDPOINT || env.AWS_ENDPOINT || null;
+      this.virtualHostedStyle = Boolean(opts.virtualHostedStyle);
+      this.proxy = opts.proxy;
+      this.requestPayer = Boolean(opts.requestPayer);
+      if (opts.queueSize !== undefined) {
+        const qs = opts.queueSize;
+        if (typeof qs !== 'number' || !Number.isFinite(qs) || qs < 1) {
+          throw new RangeError('queueSize must be a number >= 1');
+        }
+        this.queueSize = Math.min(255, Math.floor(qs));
+      }
+    }
+    static file(key, opts = {}) {
+      return new S3Client(opts).file(key, opts);
+    }
+    static write(key, data, opts = {}) {
+      if (typeof key !== 'string' || key.length === 0) {
+        throw new TypeError('S3 key must be a non-empty string');
+      }
+      return new S3Client(opts).write(key, data, opts);
     }
     _resolveUrl(key, opts = {}, query = null) {
       const bucket = opts.bucket || this.bucket;
@@ -3374,20 +3451,29 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       return resolveProxyForUrl(signedUrl, opts.proxy !== undefined ? opts.proxy : this.proxy);
     }
     async _request(method, key, { body = null, headers = {}, query = null, opts = {} } = {}) {
+      const accessKeyId = opts.accessKeyId || this.accessKeyId;
+      const secretAccessKey = opts.secretAccessKey || this.secretAccessKey;
+      if (!accessKeyId || !secretAccessKey) {
+        throw new S3Error('Missing S3 credentials', 'ERR_S3_MISSING_CREDENTIALS', key);
+      }
       const targetUrl = this._resolveUrl(key, opts, query);
       const bodyBuf = body === null || body === undefined
         ? null
         : (typeof body === 'string' ? Buffer.from(body, 'utf8') : (Buffer.isBuffer(body) ? body : Buffer.from(body)));
       const payloadHash = bodyBuf ? sha256Hex(bodyBuf) : sha256Hex('');
+      const reqHeaders = Object.assign({}, headers);
+      if (opts.requestPayer === true || (opts.requestPayer === undefined && this.requestPayer === true)) {
+        reqHeaders['x-amz-request-payer'] = 'requester';
+      }
       const signed = signAwsV4({
         method,
         url: targetUrl,
         region: opts.region || this.region,
-        accessKeyId: opts.accessKeyId || this.accessKeyId,
-        secretAccessKey: opts.secretAccessKey || this.secretAccessKey,
+        accessKeyId,
+        secretAccessKey,
         sessionToken: opts.sessionToken || this.sessionToken,
         payloadHash,
-        headers,
+        headers: reqHeaders,
       });
       const proxy = this._resolveProxy(signed.url, opts);
       const fetchOpts = { method, headers: signed.headers };
@@ -3418,7 +3504,8 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         bodyBuf = Buffer.from(data);
       }
       const headers = {};
-      if (opts.type || inferredType) headers['content-type'] = opts.type || inferredType;
+      const validOptType = sanitizeS3Type(opts.type);
+      if (validOptType || inferredType) headers['content-type'] = validOptType || inferredType;
       if (opts.acl) headers['x-amz-acl'] = opts.acl;
       const resp = await this._request('PUT', key, { body: bodyBuf, headers, opts });
       if (!resp.ok) throw new S3Error(`S3 PUT ${key} failed with status ${resp.status}`, 'ERR_S3_REQUEST_FAILED', key, resp.status);

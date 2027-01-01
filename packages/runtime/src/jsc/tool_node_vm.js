@@ -1125,7 +1125,9 @@ globalThis.__home_tool_init_vm = function(deps) {
       if (typeof code !== 'string') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "code" argument must be of type string.${vmReceived(code)}`, TypeError);
       }
-      if (!Array.isArray(params)) {
+      const _vmUtil = builtins['node:util'] || builtins.util;
+      const _vmIsProxy = _vmUtil && _vmUtil.types && typeof _vmUtil.types.isProxy === 'function' ? _vmUtil.types.isProxy : null;
+      if (!Array.isArray(params) || (_vmIsProxy && _vmIsProxy(params))) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "params" argument must be an instance of Array.${vmReceived(params)}`, TypeError);
       }
       for (let i = 0; i < params.length; i++) {
@@ -1142,7 +1144,7 @@ globalThis.__home_tool_init_vm = function(deps) {
       }
       const contextExtensions = options && typeof options === 'object' ? options.contextExtensions : undefined;
       if (contextExtensions !== undefined) {
-        if (!Array.isArray(contextExtensions)) {
+        if (!Array.isArray(contextExtensions) || (_vmIsProxy && _vmIsProxy(contextExtensions))) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.contextExtensions" property must be an instance of Array.${vmReceived(contextExtensions)}`, TypeError);
         }
         for (let i = 0; i < contextExtensions.length; i++) {

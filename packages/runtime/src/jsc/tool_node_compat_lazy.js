@@ -2269,7 +2269,9 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
     {
       const origSetgroups = typeof proc.setgroups === 'function' ? proc.setgroups : null;
       proc.setgroups = function setgroups(groups) {
-        if (!Array.isArray(groups)) {
+        const utilMod = builtins['node:util'] || builtins.util;
+        const isProxyFn = utilMod && utilMod.types && typeof utilMod.types.isProxy === 'function' ? utilMod.types.isProxy : null;
+        if (!Array.isArray(groups) || (isProxyFn && isProxyFn(groups))) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "groups" argument must be of type Array.${fmtIdRecv(groups)}`, TypeError);
         }
         for (let i = 0; i < groups.length; i++) validatePosixId(groups[i], `groups[${i}]`, true);
@@ -15897,7 +15899,25 @@ globalThis.__home_tool_init_bun_jsc = function(ctx) {
       deserialize(buf) {
         return builtins.v8.deserialize(buf);
       },
-      callerSourceOrigin() { return ''; },
+      callerSourceOrigin() {
+        const st = String(new Error().stack || '');
+        const lines = st.split('\n');
+        for (let i = 1; i < lines.length; i++) {
+          const line = lines[i].trim();
+          if (!line || line.includes('callerSourceOrigin') || line.includes('home:') || line.includes('<eval>')) continue;
+          let m = line.match(/\(([^():]+):\d+:\d+\)/) || line.match(/at\s+([^():\s]+):\d+:\d+/) || line.match(/@([^():]+):\d+:\d+/);
+          if (m && m[1]) {
+            const p = m[1];
+            if (p.startsWith('file://')) return p;
+            if (p.startsWith('/')) {
+              const u = builtins['node:url'] || builtins.url;
+              if (u && typeof u.pathToFileURL === 'function') return u.pathToFileURL(p).href;
+              return 'file://' + encodeURI(p);
+            }
+          }
+        }
+        return '';
+      },
       jscDescribe(val) {
         if (typeof val === 'string') {
           let is16 = Boolean(globalThis.__home_utf16_strings && globalThis.__home_utf16_strings.has(val));

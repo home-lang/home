@@ -49,6 +49,16 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
         state.map.set(val, id);
         return { __home_wt: 'sab', id, d: Buffer.from(new Uint8Array(val)).toString('base64') };
       }
+      if (typeof WebAssembly === 'object' && WebAssembly && typeof WebAssembly.Memory === 'function' && val instanceof WebAssembly.Memory) {
+        const id = state.nextId++;
+        state.map.set(val, id);
+        if (typeof SharedArrayBuffer === 'function' && val.buffer instanceof SharedArrayBuffer) {
+          return { __home_wt: 'wasm_mem', id, shared: true, initial: Math.max(1, val.buffer.byteLength >>> 16), d: Buffer.from(new Uint8Array(val.buffer)).toString('base64') };
+        }
+        const err = new Error('Cannot serialize non-shared WebAssembly.Memory');
+        err.name = 'DataCloneError';
+        throw err;
+      }
       if (val instanceof Map) {
         const id = state.nextId++;
         state.map.set(val, id);
@@ -139,6 +149,16 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
         new Uint8Array(sab).set(buf);
         if (typeof val.id === 'number') refs.set(val.id, sab);
         return sab;
+      }
+      if (val.__home_wt === 'wasm_mem' && val.shared && typeof WebAssembly === 'object' && WebAssembly && typeof WebAssembly.Memory === 'function') {
+        const pages = Math.max(1, val.initial || 1);
+        const mem = new WebAssembly.Memory({ initial: pages, maximum: Math.max(pages, 16), shared: true });
+        if (typeof val.d === 'string') {
+          const buf = Buffer.from(val.d, 'base64');
+          new Uint8Array(mem.buffer).set(buf.subarray(0, mem.buffer.byteLength));
+        }
+        if (typeof val.id === 'number') refs.set(val.id, mem);
+        return mem;
       }
       if (val.__home_wt === 'map' && Array.isArray(val.entries)) {
         const m = new Map();
@@ -243,8 +263,9 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
     }
 
     function containsWasmModule(value, seen) {
-      if (!value || typeof value !== 'object' || typeof WebAssembly !== 'object' || typeof WebAssembly.Module !== 'function') return false;
-      if (value instanceof WebAssembly.Module) return true;
+      if (!value || typeof value !== 'object' || typeof WebAssembly !== 'object' || !WebAssembly) return false;
+      if (typeof WebAssembly.Module === 'function' && value instanceof WebAssembly.Module) return true;
+      if (typeof WebAssembly.Memory === 'function' && value instanceof WebAssembly.Memory && typeof SharedArrayBuffer === 'function' && value.buffer instanceof SharedArrayBuffer) return true;
       if (!seen) seen = new Set();
       if (seen.has(value)) return false;
       seen.add(value);
@@ -261,7 +282,8 @@ globalThis.__home_tool_init_worker_threads = function(deps) {
 
     function clonePreservingWasm(value, seen) {
       if (!value || typeof value !== 'object') return value;
-      if (typeof WebAssembly === 'object' && typeof WebAssembly.Module === 'function' && value instanceof WebAssembly.Module) return value;
+      if (typeof WebAssembly === 'object' && WebAssembly && typeof WebAssembly.Module === 'function' && value instanceof WebAssembly.Module) return value;
+      if (typeof WebAssembly === 'object' && WebAssembly && typeof WebAssembly.Memory === 'function' && value instanceof WebAssembly.Memory && typeof SharedArrayBuffer === 'function' && value.buffer instanceof SharedArrayBuffer) return value;
       if (!seen) seen = new Map();
       if (seen.has(value)) return seen.get(value);
       if (Array.isArray(value)) {
