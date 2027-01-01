@@ -4758,8 +4758,21 @@ fn bufFromStringNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
     const len = api.JSStringGetLength(js_str);
     if (len == 0) return if (as_buffer) makeJsBuffer(cx, &.{}, true) else makeJsUint8Array(cx, &.{});
 
-    const chars = api.JSStringGetCharactersPtr(js_str)[0..len];
     const allocator = std.heap.smp_allocator;
+    // UTF-8 straight from the engine: its characters would be a second copy of
+    // the text, twice the size, to be turned back one by one. Unpaired surrogates
+    // become U+FFFD here too. An engine that refuses them writes nothing.
+    if (enc_code == 0) {
+        var stack: [512]u8 = undefined;
+        const capacity = api.JSStringGetMaximumUTF8CStringSize(js_str);
+        const room: []u8 = if (capacity <= stack.len) &stack else allocator.alloc(u8, capacity) catch
+            return if (as_buffer) makeJsBuffer(cx, &.{}, true) else makeJsUint8Array(cx, &.{});
+        defer if (capacity > stack.len) allocator.free(room);
+        const written = api.JSStringGetUTF8CString(js_str, room.ptr, room.len);
+        if (written > 1) return if (as_buffer) makeJsBuffer(cx, room[0 .. written - 1], true) else makeJsUint8Array(cx, room[0 .. written - 1]);
+    }
+
+    const chars = api.JSStringGetCharactersPtr(js_str)[0..len];
 
     switch (enc_code) {
         0 => {
