@@ -7884,18 +7884,22 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
       const reader = rs.getReader();
       const chunks = [];
       let total = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const u8 = value instanceof Uint8Array
-          ? value
-          : ArrayBuffer.isView(value)
-            ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-            : typeof value === 'string'
-              ? new TextEncoder().encode(value)
-              : new Uint8Array(value);
-        chunks.push(u8);
-        total += u8.byteLength;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const u8 = value instanceof Uint8Array
+            ? value
+            : ArrayBuffer.isView(value)
+              ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+              : typeof value === 'string'
+                ? new TextEncoder().encode(value)
+                : new Uint8Array(value);
+          chunks.push(u8);
+          total += u8.byteLength;
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
       }
       const out = new Uint8Array(total);
       let off = 0;
@@ -9317,7 +9321,8 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
           if (optName) {
             let found = -1;
             for (let i = 0; i < frames.length; i++) {
-              const fn = frames[i] && typeof frames[i].getFunctionName === 'function' ? frames[i].getFunctionName() : null;
+              const rawFn = frames[i] && typeof frames[i].getFunctionName === 'function' ? frames[i].getFunctionName() : null;
+              const fn = typeof rawFn === 'string' && rawFn.startsWith('new ') ? rawFn.slice(4) : rawFn;
               if (fn === optName || (typeof fn === 'string' && fn.endsWith('.' + optName))) {
                 found = i;
                 break;
@@ -11859,7 +11864,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
       return Object.keys(item).some(name => item[name] !== undefined);
     });
     if (Array.isArray(options.tls) && tlsList.length > 1) {
-      for (let i = 0; i < tlsList.length; i++) {
+      for (let i = 1; i < tlsList.length; i++) {
         const sn = tlsList[i].serverName;
         if (typeof sn !== 'string' || sn.length === 0) {
           throw new TypeError('SNI tls object must have a serverName');
@@ -13700,10 +13705,14 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
     const chunks = [];
     if (typeof stream.getReader === 'function') {
       const reader = stream.getReader();
-      while (true) {
-        const step = await reader.read();
-        if (step.done) break;
-        if (step.value !== undefined && step.value !== null) chunks.push(toUint8(step.value));
+      try {
+        while (true) {
+          const step = await reader.read();
+          if (step.done) break;
+          if (step.value !== undefined && step.value !== null) chunks.push(toUint8(step.value));
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
       }
       return concatUint8(chunks);
     }

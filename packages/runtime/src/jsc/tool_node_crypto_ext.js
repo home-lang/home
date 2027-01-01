@@ -2301,8 +2301,23 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
     return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
   };
 
+  const MAX_SUBTLE_INPUT_BYTES = 0x7fffffff;
+  function assertSubtleSize(val, label) {
+    if (val && typeof val === 'object' && typeof val.byteLength === 'number' && val.byteLength > MAX_SUBTLE_INPUT_BYTES) {
+      throw new DOMException(`${label || 'Input'} exceeds maximum supported size`, 'OperationError');
+    }
+  }
+  function assertSubtleAlgSizes(alg) {
+    if (!alg || typeof alg !== 'object') return;
+    const fields = ['iv', 'additionalData', 'salt', 'info', 'publicExponent', 'counter', 'label'];
+    for (let i = 0; i < fields.length; i++) {
+      const v = alg[fields[i]];
+      if (v !== undefined) assertSubtleSize(v, fields[i]);
+    }
+  }
   const subtleCrypto = {
     async digest(algorithm, data) {
+      assertSubtleSize(data, 'data');
       const normHash = normalizeWebCryptoHash(algorithm);
       let bytes;
       if (data instanceof ArrayBuffer) {
@@ -2316,6 +2331,7 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
     },
     async generateKey(algorithm, extractable, keyUsages) {
+      assertSubtleAlgSizes(algorithm);
       const algObj = typeof algorithm === 'string' ? { name: algorithm } : { ...algorithm };
       const algName = String(algObj.name || '').toUpperCase();
       if (algName === 'HMAC') {
@@ -2437,6 +2453,8 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       throw subtleErr(`Unsupported SubtleCrypto generateKey algorithm: ${algName}`, 'NotSupportedError');
     },
     async importKey(format, keyData, algorithm, extractable, keyUsages) {
+      assertSubtleSize(keyData, 'keyData');
+      assertSubtleAlgSizes(algorithm);
       const alg = typeof algorithm === 'string' ? { name: algorithm } : { ...algorithm };
       const algName = String(alg.name || '').toUpperCase();
       if (algName === 'ED448') {
@@ -2736,6 +2754,8 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       throw subtleErr(`Unsupported key export format: ${format}`, 'NotSupportedError');
     },
     async sign(algorithm, key, data) {
+      assertSubtleAlgSizes(algorithm);
+      assertSubtleSize(data, 'data');
       checkKeyUsage(key, 'sign');
       const algName = (typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
       const bytes = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
@@ -2776,6 +2796,9 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       throw subtleErr(`Unsupported SubtleCrypto sign algorithm: ${algName}`, 'NotSupportedError');
     },
     async verify(algorithm, key, signature, data) {
+      assertSubtleAlgSizes(algorithm);
+      assertSubtleSize(signature, 'signature');
+      assertSubtleSize(data, 'data');
       checkKeyUsage(key, 'verify');
       const algName = (typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
       const actual = signature instanceof ArrayBuffer ? Buffer.from(signature) : Buffer.from(toBytes(signature));
@@ -2812,6 +2835,7 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       throw subtleErr(`Unsupported SubtleCrypto verify algorithm: ${algName}`, 'NotSupportedError');
     },
     async deriveBits(algorithm, baseKey, length) {
+      assertSubtleAlgSizes(algorithm);
       checkKeyUsage(baseKey, 'deriveBits');
       const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
       if (name === 'X25519') {
@@ -2877,6 +2901,8 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       throw subtleErr(`Unsupported SubtleCrypto deriveBits algorithm: ${name}`, 'NotSupportedError');
     },
     async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
+      assertSubtleAlgSizes(algorithm);
+      assertSubtleAlgSizes(derivedKeyType);
       checkKeyUsage(baseKey, 'deriveKey');
       const dAlg = typeof derivedKeyType === 'string' ? { name: derivedKeyType } : { ...derivedKeyType };
       const dAlgName = String(dAlg.name || '').toUpperCase();
@@ -2897,16 +2923,21 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       return subtleCrypto.importKey('raw', bits, dAlg, extractable, keyUsages);
     },
     async encrypt(algorithm, key, data) {
+      assertSubtleAlgSizes(algorithm);
+      assertSubtleSize(data, 'data');
       checkKeyUsage(key, 'encrypt');
       const plain = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
       return subtleEncryptCore(algorithm, key, plain);
     },
     async decrypt(algorithm, key, data) {
+      assertSubtleAlgSizes(algorithm);
+      assertSubtleSize(data, 'data');
       checkKeyUsage(key, 'decrypt');
       const cipher = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
       return subtleDecryptCore(algorithm, key, cipher);
     },
     async wrapKey(format, key, wrappingKey, wrapAlgo) {
+      assertSubtleAlgSizes(wrapAlgo);
       checkKeyUsage(wrappingKey, 'wrapKey');
       const exported = await subtleCrypto.exportKey(format, key);
       const rawBytes = format === 'jwk'
@@ -2923,6 +2954,9 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       return subtleEncryptCore(wrapAlgo, wrappingKey, rawBytes);
     },
     async unwrapKey(format, wrappedKey, unwrappingKey, unwrapAlgo, unwrappedKeyAlgo, extractable, keyUsages) {
+      assertSubtleSize(wrappedKey, 'wrappedKey');
+      assertSubtleAlgSizes(unwrapAlgo);
+      assertSubtleAlgSizes(unwrappedKeyAlgo);
       checkKeyUsage(unwrappingKey, 'unwrapKey');
       const wrappedBytes = wrappedKey instanceof ArrayBuffer ? Buffer.from(wrappedKey) : Buffer.from(toBytes(wrappedKey));
       const algName = String(typeof unwrapAlgo === 'string' ? unwrapAlgo : unwrapAlgo && unwrapAlgo.name || '').toUpperCase();
@@ -3321,6 +3355,9 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       update(data, inputEncoding, outputEncoding) {
         if (finalized) throw new Error('Cipher/Decipher already finalized');
         const outEnc = checkOutputEncoding(outputEncoding);
+        if (spec.kind === 'gcm' && data && typeof data === 'object' && typeof data.byteLength === 'number' && data.byteLength >= 0x7fffffff) {
+          throw new RangeError('data is too large');
+        }
         const buf = typeof data === 'string'
           ? Buffer.from(data, inputEncoding || 'utf8')
           : (data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data)));

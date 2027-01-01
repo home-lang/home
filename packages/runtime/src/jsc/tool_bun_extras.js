@@ -1445,10 +1445,14 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     const chunks = [];
     if (stream && typeof stream.getReader === 'function') {
       const reader = stream.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value !== undefined) chunks.push(value);
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value !== undefined) chunks.push(value);
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
       }
     } else if (stream && Symbol.asyncIterator in stream) {
       for await (const chunk of stream) chunks.push(chunk);
