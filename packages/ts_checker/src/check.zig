@@ -193465,6 +193465,12 @@ pub const Checker = struct {
             if (!subs.contains(param_t)) {
                 try subs.put(self.gpa, param_t, inferred);
             } else if (subs.get(param_t)) |existing| {
+                if (existing != inferred) {
+                    if (try self.mergeNullableInferenceCandidates(existing, inferred)) |merged| {
+                        try subs.put(self.gpa, param_t, merged);
+                        return;
+                    }
+                }
                 // Preserve literal candidates, but allow a later proper
                 // supertype to satisfy all indexed-element alternatives.
                 // Unrelated candidates retain the first inference, matching
