@@ -46,9 +46,9 @@
     }
   },
   "packages": {
-    "zig-js@0.2.7": {
+    "zig-js@0.2.8": {
       "name": "zig-js",
-      "version": "0.2.7",
+      "version": "0.2.8",
       "source": "zig"
     },
     "zig-tls@0.2.0": {

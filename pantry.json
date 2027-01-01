@@ -62,7 +62,7 @@
     "ziglang.org": "0.17.0-dev.2163+89ff10d56"
   },
   "zig": {
-    "zig-js": "0.2.7",
+    "zig-js": "0.2.8",
     "zig-tls": "0.2.0"
   },
   "workspaces": [
