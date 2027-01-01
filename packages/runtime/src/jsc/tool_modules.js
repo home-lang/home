@@ -24,10 +24,11 @@
     const nodeOpts = globalThis.process && globalThis.process.env && typeof globalThis.process.env.NODE_OPTIONS === 'string'
       ? globalThis.process.env.NODE_OPTIONS
       : '';
-    return /(?:^|\s)--no-addons(?:\s|$)/.test(nodeOpts);
+    return nodeOpts.includes('--no-addons') && /(?:^|\s)--no-addons(?:\s|$)/.test(nodeOpts);
   }
-  function effectiveConditions() {
-    if (!isCompatMode() || hasNoAddonsFlag()) return conditions;
+  // `conditions` never changes, so the list with addons is built once, not for every import.
+  let addonConditions = null;
+  function conditionsWithAddons() {
     try {
       const arr = typeof conditions === 'string' && conditions ? JSON.parse(conditions) : [];
       if (Array.isArray(arr) && !arr.includes('node-addons')) {
@@ -36,6 +37,10 @@
       }
     } catch {}
     return conditions;
+  }
+  function effectiveConditions() {
+    if (!isCompatMode() || hasNoAddonsFlag()) return conditions;
+    return addonConditions ??= conditionsWithAddons();
   }
   function resolveNative(specifier, parent, lookupOnly, importMode) {
     const result = rawResolve(specifier, parent, lookupOnly, !!importMode, effectiveConditions(), isCompatMode(), tsconfigOverride);
