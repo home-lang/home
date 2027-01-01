@@ -5,9 +5,9 @@ description: Live Node.js compatibility pass rates across the official Node.js t
 
 # Node.js Compatibility
 
-_Automatically updated on 2027-01-01 03:29 UTC against commit `020bec67e` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
+_Automatically updated on 2027-01-01 04:23 UTC against commit `8f799e1f6` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
 
-> **Overall Node.js Test Parity:** **97.2%** runnable pass rate (2,925 / 3,008 runnable tests) · **93.4%** overall 100%-denominator progress (2,925 / 3,133 total, 125 skipped) `█████████░`
+> **Overall Node.js Test Parity:** **97.3%** runnable pass rate (2,928 / 3,008 runnable tests) · **93.5%** overall 100%-denominator progress (2,928 / 3,133 total, 125 skipped) `█████████░`
 >
 > **Core API Export Surface (v22.18.0):** **100.0%** (1,213 / 1,213 core exports across 53 `node:*` modules) `██████████`
 
@@ -19,7 +19,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 |---|---|---:|---:|---:|---:|---:|---|
 | **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,695 | 97 | 26 | 2,818 | **99.0%** | `██████████` **95.6%** |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 36 | 12 | 2 | 50 | **94.7%** | `███████░░░` **72.0%** |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 194 | 16 | 55 | 265 | **77.9%** | `███████░░░` **73.2%** |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 197 | 16 | 52 | 265 | **79.1%** | `███████░░░` **74.3%** |
 
 ## Core Built-in Modules (48 Modules)
 
@@ -66,10 +66,10 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:tls` | 🟢 High | **100.0%** (18/18) | 133 / 15 / 151 | 15 / 22 | **95.5%** | `██████████` | Native TLS sockets, ALPN, SNI, mutual TLS, custom CA bundles |
 | `node:trace_events` | 🔴 Planned | **100.0%** (2/2) | — | — | — | — | V8/runtime trace category recording |
 | `node:tty` | 🟢 High | **100.0%** (3/3) | 3 / 0 / 3 | — | **100.0%** | `██████████` | ReadStream raw mode, WriteStream resize events |
-| `node:url` | 🟢 High | **100.0%** (13/13) | 37 / 0 / 38 | 9 / 17 | **92.0%** | `█████████░` | Full WHATWG URL / URLPattern / legacy url edge cases |
+| `node:url` | 🟢 High | **100.0%** (13/13) | 37 / 0 / 38 | 11 / 17 | **96.0%** | `██████████` | Full WHATWG URL / URLPattern / legacy url edge cases |
 | `node:util` | 🟡 Partial | **100.0%** (45/45) | 17 / 4 / 22 | 14 / 17 | **88.6%** | `█████████░` | util.inspect formatting parity, MIMEType, parseEnv, full util.types |
 | `node:v8` | 🟡 Partial | **100.0%** (22/22) | 5 / 0 / 5 | 1 / 2 | **85.7%** | `█████████░` | Serializer/Deserializer, heap snapshot/statistics, startup snapshot |
-| `node:vm` | 🟢 High | **100.0%** (10/10) | 94 / 0 / 97 | 2 / 7 | **92.3%** | `█████████░` | Isolated realms/contexts, SourceTextModule, timeout interrupts |
+| `node:vm` | 🟢 High | **100.0%** (10/10) | 94 / 0 / 97 | 3 / 7 | **93.3%** | `█████████░` | Isolated realms/contexts, SourceTextModule, timeout interrupts |
 | `node:wasi` | 🔴 Planned | **100.0%** (1/1) | — | — | — | — | WASI preview1 syscall host bindings |
 | `node:worker_threads` | 🟢 High | **100.0%** (19/19) | 55 / 0 / 55 | 3 / 5 | **96.7%** | `██████████` | Real OS-thread JS isolates, MessageChannel transferables, SharedArrayBuffer |
 | `node:zlib` | 🟢 High | **100.0%** (47/47) | 57 / 0 / 57 | 7 / 9 | **97.0%** | `██████████` | Streaming Deflate/Inflate/Gzip/Gunzip/Brotli/Zstd classes & options |

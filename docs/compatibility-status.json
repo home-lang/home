@@ -1,6 +1,6 @@
 {
-  "generated_at": "2027-01-01 03:29 UTC",
-  "git_sha": "020bec67e",
+  "generated_at": "2027-01-01 04:23 UTC",
+  "git_sha": "8f799e1f6",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -553,12 +553,12 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 138,
+      "passed": 140,
       "skipped": 15,
-      "failed": 275,
-      "pass_rate_pct": 33.41,
-      "coverage_pct": 32.24,
-      "elapsed_sec": 307.8,
+      "failed": 273,
+      "pass_rate_pct": 33.9,
+      "coverage_pct": 32.71,
+      "elapsed_sec": 107.3,
       "categories": {
         "(root)": {
           "passed": 3,
@@ -649,12 +649,12 @@
           "coverage_pct": 100.0
         },
         "ffi": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 5,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 20.0,
+          "coverage_pct": 20.0
         },
         "glob": {
           "passed": 4,
@@ -665,12 +665,12 @@
           "coverage_pct": 66.7
         },
         "http": {
-          "passed": 13,
+          "passed": 14,
           "skipped": 2,
-          "failed": 33,
+          "failed": 32,
           "total": 48,
-          "pass_rate_pct": 28.3,
-          "coverage_pct": 27.1
+          "pass_rate_pct": 30.4,
+          "coverage_pct": 29.2
         },
         "image": {
           "passed": 0,
@@ -697,12 +697,12 @@
           "coverage_pct": 0.0
         },
         "io": {
-          "passed": 2,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 2,
           "total": 3,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 66.7
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
         },
         "jsc": {
           "passed": 3,
@@ -833,12 +833,12 @@
           "coverage_pct": 0.0
         },
         "spawn": {
-          "passed": 17,
+          "passed": 18,
           "skipped": 1,
-          "failed": 22,
+          "failed": 21,
           "total": 40,
-          "pass_rate_pct": 43.6,
-          "coverage_pct": 42.5
+          "pass_rate_pct": 46.2,
+          "coverage_pct": 45.0
         },
         "sqlite": {
           "passed": 0,
@@ -947,8 +947,8 @@
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (6.0s)",
-          "count": 65
+          "error": "TIMEOUT (8.0s)",
+          "count": 66
         },
         {
           "error": "Error: Expected function to throw",
@@ -1019,11 +1019,11 @@
           "count": 1
         },
         {
-          "error": "AggregateError: Cannot resolve \"default\" from \"/tmp/yaml-build-api_4vJkKG/input.js\"",
+          "error": "Error: Snapshot \"inspect.table (with colors in 2nd position) { a: 1, b: 2 } 2\" mismatch:",
           "count": 1
         },
         {
-          "error": "Error: Snapshot \"inspect.table (with colors in 2nd position) { a: 1, b: 2 } 2\" mismatch:",
+          "error": "Error: Expected '\u250c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2510\\n' +",
           "count": 1
         }
       ],
@@ -1033,12 +1033,12 @@
     "web": {
       "name": "web",
       "total": 151,
-      "passed": 66,
+      "passed": 68,
       "skipped": 6,
-      "failed": 79,
-      "pass_rate_pct": 45.52,
-      "coverage_pct": 43.71,
-      "elapsed_sec": 132.2,
+      "failed": 77,
+      "pass_rate_pct": 46.9,
+      "coverage_pct": 45.03,
+      "elapsed_sec": 126.4,
       "categories": {
         "(root)": {
           "passed": 2,
@@ -1089,12 +1089,12 @@
           "coverage_pct": 75.0
         },
         "fetch": {
-          "passed": 24,
+          "passed": 25,
           "skipped": 2,
-          "failed": 35,
+          "failed": 34,
           "total": 61,
-          "pass_rate_pct": 40.7,
-          "coverage_pct": 39.3
+          "pass_rate_pct": 42.4,
+          "coverage_pct": 41.0
         },
         "html": {
           "passed": 2,
@@ -1153,12 +1153,12 @@
           "coverage_pct": 0.0
         },
         "util": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "websocket": {
           "passed": 8,
@@ -1179,8 +1179,8 @@
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (6.0s)",
-          "count": 27
+          "error": "TIMEOUT (15.0s)",
+          "count": 24
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1247,15 +1247,15 @@
           "count": 1
         },
         {
-          "error": "Error: Expected '57700' to be '57698'",
+          "error": "Error: Expected '50466' to be '50452'",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 'trailers' to be null",
           "count": 1
         },
         {
           "error": "Error: Expected 2 to be 0",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected 'Uncaught uncaughtException: TypeError: fetch failed: HttpHeadersOversize\\n' +",
           "count": 1
         }
       ],
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 194,
+      "passed": 197,
       "skipped": 16,
-      "failed": 55,
-      "pass_rate_pct": 77.91,
-      "coverage_pct": 73.21,
-      "elapsed_sec": 135.3,
+      "failed": 52,
+      "pass_rate_pct": 79.12,
+      "coverage_pct": 74.34,
+      "elapsed_sec": 102.5,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1497,12 +1497,12 @@
           "coverage_pct": 68.2
         },
         "url": {
-          "passed": 9,
+          "passed": 11,
           "skipped": 5,
-          "failed": 3,
+          "failed": 1,
           "total": 17,
-          "pass_rate_pct": 75.0,
-          "coverage_pct": 52.9
+          "pass_rate_pct": 91.7,
+          "coverage_pct": 64.7
         },
         "util": {
           "passed": 14,
@@ -1521,12 +1521,12 @@
           "coverage_pct": 50.0
         },
         "vm": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 7,
-          "pass_rate_pct": 28.6,
-          "coverage_pct": 28.6
+          "pass_rate_pct": 42.9,
+          "coverage_pct": 42.9
         },
         "watch": {
           "passed": 3,
@@ -1555,8 +1555,8 @@
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (6.0s)",
-          "count": 12
+          "error": "TIMEOUT (15.0s)",
+          "count": 11
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1579,15 +1579,15 @@
           "count": 1
         },
         {
-          "error": "Error: Expected thrown error (error:1E08010C:DECODER routines::unsupported) to match 'error:06000066:public key routines",
-          "count": 1
-        },
-        {
           "error": "Error: Expected function to throw",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c17::8a', family: 6 } to equal { address: '2a00:<line>:c17::64', family: 6 }",
+          "error": "Error: Expected thrown error (error:1E08010C:DECODER routines::unsupported) to match 'error:06000066:public key routines",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected { address: '2a00:<line>:c15::8b', family: 6 } to equal { address: '2a00:<line>:c15::64', family: 6 }",
           "count": 1
         },
         {
@@ -1603,11 +1603,11 @@
           "count": 1
         },
         {
-          "error": "Error: Cannot find package 'node-fetch' from '<path>'",
+          "error": "Uncaught uncaughtException: Error: Cannot find module '@vercel/fetch' from '<path>'",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find module '@vercel/fetch' from '<path>'",
+          "error": "Error: Cannot find package 'node-fetch' from '<path>'",
           "count": 1
         },
         {
@@ -2829,12 +2829,12 @@
     "bun_regression": {
       "name": "bun_regression",
       "total": 396,
-      "passed": 189,
+      "passed": 193,
       "skipped": 18,
-      "failed": 189,
-      "pass_rate_pct": 50.0,
-      "coverage_pct": 47.73,
-      "elapsed_sec": 110.4,
+      "failed": 185,
+      "pass_rate_pct": 51.06,
+      "coverage_pct": 48.74,
+      "elapsed_sec": 37.9,
       "categories": {
         "(root)": {
           "passed": 2,
@@ -2845,12 +2845,12 @@
           "coverage_pct": 100.0
         },
         "issue": {
-          "passed": 187,
+          "passed": 191,
           "skipped": 18,
-          "failed": 189,
+          "failed": 185,
           "total": 394,
-          "pass_rate_pct": 49.7,
-          "coverage_pct": 47.5
+          "pass_rate_pct": 50.8,
+          "coverage_pct": 48.5
         }
       },
       "top_errors": [
@@ -2863,12 +2863,8 @@
           "count": 12
         },
         {
-          "error": "TIMEOUT (6.0s)",
+          "error": "TIMEOUT (8.0s)",
           "count": 11
-        },
-        {
-          "error": "Error: Expected function to throw",
-          "count": 3
         },
         {
           "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '<path>'",
@@ -2891,6 +2887,10 @@
           "count": 3
         },
         {
+          "error": "Error: Expected function to throw",
+          "count": 2
+        },
+        {
           "error": "Uncaught uncaughtException: Error: Cannot find package 'node-fetch' from '<path>'",
           "count": 2
         },
@@ -2911,7 +2911,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 'error: Script not found \"install\"\\n' to contain 'registry.npmjs.org'",
+          "error": "Error: Expected 'var __defProp = Object.defineProperty;\\n' +",
           "count": 1
         },
         {
@@ -2919,11 +2919,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 'var __defProp = Object.defineProperty;\\n' +",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected NOT: Expected 'thread 1246351 panic: attempt to unwrap error: Utf8InvalidStartByte\\n' +",
+          "error": "Error: Expected 'error: Script not found \"install\"\\n' to contain 'registry.npmjs.org'",
           "count": 1
         },
         {
@@ -2932,6 +2928,10 @@
         },
         {
           "error": "Error: Expected 'error: Script not found \"install\"\\n' to contain 'Saved lockfile'",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 'Error: a\\n' +",
           "count": 1
         }
       ],
@@ -3773,41 +3773,37 @@
     "bun_sql": {
       "name": "bun_sql",
       "total": 35,
-      "passed": 5,
+      "passed": 6,
       "skipped": 14,
-      "failed": 16,
-      "pass_rate_pct": 23.81,
-      "coverage_pct": 14.29,
-      "elapsed_sec": 8.3,
+      "failed": 15,
+      "pass_rate_pct": 28.57,
+      "coverage_pct": 17.14,
+      "elapsed_sec": 8.2,
       "categories": {
         "(root)": {
-          "passed": 5,
+          "passed": 6,
           "skipped": 14,
-          "failed": 16,
+          "failed": 15,
           "total": 35,
-          "pass_rate_pct": 23.8,
-          "coverage_pct": 14.3
+          "pass_rate_pct": 28.6,
+          "coverage_pct": 17.1
         }
       },
       "top_errors": [
         {
-          "error": "Error: Expected 'postgres' to be 'sqlite'",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected 'urlhost' to be 'explicithost'",
-          "count": 1
-        },
-        {
-          "error": "Error: Native network driver for adapter \"postgres\" requires a reachable postgres server at 127.0.0.1:40665",
-          "count": 1
-        },
-        {
-          "error": "Error: Native network driver for adapter \"postgres\" requires a reachable postgres server at 127.0.0.1:32791",
-          "count": 1
-        },
-        {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
+          "count": 1
+        },
+        {
+          "error": "Error: Native network driver for adapter \"postgres\" requires a reachable postgres server at 127.0.0.1:35847",
+          "count": 1
+        },
+        {
+          "error": "Error: Native network driver for adapter \"postgres\" requires a reachable postgres server at 127.0.0.1:35041",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 'sqlite:///tmp/test.db' to be '/tmp/test.db'",
           "count": 1
         },
         {
@@ -3831,15 +3827,11 @@
           "count": 1
         },
         {
-          "error": "TIMEOUT (6.0s)",
+          "error": "Error: Expected <Buffer > to equal <Buffer 00 00 00 08 04 d2 16 2f>",
           "count": 1
         },
         {
-          "error": "Error: near \"?\": syntax error",
-          "count": 1
-        },
-        {
-          "error": "'FULL_ROW_ERROR ERR_SQL_CONNECT\\n' +",
+          "error": "TypeError: db.connect is not a function. (In 'db.connect()', 'db.connect' is undefined)",
           "count": 1
         },
         {
@@ -3847,11 +3839,15 @@
           "count": 1
         },
         {
-          "error": "Error: Expected <Buffer > to equal <Buffer 00 00 00 08 04 d2 16 2f>",
+          "error": "Uncaught unhandledRejection: TypeError: SQLite readonly contradicts create/readwrite",
           "count": 1
         },
         {
-          "error": "TypeError: db.connect is not a function. (In 'db.connect()', 'db.connect' is undefined)",
+          "error": "'FULL_ROW_ERROR ERR_SQL_CONNECT\\n' +",
+          "count": 1
+        },
+        {
+          "error": "TIMEOUT (8.0s)",
           "count": 1
         }
       ],
@@ -4093,12 +4089,12 @@
     "bun_deno": {
       "name": "bun_deno",
       "total": 16,
-      "passed": 7,
+      "passed": 11,
       "skipped": 1,
-      "failed": 8,
-      "pass_rate_pct": 46.67,
-      "coverage_pct": 43.75,
-      "elapsed_sec": 5.1,
+      "failed": 4,
+      "pass_rate_pct": 73.33,
+      "coverage_pct": 68.75,
+      "elapsed_sec": 5.2,
       "categories": {
         "abort": {
           "passed": 1,
@@ -4117,28 +4113,28 @@
           "coverage_pct": 50.0
         },
         "encoding": {
-          "passed": 0,
-          "skipped": 0,
-          "failed": 1,
-          "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
-        },
-        "event": {
           "passed": 1,
           "skipped": 0,
-          "failed": 2,
-          "total": 3,
-          "pass_rate_pct": 33.3,
-          "coverage_pct": 33.3
+          "failed": 0,
+          "total": 1,
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
-        "fetch": {
+        "event": {
           "passed": 3,
           "skipped": 0,
-          "failed": 2,
+          "failed": 0,
+          "total": 3,
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
+        },
+        "fetch": {
+          "passed": 4,
+          "skipped": 0,
+          "failed": 1,
           "total": 5,
-          "pass_rate_pct": 60.0,
-          "coverage_pct": 60.0
+          "pass_rate_pct": 80.0,
+          "coverage_pct": 80.0
         },
         "performance": {
           "passed": 0,
@@ -4167,27 +4163,15 @@
       },
       "top_errors": [
         {
-          "error": "Error: Expected an error to be thrown",
-          "count": 2
-        },
-        {
-          "error": "Error: Expected '[object Object]' to equal '[object TextDecoder]'",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected undefined to be truthy",
-          "count": 1
-        },
-        {
           "error": "Error: Expected [",
           "count": 1
         },
         {
-          "error": "Error: Expected false to be truthy",
+          "error": "Error: Expected 'file:///b' to equal 'file:///C:/b'",
           "count": 1
         },
         {
-          "error": "Error: Expected 'file:///b' to equal 'file:///C:/b'",
+          "error": "Error: Expected 1 to equal 2",
           "count": 1
         },
         {
@@ -4201,20 +4185,20 @@
     "bun_valkey": {
       "name": "bun_valkey",
       "total": 15,
-      "passed": 0,
+      "passed": 2,
       "skipped": 11,
-      "failed": 4,
-      "pass_rate_pct": 0.0,
-      "coverage_pct": 0.0,
-      "elapsed_sec": 8.5,
+      "failed": 2,
+      "pass_rate_pct": 50.0,
+      "coverage_pct": 13.33,
+      "elapsed_sec": 8.4,
       "categories": {
         "(root)": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 1,
-          "failed": 3,
+          "failed": 2,
           "total": 4,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 25.0
         },
         "integration": {
           "passed": 0,
@@ -4225,12 +4209,12 @@
           "coverage_pct": 0.0
         },
         "reliability": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 4,
-          "failed": 1,
+          "failed": 0,
           "total": 5,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 20.0
         },
         "unit": {
           "passed": 0,
@@ -4243,16 +4227,8 @@
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (6.0s)",
+          "error": "TIMEOUT (8.0s)",
           "count": 2
-        },
-        {
-          "error": "Error: Expected 'ERROR: should have thrown\\n' to contain 'OK:'",
-          "count": 1
-        },
-        {
-          "error": "TypeError: Invalid URL format: unsupported protocol redis+tls+unix:",
-          "count": 1
         }
       ],
       "title": "Bun Valkey / Redis (js/valkey/)",
@@ -4381,27 +4357,23 @@
     "bun_workerd": {
       "name": "bun_workerd",
       "total": 3,
-      "passed": 1,
+      "passed": 2,
       "skipped": 0,
-      "failed": 2,
-      "pass_rate_pct": 33.33,
-      "coverage_pct": 33.33,
-      "elapsed_sec": 2.7,
+      "failed": 1,
+      "pass_rate_pct": 66.67,
+      "coverage_pct": 66.67,
+      "elapsed_sec": 4.5,
       "categories": {
         "(root)": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 33.3,
-          "coverage_pct": 33.3
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         }
       },
       "top_errors": [
-        {
-          "error": "Uncaught unhandledRejection: Error: boom",
-          "count": 1
-        },
         {
           "error": "Uncaught unhandledRejection: Error: test",
           "count": 1
