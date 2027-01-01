@@ -2800,7 +2800,12 @@
     globalThis.Home.serve = serve;
   }
   if (!Object.getOwnPropertyDescriptor(bunApi, 'sleep')) {
-    bunApi.sleep = function sleep(ms) { return new Promise(r => setTimeout(r, Math.max(0, Number(ms) || 0))); };
+    bunApi.sleep = function sleep(ms) {
+      let delay = ms instanceof Date ? (ms.getTime() - Date.now()) : Number(ms);
+      if (Number.isNaN(delay) || delay <= 0) delay = 0;
+      else if (delay > 2147483647) delay = 2147483647;
+      return new Promise(r => setTimeout(r, delay));
+    };
   }
   if (typeof gcRequestNative === 'function') {
     const prevBunGc = typeof bunApi.gc === 'function' ? bunApi.gc : null;

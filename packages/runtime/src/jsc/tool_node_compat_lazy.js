@@ -12245,7 +12245,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
               cachedServerUrl = new URL(`abstract://${unixPath.slice(1)}/`);
               return cachedServerUrl;
             }
-            if (!unixPath.startsWith('/') && !unixPath.startsWith('.')) {
+            if (!unixPath.startsWith('.')) {
               cachedServerUrl = new URL(`unix://${unixPath}`);
               return cachedServerUrl;
             }
@@ -13542,6 +13542,29 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
       let argv, opts;
       if (Array.isArray(cmdOrOpts)) { argv = cmdOrOpts; opts = maybeOpts || {}; }
       else { argv = cmdOrOpts.cmd; opts = cmdOrOpts; }
+      if (Array.isArray(argv)) {
+        for (let i = 0; i < argv.length; i++) {
+          if (String(argv[i]).includes('\0')) {
+            const e = new TypeError(`The argument 'cmd[${i}]' must be a string without null bytes.`);
+            e.code = 'ERR_INVALID_ARG_VALUE';
+            throw e;
+          }
+        }
+      }
+      if (opts && opts.cwd !== undefined && opts.cwd !== null && String(opts.cwd).includes('\0')) {
+        const e = new TypeError("The argument 'cwd' must be a string without null bytes.");
+        e.code = 'ERR_INVALID_ARG_VALUE';
+        throw e;
+      }
+      if (opts && opts.env && typeof opts.env === 'object') {
+        for (const [ek, ev] of Object.entries(opts.env)) {
+          if (String(ek).includes('\0') || (ev !== undefined && ev !== null && String(ev).includes('\0'))) {
+            const e = new TypeError("The argument 'env' must not contain null bytes.");
+            e.code = 'ERR_INVALID_ARG_VALUE';
+            throw e;
+          }
+        }
+      }
       if (opts && opts.terminal && typeof globalThis.__home_tool_spawn_with_terminal === 'function') {
         return globalThis.__home_tool_spawn_with_terminal(argv, opts);
       }

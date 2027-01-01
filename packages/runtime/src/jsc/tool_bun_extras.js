@@ -1049,7 +1049,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
 
   // Timing helpers
   bunApi.sleep = function sleep(ms) {
-    const delay = ms instanceof Date ? Math.max(0, ms.getTime() - Date.now()) : Math.max(0, Number(ms) || 0);
+    let delay = ms instanceof Date ? (ms.getTime() - Date.now()) : Number(ms);
+    if (Number.isNaN(delay) || delay <= 0) delay = 0;
+    else if (delay > 2147483647) delay = 2147483647;
     return new Promise(resolve => timers.setTimeout(resolve, delay));
   };
   bunApi.sleepSync = function sleepSync(ms) {
@@ -1409,6 +1411,27 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     if (Array.isArray(cmd)) { argv = cmd; options = opts || {}; }
     else if (cmd && typeof cmd === 'object' && Array.isArray(cmd.cmd)) { argv = cmd.cmd; options = cmd; }
     else throw new TypeError('Bun.spawnSync expects a command array or options object with cmd');
+    for (let i = 0; i < argv.length; i++) {
+      if (String(argv[i]).includes('\0')) {
+        const e = new TypeError(`The argument 'cmd[${i}]' must be a string without null bytes.`);
+        e.code = 'ERR_INVALID_ARG_VALUE';
+        throw e;
+      }
+    }
+    if (options && options.cwd !== undefined && options.cwd !== null && String(options.cwd).includes('\0')) {
+      const e = new TypeError("The argument 'cwd' must be a string without null bytes.");
+      e.code = 'ERR_INVALID_ARG_VALUE';
+      throw e;
+    }
+    if (options && options.env && typeof options.env === 'object') {
+      for (const [ek, ev] of Object.entries(options.env)) {
+        if (String(ek).includes('\0') || (ev !== undefined && ev !== null && String(ev).includes('\0'))) {
+          const e = new TypeError("The argument 'env' must not contain null bytes.");
+          e.code = 'ERR_INVALID_ARG_VALUE';
+          throw e;
+        }
+      }
+    }
     const res = childProcess.spawnSync(argv[0], argv.slice(1), {
       cwd: options.cwd,
       env: options.env,
@@ -1704,8 +1727,8 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     }
     static parse(cookieStr) {
       const rawStr = String(cookieStr || '');
-      if (/[\x00-\x1f\x7f\u2028\u2029]/.test(rawStr)) {
-        throw new TypeError('Invalid cookie string: control characters are not allowed');
+      if (/[^\x09\x20-\x7e]/.test(rawStr)) {
+        throw new TypeError('Invalid cookie string: invalid characters are not allowed');
       }
       const str = rawStr.trim();
       const parts = str.split(';').map(p => p.trim()).filter(Boolean);

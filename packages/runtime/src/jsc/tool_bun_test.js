@@ -63,33 +63,49 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
 
   function makeEach(registerFn) {
     return function each(table) {
-      return function(name, body) {
-        if (!Array.isArray(table)) return;
-        for (let i = 0; i < table.length; i++) {
-          const row = table[i];
-          const args = Array.isArray(row) ? row : [row];
-          let idx = 0;
-          let title = String(name).replace(/%[sdfijop#]/g, m => {
-            if (m === '%#') return String(i);
-            const v = args[idx++];
-            return m === '%j' ? JSON.stringify(v) : String(v);
-          });
-          title = title.replace(/\$#/g, String(i));
-          if (row !== null && typeof row === 'object' && !Array.isArray(row)) {
-            title = title.replace(/\$([A-Za-z_$][\w$.]*)/g, (match, keyPath) => {
-              const parts = keyPath.split('.');
-              let cur = row;
-              for (let k = 0; k < parts.length; k++) {
-                if (cur === null || cur === undefined || !(parts[k] in Object(cur))) return match;
-                cur = cur[parts[k]];
-              }
-              return String(cur);
+      const bindFor = (targetReg) => {
+        const runner = function(name, body) {
+          if (!Array.isArray(table)) return;
+          for (let i = 0; i < table.length; i++) {
+            const row = table[i];
+            const args = Array.isArray(row) ? row : [row];
+            let idx = 0;
+            let title = String(name).replace(/%[sdfijop#]/g, m => {
+              if (m === '%#') return String(i);
+              const v = args[idx++];
+              return m === '%j' ? JSON.stringify(v) : String(v);
             });
+            title = title.replace(/\$#/g, String(i));
+            if (row !== null && typeof row === 'object' && !Array.isArray(row)) {
+              title = title.replace(/\$([A-Za-z_$][\w$.]*)/g, (match, keyPath) => {
+                const parts = keyPath.split('.');
+                let cur = row;
+                for (let k = 0; k < parts.length; k++) {
+                  if (cur === null || cur === undefined || !(parts[k] in Object(cur))) return match;
+                  cur = cur[parts[k]];
+                }
+                return String(cur);
+              });
+            }
+            const wantsDone = typeof body === 'function' && body.length > args.length;
+            targetReg(title, wantsDone ? function(done) { return body(...args, done); } : () => body(...args));
           }
-          const wantsDone = typeof body === 'function' && body.length > args.length;
-          registerFn(title, wantsDone ? function(done) { return body(...args, done); } : () => body(...args));
+        };
+        if (targetReg && typeof targetReg === 'function') {
+          for (const mod of ['skip', 'only', 'todo', 'failing', 'concurrent', 'serial']) {
+            if (mod in targetReg) {
+              Object.defineProperty(runner, mod, { get() { return bindFor(targetReg[mod]); }, configurable: true });
+            }
+          }
+          if (typeof targetReg.if === 'function') runner.if = (cond) => bindFor(targetReg.if(cond));
+          if (typeof targetReg.skipIf === 'function') runner.skipIf = (cond) => bindFor(targetReg.skipIf(cond));
+          if (typeof targetReg.todoIf === 'function') runner.todoIf = (cond) => bindFor(targetReg.todoIf(cond));
+          if (typeof targetReg.concurrentIf === 'function') runner.concurrentIf = (cond) => bindFor(targetReg.concurrentIf(cond));
+          if (typeof targetReg.failingIf === 'function') runner.failingIf = (cond) => bindFor(targetReg.failingIf(cond));
         }
+        return runner;
       };
+      return bindFor(registerFn);
     };
   }
 
@@ -195,11 +211,13 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   const describe = makeDescribe({});
   const xdescribe = describe.skip;
 
+  let currentTestInnerAfterAllHooks = null;
   let currentTestFinishedHooks = null;
+  let currentTestIsConcurrent = false;
   function beforeAll(fn) { currentSuite.beforeAll.push(fn); }
   function afterAll(fn) {
-    if (currentTestFinishedHooks !== null) {
-      if (typeof fn === 'function') currentTestFinishedHooks.push(fn);
+    if (currentTestInnerAfterAllHooks !== null) {
+      if (typeof fn === 'function') currentTestInnerAfterAllHooks.push(fn);
       return;
     }
     currentSuite.afterAll.push(fn);
@@ -207,7 +225,13 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   function beforeEach(fn) { currentSuite.beforeEach.push(fn); }
   function afterEach(fn) { currentSuite.afterEach.push(fn); }
   function onTestFinished(fn) {
-    if (typeof fn === 'function' && currentTestFinishedHooks !== null) {
+    if (currentTestIsConcurrent) {
+      throw new Error('onTestFinished cannot be called in a concurrent test');
+    }
+    if (currentTestFinishedHooks === null) {
+      throw new Error('onTestFinished must be called inside a test');
+    }
+    if (typeof fn === 'function') {
       currentTestFinishedHooks.push(fn);
     }
   }
@@ -1272,6 +1296,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
             let repOk = false;
             let repErr = null;
             for (let attempt = 0; attempt < maxAttempts; attempt++) {
+              const innerAfterAllHooks = [];
               const finishedHooks = [];
               try {
                 for (let hi = 0; hi < myBeforeEach.length; hi++) await invokeHookOrTest(myBeforeEach[hi]);
@@ -1280,7 +1305,9 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
                 requireAtLeastOneAssertion = false;
                 pendingExpectations = [];
                 currentTestSnapBase = fullSnapPrefix ? `${fullSnapPrefix} ${t.name}` : t.name;
+                currentTestInnerAfterAllHooks = innerAfterAllHooks;
                 currentTestFinishedHooks = finishedHooks;
+                currentTestIsConcurrent = Boolean(t.concurrent);
                 try {
                   if (typeof globalThis.__home_post_microtask_flush === 'function') {
                     globalThis.__home_post_microtask_flush();
@@ -1298,10 +1325,13 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
                   }
                   if (t.failing) throw new Error('Expected failing test to fail, but it passed');
                 } finally {
+                  currentTestInnerAfterAllHooks = null;
                   currentTestFinishedHooks = null;
+                  currentTestIsConcurrent = false;
                   currentTestSnapBase = '';
-                  for (let fi = 0; fi < finishedHooks.length; fi++) await invokeHookOrTest(finishedHooks[fi]);
+                  for (let fi = 0; fi < innerAfterAllHooks.length; fi++) await invokeHookOrTest(innerAfterAllHooks[fi]);
                   for (let hi = 0; hi < myAfterEach.length; hi++) await invokeHookOrTest(myAfterEach[hi]);
+                  for (let fi = 0; fi < finishedHooks.length; fi++) await invokeHookOrTest(finishedHooks[fi]);
                 }
                 repOk = true;
                 repErr = null;
