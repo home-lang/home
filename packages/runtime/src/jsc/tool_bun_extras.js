@@ -847,12 +847,22 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     if (val instanceof ArrayBuffer) return new Uint8Array(val).slice();
     if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength).slice();
     if (val && typeof val.arrayBuffer === 'function') return new Uint8Array(await val.arrayBuffer());
-    throw new TypeError('Unsupported Bun.Archive entry value');
+    return encodeUtf8(String(value));
   }
   bunApi.Archive = class Archive {
     constructor(input, options) {
+      if (arguments.length < 1 || input === null || typeof input !== 'object') {
+        throw new TypeError('Bun.Archive expects an entries object or binary archive data');
+      }
+      const opts = (options && typeof options === 'object') ? options : {};
+      if (opts.level !== undefined) {
+        const lvl = opts.level;
+        if (typeof lvl !== 'number' || !Number.isInteger(lvl) || lvl < 1 || lvl > 12) {
+          throw new RangeError(`Invalid gzip compression level: ${lvl} (must be 1-12)`);
+        }
+      }
       this._input = input;
-      this._options = (options && typeof options === 'object') ? options : {};
+      this._options = opts;
     }
     async _materialize() {
       const inp = this._input;
@@ -872,7 +882,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       const compress = this._options.compress;
       if (compress === 'gzip' || (compress && typeof compress === 'object')) {
         if (!(raw.byteLength >= 2 && raw[0] === 0x1f && raw[1] === 0x8b)) {
-          raw = new Uint8Array(zlibApi.gzipSync(raw));
+          const reqLevel = this._options.level;
+          const gzOpts = reqLevel !== undefined ? { level: Math.min(9, Math.max(1, reqLevel)) } : undefined;
+          raw = new Uint8Array(gzOpts ? zlibApi.gzipSync(raw, gzOpts) : zlibApi.gzipSync(raw));
         }
       }
       return raw;

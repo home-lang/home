@@ -11630,7 +11630,7 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
       ? baseFetchHandler
       : function routeFetchHandler(req, srv) {
           let pathname = '/';
-          try { pathname = new URL(req.url).pathname; } catch {}
+          try { pathname = new URL(req.url).pathname.replace(/\/+/g, '/'); } catch {}
           const matched = matchRoute(pathname);
           if (!matched) return baseFetchHandler(req, srv);
           attachCookies(req, matched.params);

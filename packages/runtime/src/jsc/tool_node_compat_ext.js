@@ -1319,6 +1319,88 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
   }
 
+  // console.write & console[Symbol.asyncIterator] (line-by-line stdin reader)
+  if (globalThis.console && typeof globalThis.console === 'object') {
+    if (typeof globalThis.console.write !== 'function') {
+      globalThis.console.write = function write(data) {
+        if (data === undefined || data === null) return 0;
+        const out = typeof data === 'string' ? data : (ArrayBuffer.isView(data) ? Buffer.from(data.buffer, data.byteOffset, data.byteLength) : (data instanceof ArrayBuffer ? Buffer.from(data) : String(data)));
+        if (globalThis.process && globalThis.process.stdout && typeof globalThis.process.stdout.write === 'function') {
+          globalThis.process.stdout.write(out);
+        }
+        return typeof out === 'string' ? Buffer.byteLength(out, 'utf8') : out.byteLength;
+      };
+    }
+    if (typeof globalThis.console[Symbol.asyncIterator] !== 'function') {
+      let stdinLines = [];
+      let stdinPartial = '';
+      let stdinEnded = false;
+      let stdinInitialized = false;
+      let stdinWaiters = [];
+      let stdinDecoder = null;
+      const flushWaiters = () => {
+        while (stdinWaiters.length > 0 && (stdinLines.length > 0 || stdinEnded)) {
+          const w = stdinWaiters.shift();
+          if (stdinLines.length > 0) w({ value: stdinLines.shift(), done: false });
+          else w({ value: undefined, done: true });
+        }
+      };
+      const initStdinReader = () => {
+        if (stdinInitialized) return;
+        stdinInitialized = true;
+        stdinDecoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
+        const stdin = globalThis.process && globalThis.process.stdin;
+        if (!stdin || typeof stdin.on !== 'function') {
+          stdinEnded = true;
+          flushWaiters();
+          return;
+        }
+        stdin.on('data', (chunk) => {
+          let text;
+          if (typeof chunk === 'string') text = chunk;
+          else if (stdinDecoder) {
+            const u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+            text = stdinDecoder.decode(u8, { stream: true });
+          } else {
+            text = Buffer.from(chunk).toString('utf8');
+          }
+          const combined = stdinPartial + text;
+          const parts = combined.split(/\r?\n/);
+          stdinPartial = parts.pop();
+          for (let i = 0; i < parts.length; i++) stdinLines.push(parts[i]);
+          flushWaiters();
+        });
+        const finish = () => {
+          if (stdinEnded) return;
+          if (stdinDecoder) stdinPartial += stdinDecoder.decode();
+          if (stdinPartial.length > 0) {
+            stdinLines.push(stdinPartial);
+            stdinPartial = '';
+          }
+          stdinEnded = true;
+          flushWaiters();
+        };
+        stdin.on('end', finish);
+        stdin.on('close', finish);
+        if (typeof stdin.resume === 'function') stdin.resume();
+      };
+      globalThis.console[Symbol.asyncIterator] = function() {
+        initStdinReader();
+        return {
+          next() {
+            if (stdinLines.length > 0) return Promise.resolve({ value: stdinLines.shift(), done: false });
+            if (stdinEnded) return Promise.resolve({ value: undefined, done: true });
+            return new Promise((resolve) => { stdinWaiters.push(resolve); });
+          },
+          return() {
+            return Promise.resolve({ value: undefined, done: true });
+          },
+          [Symbol.asyncIterator]() { return this; },
+        };
+      };
+    }
+  }
+
   // ---- 10. Web Streams: pipeTo, pipeThrough, tee, blob/bytes/text/json/arrayBuffer (lazy-loaded) ----
   if (typeof globalThis.ReadableStream === 'function') {
     const RSProto = globalThis.ReadableStream.prototype;

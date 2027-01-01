@@ -523,7 +523,7 @@ globalThis.__home_tool_init_ws = function(deps) {
       }
 
       function open(connection) {
-        const { header, options } = connection;
+        const { header, options, extraSetCookies } = connection;
         const key = header('sec-websocket-key');
         if (!key || !(header('upgrade') || '').toLowerCase().includes('websocket')) return false;
         const taken = connection.take();
@@ -542,6 +542,11 @@ globalThis.__home_tool_init_ws = function(deps) {
         else if (extra && typeof extra === 'object') {
           for (const [k, v] of Object.entries(extra)) {
             if (v !== undefined && v !== null) lines.push(`${k}: ${v}`);
+          }
+        }
+        if (Array.isArray(extraSetCookies)) {
+          for (let i = 0; i < extraSetCookies.length; i++) {
+            lines.push(`Set-Cookie: ${extraSetCookies[i]}`);
           }
         }
         sock.write(lines.join('\r\n') + '\r\n\r\n');
@@ -925,6 +930,7 @@ globalThis.__home_tool_init_ws = function(deps) {
             take: () => ({ socket: ctx.socket, rest: ctx.takeRest() }),
             header: name => ctx.headers[name],
             options: upgradeOpts,
+            extraSetCookies: req && req.cookies && typeof req.cookies.toSetCookieHeaders === 'function' ? req.cookies.toSetCookieHeaders() : undefined,
           });
           return ctx.upgraded;
         },
@@ -992,6 +998,7 @@ globalThis.__home_tool_init_ws = function(deps) {
             },
             header: name => req.headers.get(name),
             options: upgradeOpts,
+            extraSetCookies: req && req.cookies && typeof req.cookies.toSetCookieHeaders === 'function' ? req.cookies.toSetCookieHeaders() : undefined,
           });
         },
         publish: sockets.publish,
