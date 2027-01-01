@@ -434,6 +434,7 @@ const Builder = struct {
                     const existing_params = target.pool.type_arg_pool.items[existing.type_params_start..][0..existing.type_params_len];
                     if (!std.mem.eql(types.TypeId, generics, existing_params) or
                         existing.has_literal_types != p.has_literal_types or
+                        existing.is_method != p.is_method or
                         existing.has_parameter_declaration_origin != p.has_parameter_declaration_origin) return error.InvalidTypeGraph;
                 } else if (generics.len != 0) {
                     const start: u32 = @intCast(target.pool.type_arg_pool.items.len);
@@ -444,6 +445,7 @@ const Builder = struct {
                 }
                 if (result >= self.relocation.destination_start) {
                     target.pool.signature_payloads.items[index].has_literal_types = p.has_literal_types;
+                    target.pool.signature_payloads.items[index].is_method = p.is_method;
                     target.pool.signature_payloads.items[index].has_parameter_declaration_origin = p.has_parameter_declaration_origin;
                 }
                 break :blk result;

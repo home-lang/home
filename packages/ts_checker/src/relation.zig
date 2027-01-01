@@ -3210,6 +3210,7 @@ pub const Engine = struct {
             const result = try self.interner.internSignatureWithThisType(params, ret, payload.is_construct, payload.is_abstract_construct, receiver);
             const metadata = &self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(result)];
             metadata.has_literal_types = payload.has_literal_types;
+            metadata.is_method = payload.is_method;
             metadata.has_parameter_declaration_origin = payload.has_parameter_declaration_origin;
             if (preserved.items.len != 0) {
                 const start: u32 = @intCast(self.interner.pool.type_arg_pool.items.len);
@@ -3500,10 +3501,10 @@ pub const Engine = struct {
         mode: SignatureMode,
     ) anyerror!bool {
         if (source == target) return true;
-        const strict_variance = mode.callback == .none and !mode.bivariant_params and
-            (mode.strict_params or self.strict_function_types);
         const source_payload = self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(source)];
         const target_payload = self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(target)];
+        const strict_variance = mode.callback == .none and !mode.bivariant_params and
+            (mode.strict_params or (self.strict_function_types and (self.sound_mode or !target_payload.is_method)));
         const raw_source_binders = self.signatureTypeParameters(source);
         var sb_local: [8]TypeId = undefined;
         const sb_alloc = if (raw_source_binders.len > sb_local.len) try self.gpa.alloc(TypeId, raw_source_binders.len) else null;

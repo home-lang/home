@@ -37,6 +37,7 @@ pub const Function = struct {
     predicate: ?TypePredicate = null,
     is_construct: bool = false,
     has_literal_types: bool = false,
+    is_method: bool = false,
     construct_visibility: types.MemberVisibility = .public,
 };
 pub const Reference = struct {

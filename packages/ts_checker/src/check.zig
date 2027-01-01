@@ -22123,6 +22123,18 @@ pub const Checker = struct {
         return self.interner.internUnion(arms) catch return error.OutOfMemory;
     }
 
+    /// A method read out of its object leaves the member's own flag behind.
+    fn markMethodSignatures(self: *Checker, method_t: TypeId) void {
+        if (self.interner.isSignature(method_t)) {
+            self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(method_t)].is_method = true;
+            return;
+        }
+        if (method_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(method_t).is_intersection) return;
+        for (self.interner.intersectionMembers(method_t)) |overload| {
+            if (self.interner.isSignature(overload)) self.markMethodSignatures(overload);
+        }
+    }
+
     fn indexedMemberReadType(self: *Checker, value_type: TypeId, optional: bool) CheckError!TypeId {
         if (optional and self.strict_flags.strict_null_checks and
             (!self.checking_element_write_target or !self.strict_flags.exact_optional_property_types))
@@ -44144,6 +44156,9 @@ pub const Checker = struct {
         }
         if (flags.is_signature) {
             if (payload_idx >= self.interner.pool.signature_payloads.items.len) return;
+            // `{ m(value: T): void }["m"]` compares like the method it reads.
+            if (self.interner.pool.signature_payloads.items[payload_idx].is_method)
+                return self.scanMethodSignatureVarianceWithMappedReads(t, param_id, position, saw_co, saw_ct, visited, scope, arena);
             for (0..self.interner.signatureParams(t).len) |index| {
                 const p = self.interner.signatureParams(t)[index];
                 self.scanVarianceWithMappedReads(p, param_id, flipVariance(position), saw_co, saw_ct, visited, scope, arena);
@@ -112565,10 +112580,18 @@ pub const Checker = struct {
                     if (!try self.typeArgumentAssignableTo(source_arg, target_arg)) return unrelated;
                     if (!try self.typeArgumentAssignableTo(target_arg, source_arg)) return unrelated;
                 },
-                .bivariant => {},
+                .bivariant => if (!try self.typeArgumentsRelateEitherWay(source_arg, target_arg)) return null,
             }
         }
         return true;
+    }
+
+    /// A parameter that is only an input of methods accepts arguments that
+    /// relate in either direction. Other arguments matter only when the
+    /// parameter is used at all, which the members decide.
+    fn typeArgumentsRelateEitherWay(self: *Checker, source_arg: TypeId, target_arg: TypeId) CheckError!bool {
+        return try self.typeArgumentAssignableTo(source_arg, target_arg) or
+            try self.typeArgumentAssignableTo(target_arg, source_arg);
     }
 
     /// A mapped type whose keys come from a type parameter itself rather
@@ -113237,7 +113260,8 @@ pub const Checker = struct {
         const target_this_raw = self.signatureThisParam(target_t) orelse return true;
         const source_this = self.thisTypeMarkerConstraint(source_this_raw) orelse source_this_raw;
         const target_this = self.thisTypeMarkerConstraint(target_this_raw) orelse target_this_raw;
-        if (!strict_variance and
+        const target_is_method = self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(target_t)].is_method;
+        if ((!strict_variance or target_is_method) and
             (self.engine.isAssignableTo(source_this, target_this) catch return error.OutOfMemory)) return true;
         return self.engine.isAssignableTo(target_this, source_this) catch return error.OutOfMemory;
     }
@@ -134016,6 +134040,7 @@ pub const Checker = struct {
                 );
                 const signature_payload = &self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(sig)];
                 signature_payload.has_literal_types = function.has_literal_types;
+                signature_payload.is_method = function.is_method;
                 signature_payload.has_parameter_declaration_origin = true;
                 try self.recordSignatureMinArgs(sig, optional);
                 if (function.parameters.len > 0) {
@@ -179436,7 +179461,7 @@ pub const Checker = struct {
                     if (!try self.typeArgumentAssignableTo(source_arg, target_arg)) return unrelated;
                     if (!try self.typeArgumentAssignableTo(target_arg, source_arg)) return unrelated;
                 },
-                .bivariant => {},
+                .bivariant => if (!try self.typeArgumentsRelateEitherWay(source_arg, target_arg)) return null,
             }
         }
         return true;
@@ -211250,9 +211275,10 @@ pub const Checker = struct {
                 else
                     null) orelse
                 return null;
+            const member = self.interner.objectMemberInfo(obj, single_key);
+            if (member) |info| if (info.is_method and info.type == raw_member_t) self.markMethodSignatures(raw_member_t);
             const substituted = try self.substitutePolymorphicThisForReceiver(raw_member_t, obj);
-            const optional = if (self.interner.objectMemberInfo(obj, single_key)) |member| member.is_optional else false;
-            return try self.indexedMemberReadType(substituted, optional);
+            return try self.indexedMemberReadType(substituted, if (member) |info| info.is_optional else false);
         }
 
         var keys: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
@@ -211284,9 +211310,10 @@ pub const Checker = struct {
                 else
                     null) orelse
                 return null;
+            const member = self.interner.objectMemberInfo(obj, key);
+            if (member) |info| if (info.is_method and info.type == raw_member_t) self.markMethodSignatures(raw_member_t);
             const substituted = try self.substitutePolymorphicThisForReceiver(raw_member_t, obj);
-            const optional = if (self.interner.objectMemberInfo(obj, key)) |member| member.is_optional else false;
-            const member_t = try self.indexedMemberReadType(substituted, optional);
+            const member_t = try self.indexedMemberReadType(substituted, if (member) |info| info.is_optional else false);
             try vals.append(self.gpa, member_t);
         }
         if (vals.items.len == 1) return vals.items[0];
@@ -235209,6 +235236,7 @@ pub const Checker = struct {
         if (self.interner.isSignature(target_sig) and self.interner.isSignature(donor_sig)) {
             const donor = self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(donor_sig)];
             const target = &self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(target_sig)];
+            target.is_method = target.is_method or donor.is_method;
             if (!target.has_parameter_declaration_origin) {
                 target.has_literal_types = donor.has_literal_types;
                 target.has_parameter_declaration_origin = donor.has_parameter_declaration_origin;
@@ -340885,6 +340913,31 @@ test "checker: a next field does not make a class an iterator" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a method read through its key keeps relating its parameters both ways" {
+    const b = try newBoundSetup(
+        \\type M<E> = { m(event: E): void }["m"]; interface Base { target: number } interface Sub extends Base { extra: 5 }
+        \\declare let base: M<Base>, sub: M<Sub>; base = sub; sub = base; interface One { on?: M<Base> } interface Two extends One { on?: M<Sub> }
+        \\type T<E> = { m(this: E): void }["m"]; declare let tb: T<Base>, ts: T<Sub>; tb = ts; ts = tb;
+        \\declare let str: M<string>, num: M<number>; str = num;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 4);
+}
+
+test "checker: a function property read through its key relates its parameters one way" {
+    const b = try newBoundSetup(
+        \\type F<E> = { m: (event: E) => void }["m"]; interface Base { target: number } interface Sub extends Base { extra: 5 }
+        \\declare let base: F<Base>, sub: F<Sub>; sub = base;
+        \\base = sub;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
 
 test "checker: an optional parameter in the type of a class field leaves the field required" {

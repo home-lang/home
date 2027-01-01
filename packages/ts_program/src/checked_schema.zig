@@ -994,6 +994,7 @@ const Builder = struct {
             .this_type = if (payload.has_this_type) try self.lower(payload.this_type) else null,
             .is_construct = payload.is_construct,
             .has_literal_types = payload.has_literal_types,
+            .is_method = payload.is_method,
         } });
     }
 };

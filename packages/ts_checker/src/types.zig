@@ -343,6 +343,9 @@ pub const SignaturePayload = struct {
     has_literal_types: bool = false,
     /// Contextual names/types must not replace a declaration's syntax flags.
     has_parameter_declaration_origin: bool = false,
+    /// Declared with method syntax. Its parameters compare in either direction
+    /// also where the signature stands alone, as in `{ on(e: E): void }["on"]`.
+    is_method: bool = false,
     /// True if this is the `this` parameter signature variant.
     has_this_type: bool,
     /// Explicit `this` parameter type when `has_this_type` is true.
