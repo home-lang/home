@@ -262,11 +262,84 @@ fn hasHoistedExportOrReExport(hir: *const hir_mod.Hir, interner: anytype, root: 
     return false;
 }
 
+fn appendUniqueStaticImport(allocator: std.mem.Allocator, imports: *std.ArrayListUnmanaged([]const u8), spec: []const u8) !void {
+    if (spec.len == 0) return;
+    for (imports.items) |existing| {
+        if (std.mem.eql(u8, existing, spec)) return;
+    }
+    try imports.append(allocator, spec);
+}
+
+/// Collect synthetic `import_binding("...")` calls emitted for automatic JSX
+/// runtimes (e.g. `react/jsx-runtime`, `react/jsx-dev-runtime`, `react`) so
+/// `tool_modules.js` links them alongside declared source imports.
+fn collectEmittedStaticImportCalls(
+    allocator: std.mem.Allocator,
+    emitted_js: []const u8,
+    import_binding: []const u8,
+    imports: *std.ArrayListUnmanaged([]const u8),
+) !void {
+    var needle_buf: [96]u8 = undefined;
+    const needle = std.fmt.bufPrint(&needle_buf, "{s}(\"", .{import_binding}) catch return;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, emitted_js, pos, needle)) |idx| {
+        const start = idx + needle.len;
+        var end = start;
+        var escaped = false;
+        while (end < emitted_js.len) : (end += 1) {
+            const ch = emitted_js[end];
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (ch == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (ch == '"') break;
+        }
+        if (end < emitted_js.len and end > start) {
+            try appendUniqueStaticImport(allocator, imports, emitted_js[start..end]);
+        }
+        pos = if (end < emitted_js.len) end + 1 else emitted_js.len;
+    }
+}
+
 export fn home_tsc_transpile_module(
     src_ptr: [*]const u8,
     src_len: usize,
     path_ptr: [*]const u8,
     path_len: usize,
+    out: *TranspileModuleOut,
+) callconv(.c) c_int {
+    return home_tsc_transpile_module_ex(
+        src_ptr,
+        src_len,
+        path_ptr,
+        path_len,
+        0,
+        null,
+        0,
+        null,
+        0,
+        null,
+        0,
+        out,
+    );
+}
+
+export fn home_tsc_transpile_module_ex(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    path_ptr: [*]const u8,
+    path_len: usize,
+    jsx_runtime_code: u8,
+    jsx_import_source_ptr: ?[*]const u8,
+    jsx_import_source_len: usize,
+    jsx_factory_ptr: ?[*]const u8,
+    jsx_factory_len: usize,
+    jsx_fragment_factory_ptr: ?[*]const u8,
+    jsx_fragment_factory_len: usize,
     out: *TranspileModuleOut,
 ) callconv(.c) c_int {
     out.* = .{};
@@ -284,6 +357,23 @@ export fn home_tsc_transpile_module(
         .importer_path = path,
         .emit = .{ .module_kind = .commonjs, .lower_using = true },
     };
+    if (is_tsx) {
+        options.emit.jsx_runtime = switch (jsx_runtime_code) {
+            1 => .automatic,
+            2 => .automatic_dev,
+            else => .classic,
+        };
+        if (jsx_import_source_ptr) |p| {
+            if (jsx_import_source_len > 0) options.emit.jsx_import_source = p[0..jsx_import_source_len];
+        }
+        if (jsx_factory_ptr) |p| {
+            if (jsx_factory_len > 0) options.emit.jsx_factory = p[0..jsx_factory_len];
+        }
+        if (jsx_fragment_factory_ptr) |p| {
+            if (jsx_fragment_factory_len > 0) options.emit.jsx_fragment_factory = p[0..jsx_fragment_factory_len];
+        }
+        options.emit.jsx_file_name = path;
+    }
     var compilation = ts_driver.prepareSource(c_alloc, source, options) catch return 1;
     defer {
         compilation.deinit();
@@ -311,8 +401,6 @@ export fn home_tsc_transpile_module(
         }
     }
     var committed = false;
-    const static_json = std.json.Stringify.valueAlloc(c_alloc, imports.items, .{}) catch return 1;
-    defer if (!committed) c_alloc.free(static_json);
 
     if (compilation.has_syntactic_parse_diagnostics) {
         for (compilation.diagnostics.items) |diagnostic| {
@@ -389,6 +477,21 @@ export fn home_tsc_transpile_module(
     }
 
     const emitted_pair = ts_driver.emitPreparedSourceWithSourceMap(compilation, options.emit, path) catch return 1;
+    if (is_tsx) {
+        if (import_binding) |ib| {
+            collectEmittedStaticImportCalls(c_alloc, emitted_pair.js, ib, &imports) catch {
+                c_alloc.free(emitted_pair.js);
+                if (emitted_pair.mappings.len > 0) c_alloc.free(emitted_pair.mappings);
+                return 1;
+            };
+        }
+    }
+    const static_json = std.json.Stringify.valueAlloc(c_alloc, imports.items, .{}) catch {
+        c_alloc.free(emitted_pair.js);
+        if (emitted_pair.mappings.len > 0) c_alloc.free(emitted_pair.mappings);
+        return 1;
+    };
+    defer if (!committed) c_alloc.free(static_json);
     out.* = .{
         .emitted_ptr = emitted_pair.js.ptr,
         .emitted_len = emitted_pair.js.len,
