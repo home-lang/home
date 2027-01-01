@@ -14,9 +14,9 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v6
-        with: { ref: 58da74140669d56cb095ce09a9ecc00e39974a40 }
+        with: { ref: c69585cf364eea4d447beb3c68cbb904dcea6fd6 }
       - uses: actions/checkout@v6
-        with: { repository: zig-utils/zig-js, ref: 489852ce777d4941ba5457969436868ef932907f, path: deps/zig-js }
+        with: { repository: zig-utils/zig-js, ref: 9abae81d794265379de9aa28c6f77bd11f573bd7, path: deps/zig-js }
       - uses: actions/checkout@v6
         with: { repository: zig-utils/zig-tls, ref: v0.2.0, path: pantry/zig-tls }
       - uses: oven-sh/setup-bun@v2
