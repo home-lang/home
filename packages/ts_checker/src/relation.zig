@@ -573,6 +573,10 @@ pub const Engine = struct {
     /// to a reference of `Checker.rest_signatures` so the engine sees
     /// real-time updates.
     rest_signatures: ?*const std.AutoHashMapUnmanaged(TypeId, void) = null,
+    /// The checker's arrays. A `ReadonlyArray<T>` is kept like an
+    /// `ArrayLike<T>`, by its `length` and its index, and only this tells
+    /// them apart.
+    array_types: ?*const std.AutoHashMapUnmanaged(TypeId, void) = null,
     /// `ThisType<T>` markers registered by the checker. tsc declares
     /// `interface ThisType<T> {}`, so a marker imposes no structural
     /// obligation: `PropertyDescriptor & ThisType<any>` accepts exactly what
@@ -2665,6 +2669,7 @@ pub const Engine = struct {
             // `IArguments`, whose other members a string lacks. `ArrayLike`
             // has no others, and its index is readonly.
             if (!is_string or self.interner.objectIsArrayType(target) or !self.lengthIsReadonly(target)) return false;
+            if (self.array_types) |arrays| if (arrays.contains(target)) return false;
             if (!try self.isAssignableTo(Primitive.string_t, element)) return false;
         }
 

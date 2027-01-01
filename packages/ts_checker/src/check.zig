@@ -8508,6 +8508,7 @@ pub const Checker = struct {
             .callback_parameter_eligible = checkedSignatureCallbackParameterEligibleForEngine,
         };
         self.engine.setRestSignatures(&destination.rest_signatures);
+        self.engine.array_types = &destination.array_origin_types;
         self.engine.implicit_index_excluded_types = &destination.implicit_index_excluded_types;
         if (self.engine.generic_instance_origins != null) self.engine.generic_instance_origins = &destination.generic_instance_origins;
     }
@@ -8936,6 +8937,7 @@ pub const Checker = struct {
         self.engine.primitive_apparent_type = .{ .context = self, .resolve = primitiveApparentTypeForEngine };
         self.engine.function_interface = .{ .context = self, .matches = isGlobalFunctionForEngine, .resolve = globalFunctionForEngine };
         self.engine.setThisTypeMarkers(&self.this_type_markers);
+        self.engine.array_types = &self.array_origin_types;
         self.engine.receiver_binding = .{ .context = self, .bind = bindMemberReceiverForEngine, .owns = typeOwnsReceiverForEngine };
         if (self.source) |src| try self.scanDirectives(src);
         try self.checkReferenceLibDirectives(root);
@@ -192515,7 +192517,7 @@ pub const Checker = struct {
         // finds the element in `ArrayLike<T>` and in `Iterable<T>`.
         if (a_flags.is_string and !a_flags.is_union and !a_flags.is_intersection and !a_flags.is_object_type and
             p_flags.is_object_type and !p_flags.is_union and !p_flags.is_intersection and !p_flags.is_mapped and
-            !self.interner.objectIsArrayType(param_t))
+            !self.interner.objectIsArrayType(param_t) and !self.array_origin_types.contains(param_t))
         {
             const apparent = primitiveApparentTypeForEngine(self, arg_t) catch return error.OutOfMemory;
             if (apparent) |object| return self.inferFromPair(param_t, object, subs);
@@ -340620,5 +340622,18 @@ test "checker: a function made in a callback sees the parameter narrowed" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a string is not a readonly array" {
+    const b = try newBoundSetup(
+        \\const a: readonly string[] = ["a"]; const l: { readonly length: number } = "a"; const i: { readonly length: number; readonly [k: number]: string } = "a"; const n: { readonly [k: number]: string } = "a";
+        \\const s: readonly string[] = "a";
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
