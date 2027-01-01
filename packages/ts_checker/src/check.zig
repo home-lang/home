@@ -146976,6 +146976,9 @@ pub const Checker = struct {
         self.removeImplicitAnyDiagnosticsWithin(fn_node);
         self.removeUntypedCallsForContextualCallableParameters(fn_node, params, param_ts);
         try self.removeContextualParameterUnknownDiagnostics(fn_node, params, sig);
+        // A closure in the body reads what the body narrowed (#1042).
+        try self.flow_containers.append(self.gpa, .{ .node = fn_node, .floor = self.narrow_scopes.items.len });
+        defer _ = self.flow_containers.pop();
         try self.pushNarrowScope();
         defer self.popNarrowScope();
         try self.recordFunctionSelfBinding(fn_node, sig);
@@ -340598,6 +340601,19 @@ test "checker: a function made in a loop sees the loop variable narrowed" {
     const b = try newBoundSetup(
         \\const pick = function <T>(ks: (keyof T | ((x: T) => unknown))[]) { const out: ((x: T) => unknown)[] = []; for (const k of ks) { const f = typeof k === "function" ? k : (x: T) => x[k]; out.push(f); } return out; }; declare const fs: (string | (() => number))[];
         \\for (const k of fs) { const g = typeof k === "function" ? k : () => k.zip; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a function made in a callback sees the parameter narrowed" {
+    const b = try newBoundSetup(
+        \\function pick<T>(ks: (((x: T) => unknown) | keyof T)[]) { return ks.map(k => { if (typeof k === "function") return k; return (x: T) => x[k]; }); }
+        \\([] as (string | number)[]).map(k => typeof k === "string" ? () => k.trim() : () => k.zip);
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
