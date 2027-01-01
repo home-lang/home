@@ -3572,7 +3572,7 @@ pub const Engine = struct {
         }
         while (source_required > 0) {
             if (!self.typeIncludesUndefined(sp[source_required - 1]) and
-                sp[source_required - 1] != Primitive.void_t) break;
+                !self.typeIncludesVoid(sp[source_required - 1])) break;
             source_required -= 1;
         }
         // An unexpanded array rest on the target gives it an unbounded
@@ -4930,6 +4930,15 @@ pub const Engine = struct {
             kept += 1;
         }
         return if (kept == members.len) t else try self.interner.internUnion(members[0..kept]);
+    }
+
+    /// A trailing parameter that accepts `void`, such as the `value` of a
+    /// `Promise<void>`'s `resolve`, may be left out.
+    fn typeIncludesVoid(self: *Engine, t: TypeId) bool {
+        if (t == Primitive.void_t) return true;
+        if (t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(t).is_union) return false;
+        for (self.interner.unionMembers(t)) |member| if (self.typeIncludesVoid(member)) return true;
+        return false;
     }
 
     fn typeIncludesUndefined(self: *Engine, t: TypeId) bool {

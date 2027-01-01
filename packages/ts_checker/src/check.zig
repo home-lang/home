@@ -340560,3 +340560,16 @@ test "checker: elements of a tuple mapped over a type parameter have their membe
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
+
+test "checker: a callback parameter that accepts void may be left out by its caller" {
+    const b = try newBoundSetup(
+        \\declare const r: (v: void | PromiseLike<void>) => void; const f: () => void = r; const q: (() => void)[] = []; q.push(r); declare const v: (v: void) => void; const g: () => void = v; declare const s: (s: string) => void;
+        \\const h: () => void = s;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
