@@ -994,10 +994,16 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
       });
     }
 
+    const kMeasureSecret = Symbol('home.performanceMeasure');
     class PerformanceMeasure {
-      constructor(name, startTime, duration, detail) {
-        defineEntryFields(this, name, 'measure', startTime, duration);
-        this.detail = detail;
+      constructor(...args) {
+        if (args[0] !== kMeasureSecret) {
+          const err = new TypeError('Illegal constructor');
+          err.code = 'ERR_ILLEGAL_CONSTRUCTOR';
+          throw err;
+        }
+        defineEntryFields(this, args[1], 'measure', args[2], args[3]);
+        this.detail = args[4];
       }
       toJSON() {
         return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this.detail };
@@ -1005,6 +1011,9 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
     }
     Object.setPrototypeOf(PerformanceMeasure.prototype, PerfEntryBase.prototype);
     globalThis.PerformanceMeasure = PerformanceMeasure;
+    if (typeof globalThis.EventTarget === 'function' && perfProto && !(perf instanceof globalThis.EventTarget)) {
+      try { Object.setPrototypeOf(perfProto, globalThis.EventTarget.prototype); } catch {}
+    }
 
     class PerformanceResourceTiming {
       constructor(init) {
@@ -1183,12 +1192,16 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
 
     perfProto.mark = function mark(name, options) {
       const startTime = (options && typeof options.startTime === 'number') ? options.startTime : perf.now();
+      let rawDetail = options && 'detail' in options && options.detail !== undefined ? options.detail : null;
+      if (rawDetail !== null && (typeof rawDetail === 'object' || typeof rawDetail === 'function' || typeof rawDetail === 'symbol') && typeof globalThis.structuredClone === 'function') {
+        rawDetail = globalThis.structuredClone(rawDetail);
+      }
       const entry = {
         name: String(name),
         entryType: 'mark',
         startTime,
         duration: 0,
-        detail: options && 'detail' in options ? options.detail : null,
+        detail: rawDetail,
         toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this.detail }; },
       };
       Object.setPrototypeOf(entry, (globalThis.PerformanceMark || PerfEntryBase).prototype);
@@ -1219,7 +1232,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
         if (typeof startOrOptions === 'string') startTime = findMarkTime(startOrOptions);
         if (typeof endMark === 'string') endTime = findMarkTime(endMark);
       }
-      const entry = new PerformanceMeasure(name, startTime, endTime - startTime, detail);
+      const entry = new PerformanceMeasure(kMeasureSecret, name, startTime, endTime - startTime, detail);
       perfEntries.push(entry);
       notifyPerfObservers(entry);
       return entry;
@@ -2556,6 +2569,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
         };
         tdState.set(this, st);
       }
+      get [Symbol.toStringTag]() { return 'TextDecoder'; }
       decode(input, options) {
         if (input !== undefined) {
           const isValidBuf = ArrayBuffer.isView(input)
@@ -9439,13 +9453,14 @@ globalThis.__home_tool_make_redis_client = function(BufferCtor, builtins) {
         }
         return -1;
       };
-      const makeRespError = (msg) => {
+      const makeRespError = (msg, code = 'ERR_REDIS_ERROR') => {
         const err = new Error(msg);
         err.name = 'RedisError';
-        err.code = 'ERR_REDIS_ERROR';
+        err.code = code;
         return { [RESP_ERR_TAG]: err };
       };
-      const parseRespFrame = (buf, offset) => {
+      const MAX_RESP_DEPTH = 128;
+      const parseRespFrame = (buf, offset, depth = 0) => {
         if (offset >= buf.length) return null;
         const prefix = buf[offset];
         const lineEnd = findCrlf(buf, offset + 1);
@@ -9476,13 +9491,17 @@ globalThis.__home_tool_make_redis_client = function(BufferCtor, builtins) {
           return { value: body, nextOffset: after };
         }
         if (prefix === 42 || prefix === 126 || prefix === 62) { // '*', '~', '>'
+          if (depth >= MAX_RESP_DEPTH) {
+            return { value: makeRespError('RESP nesting depth limit exceeded', 'ERR_REDIS_INVALID_RESPONSE'), nextOffset: buf.length, fatal: true };
+          }
           const count = parseInt(line, 10);
           if (count < 0) return { value: null, nextOffset: next };
           const arr = new Array(count);
           let cur = next;
           for (let i = 0; i < count; i++) {
-            const elem = parseRespFrame(buf, cur);
+            const elem = parseRespFrame(buf, cur, depth + 1);
             if (!elem) return null;
+            if (elem.fatal) return elem;
             arr[i] = elem.value && typeof elem.value === 'object' && elem.value[RESP_ERR_TAG]
               ? elem.value[RESP_ERR_TAG]
               : elem.value;
@@ -9491,15 +9510,20 @@ globalThis.__home_tool_make_redis_client = function(BufferCtor, builtins) {
           return { value: arr, nextOffset: cur, isPush: prefix === 62 };
         }
         if (prefix === 37) { // '%'
+          if (depth >= MAX_RESP_DEPTH) {
+            return { value: makeRespError('RESP nesting depth limit exceeded', 'ERR_REDIS_INVALID_RESPONSE'), nextOffset: buf.length, fatal: true };
+          }
           const count = parseInt(line, 10);
           if (count < 0) return { value: null, nextOffset: next };
           const mapObj = {};
           let cur = next;
           for (let i = 0; i < count; i++) {
-            const kFrame = parseRespFrame(buf, cur);
+            const kFrame = parseRespFrame(buf, cur, depth + 1);
             if (!kFrame) return null;
-            const vFrame = parseRespFrame(buf, kFrame.nextOffset);
+            if (kFrame.fatal) return kFrame;
+            const vFrame = parseRespFrame(buf, kFrame.nextOffset, depth + 1);
             if (!vFrame) return null;
+            if (vFrame.fatal) return vFrame;
             const k = kFrame.value === null ? 'null' : String(kFrame.value);
             mapObj[k] = vFrame.value && typeof vFrame.value === 'object' && vFrame.value[RESP_ERR_TAG]
               ? vFrame.value[RESP_ERR_TAG]
@@ -9525,12 +9549,12 @@ globalThis.__home_tool_make_redis_client = function(BufferCtor, builtins) {
           throw new TypeError(`Invalid URL format: ${urlStr}`);
         }
         const proto = parsed.protocol.toLowerCase();
-        const validProtos = ['redis:', 'rediss:', 'valkey:', 'valkeys:', 'redis+tls:', 'valkey+tls:', 'redis+unix:', 'valkey+unix:', 'unix:'];
+        const validProtos = ['redis:', 'rediss:', 'valkey:', 'valkeys:', 'redis+tls:', 'valkey+tls:', 'redis+unix:', 'valkey+unix:', 'redis+tls+unix:', 'valkey+tls+unix:', 'unix:'];
         if (!validProtos.includes(proto)) {
           throw new TypeError(`Invalid URL format: unsupported protocol ${proto}`);
         }
-        const isUnix = proto === 'redis+unix:' || proto === 'valkey+unix:' || proto === 'unix:';
-        const useTls = proto === 'rediss:' || proto === 'valkeys:' || proto === 'redis+tls:' || proto === 'valkey+tls:' || Boolean(opts.tls);
+        const isUnix = proto === 'redis+unix:' || proto === 'valkey+unix:' || proto === 'redis+tls+unix:' || proto === 'valkey+tls+unix:' || proto === 'unix:';
+        const useTls = proto === 'rediss:' || proto === 'valkeys:' || proto === 'redis+tls:' || proto === 'valkey+tls:' || proto === 'redis+tls+unix:' || proto === 'valkey+tls+unix:' || Boolean(opts.tls);
         const host = parsed.hostname || '127.0.0.1';
         let port = 6379;
         if (!isUnix) {
@@ -9619,8 +9643,15 @@ globalThis.__home_tool_make_redis_client = function(BufferCtor, builtins) {
             try {
               if (cfg.useTls && tlsMod && typeof tlsMod.connect === 'function') {
                 const tlsOpts = typeof cfg.opts.tls === 'object' && cfg.opts.tls !== null ? Object.assign({}, cfg.opts.tls) : {};
-                tlsOpts.host = cfg.host;
-                tlsOpts.port = cfg.port;
+                if (cfg.socketPath) {
+                  tlsOpts.path = cfg.socketPath;
+                  if (tlsOpts.servername === undefined && tlsOpts.checkServerIdentity === undefined) {
+                    tlsOpts.checkServerIdentity = () => undefined;
+                  }
+                } else {
+                  tlsOpts.host = cfg.host;
+                  tlsOpts.port = cfg.port;
+                }
                 sock = tlsMod.connect(tlsOpts, onConn);
               } else if (cfg.socketPath) {
                 sock = netMod.createConnection({ path: cfg.socketPath }, onConn);
@@ -9664,8 +9695,19 @@ globalThis.__home_tool_make_redis_client = function(BufferCtor, builtins) {
           this._recvBuf = this._recvBuf.length > 0 ? BufferCtor.concat([this._recvBuf, buf]) : buf;
           let offset = 0;
           while (offset < this._recvBuf.length) {
-            const parsed = parseRespFrame(this._recvBuf, offset);
+            const parsed = parseRespFrame(this._recvBuf, offset, 0);
             if (!parsed) break;
+            if (parsed.fatal) {
+              this._recvBuf = BufferCtor.alloc(0);
+              const err = parsed.value && parsed.value[RESP_ERR_TAG]
+                ? parsed.value[RESP_ERR_TAG]
+                : new Error('Invalid RESP response');
+              this._failAll(err);
+              if (this._socket && !this._socket.destroyed) {
+                try { this._socket.destroy(); } catch {}
+              }
+              return;
+            }
             offset = parsed.nextOffset;
             if (parsed.isPush) continue;
             const pending = this._inFlight.shift();
@@ -11849,7 +11891,19 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         // Release abandoned promise ownership immediately on abort (#595)
         finishPending(reqId);
       }, { once: true });
-      const req = new HomeRequest(url, {
+      let normalizedReqUrl = url;
+      if (typeof normalizedReqUrl === 'string') {
+        const schemeEnd = normalizedReqUrl.indexOf('://');
+        if (schemeEnd >= 0) {
+          const pathStart = normalizedReqUrl.indexOf('/', schemeEnd + 3);
+          if (pathStart >= 0 && normalizedReqUrl.charCodeAt(pathStart + 1) === 47) {
+            let p = pathStart + 1;
+            while (p < normalizedReqUrl.length && normalizedReqUrl.charCodeAt(p) === 47) p++;
+            normalizedReqUrl = normalizedReqUrl.slice(0, pathStart + 1) + normalizedReqUrl.slice(p);
+          }
+        }
+      }
+      const req = new HomeRequest(normalizedReqUrl, {
         method,
         headers: parsedHeaders,
         body: bodyBytes || null,
@@ -14101,9 +14155,19 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
 
   class Response {
     constructor(body, init) {
+      if (init !== undefined && init !== null && typeof init !== 'object') {
+        throw new TypeError("Failed to construct 'Response': The provided value is not of type 'ResponseInit'.");
+      }
       const opts = init || {};
+      let respStatus = 200;
+      if (opts.status !== undefined) {
+        respStatus = Number(opts.status);
+        if (!Number.isInteger(respStatus) || respStatus < 200 || respStatus > 599) {
+          throw new RangeError(`The status provided (${opts.status}) is outside the range [200, 599].`);
+        }
+      }
       const s = {
-        status: opts.status !== undefined ? Number(opts.status) : 200,
+        status: respStatus,
         statusText: opts.statusText !== undefined ? String(opts.statusText) : '',
         headers: new HeadersCtor(opts.headers),
         url: opts.url || '',
@@ -14384,8 +14448,10 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
       return new Response(null, { status: code, headers: { location: String(url) } });
     }
     static error() {
-      const r = new Response(null, { status: 0 });
-      getRespState(r).type = 'error';
+      const r = new Response(null);
+      const s = getRespState(r);
+      s.status = 0;
+      s.type = 'error';
       return r;
     }
   }

@@ -34,7 +34,9 @@
     return data;
   }
   class PerformanceEntry {
-    constructor(secret, data) {
+    constructor(...args) {
+      const secret = args[0];
+      const data = args[1];
       if (secret !== token) invalid('ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
       entryState.set(this, data);
     }
@@ -59,10 +61,14 @@
       if (timestamp < 0) invalid('ERR_PERFORMANCE_INVALID_TIMESTAMP', 'Negative mark timestamp');
       if (!finite(timestamp)) unsupported('Home marks currently require finite timestamps');
       const suppliedDetail = options == null ? undefined : options.detail;
-      const detail = suppliedDetail === undefined ? null : suppliedDetail;
-      // Primitive details clone by value. Do not retain caller objects in
-      // place of the structured clone required by User Timing.
-      if ((typeof detail === 'object' && detail !== null) || typeof detail === 'function' || typeof detail === 'symbol') unsupported('Home mark details currently support cloneable primitive values only');
+      let detail = suppliedDetail === undefined ? null : suppliedDetail;
+      if ((typeof detail === 'object' && detail !== null) || typeof detail === 'function' || typeof detail === 'symbol') {
+        if (typeof globalThis.structuredClone === 'function') {
+          detail = globalThis.structuredClone(detail);
+        } else {
+          unsupported('Home mark details currently support cloneable primitive values only');
+        }
+      }
       super(token, { name: name, entryType: 'mark', startTime: timestamp, duration: 0, detail: detail });
     }
     get detail() { return entry(this).detail; }
@@ -88,8 +94,8 @@
     }
   }
   class Performance {
-    constructor(secret) {
-      if (secret !== token) throw new TypeError('Illegal constructor');
+    constructor(...args) {
+      if (args[0] !== token) throw new TypeError('Illegal constructor');
     }
     now() {
       receiver(this);

@@ -853,7 +853,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         };
         let threw = false, err, ret;
         try { ret = actual(); } catch (e) { threw = true; err = e; }
-        if (!threw && ret && typeof ret.then === 'function') {
+        if (!threw && ret && typeof ret.then === 'function' && actual && actual.constructor && actual.constructor.name === 'AsyncFunction') {
           const p = ret.then(
             () => { check(false, 'Expected function to throw'); },
             (e) => { matchThrown(e); },

@@ -2377,15 +2377,59 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     return false;
   }
 
-  function rewriteHtmlString(html, elementHandlers, docHandlers) {
-    const rewriter = createHtmlRewriter(elementHandlers, docHandlers);
+  function validateHtmlRewriterSelector(selector) {
+    const s = selector.trim();
+    if (!s) throw new SyntaxError('Selector cannot be empty');
+    if (s.includes('<<<') || s.startsWith('..')) {
+      throw new SyntaxError(`Invalid CSS selector: ${selector}`);
+    }
+    let quote = '';
+    let bracketDepth = 0;
+    let parenDepth = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (quote) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === '[') { bracketDepth++; continue; }
+      if (ch === ']') {
+        bracketDepth--;
+        if (bracketDepth < 0) throw new SyntaxError(`Invalid CSS selector: ${selector}`);
+        continue;
+      }
+      if (ch === '(') { parenDepth++; continue; }
+      if (ch === ')') {
+        parenDepth--;
+        if (parenDepth < 0) throw new SyntaxError(`Invalid CSS selector: ${selector}`);
+        continue;
+      }
+    }
+    if (quote || bracketDepth !== 0 || parenDepth !== 0) {
+      throw new SyntaxError(`Invalid CSS selector: ${selector}`);
+    }
+    if (s.endsWith(':') || s.endsWith('::') || s.endsWith(',') || s.endsWith('>') || s.endsWith('+') || s.endsWith('~')) {
+      throw new SyntaxError(`Invalid CSS selector: ${selector}`);
+    }
+  }
+
+  function rewriteHtmlString(html, elementHandlers, docHandlers, syncMode = true) {
+    const rewriter = createHtmlRewriter(elementHandlers, docHandlers, syncMode);
     return rewriter.write(html, true);
   }
 
   // Rewrites HTML that arrives in pieces. `write` returns the output that is
   // ready and keeps an unfinished tag, comment or doctype for the next piece;
   // the open elements carry over, so selectors and end tags see all of it.
-  function createHtmlRewriter(elementHandlers, docHandlers) {
+  function createHtmlRewriter(elementHandlers, docHandlers, syncMode = false) {
+    const checkHandlerResult = (res) => {
+      if (syncMode && res && typeof res.then === 'function') {
+        res.then(undefined, () => {});
+        throw new TypeError('Async handlers are not supported in synchronous HTMLRewriter.transform');
+      }
+    };
     let html = '';
     let final = false;
     let out = '';
@@ -2420,11 +2464,11 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         for (const h of f.handlers) {
           if (typeof h.text === 'function' && !seenText.has(h)) {
             seenText.add(h);
-            h.text(chunk);
+            checkHandlerResult(h.text(chunk));
           }
         }
       }
-      for (const dh of docHandlers) if (typeof dh.text === 'function') dh.text(chunk);
+      for (const dh of docHandlers) if (typeof dh.text === 'function') checkHandlerResult(dh.text(chunk));
       out += chunk._before + (chunk._replaced !== null ? chunk._replaced : text) + chunk._after;
       chunk.removed = undefined;
       chunk.lastInTextNode = undefined;
@@ -2514,11 +2558,11 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
               for (const h of f.handlers) {
                 if (typeof h.comments === 'function' && !seenComments.has(h)) {
                   seenComments.add(h);
-                  h.comments(comment);
+                  checkHandlerResult(h.comments(comment));
                 }
               }
             }
-            for (const dh of docHandlers) if (typeof dh.comments === 'function') dh.comments(comment);
+            for (const dh of docHandlers) if (typeof dh.comments === 'function') checkHandlerResult(dh.comments(comment));
             out += comment._before + (comment._replaced !== null ? comment._replaced : `<!--${comment.text}-->`) + comment._after;
           }
           continue;
@@ -2538,7 +2582,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
             get removed() { return dtRemoved; },
             remove() { dtRemoved = true; return this; },
           };
-          for (const dh of docHandlers) if (typeof dh.doctype === 'function') dh.doctype(dt);
+          for (const dh of docHandlers) if (typeof dh.doctype === 'function') checkHandlerResult(dh.doctype(dt));
           if (!dtRemoved) out += raw;
           continue;
         }
@@ -2586,7 +2630,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
                     after(c, o) { after += fmt(c, o); return this; },
                     remove() { removed = true; return this; },
                   };
-                  for (const fn of frame.endTagHandlers) fn(endTag);
+                  for (const fn of frame.endTagHandlers) checkHandlerResult(fn(endTag));
                 }
               }
               after += frame.after;
@@ -2690,7 +2734,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
               return this;
             },
           };
-          for (const h of matched) if (typeof h.element === 'function') h.element(el);
+          for (const h of matched) if (typeof h.element === 'function') checkHandlerResult(h.element(el));
         }
 
         if (!suppressed) {
@@ -2728,7 +2772,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
             _append: '',
             append(c, o) { this._append += fmt(c, o); return this; },
           };
-          for (const dh of docHandlers) if (typeof dh.end === 'function') dh.end(docEnd);
+          for (const dh of docHandlers) if (typeof dh.end === 'function') checkHandlerResult(dh.end(docEnd));
           out += docEnd._append;
         }
         const ready = out;
@@ -2745,12 +2789,13 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     }
     on(selector, handlers) {
       if (typeof selector !== 'string') throw new TypeError('HTMLRewriter selector must be a string');
-      if (!handlers || typeof handlers !== 'object') throw new TypeError('HTMLRewriter handlers must be an object');
+      if (!handlers || typeof handlers !== 'object') throw new TypeError('Expected object for HTMLRewriter handlers');
+      validateHtmlRewriterSelector(selector);
       this._elementHandlers.push({ selector, handlers });
       return this;
     }
     onDocument(handlers) {
-      if (!handlers || typeof handlers !== 'object') throw new TypeError('HTMLRewriter document handlers must be an object');
+      if (!handlers || typeof handlers !== 'object') throw new TypeError('Expected object for HTMLRewriter document handlers');
       this._docHandlers.push(handlers);
       return this;
     }
@@ -2775,7 +2820,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
           ? input[Symbol.for('home.responseSyncBytes')] ()
           : (input._bodyBytes instanceof Uint8Array ? input._bodyBytes : null);
         if (syncBytes) {
-          const rewritten = rewriteHtmlString(Buffer.from(syncBytes.buffer, syncBytes.byteOffset, syncBytes.byteLength).toString('utf8'), elemHandlers, docHandlers);
+          const rewritten = rewriteHtmlString(Buffer.from(syncBytes.buffer, syncBytes.byteOffset, syncBytes.byteLength).toString('utf8'), elemHandlers, docHandlers, false);
           return new RespCtor(rewritten, { status, statusText, headers });
         }
         const body = input.body;
@@ -2809,7 +2854,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         });
         return new RespCtor(stream, { status, statusText, headers });
       }
-      throw new TypeError('HTMLRewriter.transform expects a Response, string, ArrayBuffer, or TypedArray');
+      throw new TypeError('Expected Response or Body for HTMLRewriter.transform');
     }
   }
   bunApi.HTMLRewriter = HTMLRewriter;
@@ -2839,43 +2884,112 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     }
   }
 
-  function normalizeSqlOptions(input) {
+  function normalizeSqlOptions(input, extraOptions) {
     const env = (globalThis.process && globalThis.process.env) || {};
     let opts = {};
     let urlStr = null;
+    if (extraOptions && typeof extraOptions === 'object') {
+      Object.assign(opts, extraOptions);
+    }
     if (typeof input === 'string') {
       urlStr = input;
     } else if (input instanceof URL) {
       urlStr = input.href;
     } else if (input && typeof input === 'object') {
-      opts = Object.assign({}, input);
+      opts = Object.assign({}, input, opts);
       if (typeof opts.url === 'string') urlStr = opts.url;
       else if (opts.url instanceof URL) urlStr = opts.url.href;
     } else if (input === undefined) {
-      urlStr = env.DATABASE_URL || env.POSTGRES_URL || env.MYSQL_URL || ':memory:';
+      const hasExplicitOpts = Object.keys(opts).length > 0;
+      if (typeof opts.url === 'string') urlStr = opts.url;
+      else if (opts.url instanceof URL) urlStr = opts.url.href;
+      else if (!hasExplicitOpts) {
+        urlStr = env.DATABASE_URL || env.DATABASEURL || env.POSTGRES_URL || env.PGURL || env.PG_URL || env.MYSQL_URL || env.MYSQLURL || env.MARIADB_URL || env.SQLITE_URL || ':memory:';
+      }
     }
 
     let adapter = opts.adapter || null;
     let filename = opts.filename || null;
     let hostname = opts.hostname || opts.host || null;
-    let port = opts.port !== undefined ? Number(opts.port) : null;
+    let port = opts.port !== undefined && opts.port !== null ? Number(opts.port) : null;
     let database = opts.database || opts.db || null;
     let username = opts.username || opts.user || null;
-    let password = opts.password || opts.pass || null;
+    let password = opts.password !== undefined ? opts.password : (opts.pass !== undefined ? opts.pass : null);
     let tls = opts.tls !== undefined ? opts.tls : (opts.ssl !== undefined ? opts.ssl : false);
     let path = opts.path || null;
+    let readonly = opts.readonly !== undefined ? Boolean(opts.readonly) : undefined;
+    let create = opts.create !== undefined ? Boolean(opts.create) : undefined;
+
+    const applySqliteQuery = (rawPath) => {
+      const qIdx = rawPath.indexOf('?');
+      if (qIdx === -1) return rawPath;
+      const base = rawPath.slice(0, qIdx);
+      const qStr = rawPath.slice(qIdx + 1);
+      for (const pair of qStr.split('&')) {
+        const eq = pair.indexOf('=');
+        const k = eq === -1 ? pair : pair.slice(0, eq);
+        const v = eq === -1 ? '' : pair.slice(eq + 1);
+        if (k === 'mode') {
+          if (v === 'ro') {
+            if (readonly === undefined) readonly = true;
+          } else if (v === 'rw') {
+            if (readonly === undefined) readonly = false;
+          } else if (v === 'rwc') {
+            if (readonly === undefined) readonly = false;
+            if (create === undefined) create = true;
+          }
+        }
+      }
+      return base;
+    };
 
     if (urlStr !== null) {
-      if (urlStr === ':memory:' || urlStr.endsWith('.sqlite') || urlStr.endsWith('.sqlite3') || urlStr.endsWith('.db')) {
+      if (adapter === 'sqlite') {
+        if (/^sqlite(?:\+[^:]*)?:\/\//i.test(urlStr)) {
+          const rest = applySqliteQuery(urlStr.replace(/^sqlite(?:\+[^:]*)?:\/\//i, ''));
+          filename = filename || (rest === '' || rest === ':memory:' ? ':memory:' : rest);
+        } else if (/^sqlite:/i.test(urlStr)) {
+          const rest = applySqliteQuery(urlStr.slice(7));
+          filename = filename || (rest === '' || rest === ':memory:' ? ':memory:' : rest);
+        } else if (/^file:\/\//i.test(urlStr)) {
+          let rest = applySqliteQuery(urlStr);
+          try {
+            rest = urlApi && typeof urlApi.fileURLToPath === 'function' ? urlApi.fileURLToPath(rest) : rest.slice(7);
+          } catch {
+            rest = rest.slice(7);
+          }
+          filename = filename || (rest === '' ? ':memory:' : rest);
+        } else if (/^file:/i.test(urlStr)) {
+          const rest = applySqliteQuery(urlStr.slice(5));
+          filename = filename || (rest === '' ? ':memory:' : rest);
+        } else if (!/^(postgres|postgresql|mysql|mysql2|mariadb):\/\//i.test(urlStr)) {
+          const rest = applySqliteQuery(urlStr);
+          filename = filename || (rest === '' ? ':memory:' : rest);
+        }
+      } else if (urlStr === ':memory:' || urlStr.endsWith('.sqlite') || urlStr.endsWith('.sqlite3') || urlStr.endsWith('.db')) {
         adapter = adapter || 'sqlite';
         filename = filename || urlStr;
-      } else if (/^sqlite(\+[^:]*)?:\/\//i.test(urlStr)) {
-        adapter = 'sqlite';
-        const rest = urlStr.replace(/^sqlite(?:\+[^:]*)?:\/\//i, '');
-        filename = filename || (rest === '' || rest === ':memory:' ? ':memory:' : decodeURIComponent(rest));
+      } else if (/^sqlite(?:\+[^:]*)?:\/\//i.test(urlStr)) {
+        adapter = adapter || 'sqlite';
+        const rest = applySqliteQuery(urlStr.replace(/^sqlite(?:\+[^:]*)?:\/\//i, ''));
+        filename = filename || (rest === '' || rest === ':memory:' ? ':memory:' : rest);
+      } else if (/^sqlite:/i.test(urlStr)) {
+        adapter = adapter || 'sqlite';
+        const rest = applySqliteQuery(urlStr.slice(7));
+        filename = filename || (rest === '' || rest === ':memory:' ? ':memory:' : rest);
       } else if (/^file:\/\//i.test(urlStr)) {
         adapter = adapter || 'sqlite';
-        filename = filename || (urlApi && typeof urlApi.fileURLToPath === 'function' ? urlApi.fileURLToPath(urlStr) : urlStr.slice(7));
+        let rest = applySqliteQuery(urlStr);
+        try {
+          rest = urlApi && typeof urlApi.fileURLToPath === 'function' ? urlApi.fileURLToPath(rest) : rest.slice(7);
+        } catch {
+          rest = rest.slice(7);
+        }
+        filename = filename || (rest === '' ? ':memory:' : rest);
+      } else if (/^file:/i.test(urlStr)) {
+        adapter = adapter || 'sqlite';
+        const rest = applySqliteQuery(urlStr.slice(5));
+        filename = filename || (rest === '' ? ':memory:' : rest);
       } else if (/^(postgres|postgresql|mysql|mysql2|mariadb):\/\//i.test(urlStr)) {
         const u = new URL(urlStr);
         const proto = u.protocol.replace(/:$/, '').toLowerCase();
@@ -2884,7 +2998,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         port = port || (u.port ? Number(u.port) : (adapter === 'postgres' ? 5432 : 3306));
         database = database || (u.pathname ? decodeURIComponent(u.pathname.replace(/^\//, '')) : '');
         username = username || (u.username ? decodeURIComponent(u.username) : '');
-        password = password || (u.password ? decodeURIComponent(u.password) : '');
+        password = password !== null ? password : (u.password ? decodeURIComponent(u.password) : null);
         const sslMode = u.searchParams.get('sslmode') || u.searchParams.get('ssl');
         if (sslMode) {
           if (sslMode === 'disable' || sslMode === 'false' || sslMode === '0') tls = false;
@@ -2896,13 +3010,13 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         if (sock && sock.startsWith('/')) path = sock;
       } else {
         adapter = adapter || 'sqlite';
-        filename = filename || urlStr;
+        filename = filename || (urlStr === '' ? ':memory:' : urlStr);
       }
     }
 
     if (!adapter) {
-      if (filename || opts.readonly !== undefined || opts.create !== undefined) adapter = 'sqlite';
-      else if (env.PGHOST || env.PGDATABASE) adapter = 'postgres';
+      if (filename || readonly !== undefined || create !== undefined) adapter = 'sqlite';
+      else if (hostname || port || database || username || password !== null || env.PGHOST || env.PGDATABASE) adapter = 'postgres';
       else if (env.MYSQL_HOST || env.MYSQL_DATABASE) adapter = 'mysql';
       else { adapter = 'sqlite'; filename = ':memory:'; }
     }
@@ -2933,8 +3047,8 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       password,
       tls,
       path,
-      readonly: Boolean(opts.readonly),
-      create: opts.create !== undefined ? Boolean(opts.create) : true,
+      readonly: readonly !== undefined ? readonly : false,
+      create: create !== undefined ? create : true,
     };
   }
 
@@ -2983,8 +3097,8 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     return { sqlText, params };
   }
 
-  function createSqlHandle(optionsOrUrl) {
-    const normalized = normalizeSqlOptions(optionsOrUrl);
+  function createSqlHandle(optionsOrUrl, extraOptions) {
+    const normalized = normalizeSqlOptions(optionsOrUrl, extraOptions);
     let db = null;
     let closed = false;
     let savepointCounter = 0;
@@ -3124,8 +3238,8 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     return sqlTag;
   }
 
-  function SQL(optionsOrUrl) {
-    return createSqlHandle(optionsOrUrl);
+  function SQL(optionsOrUrl, extraOptions) {
+    return createSqlHandle(optionsOrUrl, extraOptions);
   }
   SQL.SQLError = SQLError;
   SQL.SQLiteError = SQLiteError;

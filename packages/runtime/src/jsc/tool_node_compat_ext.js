@@ -1487,6 +1487,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       get encoding() { return getTdState(this).encoding; }
       get fatal() { return getTdState(this).fatal; }
       get ignoreBOM() { return getTdState(this).ignoreBOM; }
+      get [Symbol.toStringTag]() { return 'TextDecoder'; }
       decode(input, options) {
         const s = getTdState(this);
         if (s.native) {
@@ -5382,6 +5383,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof v === 'function') return ` Received function ${v.name}`;
         return ` Received an instance of ${(v && v.constructor && v.constructor.name) || 'Object'}`;
       };
+      const getEventIsTrusted = function isTrusted() {
+        return Boolean(this && this._isTrusted);
+      };
       function Event(type, options = undefined) {
         if (!new.target) {
           throw new TypeError("Class constructor Event cannot be invoked without 'new'");
@@ -5392,7 +5396,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (options !== undefined && options !== null && typeof options !== 'object') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${fmtEvRecv(options)}`, TypeError);
         }
-        return Reflect.construct(BaseEvent, arguments, new.target);
+        const ev = Reflect.construct(BaseEvent, arguments, new.target);
+        if (!Object.getOwnPropertyDescriptor(ev, 'isTrusted')) {
+          Object.defineProperty(ev, 'isTrusted', {
+            get: getEventIsTrusted,
+            enumerable: true,
+            configurable: false,
+          });
+        }
+        return ev;
       }
       Event.prototype = EP;
       Object.defineProperty(EP, 'constructor', { value: Event, writable: true, configurable: true });
@@ -5503,6 +5515,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       );
       if (typeof origAdd === 'function' && typeof origRemove === 'function') {
         ETP.addEventListener = function addEventListener(type, listener, options) {
+          if (!this || typeof this !== 'object' || (this !== globalThis && !(this instanceof globalThis.EventTarget))) {
+            throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type EventTarget', TypeError);
+          }
           if (arguments.length < 2) {
             throw nodeErr('ERR_MISSING_ARGS', 'The "type" and "listener" arguments must be specified', TypeError);
           }
@@ -5597,6 +5612,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return undefined;
         };
         ETP.removeEventListener = function removeEventListener(type, listener, options) {
+          if (!this || typeof this !== 'object' || (this !== globalThis && !(this instanceof globalThis.EventTarget))) {
+            throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type EventTarget', TypeError);
+          }
           if (arguments.length < 2) {
             throw nodeErr('ERR_MISSING_ARGS', 'The "type" and "listener" arguments must be specified', TypeError);
           }
