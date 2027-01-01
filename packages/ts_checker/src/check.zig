@@ -100705,6 +100705,8 @@ pub const Checker = struct {
         while (parent != hir_mod.none_node_id) : (parent = self.hir.parentOf(parent)) {
             switch (self.hir.kindOf(parent)) {
                 .fn_type, .conditional_type => return true,
+                // `M[S]["on"]`: only the exact `M[S]` has the `on` of one state.
+                .indexed_access_type => if (hir_mod.indexedAccessTypeOf(self.hir, parent).object == node) return true,
                 .type_alias_decl, .interface_decl, .class_decl, .class_expr, .fn_decl, .fn_expr, .arrow_fn => return false,
                 else => {},
             }
@@ -340629,6 +340631,19 @@ test "checker: a string is not a readonly array" {
     const b = try newBoundSetup(
         \\const a: readonly string[] = ["a"]; const l: { readonly length: number } = "a"; const i: { readonly length: number; readonly [k: number]: string } = "a"; const n: { readonly [k: number]: string } = "a";
         \\const s: readonly string[] = "a";
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an alias over a chain of lookups keeps its keys" {
+    const b = try newBoundSetup(
+        \\interface M { idle: { on: { start: "run" } }; run: { on: { stop: "idle"; pause: "idle" } } } type Next<S extends keyof M, E extends keyof M[S]["on"]> = M[S]["on"][E]; const a: Next<"idle", "start"> = "run"; const b: Next<"run", "stop"> = "idle"; declare function go<S extends keyof M, E extends keyof M[S]["on"]>(s: S, e: E): Next<S, E>; const c: "run" = go("idle", "start");
+        \\const d: "run" = go("run", "stop");
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
