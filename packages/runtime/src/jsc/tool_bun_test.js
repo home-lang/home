@@ -1430,6 +1430,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
 
   const jestApi = {
     fn: wrappedMock,
+    mock: wrappedMock.module,
     spyOn: wrappedSpyOn,
     clearAllMocks: wrappedMock.clearAllMocks,
     resetAllMocks() {

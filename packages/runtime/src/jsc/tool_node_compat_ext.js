@@ -1246,7 +1246,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       '@yearly': '0 0 1 1 *', '@annually': '0 0 1 1 *', '@monthly': '0 0 1 * *',
       '@weekly': '0 0 * * 0', '@daily': '0 0 * * *', '@midnight': '0 0 * * *', '@hourly': '0 * * * *',
     };
-    function parseField(part, min, max) {
+    const MONTH_NAMES = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+    const DOW_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+    function parseAtom(tok, names) {
+      if (names && Object.prototype.hasOwnProperty.call(names, tok)) return names[tok];
+      return Number(tok);
+    }
+    function parseField(part, min, max, names) {
       const set = new Set();
       for (const seg of part.split(',')) {
         const [rangePart, stepStr] = seg.split('/');
@@ -1255,11 +1261,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let start, end;
         if (rangePart === '*') { start = min; end = max; }
         else if (rangePart.includes('-')) {
-          const [a, b] = rangePart.split('-').map(Number);
+          const parts = rangePart.split('-');
+          const a = parseAtom(parts[0], names);
+          const b = parseAtom(parts[1], names);
           if (!Number.isInteger(a) || !Number.isInteger(b) || a < min || b > max || a > b) throw new Error(`Invalid cron range: ${seg}`);
           start = a; end = b;
         } else {
-          const n = Number(rangePart);
+          const n = parseAtom(rangePart, names);
           if (!Number.isInteger(n) || n < min || n > max) throw new Error(`Invalid cron value: ${seg}`);
           start = n; end = stepStr !== undefined ? max : n;
         }
@@ -1277,9 +1285,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const mins = parseField(fields[0], 0, 59);
         const hours = parseField(fields[1], 0, 23);
         const doms = parseField(fields[2], 1, 31);
-        const months = parseField(fields[3], 1, 12);
-        const dows = parseField(fields[4], 0, 7);
+        const months = parseField(fields[3], 1, 12, MONTH_NAMES);
+        const dows = parseField(fields[4], 0, 7, DOW_NAMES);
         if (dows.has(7)) { dows.delete(7); dows.add(0); }
+        const domRestricted = fields[2] !== '*';
+        const dowRestricted = fields[4] !== '*';
         const base = relativeDate !== undefined ? new Date(relativeDate) : new Date();
         if (Number.isNaN(base.getTime())) throw new TypeError('Invalid date');
         const d = new Date(base.getTime());
@@ -1290,7 +1300,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (!months.has(d.getUTCMonth() + 1)) {
             d.setUTCMonth(d.getUTCMonth() + 1, 1); d.setUTCHours(0, 0, 0, 0); continue;
           }
-          if (!doms.has(d.getUTCDate()) || !dows.has(d.getUTCDay())) {
+          const domOk = doms.has(d.getUTCDate());
+          const dowOk = dows.has(d.getUTCDay());
+          const dayOk = (domRestricted && dowRestricted) ? (domOk || dowOk) : (domOk && dowOk);
+          if (!dayOk) {
             d.setUTCDate(d.getUTCDate() + 1); d.setUTCHours(0, 0, 0, 0); continue;
           }
           if (!hours.has(d.getUTCHours())) {

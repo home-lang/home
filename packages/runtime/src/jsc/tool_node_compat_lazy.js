@@ -11223,8 +11223,8 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
       let pendingFormData = null;
       let pendingBodyAsync = null;
       let pendingBodyStream = null;
-      if (input && typeof input === 'object' && typeof input.url === 'string') {
-        url = input.url;
+      if (input && typeof input === 'object' && (typeof input.url === 'string' || (typeof URL === 'function' && input.url instanceof URL))) {
+        url = typeof input.url === 'string' ? input.url : input.url.href;
         if (input.method) method = String(input.method).toUpperCase();
         if (input.headers) reqHeaders = new HeadersCtor(input.headers);
         const rs = requestState.get(input);
@@ -11567,13 +11567,96 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
   // -------------------------------------------------------------------------
 
   function serve(options) {
-    if (!options || typeof options.fetch !== 'function') {
+    const hasRoutes = Boolean(options && ((options.routes && typeof options.routes === 'object') || (options.static && typeof options.static === 'object')));
+    if (!options || (typeof options.fetch !== 'function' && !hasRoutes)) {
       throw new TypeError('Bun.serve requires a fetch(request) handler');
     }
     const unixPath = typeof options.unix === 'string' && options.unix.length > 0 ? options.unix : null;
     const hostname = options.hostname || '0.0.0.0';
     const requestedPort = options.port !== undefined ? Number(options.port) : 3000;
-    let fetchHandler = options.fetch;
+    const baseFetchHandler = typeof options.fetch === 'function'
+      ? options.fetch
+      : () => new HomeResponse('Not Found', { status: 404 });
+    const compiledRoutes = [];
+    const rawRoutes = Object.assign({}, options.static || null, options.routes || null);
+    for (const [pattern, target] of Object.entries(rawRoutes)) {
+      const segs = pattern.split('/');
+      const isParam = segs.some(s => s.startsWith(':') || s === '*');
+      compiledRoutes.push({ pattern, segs, isParam, target });
+    }
+    const matchRoute = (pathname) => {
+      for (let i = 0; i < compiledRoutes.length; i++) {
+        const r = compiledRoutes[i];
+        if (!r.isParam) {
+          if (r.pattern === pathname) return { target: r.target, params: {} };
+        }
+      }
+      const pSegs = pathname.split('/');
+      for (let i = 0; i < compiledRoutes.length; i++) {
+        const r = compiledRoutes[i];
+        if (!r.isParam) continue;
+        if (r.segs.length !== pSegs.length && r.segs[r.segs.length - 1] !== '*') continue;
+        const params = {};
+        let ok = true;
+        for (let j = 0; j < r.segs.length; j++) {
+          const rs = r.segs[j];
+          if (rs === '*') break;
+          if (rs.startsWith(':')) {
+            params[rs.slice(1)] = decodeURIComponent(pSegs[j] || '');
+          } else if (rs !== pSegs[j]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) return { target: r.target, params };
+      }
+      return null;
+    };
+    const attachCookies = (req, params) => {
+      req.params = params || {};
+      if (!req.cookies && globalThis.Bun && typeof globalThis.Bun.CookieMap === 'function') {
+        try { req.cookies = new globalThis.Bun.CookieMap(req.headers.get('cookie') || ''); } catch {}
+      }
+    };
+    const applyResponseCookies = (req, resp) => {
+      if (!resp || !req.cookies || typeof req.cookies.toSetCookieHeaders !== 'function') return resp;
+      const setCookies = req.cookies.toSetCookieHeaders();
+      if (Array.isArray(setCookies) && setCookies.length > 0 && resp.headers && typeof resp.headers.append === 'function') {
+        for (let i = 0; i < setCookies.length; i++) resp.headers.append('set-cookie', setCookies[i]);
+      }
+      return resp;
+    };
+    let fetchHandler = compiledRoutes.length === 0
+      ? baseFetchHandler
+      : function routeFetchHandler(req, srv) {
+          let pathname = '/';
+          try { pathname = new URL(req.url).pathname; } catch {}
+          const matched = matchRoute(pathname);
+          if (!matched) return baseFetchHandler(req, srv);
+          attachCookies(req, matched.params);
+          let target = matched.target;
+          if (target && typeof target === 'object' && !(target instanceof HomeResponse) && typeof target.clone !== 'function') {
+            const m = String(req.method || 'GET').toUpperCase();
+            target = target[m] || target[m.toLowerCase()] || target.ALL;
+            if (!target) return new HomeResponse('Method Not Allowed', { status: 405 });
+          }
+          if (target && typeof target === 'object' && typeof target.clone === 'function') {
+            const cloned = target.clone();
+            const cs = responseState.get(cloned);
+            if (cs && !cloned.headers.has('content-type') && cs.implicitContentType) {
+              cloned.headers.set('content-type', cs.implicitContentType.replace(';charset=', '; charset='));
+            }
+            return applyResponseCookies(req, cloned);
+          }
+          if (typeof target === 'function') {
+            const res = target(req, srv);
+            if (res && typeof res.then === 'function') {
+              return res.then(r => applyResponseCookies(req, r));
+            }
+            return applyResponseCookies(req, res);
+          }
+          return baseFetchHandler(req, srv);
+        };
     let errorHandler = typeof options.error === 'function' ? options.error : null;
     const pendingReqs = new Map();
     const reqIpMap = new WeakMap();
@@ -13795,6 +13878,18 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
       }
       if (s.bodyBlob) {
         rs.bodyBlob = s.bodyBlob;
+      }
+      if (this.params && typeof this.params === 'object') {
+        r.params = Object.assign({}, this.params);
+      }
+      if (this.cookies && globalThis.Bun && typeof globalThis.Bun.CookieMap === 'function') {
+        try {
+          const cm = new globalThis.Bun.CookieMap(this.headers.get('cookie') || '');
+          if (typeof this.cookies.forEach === 'function') {
+            this.cookies.forEach((v, k) => cm.set(k, v));
+          }
+          r.cookies = cm;
+        } catch {}
       }
       return r;
     }

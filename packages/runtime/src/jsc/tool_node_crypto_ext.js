@@ -2973,6 +2973,12 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
     'aes-128-ctr': { keyLen: 16, ivLen: 16, kind: 'ctr', aead: false },
     'aes-192-ctr': { keyLen: 24, ivLen: 16, kind: 'ctr', aead: false },
     'aes-256-ctr': { keyLen: 32, ivLen: 16, kind: 'ctr', aead: false },
+    'aes-128-cfb': { keyLen: 16, ivLen: 16, kind: 'cfb', aead: false },
+    'aes-192-cfb': { keyLen: 24, ivLen: 16, kind: 'cfb', aead: false },
+    'aes-256-cfb': { keyLen: 32, ivLen: 16, kind: 'cfb', aead: false },
+    'aes-128-ofb': { keyLen: 16, ivLen: 16, kind: 'ofb', aead: false },
+    'aes-192-ofb': { keyLen: 24, ivLen: 16, kind: 'ofb', aead: false },
+    'aes-256-ofb': { keyLen: 32, ivLen: 16, kind: 'ofb', aead: false },
     'des-ede3-cbc': { keyLen: 24, ivLen: 8, kind: 'des3', aead: false },
     'des3': { keyLen: 24, ivLen: 8, kind: 'des3', aead: false },
   };
@@ -3053,10 +3059,22 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       }
       return out;
     };
-    const explicitAuthTagLength = options && options.authTagLength !== undefined ? Number(options.authTagLength) : null;
+    if (spec.aead && options && options.authTagLength !== undefined) {
+      const rawLen = options.authTagLength;
+      if (typeof rawLen !== 'number' || !Number.isInteger(rawLen) || rawLen < 1 || rawLen > 16) {
+        const desc = typeof rawLen === 'object' ? (rawLen === null ? 'null' : (rawLen.constructor ? `an instance of ${rawLen.constructor.name}` : '{}')) : String(rawLen);
+        const e = new TypeError(`The property 'options.authTagLength' is invalid. Received ${desc}`);
+        e.code = 'ERR_INVALID_ARG_VALUE';
+        throw e;
+      }
+    }
+    const explicitAuthTagLength = (spec.aead && options && options.authTagLength !== undefined) ? options.authTagLength : null;
     const authTagLength = explicitAuthTagLength !== null ? explicitAuthTagLength : 16;
     const keyU8 = new Uint8Array(keyBuf.buffer, keyBuf.byteOffset, keyBuf.byteLength);
     const ivU8 = new Uint8Array(ivBuf.buffer, ivBuf.byteOffset, ivBuf.byteLength);
+    let streamFeedback = (spec.kind === 'cfb' || spec.kind === 'ofb') ? new Uint8Array(ivU8) : null;
+    let streamKs = null;
+    let streamPos = 16;
     // Standard FIPS 46-3 DES / 3DES-EDE-CBC block cipher (pure 32-bit table-driven, cached once)
     const des3EncryptBlock = (spec.kind === 'des3') ? (() => {
       if (!globalThis.__home_des_tables) {
@@ -3351,6 +3369,27 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
             cbcIv = isDecipher ? nextIv : new Uint8Array(res.subarray(res.byteLength - 16));
           }
           const outBuf = Buffer.from(res);
+          return outEnc ? outBuf.toString(outEnc) : outBuf;
+        }
+        if (spec.kind === 'ofb' || spec.kind === 'cfb') {
+          if (typeof nativeCipher !== 'function') throw new Error(`Native AES-${spec.kind.toUpperCase()} unavailable`);
+          if (buf.byteLength === 0) return outEnc ? '' : Buffer.alloc(0);
+          const outU8 = new Uint8Array(buf.byteLength);
+          for (let i = 0; i < buf.byteLength; i++) {
+            if (streamPos >= 16) {
+              streamKs = runEcbBlocks(true, streamFeedback);
+              if (spec.kind === 'ofb') streamFeedback = streamKs;
+              streamPos = 0;
+            }
+            const inByte = buf[i];
+            const outByte = inByte ^ streamKs[streamPos];
+            outU8[i] = outByte;
+            if (spec.kind === 'cfb') {
+              streamFeedback[streamPos] = isDecipher ? inByte : outByte;
+            }
+            streamPos++;
+          }
+          const outBuf = Buffer.from(outU8);
           return outEnc ? outBuf.toString(outEnc) : outBuf;
         }
         if (spec.kind === 'ctr') {

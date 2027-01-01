@@ -68,6 +68,29 @@ globalThis.__home_tool_function_mocks_factory = function() {
     const isAccessor = !('value' in found);
     if (isAccessor && !found.get) unsupported('Home function spies do not support write-only accessors');
     const currentValue = isAccessor ? found.get.call(target) : found.value;
+    if (!isAccessor && typeof currentValue !== 'function') {
+      if (!found.configurable) unsupported('Cannot spy on non-configurable property');
+      let entries = spies.get(target);
+      if (!entries) { entries = new Map(); spies.set(target, entries); }
+      let boxed = currentValue;
+      let restored = false;
+      const fn = create(() => boxed, () => {
+        if (restored) return;
+        restored = true;
+        if (entries.get(key) !== fn) return;
+        if (own) define(target, key, own);
+        else { try { delete target[key]; } catch {} }
+        entries.delete(key);
+      });
+      define(target, key, {
+        get() { return fn.call(this); },
+        set(v) { boxed = v; },
+        enumerable: found.enumerable,
+        configurable: true,
+      });
+      entries.set(key, fn);
+      return fn;
+    }
     callable(currentValue);
     let entries = spies.get(target);
     if (entries && entries.has(key)) {
