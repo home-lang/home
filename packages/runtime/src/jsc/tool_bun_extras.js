@@ -1736,10 +1736,19 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
           const t = pair.trim();
           if (!t) continue;
           const eq = t.indexOf('=');
-          if (eq > 0) this._map.set(t.slice(0, eq).trim(), decodeCookieValue(t.slice(eq + 1).trim()));
+          if (eq > 0) {
+            const ck = t.slice(0, eq).trim();
+            if (!this._map.has(ck)) this._map.set(ck, decodeCookieValue(t.slice(eq + 1).trim()));
+          }
         }
       } else if (Array.isArray(init)) {
-        for (const [k, v] of init) this._map.set(String(k), String(v));
+        for (let i = 0; i < init.length; i++) {
+          const pair = init[i];
+          if (!Array.isArray(pair) || pair.length !== 2) {
+            throw new TypeError('Expected arrays of exactly two strings');
+          }
+          this._map.set(String(pair[0]), String(pair[1]));
+        }
       } else if (init && typeof init === 'object') {
         for (const [k, v] of Object.entries(init)) this._map.set(k, String(v));
       }

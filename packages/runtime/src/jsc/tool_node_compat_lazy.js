@@ -9513,16 +9513,43 @@ globalThis.__home_tool_make_redis_client = function(BufferCtor, builtins) {
       const parseRedisUrl = (rawUrl, options) => {
         const opts = options && typeof options === 'object' ? options : {};
         const fallback = (globalThis.process && globalThis.process.env && (globalThis.process.env.VALKEY_URL || globalThis.process.env.REDIS_URL)) || 'redis://localhost:6379';
-        const urlStr = rawUrl === undefined || rawUrl === null || rawUrl === '' ? fallback : String(rawUrl);
+        if (rawUrl === '') {
+          throw new TypeError('Invalid URL format: empty URL string');
+        }
+        const urlStr = rawUrl === undefined || rawUrl === null ? fallback : String(rawUrl);
+        if (urlStr.trim().length === 0) {
+          throw new TypeError('Invalid URL format: empty URL string');
+        }
         let parsed;
         try { parsed = new globalThis.URL(urlStr); } catch {
-          throw new TypeError(`Invalid Redis URL: ${urlStr}`);
+          throw new TypeError(`Invalid URL format: ${urlStr}`);
         }
         const proto = parsed.protocol.toLowerCase();
-        const isUnix = proto === 'redis+unix:' || proto === 'valkey+unix:';
+        const validProtos = ['redis:', 'rediss:', 'valkey:', 'valkeys:', 'redis+tls:', 'valkey+tls:', 'redis+unix:', 'valkey+unix:', 'unix:'];
+        if (!validProtos.includes(proto)) {
+          throw new TypeError(`Invalid URL format: unsupported protocol ${proto}`);
+        }
+        const isUnix = proto === 'redis+unix:' || proto === 'valkey+unix:' || proto === 'unix:';
         const useTls = proto === 'rediss:' || proto === 'valkeys:' || proto === 'redis+tls:' || proto === 'valkey+tls:' || Boolean(opts.tls);
         const host = parsed.hostname || '127.0.0.1';
-        const port = parsed.port ? Number(parsed.port) : 6379;
+        let port = 6379;
+        if (!isUnix) {
+          if (parsed.port !== '') {
+            port = Number(parsed.port);
+            if (!Number.isInteger(port) || port < 1 || port > 65535) {
+              throw new TypeError(`Invalid port number: ${parsed.port}`);
+            }
+          } else {
+            const mZero = /^[^:]+:\/\/(?:[^@\/]*@)?(?:\[[^\]]+\]|[^:\/?#]+):(\d+)/.exec(urlStr);
+            if (mZero) {
+              const rawP = Number(mZero[1]);
+              if (!Number.isInteger(rawP) || rawP < 1 || rawP > 65535) {
+                throw new TypeError(`Invalid port number: ${mZero[1]}`);
+              }
+              port = rawP;
+            }
+          }
+        }
         const username = parsed.username ? decodeURIComponent(parsed.username) : '';
         const password = parsed.password ? decodeURIComponent(parsed.password) : '';
         const dbMatch = !isUnix && parsed.pathname ? /^\/(\d+)$/.exec(parsed.pathname) : null;
@@ -11639,7 +11666,36 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
       throw new TypeError('Bun.serve requires a fetch(request) handler');
     }
     const unixPath = options.unix !== undefined && options.unix !== null && String(options.unix).length > 0 ? String(options.unix) : null;
-    const hostname = options.hostname || '0.0.0.0';
+    let explicitHostname = null;
+    if (options.hostname !== undefined && options.hostname !== null) {
+      if (typeof options.hostname === 'symbol') {
+        throw new TypeError('hostname must be a string');
+      }
+      let hStr;
+      if (typeof options.hostname === 'string') {
+        hStr = options.hostname;
+      } else if (typeof options.hostname === 'object' && options.hostname instanceof Uint8Array) {
+        hStr = BufferCtor.from(options.hostname.buffer, options.hostname.byteOffset, options.hostname.byteLength).toString('utf8');
+      } else {
+        if (typeof options.hostname === 'object' && typeof options.hostname.toString === 'function') {
+          const ts = options.hostname.toString();
+          if (typeof ts !== 'string') throw new TypeError('hostname toString() must return a string');
+          hStr = ts;
+        } else {
+          hStr = String(options.hostname);
+        }
+      }
+      if (hStr.length > 0) {
+        if (/[\s\x00-\x1f\x7f\/?#@]/.test(hStr)) {
+          throw new TypeError(`Invalid hostname: ${hStr}`);
+        }
+        explicitHostname = hStr;
+      }
+    }
+    if (unixPath && explicitHostname) {
+      throw new TypeError('Cannot specify both unix and hostname');
+    }
+    const hostname = explicitHostname || '0.0.0.0';
     const requestedPort = options.port !== undefined ? Number(options.port) : 3000;
     const baseFetchHandler = typeof options.fetch === 'function'
       ? options.fetch
@@ -11682,7 +11738,10 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
     const attachCookies = (req, params) => {
       req.params = params || {};
       if (!req.cookies && globalThis.Bun && typeof globalThis.Bun.CookieMap === 'function') {
-        try { req.cookies = new globalThis.Bun.CookieMap(req.headers.get('cookie') || ''); } catch {}
+        try {
+          const cm = new globalThis.Bun.CookieMap(req.headers.get('cookie') || '');
+          Object.defineProperty(req, 'cookies', { value: cm, writable: false, enumerable: true, configurable: false });
+        } catch {}
       }
     };
     const applyResponseCookies = (req, resp) => {
@@ -11807,7 +11866,14 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         if (!hasCt && rs && rs.implicitContentType) {
           hdrPairs.push(['content-type', rs.implicitContentType]);
         }
-        if (!hdrPairs.some(p => p[0].toLowerCase() === 'date')) {
+        let hasDateHdr = false;
+        for (let hi = 0; hi < hdrPairs.length; hi++) {
+          if (hdrPairs[hi][0].toLowerCase() === 'date') {
+            hdrPairs[hi][0] = 'Date';
+            hasDateHdr = true;
+          }
+        }
+        if (!hasDateHdr) {
           hdrPairs.push(['Date', new Date().toUTCString()]);
         }
         // A connection that stays open would keep a stopped server busy.
@@ -11958,12 +12024,14 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
     stopHandle = rawHandle;
     const actualPort = unixPath ? undefined : rawHandle;
 
-    const displayHost = hostname === '0.0.0.0' ? 'localhost' : hostname;
+    const displayHost = explicitHostname || 'localhost';
     const urlScheme = hasTls ? 'https' : 'http';
     const server = {
       port: actualPort,
-      hostname: unixPath ? undefined : hostname,
+      hostname: unixPath ? undefined : displayHost,
+      address: unixPath || undefined,
       unix: unixPath || undefined,
+      id: options.id !== undefined ? String(options.id) : (unixPath || `${displayHost}:${actualPort}`),
       get url() {
         if (unixPath) {
           if (typeof URL === 'function') {
@@ -15433,6 +15501,11 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
       this._map.delete(k);
     }
     getSetCookie() { return this._cookies.slice(); }
+    getAll(name) {
+      if (String(name).toLowerCase() === 'set-cookie') return this.getSetCookie();
+      const v = this.get(name);
+      return v === null ? [] : [v];
+    }
     _pairs() {
       const out = [];
       this._map.forEach((v, k) => out.push([k, v]));
@@ -15550,6 +15623,20 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
             if (sc && sc.length > 0) out['set-cookie'] = sc;
           }
           return out;
+        },
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    if (typeof OrigHeaders.prototype.getAll !== 'function') {
+      Object.defineProperty(OrigHeaders.prototype, 'getAll', {
+        value: function getAll(name) {
+          if (String(name).toLowerCase() === 'set-cookie') {
+            return typeof this.getSetCookie === 'function' ? this.getSetCookie() : [];
+          }
+          const v = this.get(name);
+          return v === null ? [] : [v];
         },
         writable: true,
         enumerable: false,
