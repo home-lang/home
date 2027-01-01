@@ -4974,6 +4974,8 @@ const UnfinishedHeritage = struct { lowered: TypeId, own: TypeId, provisional: T
 
 const ArgumentCheck = struct { parameter: TypeId, substitutions: []const relation.Engine.TpPair };
 
+const DeclaredInterfaceShape = struct { own: TypeId, string_index: TypeId, number_index: TypeId, symbol_index: TypeId };
+
 const PendingInterfaces = struct {
     /// Interfaces lowered while one of their bases was still being lowered.
     /// Their inherited members are completed once no interface is in progress.
@@ -4984,6 +4986,9 @@ const PendingInterfaces = struct {
     /// Arguments that failed their constraints while interfaces were being
     /// lowered, with the parameter each one is for.
     argument_checks: std.AutoArrayHashMapUnmanaged(NodeId, ArgumentCheck) = .empty,
+    /// Interfaces to compare with their bases once the types that both sides
+    /// mention are complete.
+    heritage_checks: std.AutoArrayHashMapUnmanaged(NodeId, DeclaredInterfaceShape) = .empty,
     /// The next top-level declaration of the same generic interface.
     next_declaration: std.AutoHashMapUnmanaged(NodeId, NodeId) = .empty,
 };
@@ -8306,6 +8311,7 @@ pub const Checker = struct {
         self.pending_interfaces.unfinished.deinit(self.gpa);
         self.pending_interfaces.constraint_checks.deinit(self.gpa);
         self.pending_interfaces.argument_checks.deinit(self.gpa);
+        self.pending_interfaces.heritage_checks.deinit(self.gpa);
         self.pending_interfaces.next_declaration.deinit(self.gpa);
         self.primary_checked_interfaces.deinit(self.gpa);
         self.import_equals_runtime_in_progress.deinit(self.gpa);
@@ -77465,17 +77471,36 @@ pub const Checker = struct {
         try self.completeUnfinishedHeritage();
         try self.checkDeferredConstraints();
         if (extends.len > 0 and validate_declaration) {
-            try self.checkInterfaceExtendsCompatibility(
-                node,
-                extends,
-                self.interner.objectMembers(own_t),
-                declared_string_idx,
-                declared_number_idx,
-                declared_symbol_idx,
-                &extends_type_cache,
-            );
-            try self.checkMergedInterfaceExtendsCompatibility(node, extends);
+            const declared: DeclaredInterfaceShape = .{
+                .own = own_t,
+                .string_index = declared_string_idx,
+                .number_index = declared_number_idx,
+                .symbol_index = declared_symbol_idx,
+            };
+            if (self.interfacesAreIncomplete()) {
+                try self.pending_interfaces.heritage_checks.put(self.gpa, node, declared);
+            } else {
+                try self.checkInterfaceHeritage(node, declared, &extends_type_cache);
+            }
         }
+    }
+
+    fn interfacesAreIncomplete(self: *const Checker) bool {
+        return self.interface_lower_in_progress.count() != 0 or self.pending_interfaces.unfinished.count() != 0;
+    }
+
+    fn checkInterfaceHeritage(self: *Checker, node: NodeId, declared: DeclaredInterfaceShape, extends_type_cache: *[8]?TypeId) CheckError!void {
+        const extends = hir_mod.interfaceExtends(self.hir, node);
+        try self.checkInterfaceExtendsCompatibility(
+            node,
+            extends,
+            self.interner.objectMembers(declared.own),
+            declared.string_index,
+            declared.number_index,
+            declared.symbol_index,
+            extends_type_cache,
+        );
+        try self.checkMergedInterfaceExtendsCompatibility(node, extends);
     }
 
     /// Drop every remembered instance, after a body it was made from changed.
@@ -81664,7 +81689,14 @@ pub const Checker = struct {
     }
 
     fn checkDeferredConstraints(self: *Checker) CheckError!void {
-        if (self.interface_lower_in_progress.count() != 0 or self.pending_interfaces.unfinished.count() != 0) return;
+        if (self.interfacesAreIncomplete()) return;
+        while (self.pending_interfaces.heritage_checks.pop()) |entry| {
+            try self.pushNarrowScope();
+            defer self.popNarrowScope();
+            try self.recordInterfaceTypeParameters(entry.key);
+            var extends_type_cache: [8]?TypeId = @splat(null);
+            try self.checkInterfaceHeritage(entry.key, entry.value, &extends_type_cache);
+        }
         while (self.pending_interfaces.constraint_checks.pop()) |entry| try self.checkTypeNodeGenericArgumentConstraints(entry.key);
         while (self.pending_interfaces.argument_checks.pop()) |entry| {
             var substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
@@ -81678,16 +81710,20 @@ pub const Checker = struct {
         }
     }
 
-    fn completeInterfaceHeritage(self: *Checker, node: NodeId, unfinished: UnfinishedHeritage) CheckError!void {
+    fn recordInterfaceTypeParameters(self: *Checker, node: NodeId) CheckError!void {
         const it = hir_mod.interfaceOf(self.hir, node);
-        const extends = hir_mod.interfaceExtends(self.hir, node);
-        try self.pushNarrowScope();
-        defer self.popNarrowScope();
         for (self.hir.childSlice(it.type_params_start, it.type_params_len)) |parameter| {
             if (self.hir.kindOf(parameter) != .type_parameter) continue;
             const parameter_t = self.hir.typeOf(parameter);
             if (parameter_t != types.Primitive.none) try self.recordNarrow(hir_mod.typeParameterOf(self.hir, parameter).name, parameter_t);
         }
+    }
+
+    fn completeInterfaceHeritage(self: *Checker, node: NodeId, unfinished: UnfinishedHeritage) CheckError!void {
+        const extends = hir_mod.interfaceExtends(self.hir, node);
+        try self.pushNarrowScope();
+        defer self.popNarrowScope();
+        try self.recordInterfaceTypeParameters(node);
         var bases: std.ArrayListUnmanaged(TypeId) = .empty;
         defer bases.deinit(self.gpa);
         for (extends) |ext_node| {
@@ -178605,7 +178641,7 @@ pub const Checker = struct {
         }
         // Either side can still be missing members while interfaces are being
         // lowered, so ask again once they are complete.
-        if ((self.interface_lower_in_progress.count() != 0 or self.pending_interfaces.unfinished.count() != 0) and self.nodeBelongsToCurrentHir(arg_node)) {
+        if (self.interfacesAreIncomplete() and self.nodeBelongsToCurrentHir(arg_node)) {
             const reference = self.hir.parentOf(arg_node);
             if (reference != hir_mod.none_node_id and self.hir.kindOf(reference) == .type_ref and
                 std.mem.indexOfScalar(NodeId, hir_mod.typeRefArgs(self.hir, reference), arg_node) != null)
@@ -341296,4 +341332,19 @@ test "checker: generic functions passed as arguments follow the wanted signature
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 4);
+}
+
+test "checker: an interface is compared with its bases once both are complete" {
+    const b = try newBoundSetup(
+        \\interface Doc { frag(): Frag }
+        \\interface Frag extends Finder { get(): HtmlEl }
+        \\interface El { kids(): HtmlEl }
+        \\interface HtmlEl extends El {}
+        \\interface Finder { get(): El }
+        \\interface Wrong extends Finder { get(): string }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 6);
 }
