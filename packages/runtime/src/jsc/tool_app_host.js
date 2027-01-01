@@ -69,6 +69,8 @@
   const tzLocalNameNative = globalThis.__home_app_tz_local_name;
   const tzPartsNative = globalThis.__home_app_tz_parts;
   const iconvDecodeNative = globalThis.__home_app_iconv_decode;
+  const dnsStart = globalThis.__home_app_dns_start;
+  const dnsTake = globalThis.__home_app_dns_take;
   const fsReadInto = globalThis.__home_app_fs_read_into;
   const fsReadText = globalThis.__home_app_fs_read_text;
   const fsWriteFrom = globalThis.__home_app_fs_write_from;
@@ -111,6 +113,7 @@
     '__home_app_fd_read_into', '__home_app_fd_write_from', '__home_app_fd_close',
     '__home_app_register_pipe_fd', '__home_app_unregister_pipe_fd', '__home_app_take_signals', '__home_app_set_signal_mask',
     '__home_app_tz_local_name', '__home_app_tz_parts', '__home_app_iconv_decode',
+    '__home_app_dns_start', '__home_app_dns_take',
     '__home_app_fs_read_into', '__home_app_fs_read_text', '__home_app_fs_write_from', '__home_app_fs_opendir_check',
     '__home_app_fs_statfs', '__home_app_fs_rmdir', '__home_app_fs_truncate',
     '__home_app_fs_symlink', '__home_app_fs_readlink', '__home_app_fs_link', '__home_app_fs_utimes',
@@ -939,6 +942,31 @@
 
   const activeFetches = [];
 
+  // Name lookups wait for a server, so each has a thread of its own, a few at a time.
+  const MAX_LOOKUPS = 4;
+  const waitingLookups = [];
+  const activeLookups = [];
+
+  function startLookups() {
+    while (waitingLookups.length > 0 && activeLookups.length < MAX_LOOKUPS) {
+      const id = dnsStart(...waitingLookups[0].query);
+      if (typeof id !== 'number') return false;
+      activeLookups.push({ id, done: waitingLookups.shift().done });
+    }
+    return true;
+  }
+
+  if (typeof dnsStart === 'function') {
+    // False when it could not be taken on, and the caller has to look it up itself.
+    builtins._lookupInBackground = function lookupInBackground(hostname, family, hints, done) {
+      const entry = { query: [hostname, family, hints], done };
+      waitingLookups.push(entry);
+      if (startLookups() || activeLookups.length > 0) return true;
+      waitingLookups.splice(waitingLookups.indexOf(entry), 1);
+      return false;
+    };
+  }
+
   function endFetch(f) {
     f.done = true;
     if (f.id >= 0) fetchCancel(f.id);
@@ -1407,6 +1435,17 @@
       }
       if (typeof syncSignalMask === 'function') syncSignalMask();
     }
+
+    // Names looked up in the background
+    for (let i = activeLookups.length - 1; i >= 0; i--) {
+      const found = dnsTake(activeLookups[i].id);
+      if (found === undefined) continue;
+      const { done } = activeLookups.splice(i, 1)[0];
+      didWork = true;
+      done(found);
+    }
+    startLookups();
+    if (activeLookups.length > 0 || waitingLookups.length > 0) hasActive = true;
 
     // 2. Background native TLS fetches
     // By index: a program may have taken the iterator away from arrays.

@@ -2217,7 +2217,7 @@
       }
       const f = globalThis.__home_tool_dns_factory;
       delete globalThis.__home_tool_dns_factory;
-      _lazyDnsPromises = typeof f === 'function' ? f(nativeDnsLookup, timers.setTimeout, netApi.isIP) : {};
+      _lazyDnsPromises = typeof f === 'function' ? f(nativeDnsLookup, timers.setTimeout, netApi.isIP, () => builtins._lookupInBackground) : {};
       Object.defineProperty(builtins, 'dns/promises', { value: _lazyDnsPromises, writable: true, enumerable: true, configurable: true });
       Object.defineProperty(builtins, 'node:dns/promises', { value: _lazyDnsPromises, writable: true, enumerable: true, configurable: true });
     }
