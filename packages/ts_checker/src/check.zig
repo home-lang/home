@@ -212023,6 +212023,8 @@ pub const Checker = struct {
                 !try self.contextualFunctionReturnAssignable(source_ret, target_ret) and
                 !try self.contextualFunctionBodyAssignableToTargetReturn(arg_node, target_ret)) return false;
         }
+        if (self.callbackNeedsMoreThanFixedRest(arg_node, param_t)) return false;
+        if (try self.genericCallbackRejectsArguments(arg_t, param_t)) return false;
         if (self.sameTypeParameterName(arg_t, param_t)) return true;
         if (try self.sameEnclosingTypeParameterDisplay(arg_node, arg_t, param_t)) return true;
         if (self.isContextualFunctionExpressionLike(arg_node)) {
@@ -215208,6 +215210,55 @@ pub const Checker = struct {
             }
         }
         return false;
+    }
+
+    /// `users.map(prop("zip"))` for `prop(k): <T extends Record<"zip", unknown>>
+    /// (o: T) => T["zip"]`: a type parameter whose argument misses its
+    /// constraint stands for the constraint, which `User` does not satisfy.
+    fn genericCallbackRejectsArguments(self: *Checker, arg_t: TypeId, param_t: TypeId) CheckError!bool {
+        if (!self.interner.isSignature(arg_t) or self.signatureIsConstruct(arg_t)) return false;
+        const target = self.onlyCallbackMember(param_t) orelse return false;
+        if (self.rest_signatures.contains(arg_t) or self.rest_signatures.contains(target)) return false;
+        if (self.generic_signature_params.contains(target) or self.containsFreeTypeParameter(target)) return false;
+        const own_params = try self.gpa.dupe(TypeId, self.generic_signature_params.get(arg_t) orelse return false);
+        defer self.gpa.free(own_params);
+        var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer subs.deinit(self.gpa);
+        const count = @min(self.interner.signatureParams(arg_t).len, self.interner.signatureParams(target).len);
+        for (0..count) |i| {
+            try self.inferFromPair(self.interner.signatureParams(arg_t)[i], self.interner.signatureParams(target)[i], &subs);
+        }
+        var missed = false;
+        for (own_params) |own| {
+            const declared = self.typeParameterConstraint(own) orelse continue;
+            const inferred = subs.get(own) orelse continue;
+            if (self.typeIsAnyLike(inferred) or self.containsFreeTypeParameter(inferred)) return false;
+            const bound = self.substituteType(declared, &subs) catch declared;
+            if (self.containsFreeTypeParameter(bound) or try self.checkerAssignableTo(inferred, bound)) continue;
+            try subs.put(self.gpa, own, bound);
+            missed = true;
+        }
+        if (!missed) return false;
+        for (0..count) |i| {
+            const declared = self.interner.signatureParams(arg_t)[i];
+            const accepted = self.substituteType(declared, &subs) catch declared;
+            if (!try self.checkerAssignableTo(self.interner.signatureParams(target)[i], accepted)) return true;
+        }
+        return false;
+    }
+
+    /// `x => {}` for `(...args: []) => void`: the callback needs an argument
+    /// that a rest of fixed length never passes.
+    fn callbackNeedsMoreThanFixedRest(self: *Checker, arg_node: NodeId, param_t: TypeId) bool {
+        const required = self.functionExpressionRequiredValueParamCount(arg_node);
+        if (required == 0) return false;
+        const target = self.onlyCallbackMember(param_t) orelse return false;
+        if (!self.rest_signatures.contains(target)) return false;
+        const params = self.interner.signatureParams(target);
+        if (params.len == 0) return false;
+        const rest_t = params[params.len - 1];
+        const most = self.restTupleMaxCount(rest_t) orelse return false;
+        return required > params.len - 1 + most;
     }
 
     fn restTupleCallbackAssignableToParam(self: *Checker, arg_node: NodeId, param_t: TypeId) CheckError!bool {
@@ -340463,4 +340514,30 @@ test "checker: a name of two letters is not suggested for a longer one" {
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
     try T.expectEqualStrings("Property 'idd' does not exist on type '{ id: string; n: number; }'.", b.base.checker.diagnostics.items[0].message);
+}
+
+test "checker: a callback asking for more than an empty rest list gives is rejected" {
+    const b = try newBoundSetup(
+        \\class Emitter<E extends Record<string, unknown[]>> { on<K extends keyof E>(e: K, f: (...a: E[K]) => void): this { return this; } } const em = new Emitter<{ end: []; data: [string, number] }>(); em.on("end", () => {}); em.on("data", (s, n) => { s.trim(); n.toFixed(); }); em.on("data", s => s.trim());
+        \\em.on("end", x => {});
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a generic callback whose constraint the argument misses is rejected" {
+    const b = try newBoundSetup(
+        \\interface U { id: number; name: string } declare const us: U[]; const prop = <K extends string>(k: K) => <T extends Record<K, unknown>>(o: T): T[K] => o[k]; const ids: number[] = us.map(prop("id"));
+        \\us.map(prop("zip"));
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
