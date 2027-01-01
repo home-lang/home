@@ -9536,6 +9536,9 @@ globalThis.__home_tool_make_redis_client = function(BufferCtor, builtins) {
         if (!isUnix) {
           if (parsed.port !== '') {
             port = Number(parsed.port);
+            if (port === 0) {
+              throw new TypeError('Invalid port number: port 0 is not valid for TCP connections');
+            }
             if (!Number.isInteger(port) || port < 1 || port > 65535) {
               throw new TypeError(`Invalid port number: ${parsed.port}`);
             }
@@ -9543,6 +9546,9 @@ globalThis.__home_tool_make_redis_client = function(BufferCtor, builtins) {
             const mZero = /^[^:]+:\/\/(?:[^@\/]*@)?(?:\[[^\]]+\]|[^:\/?#]+):(\d+)/.exec(urlStr);
             if (mZero) {
               const rawP = Number(mZero[1]);
+              if (rawP === 0) {
+                throw new TypeError('Invalid port number: port 0 is not valid for TCP connections');
+              }
               if (!Number.isInteger(rawP) || rawP < 1 || rawP > 65535) {
                 throw new TypeError(`Invalid port number: ${mZero[1]}`);
               }
@@ -11360,6 +11366,10 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
           maxDecompressedBytes = Math.trunc(init.maxDecompressedBytes);
         }
       }
+      if ((method === 'GET' || method === 'HEAD') && (reqBody !== null || pendingFormData !== null || pendingBodyAsync !== null)) {
+        reject(new TypeError('fetch() request with GET/HEAD/OPTIONS method cannot have body.'));
+        return;
+      }
 
       // Over node:http and node:https: all that is encrypted, so that there is one place that decides whom to trust,
       // and all that goes through a proxy.
@@ -11686,7 +11696,8 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         }
       }
       if (hStr.length > 0) {
-        if (/[\s\x00-\x1f\x7f\/?#@]/.test(hStr)) {
+        const colonCount = (hStr.match(/:/g) || []).length;
+        if (/[\s\x00-\x1f\x7f\/?#@]/.test(hStr) || hStr.startsWith('-') || hStr.endsWith('-') || (colonCount === 1)) {
           throw new TypeError(`Invalid hostname: ${hStr}`);
         }
         explicitHostname = hStr;

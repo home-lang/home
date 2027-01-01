@@ -4001,6 +4001,15 @@ globalThis.__home_tool_install_net_dgram = function(builtins, isAppMode) {
       let handlers = opts.socket || {};
       const secure = opts.tls ? builtins.tls[Symbol.for('home.tls.internals')] : undefined;
       const secureOptions = secure && secure.readListener(opts.tls);
+      if (typeof opts.unix === 'string' && opts.unix.length > 0 && !opts.unix.startsWith('\0')) {
+        const fsMod = builtins['node:fs'] || builtins.fs;
+        if (fsMod && typeof fsMod.existsSync === 'function' && fsMod.existsSync(opts.unix)) {
+          const e = new Error(`listen EADDRINUSE: address already in use ${opts.unix}`);
+          e.code = 'EADDRINUSE';
+          e.syscall = 'listen';
+          throw e;
+        }
+      }
       const srv = new NetServer();
       const listenOpts = opts.unix ? { path: opts.unix } : { host: opts.hostname || '0.0.0.0', port: opts.port ?? 0 };
       srv.listen(listenOpts);

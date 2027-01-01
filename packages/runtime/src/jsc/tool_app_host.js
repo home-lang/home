@@ -2914,6 +2914,25 @@
           const b = await readAllStdinBytes();
           return typeof Blob === 'function' ? new Blob([b]) : b;
         },
+        slice(start = 0, end = undefined) {
+          const s = typeof start === 'number' && Number.isFinite(start) && start > 0 ? Math.floor(start) : 0;
+          const cap = (typeof end === 'number' && Number.isFinite(end)) ? Math.max(0, Math.floor(end) - s) : undefined;
+          const readSliced = async () => {
+            const all = await readAllStdinBytes();
+            if (cap !== undefined) return all.subarray(0, Math.min(all.byteLength, cap));
+            return all;
+          };
+          return {
+            bytes: readSliced,
+            async arrayBuffer() { const b = await readSliced(); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); },
+            async text() {
+              const b = await readSliced();
+              return typeof TextDecoder === 'function' ? new TextDecoder('utf-8').decode(b) : BufferCtor.from(b).toString('utf8');
+            },
+            async json() { return JSON.parse(await this.text()); },
+            async blob() { const b = await readSliced(); return typeof Blob === 'function' ? new Blob([b]) : b; },
+          };
+        },
       };
     }
     if (globalThis.process && globalThis.process.stdout && typeof globalThis.process.stdout.write === 'function' && !globalThis.process.stdout._homeBinaryWrite) {

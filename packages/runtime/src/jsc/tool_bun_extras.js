@@ -3348,6 +3348,18 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     };
   }
 
+  const VALID_S3_STORAGE_CLASSES = new Set([
+    'STANDARD', 'DEEP_ARCHIVE', 'EXPRESS_ONEZONE', 'GLACIER', 'GLACIER_IR',
+    'INTELLIGENT_TIERING', 'ONEZONE_IA', 'OUTPOSTS', 'REDUCED_REDUNDANCY',
+    'SNOW', 'STANDARD_IA',
+  ]);
+  function validateS3StorageClass(val) {
+    if (val === undefined || val === null) return undefined;
+    if (typeof val !== 'string' || !VALID_S3_STORAGE_CLASSES.has(val)) {
+      throw new TypeError(`Invalid S3 storageClass: ${val}`);
+    }
+    return val;
+  }
   function sanitizeS3Type(rawType) {
     if (rawType === undefined || rawType === null) return undefined;
     const t = String(rawType);
@@ -3365,6 +3377,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         throw new S3Error('S3 object key must be a non-empty string', 'ERR_S3_INVALID_PATH');
       }
       const safeOpts = opts && typeof opts === 'object' ? Object.assign({}, opts) : {};
+      validateS3StorageClass(safeOpts.storageClass);
       const cleanType = sanitizeS3Type(safeOpts.type);
       if (safeOpts.type !== undefined) {
         if (cleanType === undefined) delete safeOpts.type;
@@ -3427,7 +3440,52 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       });
     }
     async write(data, opts) {
-      return this._client.write(this.name, data, Object.assign({}, this._opts, opts));
+      const merged = Object.assign({}, this._opts, opts);
+      validateS3StorageClass(merged.storageClass);
+      return this._client.write(this.name, data, merged);
+    }
+    writer(writerOpts = {}) {
+      const merged = Object.assign({}, this._opts, writerOpts);
+      validateS3StorageClass(merged.storageClass);
+      const self = this;
+      const chunks = [];
+      let total = 0;
+      const partSize = typeof merged.partSize === 'number' && merged.partSize > 0 ? merged.partSize : 5 * 1024 * 1024;
+      return {
+        write(chunk) {
+          const b = typeof chunk === 'string'
+            ? Buffer.from(chunk, 'utf8')
+            : (Buffer.isBuffer(chunk) ? chunk : (ArrayBuffer.isView(chunk) ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(chunk)));
+          chunks.push(b);
+          total += b.byteLength;
+          return b.byteLength;
+        },
+        flush() { return 0; },
+        async end() {
+          const full = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+          if (full.byteLength >= partSize && merged.partSize !== undefined) {
+            const initResp = await self._client._request('POST', self.name, { query: { uploads: '' }, opts: merged });
+            if (!initResp.ok) throw new S3Error(`S3 InitiateMultipartUpload failed with status ${initResp.status}`, 'ERR_S3_REQUEST_FAILED', self.name, initResp.status);
+            const initXml = await initResp.text();
+            const mUid = /<UploadId>([^<]+)<\/UploadId>/.exec(initXml);
+            const uploadId = mUid ? mUid[1] : '';
+            const etags = [];
+            let partNum = 1;
+            for (let off = 0; off < full.byteLength; off += partSize) {
+              const slice = full.subarray(off, Math.min(full.byteLength, off + partSize));
+              const pResp = await self._client._request('PUT', self.name, { body: slice, query: { partNumber: String(partNum), uploadId }, opts: merged });
+              if (!pResp.ok) throw new S3Error(`S3 UploadPart failed with status ${pResp.status}`, 'ERR_S3_REQUEST_FAILED', self.name, pResp.status);
+              etags.push({ partNum, etag: pResp.headers.get('etag') || `"p${partNum}"` });
+              partNum++;
+            }
+            const completeXml = '<CompleteMultipartUpload>' + etags.map(e => `<Part><PartNumber>${e.partNum}</PartNumber><ETag>${e.etag}</ETag></Part>`).join('') + '</CompleteMultipartUpload>';
+            const cResp = await self._client._request('POST', self.name, { body: completeXml, query: { uploadId }, opts: merged });
+            if (!cResp.ok) throw new S3Error(`S3 CompleteMultipartUpload failed with status ${cResp.status}`, 'ERR_S3_REQUEST_FAILED', self.name, cResp.status);
+            return total;
+          }
+          return self.write(full, merged);
+        },
+      };
     }
     async exists() {
       return this._client.exists(this.name, this._opts);
@@ -3460,6 +3518,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       this.virtualHostedStyle = Boolean(opts.virtualHostedStyle);
       this.proxy = opts.proxy;
       this.requestPayer = Boolean(opts.requestPayer);
+      this.storageClass = validateS3StorageClass(opts.storageClass);
       if (opts.queueSize !== undefined) {
         const qs = opts.queueSize;
         if (typeof qs !== 'number' || !Number.isFinite(qs) || qs < 1) {
@@ -3482,19 +3541,20 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       const region = opts.region || this.region;
       const endpoint = opts.endpoint || this.endpoint;
       const cleanKey = key ? String(key).replace(/^\/+/, '') : '';
+      const encodedKey = cleanKey ? cleanKey.split('/').map((seg) => encodeURIComponent(seg)).join('/') : '';
       let base;
       if (endpoint) {
         const ep = String(endpoint).replace(/\/+$/, '');
         if (this.virtualHostedStyle && bucket) {
           const u = new URL(ep);
           u.hostname = `${bucket}.${u.hostname}`;
-          base = `${u.origin}/${cleanKey}`;
+          base = `${u.origin}/${encodedKey}`;
         } else {
-          base = bucket ? `${ep}/${bucket}/${cleanKey}` : `${ep}/${cleanKey}`;
+          base = bucket ? `${ep}/${bucket}/${encodedKey}` : `${ep}/${encodedKey}`;
         }
       } else {
         if (!bucket) throw new S3Error('S3 bucket is required when endpoint is not set', 'ERR_S3_MISSING_BUCKET');
-        base = `https://${bucket}.s3.${region}.amazonaws.com/${cleanKey}`;
+        base = `https://${bucket}.s3.${region}.amazonaws.com/${encodedKey}`;
       }
       const u = new URL(base);
       if (query) {
@@ -3521,6 +3581,10 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       const reqHeaders = Object.assign({}, headers);
       if (opts.requestPayer === true || (opts.requestPayer === undefined && this.requestPayer === true)) {
         reqHeaders['x-amz-request-payer'] = 'requester';
+      }
+      const scVal = validateS3StorageClass(opts.storageClass !== undefined ? opts.storageClass : this.storageClass);
+      if (scVal && (method === 'PUT' || method === 'POST')) {
+        reqHeaders['x-amz-storage-class'] = scVal;
       }
       const signed = signAwsV4({
         method,
