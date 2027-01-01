@@ -34920,3 +34920,30 @@ test "Program: a global type's default argument resolves an alias over a merged 
         &.{"a.ts(5,7): TS2322"},
     );
 }
+
+test "Program: an import type reaches the members of an exported class and its namespace" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\const bar = { doer: q => q.length } as import("./lib").Bar;
+            \\const fn = (r => r.length) as typeof import("./lib").Bar;
+            \\const far: import("./lib").Deep.Far = { far: 1 };
+            \\const wrongBar: import("./lib").Bar = { doer: 1 };
+            \\const wrongFn: typeof import("./lib").Bar = 1;
+            \\const wrongKind: import("./lib").Kind = "z";
+            \\const missing: import("./lib").Nope = 1;
+            },
+            .{ .path = "/proj/lib.d.ts", .source =
+            \\declare namespace Thing { export interface Bar { doer: (x: string) => void } export type Kind = "k"; export namespace Deep { interface Far { far: 1 } } }
+            \\declare class Thing { field: string; static Bar: (x: string, y?: number) => void; static other: number; constructor(x: Thing.Bar); }
+            \\export = Thing;
+            },
+        },
+        &.{
+            "a.ts(4,41): TS2322",
+            "a.ts(5,7): TS2322",
+            "a.ts(6,7): TS2322",
+            "a.ts(7,32): TS2694",
+        },
+    );
+}

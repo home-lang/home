@@ -1636,8 +1636,10 @@ pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources
                         const owner_source = sources[owner];
                         if (owner_source.compilation.hir.kindOf(node) == .namespace_decl) {
                             var blocks = export_origins.Query.NamespaceBlocks.init(owner_source.compilation, node);
-                            while (blocks.next()) |block|
+                            while (blocks.next()) |block| {
                                 try appendNamespaceValueRoute(gpa, arena, &builder, &supported, owner, owner_source, block, source.path, export_assignment_route, null, null, &values);
+                                try appendNamespaceTypeRoute(gpa, arena, &builder, &supported, owner, owner_source, block, source.path, export_assignment_route, &types);
+                            }
                         }
                     }
                 };

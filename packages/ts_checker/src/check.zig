@@ -92222,6 +92222,9 @@ pub const Checker = struct {
                                         return self.reportProgramImportTypeMissingExport(tt.operand, import_spec, hir_mod.typeRefQualifier(self.hir, tt.operand)[0..index], name, self.hir.spanOf(qualifier).start);
                                 }
                                 if (self.typeIsAnyLike(current)) return self.recordUnmodeledAny(tt.operand);
+                                if (import_ref.qualifier_len == 0) {
+                                    if (try self.programExportAssignmentStaticMember(tt.operand, import_spec, import_ref.name)) |member| return member;
+                                }
                                 return (try self.lookupObjectMember(current, import_ref.name)) orelse
                                     try self.reportProgramImportTypeMissingExport(tt.operand, import_spec, hir_mod.typeRefQualifier(self.hir, tt.operand), import_ref.name, self.qualifiedTypeRefLeafNamePos(tt.operand));
                             }
@@ -94872,6 +94875,26 @@ pub const Checker = struct {
             matched = entry;
         }
         return matched;
+    }
+
+    /// Whether `expected` is this path below the target of `export =`, whose
+    /// members are the members of the module.
+    fn programExportAssignmentPathMatches(self: *Checker, namespace_path: []const hir_mod.StringId, expected: []const u8) bool {
+        if (!std.mem.startsWith(u8, expected, export_assignment_route)) return false;
+        const below = expected[export_assignment_route.len..];
+        return self.programNamespacePathMatches(namespace_path, if (std.mem.startsWith(u8, below, ".")) below[1..] else below);
+    }
+
+    /// A static member of the class that a module assigns with `export =`.
+    fn programExportAssignmentStaticMember(self: *Checker, anchor: NodeId, spec: []const u8, member: hir_mod.StringId) CheckError!?TypeId {
+        for (self.program_exported_classes) |class| {
+            if (!class.is_export_assignment_target) continue;
+            if (!try self.programExportRouteMatches(anchor, spec, class.target_path, class.ambient_module_name)) continue;
+            const class_name = self.string_interner.intern(class.class_name) catch return error.OutOfMemory;
+            const static_t = try self.syntheticProgramClassStaticType(class, class_name, null, anchor);
+            return try self.lookupObjectMember(static_t, member);
+        }
+        return null;
     }
 
     fn programNamespacePathMatches(
@@ -130214,7 +130237,8 @@ pub const Checker = struct {
         }
         for (self.program_exported_types) |entry| {
             if (!std.mem.eql(u8, entry.export_name, self.string_interner.get(ref.name)) or
-                !self.programNamespacePathMatches(path.items, entry.namespace_path)) continue;
+                (!self.programNamespacePathMatches(path.items, entry.namespace_path) and
+                    !self.programExportAssignmentPathMatches(path.items, entry.namespace_path))) continue;
             if (!try self.programExportRouteMatches(node, spec, entry.target_path, entry.ambient_module_name)) continue;
             if (entry.contextual_only or entry.projection_only) return try self.recordUnmodeledAny(node);
             return self.programDeclarationTypeReference(entry.declaration, node);

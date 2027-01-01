@@ -123,6 +123,29 @@ pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources
         class.is_default = std.mem.eql(u8, binding.name, "default");
         try out.append(gpa, class);
     }
+    // `export = C` gives a module the static members of `C`.
+    for (sources) |source| {
+        const c = source.compilation;
+        if (c.root == 0 or c.hir.kindOf(c.root) != .block_stmt) continue;
+        for (hir.blockStmts(&c.hir, c.root)) |statement| {
+            if (c.hir.kindOf(statement) != .export_decl) continue;
+            const ex = hir.exportOf(&c.hir, statement);
+            if (!ex.is_export_equals) continue;
+            const name = nodeName(c, ex.decl) orelse break;
+            const target = try query.resolveLocal(source.path, name);
+            if (!target.complete or target.ambiguous) break;
+            const origin = target.type orelse break;
+            const owner = by_path.get(origin.path) orelse break;
+            const node = declarations.get(.{ .source = owner, .position = origin.position }) orelse break;
+            var class = try classFacts(gpa, &schemas, sources[owner], node);
+            errdefer freeClass(gpa, class);
+            class.target_path = source.path;
+            class.export_name = driver.export_assignment_route;
+            class.is_export_assignment_target = true;
+            try out.append(gpa, class);
+            break;
+        }
+    }
     // Use the same declaration-owned generic graph for local references.
     // Export visibility is separate metadata; adding a local declaration here
     // must not make it available through a module import or namespace value.
