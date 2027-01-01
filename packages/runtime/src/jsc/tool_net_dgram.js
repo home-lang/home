@@ -992,7 +992,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins, isAppMode) {
                 this._drainReadChunksToData();
               } else if (hasDataListener) {
                 const payload = this._encoding ? (this._decoder ? this._decoder.write(buf) : buf.toString(this._encoding)) : buf;
-                if (payload !== '') this.emit('data', payload);
+                if (payload !== '') {
+                  const ahData = globalThis.__home_async_hooks_internal;
+                  if (ahData && this._alsFrame) ahData.runWithScope(0, 0, this, this._alsFrame, () => { this.emit('data', payload); }, this, []);
+                  else this.emit('data', payload);
+                }
               } else if (hasReadableListener) {
                 this._readChunks.push(buf);
                 this._readByteLen += rlen;
@@ -1582,7 +1586,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins, isAppMode) {
         const buf = this._readChunks.shift();
         this._readByteLen -= buf.byteLength;
         const payload = this._decodeNetChunk(buf);
-        if (payload !== '') this.emit('data', payload);
+        if (payload !== '') {
+          const ahData = globalThis.__home_async_hooks_internal;
+          if (ahData && this._alsFrame) ahData.runWithScope(0, 0, this, this._alsFrame, () => { this.emit('data', payload); }, this, []);
+          else this.emit('data', payload);
+        }
       }
       this._endAfterReading();
     }
@@ -2300,6 +2308,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins, isAppMode) {
     }
 
     listen(...args) {
+      const ahListen = globalThis.__home_async_hooks_internal;
+      this._listenAlsFrame = ahListen ? ahListen.captureFrame() : null;
       if (this.listening) {
         throw makeNodeError('ERR_SERVER_ALREADY_LISTEN', 'Listen method has been called more than once without closing.');
       }
@@ -2471,7 +2481,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins, isAppMode) {
             }
           }
           self._connections.add(sock);
-          self.emit('connection', sock);
+          sock._alsFrame = self._listenAlsFrame || null;
+          const ahConn = globalThis.__home_async_hooks_internal;
+          if (ahConn && sock._alsFrame) {
+            ahConn.runWithScope(0, 0, self, sock._alsFrame, () => { self.emit('connection', sock); }, self, []);
+          } else {
+            self.emit('connection', sock);
+          }
         },
         close(cb2) { self.close(cb2); },
         getsockname(out) {

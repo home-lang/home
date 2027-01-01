@@ -900,9 +900,28 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       const raw = await this._materialize();
       const entries = tarDecodeEntries(raw);
       const map = new Map();
-      const matcher = typeof pattern === 'string' && typeof bunApi.Glob === 'function' ? new bunApi.Glob(pattern) : null;
+      const matchesArchiveGlob = (globOpt) => {
+        if (globOpt === undefined || globOpt === null || typeof bunApi.Glob !== 'function') return null;
+        const rawList = Array.isArray(globOpt) ? globOpt : (typeof globOpt === 'string' ? [globOpt] : null);
+        if (!rawList || rawList.length === 0) return null;
+        const pos = [];
+        const neg = [];
+        for (let i = 0; i < rawList.length; i++) {
+          const p = String(rawList[i]);
+          if (p.startsWith('!')) neg.push(new bunApi.Glob(p.slice(1)));
+          else pos.push(new bunApi.Glob(p));
+        }
+        return (name) => {
+          const norm = name.replace(/^\.\//, '');
+          const posOk = pos.length === 0 || pos.some(g => g.match(name) || g.match(norm));
+          if (!posOk) return false;
+          if (neg.some(g => g.match(name) || g.match(norm))) return false;
+          return true;
+        };
+      };
+      const matcherFn = matchesArchiveGlob(pattern);
       for (const entry of entries) {
-        if (matcher && !matcher.match(entry.name)) continue;
+        if (matcherFn && !matcherFn(entry.name)) continue;
         map.set(entry.name, new File([entry.data], entry.name, { lastModified: entry.mtimeMs || Date.now() }));
       }
       return map;
@@ -913,10 +932,25 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       const base = posixPath.resolve(String(targetDir));
       fs.mkdirSync(base, { recursive: true });
       const pattern = options && typeof options === 'object' ? options.glob : undefined;
-      const matcher = typeof pattern === 'string' && typeof bunApi.Glob === 'function' ? new bunApi.Glob(pattern) : null;
+      const rawGlobList = Array.isArray(pattern) ? pattern : (typeof pattern === 'string' ? [pattern] : null);
+      let posGlobs = null;
+      let negGlobs = null;
+      if (rawGlobList && rawGlobList.length > 0 && typeof bunApi.Glob === 'function') {
+        posGlobs = [];
+        negGlobs = [];
+        for (let i = 0; i < rawGlobList.length; i++) {
+          const p = String(rawGlobList[i]);
+          if (p.startsWith('!')) negGlobs.push(new bunApi.Glob(p.slice(1)));
+          else posGlobs.push(new bunApi.Glob(p));
+        }
+      }
       let count = 0;
       for (const entry of entries) {
-        if (matcher && !matcher.match(entry.name)) continue;
+        if (posGlobs) {
+          const norm = entry.name.replace(/^\.\//, '');
+          const posOk = posGlobs.length === 0 || posGlobs.some(g => g.match(entry.name) || g.match(norm));
+          if (!posOk || negGlobs.some(g => g.match(entry.name) || g.match(norm))) continue;
+        }
         const clean = entry.name.replace(/^\/+/, '');
         const dest = posixPath.resolve(base, clean);
         if (dest !== base && !dest.startsWith(base + posixPath.sep)) {

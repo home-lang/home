@@ -675,6 +675,63 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         const arr = actual && Symbol.iterator in Object(actual) ? Array.from(actual) : [];
         check(arr.some(el => matchEqual(el, item, false)), () => `Expected ${fmt(actual)} to contain equal ${fmt(item)}`);
       },
+      toContainKey(key) {
+        const ok = actual != null && (typeof actual === 'object' || typeof actual === 'function') && Object.getOwnPropertyDescriptor(actual, key) !== undefined;
+        check(ok, () => `Expected ${fmt(actual)} to contain key ${fmt(key)}`);
+      },
+      toContainKeys(keys) {
+        const isObj = actual != null && (typeof actual === 'object' || typeof actual === 'function');
+        let ok = isObj && Array.isArray(keys);
+        if (ok) {
+          for (let i = 0; i < keys.length; i++) {
+            if (!(i in keys) || Object.getOwnPropertyDescriptor(actual, keys[i]) === undefined) { ok = false; break; }
+          }
+        }
+        check(ok, () => `Expected ${fmt(actual)} to contain keys ${fmt(keys)}`);
+      },
+      toContainAnyKeys(keys) {
+        const isObj = actual != null && (typeof actual === 'object' || typeof actual === 'function');
+        let ok = false;
+        if (isObj && Array.isArray(keys)) {
+          for (let i = 0; i < keys.length; i++) {
+            if (!(i in keys)) continue;
+            if (Object.getOwnPropertyDescriptor(actual, keys[i]) !== undefined) { ok = true; break; }
+          }
+        }
+        check(ok, () => `Expected ${fmt(actual)} to contain any keys ${fmt(keys)}`);
+      },
+      toContainAllKeys(keys) {
+        const isObj = actual != null && (typeof actual === 'object' || typeof actual === 'function');
+        let ok = isObj && Array.isArray(keys);
+        if (ok) {
+          const own = Object.keys(actual);
+          ok = own.length === keys.length && keys.every((k, i) => (i in keys) && Object.getOwnPropertyDescriptor(actual, k) !== undefined);
+        }
+        check(ok, () => `Expected ${fmt(actual)} to contain all keys ${fmt(keys)}`);
+      },
+      toContainValue(val) {
+        const isObj = actual != null && typeof actual === 'object';
+        const ok = isObj && Object.values(actual).some(v => matchEqual(v, val, false));
+        check(ok, () => `Expected ${fmt(actual)} to contain value ${fmt(val)}`);
+      },
+      toContainValues(vals) {
+        const isObj = actual != null && typeof actual === 'object';
+        const objVals = isObj ? Object.values(actual) : [];
+        const ok = isObj && Array.isArray(vals) && vals.every(v => objVals.some(ov => matchEqual(ov, v, false)));
+        check(ok, () => `Expected ${fmt(actual)} to contain values ${fmt(vals)}`);
+      },
+      toContainAnyValues(vals) {
+        const isObj = actual != null && typeof actual === 'object';
+        const objVals = isObj ? Object.values(actual) : [];
+        const ok = isObj && Array.isArray(vals) && vals.some(v => objVals.some(ov => matchEqual(ov, v, false)));
+        check(ok, () => `Expected ${fmt(actual)} to contain any values ${fmt(vals)}`);
+      },
+      toContainAllValues(vals) {
+        const isObj = actual != null && typeof actual === 'object';
+        const objVals = isObj ? Object.values(actual) : [];
+        const ok = isObj && Array.isArray(vals) && objVals.length === vals.length && vals.every(v => objVals.some(ov => matchEqual(ov, v, false)));
+        check(ok, () => `Expected ${fmt(actual)} to contain all values ${fmt(vals)}`);
+      },
       toHaveLength(len) {
         const got = actual != null
           ? (actual.length !== undefined ? actual.length : (actual.size !== undefined ? actual.size : actual.byteLength))

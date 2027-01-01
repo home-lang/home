@@ -41,6 +41,9 @@ globalThis.__home_tool_function_mocks_factory = function() {
     method('mockClear', () => { clear(); return fn; });
     method('mockReset', () => { clear(); current = undefined; once = []; cursor = 0; return fn; });
     method('mockRestore', () => { clear(); current = undefined; once = []; cursor = 0; if (restore) restore(); return fn; });
+    if (typeof Symbol === 'function' && Symbol.dispose) {
+      method(Symbol.dispose, () => { fn.mockRestore(); });
+    }
     method('mockName', name => { if (typeof name !== 'string') throw new TypeError('Mock name must be a string'); define(fn, 'name', { configurable: true, value: name }); return fn; });
     method('mockImplementation', impl => { current = callable(impl); return fn; });
     method('mockImplementationOnce', impl => { once[once.length] = callable(impl); return fn; });

@@ -1331,7 +1331,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return typeof out === 'string' ? Buffer.byteLength(out, 'utf8') : out.byteLength;
       };
     }
-    if (typeof globalThis.console[Symbol.asyncIterator] !== 'function') {
+    {
       let stdinLines = [];
       let stdinPartial = '';
       let stdinEnded = false;
