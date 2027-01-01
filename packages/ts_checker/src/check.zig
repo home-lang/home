@@ -138889,6 +138889,7 @@ pub const Checker = struct {
                             // arguments before context-sensitive callbacks.
                             // A callback may therefore be checked using a
                             // type fixed by a later scalar argument.
+                            try self.inferGenericArgumentParametersFromExpectedType(node, effective_callee_t, param_ts, args, arg_types.items, &call_subs);
                             var deferred_object_mask: u64 = 0;
                             for (0..2) |phase| {
                                 if (phase == 1) try self.bindContextualCallbackThisBeforeBody(
@@ -193249,7 +193250,8 @@ pub const Checker = struct {
             // binds `T` from the parameter before `U` is taken from the result.
             if (source_binders != null and self.compoundParameterMentions(actual_param, source_binders.?)) {
                 const context_param = self.substituteType(pp[i], subs) catch pp[i];
-                if (!self.containsFreeTypeParameter(context_param)) {
+                // A type parameter from outside the call is a type like any other.
+                if (!self.containsFreeTypeParameter(context_param) or !try self.mentionsInferenceBinder(context_param)) {
                     const previous_binders = self.enterInference(source_binders);
                     defer _ = self.enterInference(previous_binders);
                     try self.inferFromPair(actual_param, context_param, &source_subs);
@@ -198281,6 +198283,65 @@ pub const Checker = struct {
             }
             try subs.put(self.gpa, param, candidate);
         }
+    }
+
+    /// `const f: (x: Box<string[]>) => string = compose(unbox, unlist)`: a
+    /// generic function passed by name says nothing about its own parameters,
+    /// so tsgo reads them from the expected signature. Only type parameters
+    /// that no other argument mentions take part.
+    fn inferGenericArgumentParametersFromExpectedType(
+        self: *Checker,
+        node: NodeId,
+        sig: TypeId,
+        param_ts: []const TypeId,
+        args: []const NodeId,
+        arg_types: []const TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!void {
+        if (self.inferring_from_expected_type) return;
+        const binders = self.generic_signature_params.get(sig) orelse return;
+        const ret_t = self.interner.signatureReturn(sig) orelse return;
+        if (!self.interner.isSignature(ret_t)) return;
+        const count = @min(param_ts.len, @min(args.len, arg_types.len));
+        const has_generic_reference = for (0..count) |i| {
+            if (self.argumentIsGenericFunctionReference(args[i], arg_types[i])) break true;
+        } else false;
+        if (!has_generic_reference) return;
+        self.inferring_from_expected_type = true;
+        defer self.inferring_from_expected_type = false;
+        const expected_t = (try self.contextualTargetTypeForExpression(node)) orelse return;
+        const expected_sig = self.firstSignatureType(expected_t) orelse return;
+        if (try self.containsTypeParameterMatching(expected_sig, false, binders, null)) return;
+        var candidates: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer candidates.deinit(self.gpa);
+        const shared = @min(self.interner.signatureParams(ret_t).len, self.interner.signatureParams(expected_sig).len);
+        for (0..shared) |i| {
+            // Inference can intern types and move the parameter pool.
+            const target = self.interner.signatureParams(ret_t)[i];
+            const source = self.interner.signatureParams(expected_sig)[i];
+            try self.inferFromPairPreserveLiteral(target, source, &candidates);
+        }
+        for (binders) |binder| {
+            const candidate = candidates.get(binder) orelse continue;
+            if (subs.contains(binder)) continue;
+            const only_generic_references = for (0..count) |i| {
+                if (!self.typeContainsInferenceTarget(param_ts[i], binder, 0)) continue;
+                if (!self.interner.isSignature(param_ts[i]) or !self.argumentIsGenericFunctionReference(args[i], arg_types[i])) break false;
+            } else true;
+            if (!only_generic_references) continue;
+            if (self.typeParameterConstraint(binder)) |raw_constraint| {
+                const constraint = self.substituteType(raw_constraint, subs) catch raw_constraint;
+                if (constraint != binder and !(self.engine.isAssignableTo(candidate, constraint) catch false)) continue;
+            }
+            try subs.put(self.gpa, binder, candidate);
+        }
+    }
+
+    fn argumentIsGenericFunctionReference(self: *Checker, arg: NodeId, arg_t: TypeId) bool {
+        return switch (self.hir.kindOf(arg)) {
+            .identifier, .member_access => self.interner.isSignature(arg_t) and self.generic_signature_params.get(arg_t) != null,
+            else => false,
+        };
     }
 
     fn firstUnboundFreeTypeParameter(self: *Checker, t: TypeId, subs: *std.AutoHashMapUnmanaged(TypeId, TypeId)) ?TypeId {
@@ -341222,4 +341283,17 @@ test "checker: a numeric string template indexes an array" {
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: generic functions passed as arguments follow the wanted signature" {
+    const b = try newBoundSetup(
+        \\type Box<T> = { value: T }; declare function compose<A, B, C>(f: (a: A) => B, g: (b: B) => C): (a: A) => C; declare function list<T>(a: T): T[]; declare function box<V>(x: V): Box<V>;
+        \\declare function unlist<T>(a: T[]): T; declare function unbox<W>(x: Box<W>): W; declare function wrap<A, B>(f: (a: A) => B): (a: A) => B;
+        \\const a: <A>(x: A) => A[] = wrap(list); const b: <T>(x: T) => Box<T[]> = compose(list, box); const c: <T>(x: Box<T[]>) => T = compose(unbox, unlist); const d: <T>(x: T) => Box<T[]> = compose(a => list(a), b => box(b));
+        \\const wrong: number = b("x").value;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try expectOnlyDiagnosticOnLine(b.base, 4);
 }
