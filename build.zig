@@ -1896,6 +1896,16 @@ pub fn build(b: *std.Build) void {
                 }),
             });
             home_runtime_smoke_step.dependOn(&b.addRunArtifact(tool_emit_cache_tests).step);
+            const tool_child_start_tests = b.addTest(.{
+                .name = "home-tool-child-start-tests",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("packages/runtime/src/jsc/tool_child_start.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = true,
+                }),
+            });
+            home_runtime_smoke_step.dependOn(&b.addRunArtifact(tool_child_start_tests).step);
             const run_home_tool_emit_cache = b.addRunArtifact(exe);
             run_home_tool_emit_cache.setCwd(b.path("packages/runtime/test/tool_modules"));
             run_home_tool_emit_cache.addArgs(&.{ "run", "emit_cache.mjs" });

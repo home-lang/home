@@ -24,6 +24,7 @@ const types = @import("opaques.zig");
 const callback = @import("callback.zig");
 const evaluate = @import("evaluate.zig");
 const buffer_native = @import("tool_buffer_native.zig");
+const child_start = @import("tool_child_start.zig");
 const dns = @import("tool_dns.zig");
 const timers_mod = @import("tool_timers.zig");
 const tool_sockets = @import("tool_sockets.zig");
@@ -3459,7 +3460,7 @@ fn fetchPollNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usiz
 // Native Callbacks — Async Process Spawn, Pipes, Detached Spawn, Signals
 // ---------------------------------------------------------------------------
 
-const ExtraFdSpec = struct { target: c_int, src: c_int };
+const ExtraFdSpec = child_start.ExtraFd;
 
 fn parseArgvAndEnv(
     arena: std.mem.Allocator,
@@ -3554,6 +3555,12 @@ fn parseArgvAndEnv(
     };
 }
 
+/// What a child gets for one of its first three descriptors.
+fn childStdio(mode: []const u8, pipe_end: c_int) child_start.Stdio {
+    if (std.mem.eql(u8, mode, "pipe")) return .{ .fd = pipe_end };
+    return if (std.mem.eql(u8, mode, "ignore")) .ignore else .inherit;
+}
+
 fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
     if (argc < 1) return api.JSValueMakeNull(cx);
@@ -3606,161 +3613,32 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         _ = c.fcntl(stderr_pipe[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
     }
 
-    // Build null-terminated argv array
-    const c_argv = arena.allocSentinel(?[*:0]const u8, spec.argv.len, null) catch return api.JSValueMakeNull(cx);
-    for (spec.argv, 0..) |p, i| c_argv[i] = p;
-
-    // CLOEXEC exec-error pipe so chdir/execvp failures report real POSIX errno
-    // (ENOENT/EACCES/ENOTDIR) to the parent instead of looking like exit(127).
-    var exec_err_pipe = [2]c_int{ -1, -1 };
-    const has_err_pipe = c.pipe(&exec_err_pipe) == 0;
-    if (has_err_pipe) {
-        _ = c.fcntl(exec_err_pipe[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-        _ = c.fcntl(exec_err_pipe[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-    }
-
-    const pid = c.fork();
-    if (pid < 0) {
-        if (has_err_pipe) {
-            _ = c.close(exec_err_pipe[0]);
-            _ = c.close(exec_err_pipe[1]);
-        }
-        if (stdin_pipe[0] >= 0) {
-            _ = c.close(stdin_pipe[0]);
-            _ = c.close(stdin_pipe[1]);
-        }
-        if (stdout_pipe[0] >= 0) {
-            _ = c.close(stdout_pipe[0]);
-            _ = c.close(stdout_pipe[1]);
-        }
-        if (stderr_pipe[0] >= 0) {
-            _ = c.close(stderr_pipe[0]);
-            _ = c.close(stderr_pipe[1]);
-        }
-        return api.JSValueMakeNull(cx);
-    }
-
-    if (pid == 0) {
-        // Child process
-        if (has_err_pipe) _ = c.close(exec_err_pipe[0]);
-        if (spec.detached) _ = c.setsid();
-        var dft = c.Sigaction{ .handler = .{ .handler = c.SIG.DFL }, .mask = emptySigset(), .flags = 0 };
-        _ = c.sigaction(c.SIG.PIPE, &dft, null);
-        _ = c.sigaction(c.SIG.INT, &dft, null);
-        _ = c.sigaction(c.SIG.TERM, &dft, null);
-        _ = c.sigaction(c.SIG.HUP, &dft, null);
-
-        if (pipe_stdin) {
-            _ = c.dup2(stdin_pipe[0], 0);
-            _ = c.close(stdin_pipe[0]);
-            _ = c.close(stdin_pipe[1]);
-        } else if (std.mem.eql(u8, spec.stdin_mode, "ignore")) {
-            const devnull = c.open("/dev/null", .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
-            if (devnull >= 0) {
-                _ = c.dup2(devnull, 0);
-                _ = c.close(devnull);
-            }
-        } else {
-            _ = c.fcntl(0, c.F.SETFD, @as(c_int, 0));
-        }
-        if (pipe_stdout) {
-            _ = c.dup2(stdout_pipe[1], 1);
-            _ = c.close(stdout_pipe[0]);
-            _ = c.close(stdout_pipe[1]);
-        } else if (std.mem.eql(u8, spec.stdout_mode, "ignore")) {
-            const devnull = c.open("/dev/null", .{ .ACCMODE = .WRONLY }, @as(c_uint, 0));
-            if (devnull >= 0) {
-                _ = c.dup2(devnull, 1);
-                _ = c.close(devnull);
-            }
-        } else {
-            _ = c.fcntl(1, c.F.SETFD, @as(c_int, 0));
-        }
-        if (pipe_stderr) {
-            _ = c.dup2(stderr_pipe[1], 2);
-            _ = c.close(stderr_pipe[0]);
-            _ = c.close(stderr_pipe[1]);
-        } else if (std.mem.eql(u8, spec.stderr_mode, "ignore")) {
-            const devnull = c.open("/dev/null", .{ .ACCMODE = .WRONLY }, @as(c_uint, 0));
-            if (devnull >= 0) {
-                _ = c.dup2(devnull, 2);
-                _ = c.close(devnull);
-            }
-        } else {
-            _ = c.fcntl(2, c.F.SETFD, @as(c_int, 0));
-        }
-        for (spec.extra_fds) |ef| {
-            if (ef.target >= 0 and ef.src >= 0) {
-                if (ef.src != ef.target) {
-                    _ = c.dup2(ef.src, ef.target);
-                } else {
-                    _ = c.fcntl(ef.target, c.F.SETFD, @as(c_int, 0));
-                }
-            }
-        }
-
-        if (spec.cwd) |cwd_z| {
-            if (c.chdir(cwd_z.ptr) != 0) {
-                if (has_err_pipe) {
-                    const e: i32 = @intFromEnum(std.posix.errno(-1));
-                    _ = c.write(exec_err_pipe[1], @ptrCast(&e), @sizeOf(i32));
-                }
-                c._exit(127);
-            }
-        }
-        if (spec.env_pairs) |pairs| {
-            const c_env = arena.allocSentinel(?[*:0]const u8, pairs.len, null) catch c._exit(127);
-            for (pairs, 0..) |p, i| c_env[i] = p;
-            c.environ = @ptrCast(c_env.ptr);
-        }
-        _ = execvp(spec.argv[0], c_argv.ptr);
-        if (has_err_pipe) {
-            const e: i32 = @intFromEnum(std.posix.errno(-1));
-            _ = c.write(exec_err_pipe[1], @ptrCast(&e), @sizeOf(i32));
-        }
-        c._exit(127);
-    }
-
-    // Parent process: check exec-error pipe before exposing child handles
-    if (has_err_pipe) {
-        _ = c.close(exec_err_pipe[1]);
-        var exec_errno: i32 = 0;
-        var got_bytes: usize = 0;
-        const dst = std.mem.asBytes(&exec_errno);
-        while (got_bytes < dst.len) {
-            const nr = c.read(exec_err_pipe[0], dst[got_bytes..].ptr, dst.len - got_bytes);
-            if (nr > 0) {
-                got_bytes += @intCast(nr);
-            } else if (nr < 0 and std.posix.errno(nr) == .INTR) {
-                continue;
-            } else {
-                break;
-            }
-        }
-        _ = c.close(exec_err_pipe[0]);
-        if (got_bytes == dst.len and exec_errno != 0) {
-            var st: c_int = 0;
-            _ = c.waitpid(pid, &st, 0);
-            if (pipe_stdin) {
-                _ = c.close(stdin_pipe[0]);
-                _ = c.close(stdin_pipe[1]);
-            }
-            if (pipe_stdout) {
-                _ = c.close(stdout_pipe[0]);
-                _ = c.close(stdout_pipe[1]);
-            }
-            if (pipe_stderr) {
-                _ = c.close(stderr_pipe[0]);
-                _ = c.close(stderr_pipe[1]);
+    const started: child_start.Started = child_start.start(arena, .{
+        .argv = spec.argv,
+        .env = spec.env_pairs,
+        .cwd = spec.cwd,
+        .stdio = .{
+            childStdio(spec.stdin_mode, stdin_pipe[0]),
+            childStdio(spec.stdout_mode, stdout_pipe[1]),
+            childStdio(spec.stderr_mode, stderr_pipe[1]),
+        },
+        .extra_fds = spec.extra_fds,
+        .detached = spec.detached,
+    }) catch .{ .failed = .NOMEM };
+    const pid = switch (started) {
+        .pid => |pid| pid,
+        .failed => |failure| {
+            for ([_][2]c_int{ stdin_pipe, stdout_pipe, stderr_pipe }) |pipe| {
+                for (pipe) |fd| if (fd >= 0) {
+                    _ = c.close(fd);
+                };
             }
             const err_obj = api.JSObjectMake(cx, null, null) orelse return api.JSValueMakeNull(cx);
-            const ETag = @typeInfo(std.posix.E).@"enum".tag_type;
-            const posix_e: std.posix.E = @enumFromInt(@as(ETag, @intCast(@max(0, exec_errno))));
-            setObjProp(cx, err_obj, "error", makeJsString(cx, errnoName(posix_e)));
-            setObjProp(cx, err_obj, "errno", api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(exec_errno))));
+            setObjProp(cx, err_obj, "error", makeJsString(cx, errnoName(failure)));
+            setObjProp(cx, err_obj, "errno", api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(failure)))));
             return @ptrCast(err_obj);
-        }
-    }
+        },
+    };
 
     // Parent process
     var parent_stdin: c_int = -1;
