@@ -1,5 +1,5 @@
-name: Buddy pages
-# Scratch branch: time Buddy's current app on a trial Home build and on Bun. Never merged.
+name: Buddy race
+# Scratch branch: released Buddy on Bun against today's Buddy on a trial Home build. Never merged.
 on:
   push:
     branches: [try/buddy-pages-one]
@@ -7,63 +7,47 @@ permissions:
   contents: read
   actions: read
 jobs:
-  pages:
+  race:
     strategy:
       fail-fast: false
-      matrix: { part: [time, profile] }
+      matrix: { order: ['old home bun', 'home bun old'] }
     runs-on: macos-latest
     timeout-minutes: 30
     env: { GH_TOKEN: '${{ github.token }}' }
     steps:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
-        with: { bun-version: 1.3.14 }
-      - name: Get Home, stx and Buddy
+        with: { bun-version: 1.4.4 }
+      - name: Get Home, the released app and today's Buddy
         run: |
-          gh run download 53022493550 -R home-lang/home -n home-macos-latest -D "$RUNNER_TEMP/new" & a=$!
-          (git clone -q --depth 1 https://github.com/stacksjs/stx.git "$RUNNER_TEMP/stx"; cd "$RUNNER_TEMP/stx"; bun install --ignore-scripts > /dev/null 2>&1; cd packages/stx; bun --bun build.ts | tail -2) & b=$!
-          (git clone -q --depth 1 https://github.com/stacksjs/buddy.git "$RUNNER_TEMP/buddy"; cd "$RUNNER_TEMP/buddy"; git log -1 --oneline; bun install --ignore-scripts 2>&1 | tail -3) & c=$!
+          gh run download 53075139903 -R home-lang/home -n home-macos-latest -D "$RUNNER_TEMP/new" & a=$!
+          curl -fsSL -o "$RUNNER_TEMP/buddy.dmg" https://github.com/stacksjs/harness/releases/download/v0.1.2/Buddy-0.1.2.dmg & b=$!
+          (git clone -q https://github.com/stacksjs/buddy.git "$RUNNER_TEMP/buddy"; cd "$RUNNER_TEMP/buddy"; git checkout -q f8f66c82dda0c1f844e4741acb8c7163e63f55d5; git log -1 --oneline; bun install --ignore-scripts --frozen-lockfile 2>&1 | tail -3) & c=$!
           wait $a; wait $b; wait $c; chmod +x "$RUNNER_TEMP/new/home"; echo "NEW=$RUNNER_TEMP/new/home" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/dmg"; hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/dmg" "$RUNNER_TEMP/buddy.dmg"; cp -R "$RUNNER_TEMP/dmg/Buddy.app" "$RUNNER_TEMP/Buddy.app"; hdiutil detach -quiet "$RUNNER_TEMP/dmg"
+          OLD=$(find "$RUNNER_TEMP/Buddy.app" -type f -name bun -perm +111 | head -1); echo "OLDBUN=$OLD" >> "$GITHUB_ENV"; "$OLD" --version; ls "$RUNNER_TEMP/Buddy.app/Contents/Resources" "$RUNNER_TEMP/Buddy.app/Contents/Resources/app"
           sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
-      - name: Stage Buddy
+      - name: Stage today's Buddy
         run: |
-          T=$PWD/t; cd "$RUNNER_TEMP/buddy"; git apply "$T/buddy-plans.patch"
-          M=node_modules/@stacksjs; rm -rf $M/stx/dist; cp -R "$RUNNER_TEMP/stx/packages/stx/dist" $M/stx/dist; cp "$RUNNER_TEMP/stx/packages/stx/package.json" $M/stx/package.json
-          mkdir "$RUNNER_TEMP/css"; curl -sSfL https://registry.npmjs.org/@stacksjs/ts-css/-/ts-css-0.3.36.tgz | tar xz -C "$RUNNER_TEMP/css"; rm -rf $M/ts-css/dist; cp -R "$RUNNER_TEMP/css/package/dist" $M/ts-css/dist; cp "$RUNNER_TEMP/css/package/package.json" $M/ts-css/package.json
-          ls $M/ts-css/package.json && grep '"version"' $M/ts-css/package.json $M/stx/package.json
-          sed -i '' "/rmSync(join(bundle, 'prepare-pages.js'))/d" scripts/stage-desktop-app.ts
-          export HARNESS_RUNTIME=bun BUDDY_RUNTIME=bun; mkdir -p "$RUNNER_TEMP/app/Resources" "$RUNNER_TEMP/many/Resources" "$RUNNER_TEMP/out"
-          bun --config=/dev/null scripts/stage-desktop-app.ts; cp -R storage/framework/desktop-app/* "$RUNNER_TEMP/app/Resources/"
-          sed -i '' "s/^const combined = await combinePackage.*/const combined = 0/" scripts/stage-desktop-app.ts
-          bun --config=/dev/null scripts/stage-desktop-app.ts; cp -R storage/framework/desktop-app/* "$RUNNER_TEMP/many/Resources/"
-          APP=$RUNNER_TEMP/app/Resources/app; echo "APP=$APP" >> "$GITHUB_ENV"
-          printf '#!/bin/sh\nexec sleep 600 > /dev/null 2>&1 < /dev/null\n' > "$RUNNER_TEMP/window"; chmod +x "$RUNNER_TEMP/window"
-      - name: Prepare the page on Home
+          cd "$RUNNER_TEMP/buddy"; sed -i '' "/rmSync(join(bundle, 'prepare-pages.js'))/d" scripts/stage-desktop-app.ts
+          export HARNESS_RUNTIME=bun BUDDY_RUNTIME=bun; mkdir -p "$RUNNER_TEMP/out"; bun --config=/dev/null scripts/stage-desktop-app.ts
+          A=$PWD/storage/framework/desktop-app/app; echo "NEWAPP=$A" >> "$GITHUB_ENV"; cp -R "$A/storage/pages" "$RUNNER_TEMP/pages-bun"
+          printf '#!/bin/sh\n[ "$1" = --version ] && { echo "craft version 0.0.1"; exit 0; }\nexec sleep 600 > /dev/null 2>&1 < /dev/null\n' > "$RUNNER_TEMP/window"; chmod +x "$RUNNER_TEMP/window"
+          cd "$A"; mkdir "$RUNNER_TEMP/prep"; export HOME=$RUNNER_TEMP/prep HOME_BE_TOOL=1 BUDDY_DATA_DIR=$RUNNER_TEMP/prep HARNESS_DATA_DIR=$RUNNER_TEMP/prep
+          time "$NEW" --config=/dev/null --no-env-file packages/server/bundle/prepare-pages.js "$RUNNER_TEMP/pages-home" 2>&1 | tail -5; ls "$RUNNER_TEMP"/pages-*/page-plans | wc -l
+      - name: Race
         run: |
-          cd "$APP"; mkdir -p $RUNNER_TEMP/prep; export HOME=$RUNNER_TEMP/prep HOME_BE_TOOL=1 BUDDY_DATA_DIR=$RUNNER_TEMP/prep HARNESS_DATA_DIR=$RUNNER_TEMP/prep
-          time "$NEW" --config=/dev/null --no-env-file packages/server/bundle/prepare-pages.js "$RUNNER_TEMP/pages-home" 2>&1 | tail -5
-          (cd "$RUNNER_TEMP/many/Resources/app"; mkdir "$RUNNER_TEMP/prep2"; HOME=$RUNNER_TEMP/prep2 BUDDY_DATA_DIR=$RUNNER_TEMP/prep2 HARNESS_DATA_DIR=$RUNNER_TEMP/prep2 "$NEW" --config=/dev/null --no-env-file packages/server/bundle/prepare-pages.js "$RUNNER_TEMP/pages-many" 2>&1 | tail -5)
-          cp -R storage/pages "$RUNNER_TEMP/pages-bun"; ls -la "$RUNNER_TEMP"/pages-*/page-plans; cp -R "$RUNNER_TEMP"/pages-* "$RUNNER_TEMP/out/"
-      - name: Time
-        if: matrix.part == 'time'
-        run: |
-          export HOME_BE_TOOL=1 TURNS=2 ALL=1
-          for n in 1 2; do
-            PAGES_FROM=$RUNNER_TEMP/pages-bun SAVE="$RUNNER_TEMP/out/bun$n" t/pages.sh bun$n 491$n cold "$(which bun)" --config=/dev/null --no-env-file
-            PAGES_FROM=$RUNNER_TEMP/pages-home SAVE="$RUNNER_TEMP/out/home$n" t/pages.sh home$n 492$n cold "$NEW" --config=/dev/null --no-env-file
-            APP=$RUNNER_TEMP/many/Resources/app PAGES_FROM=$RUNNER_TEMP/pages-many t/pages.sh many$n 493$n cold "$NEW" --config=/dev/null --no-env-file
-          done
-      - name: Profile
-        if: matrix.part == 'profile'
-        run: |
-          export HOME_BE_TOOL=1; T=$PWD/t; O=$RUNNER_TEMP/out
-          for from in 0 1; do
-            D=$RUNNER_TEMP/data-p$from; mkdir -p "$D/database" "$D/storage/framework/stx"; gunzip -c "$T/seed.sqlite.gz" > "$D/database/stacks.sqlite"; cp -R "$RUNNER_TEMP/pages-home/" "$D/storage/framework/stx/"
-            (cd "$APP"; BUDDY_DATA_DIR=$D HARNESS_DATA_DIR=$D BUDDY_PORT=494$from HARNESS_PORT=494$from MAIN=$PWD/packages/server/bundle/main.js OUT=$O/p$from.json IV=1000 FROM=$from HARNESS_DESKTOP_QUIET=1 CRAFT_BIN=$RUNNER_TEMP/window \
-              PAGES=/s/1450304136,/s/1433526517,/s/1416748898,/s/1534192231 perl -e 'alarm shift; exec @ARGV' 200 "$NEW" --config=/dev/null --no-env-file "$T/pmain.mjs" > "$O/p$from.log" 2>&1 || true)
-          done; grep -ah PAGE "$O"/*.log | cut -c1-120
+          export HOME_BE_TOOL=1 TURNS=1 ALL=1 BUDDY_DISABLE_GITHUB=1
+          run() {
+            case $1 in
+              old) APP=$RUNNER_TEMP/Buddy.app/Contents/Resources/app PAGES_FROM= t/pages.sh old$2 $3 $4 "$OLDBUN" --config=/dev/null --no-env-file ;;
+              bun) APP=$NEWAPP PAGES_FROM=$RUNNER_TEMP/pages-bun t/pages.sh bun$2 $3 $4 "$(which bun)" --config=/dev/null --no-env-file ;;
+              home) APP=$NEWAPP PAGES_FROM=$RUNNER_TEMP/pages-home t/pages.sh home$2 $3 $4 "$NEW" --config=/dev/null --no-env-file ;;
+            esac
+          }
+          p=4910; for n in 1 2 3; do for who in ${{ matrix.order }}; do p=$((p+1)); run $who $n $p cold; p=$((p+1)); run $who $n $p warm; done; done
       - if: always()
-        run: cp "$RUNNER_TEMP"/*-cold.log "$RUNNER_TEMP/out/" 2>/dev/null || true
+        run: cp "$RUNNER_TEMP"/*-cold.log "$RUNNER_TEMP"/*-warm.log "$RUNNER_TEMP/out/" 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: 'pages-${{ matrix.part }}', path: '${{ runner.temp }}/out', retention-days: 5 }
+        with: { name: 'race-${{ strategy.job-index }}', path: '${{ runner.temp }}/out', retention-days: 5 }
