@@ -70,6 +70,7 @@
   const tzPartsNative = globalThis.__home_app_tz_parts;
   const iconvDecodeNative = globalThis.__home_app_iconv_decode;
   const fsReadInto = globalThis.__home_app_fs_read_into;
+  const fsReadText = globalThis.__home_app_fs_read_text;
   const fsWriteFrom = globalThis.__home_app_fs_write_from;
   const fsOpendirCheck = globalThis.__home_app_fs_opendir_check;
   const fsStatfs = globalThis.__home_app_fs_statfs;
@@ -110,7 +111,7 @@
     '__home_app_fd_read_into', '__home_app_fd_write_from', '__home_app_fd_close',
     '__home_app_register_pipe_fd', '__home_app_unregister_pipe_fd', '__home_app_take_signals', '__home_app_set_signal_mask',
     '__home_app_tz_local_name', '__home_app_tz_parts', '__home_app_iconv_decode',
-    '__home_app_fs_read_into', '__home_app_fs_write_from', '__home_app_fs_opendir_check',
+    '__home_app_fs_read_into', '__home_app_fs_read_text', '__home_app_fs_write_from', '__home_app_fs_opendir_check',
     '__home_app_fs_statfs', '__home_app_fs_rmdir', '__home_app_fs_truncate',
     '__home_app_fs_symlink', '__home_app_fs_readlink', '__home_app_fs_link', '__home_app_fs_utimes',
     '__home_app_fs_fd_open', '__home_app_fs_fd_pread', '__home_app_fs_fd_pwrite',
@@ -923,16 +924,12 @@
   // -------------------------------------------------------------------------
 
   const rawStatSyncForZeroCopy = fs && typeof fs.statSync === 'function' ? fs.statSync.bind(fs) : null;
-  function readFileZeroCopy(filePath) {
-    let st;
+  function readFileZeroCopy(filePath, known) {
+    let st = known;
     try {
-      st = rawStatSyncForZeroCopy ? rawStatSyncForZeroCopy(filePath) : fs.statSync(filePath);
+      if (!st) st = rawStatSyncForZeroCopy ? rawStatSyncForZeroCopy(filePath) : fs.statSync(filePath);
     } catch (err) {
-      if (err && typeof err === 'object') {
-        err.syscall = err.code === 'EISDIR' ? 'read' : 'open';
-        if (!err.path) err.path = filePath;
-      }
-      throw err;
+      throw err && err.code ? makeReadError(err.code, filePath) : err;
     }
     if (st && typeof st.isDirectory === 'function' && st.isDirectory()) {
       throw makeErrnoError('EISDIR', 'read', filePath);
@@ -2329,7 +2326,11 @@
     if (fullAppMode) {
       const origReadFileSync = fs.readFileSync;
       const origWriteFileSync = fs.writeFileSync;
-      builtins._fastReadFileUtf8 = function fastReadFileUtf8(p) { return readFileZeroCopy(String(p)).toString('utf8'); };
+      builtins._fastReadFileUtf8 = function fastReadFileUtf8(p) {
+        const file = String(p);
+        const text = fsReadText(file);
+        return typeof text === 'string' ? text : readFileZeroCopy(file).toString('utf8');
+      };
       fs.readFileSync = function readFileSync(targetPath, opts) {
         if (typeof targetPath === 'number') {
           const st = fs.fstatSync(targetPath);
@@ -2346,14 +2347,19 @@
         }
         const p = String(targetPath);
         const enc = typeof opts === 'string' ? opts : (opts && opts.encoding);
+        if (enc === 'utf8' || enc === 'utf-8') {
+          const text = fsReadText(p);
+          if (typeof text === 'string') return text;
+        }
         try {
           const st = rawStatSyncForZeroCopy ? rawStatSyncForZeroCopy(p) : fs.statSync(p);
           if (st.isFile()) {
-            const buf = readFileZeroCopy(p);
+            const buf = readFileZeroCopy(p, st);
             return enc ? buf.toString(enc) : buf;
           }
+          if (st.isDirectory()) throw makeErrnoError('EISDIR', 'read', p);
         } catch (err) {
-          if (err && err.code) throw err;
+          if (err && err.code) throw err.syscall === 'stat' ? makeReadError(err.code, p) : err;
         }
         return origReadFileSync(targetPath, opts);
       };

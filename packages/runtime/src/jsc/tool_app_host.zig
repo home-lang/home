@@ -23,6 +23,7 @@ const api = @import("extern_fns.zig");
 const types = @import("opaques.zig");
 const callback = @import("callback.zig");
 const evaluate = @import("evaluate.zig");
+const buffer_native = @import("tool_buffer_native.zig");
 const timers_mod = @import("tool_timers.zig");
 const tool_sockets = @import("tool_sockets.zig");
 const tls_serve = @import("tool_tls_serve.zig");
@@ -1584,6 +1585,7 @@ pub const Host = struct {
 
         // Zero-copy filesystem & OS primitives
         callback.registerCallback(self.ctx, global, "__home_app_fs_read_into", fsReadIntoNative);
+        callback.registerCallback(self.ctx, global, "__home_app_fs_read_text", fsReadTextNative);
         callback.registerCallback(self.ctx, global, "__home_app_fs_write_from", fsWriteFromNative);
         callback.registerCallback(self.ctx, global, "__home_app_fs_opendir_check", fsOpendirCheckNative);
         callback.registerCallback(self.ctx, global, "__home_app_fs_statfs", fsStatfsNative);
@@ -4018,6 +4020,54 @@ fn fsReadIntoNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         total += @intCast(n);
     }
     return api.JSValueMakeNumber(cx, @floatFromInt(total));
+}
+
+/// The size of a regular file. Null for anything else, and for a file
+/// that says it is empty: those in /proc do, and still have text to read.
+fn regularFileSize(path: [*:0]const u8) ?usize {
+    if (comptime builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        if (c.statx(c.AT.FDCWD, path, 0, .{ .TYPE = true, .SIZE = true }, &stx) != 0) return null;
+        if ((stx.mode & c.S.IFMT) != c.S.IFREG or stx.size == 0) return null;
+        return std.math.cast(usize, stx.size);
+    }
+    var st: c.Stat = undefined;
+    if (c.fstatat(c.AT.FDCWD, path, &st, 0) != 0) return null;
+    if ((st.mode & c.S.IFMT) != c.S.IFREG or st.size <= 0) return null;
+    return std.math.cast(usize, st.size);
+}
+
+/// A regular file's text, read in one call. Null when the caller has to read
+/// it step by step: to say what went wrong, or because it is not plain UTF-8.
+fn fsReadTextNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    return readText(cx, if (argc < 1) null else argv[0]) orelse api.JSValueMakeNull(cx);
+}
+
+fn readText(cx: *JSContextRef, path: ?*JSValue) ?*JSValue {
+    const allocator = std.heap.smp_allocator;
+    const path_z = valueToUtf8Z(allocator, cx, path) orelse return null;
+    defer allocator.free(path_z);
+    // Opening would stop at the NUL, which may name another file.
+    if (std.mem.findScalar(u8, path_z, 0) != null) return null;
+
+    // Before opening it: a pipe's writer would see its reader come and go.
+    const size = regularFileSize(path_z.ptr) orelse return null;
+    const fd = c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c_uint, 0));
+    if (fd < 0) return null;
+    defer _ = c.close(fd);
+
+    const text = allocator.allocSentinel(u8, size, 0) catch return null;
+    defer allocator.free(text);
+    var total: usize = 0;
+    while (total < size) {
+        const n = c.read(fd, text.ptr + total, size - total);
+        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        // Cut short while it was read.
+        if (n <= 0) return null;
+        total += @intCast(n);
+    }
+    return buffer_native.stringFromUtf8(cx, text);
 }
 
 fn fsWriteFromNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {

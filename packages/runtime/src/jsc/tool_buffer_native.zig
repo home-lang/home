@@ -193,6 +193,16 @@ fn makeJsStringChars(ctx: *types.JSContextRef, chars: []const u16) ?*types.JSVal
     return api.JSValueMakeString(ctx, s);
 }
 
+/// Well-formed UTF-8 as a JavaScript string. The engine keeps text as UTF-8, so
+/// it is handed over as it is. Null when the text has to be decoded instead: it
+/// is malformed, or holds a NUL, which would end it early.
+pub fn stringFromUtf8(ctx: *types.JSContextRef, text: [:0]const u8) ?*types.JSValue {
+    if (std.mem.findScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) return null;
+    const string = api.JSStringCreateWithUTF8CString(text.ptr) orelse return null;
+    defer api.JSStringRelease(string);
+    return api.JSValueMakeString(ctx, string);
+}
+
 fn bufToStr(
     ctx: ?*types.JSContextRef,
     _: ?*types.JSObject,
@@ -309,6 +319,10 @@ fn bufToStr(
             return makeJsStringChars(c, out);
         },
         ENC_UTF8 => {
+            if (allocator.dupeSentinel(u8, src, 0)) |text| {
+                defer allocator.free(text);
+                if (stringFromUtf8(c, text)) |string| return string;
+            } else |_| {}
             const out = allocator.alloc(u16, src.len) catch return api.JSValueMakeNull(c);
             defer allocator.free(out);
             var out_i: usize = 0;
