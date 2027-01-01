@@ -9856,6 +9856,7 @@ pub const Program = struct {
         try self.appendRootDirDiagnostics(options);
         try self.appendProgramGlobalDeclareVarDiagnostics(options, globals);
         try self.appendProgramGlobalInterfaceMemberDiagnostics(options);
+        try self.appendMergedIndexConflictDiagnostics(options);
         try self.appendMergedAmbientModuleExportDiagnostics(options);
         try self.appendAmbientClassNamespaceCollisionDiagnostics(options);
         try self.appendMergedAmbientEnumMemberDuplicateDiagnostics(options);
@@ -10143,6 +10144,114 @@ pub const Program = struct {
             }
             try gop.value_ptr.append(self.gpa, i);
         }
+    }
+
+    /// An index signature applies to the members of every declaration of its
+    /// interface, and each member is reported where it is written.
+    fn appendMergedIndexConflictDiagnostics(self: *Program, options: ts_driver.CompileOptions) ProgramError!void {
+        if (options.no_check) return;
+        for (self.files.items) |file| {
+            if (!file.present or file.redirect_target != null) continue;
+            const compilation = file.compilation orelse continue;
+            for (compilation.merged_index_conflicts.items) |conflict| {
+                const interface_name = compilation.interner.get(conflict.interface_name);
+                const member_name = compilation.interner.get(conflict.member_name);
+                var declared = false;
+                for (self.files.items) |owner| {
+                    if (owner == file or !owner.present or owner.redirect_target != null) continue;
+                    const source = owner.compilation orelse continue;
+                    const member = globalInterfaceMember(source, interface_name, member_name) orelse continue;
+                    declared = true;
+                    if (self.skipDeclarationDiagnostics(owner, options)) break;
+                    const type_text = try interfaceMemberTypeText(self.gpa, source, owner.source, member);
+                    defer self.gpa.free(type_text);
+                    const message = if (type_text.len == 0 or compilation.interner.get(conflict.index_type).len == 0)
+                        try self.gpa.dupe(u8, compilation.interner.get(conflict.message))
+                    else
+                        try std.fmt.allocPrint(self.gpa, "Property '{s}' of type '{s}' is not assignable to '{s}' index type '{s}'.", .{
+                            member_name, type_text, @tagName(conflict.kind), compilation.interner.get(conflict.index_type),
+                        });
+                    try self.appendIndexConflict(source, source.hir.spanOf(member).start, member_name.len, message);
+                    break;
+                }
+                if (declared or self.skipDeclarationDiagnostics(file, options)) continue;
+                try self.appendIndexConflict(compilation, conflict.pos, 0, try self.gpa.dupe(u8, compilation.interner.get(conflict.message)));
+            }
+        }
+    }
+
+    /// Takes ownership of `message`.
+    fn appendIndexConflict(self: *Program, c: *ts_driver.Compilation, pos: u32, span_len: usize, message: []const u8) ProgramError!void {
+        errdefer self.gpa.free(message);
+        try c.diagnostics.append(self.gpa, .{
+            .phase = .bind,
+            .pos = pos,
+            .line = 0,
+            .span_len = @intCast(span_len),
+            .code = 2411,
+            .message = message,
+        });
+        c.has_errors = true;
+    }
+
+    /// The first member of this name that the file adds to the global interface.
+    fn globalInterfaceMember(c: *const ts_driver.Compilation, interface_name: []const u8, member_name: []const u8) ?hir_mod_ns.NodeId {
+        if (c.root == hir_mod_ns.none_node_id or c.hir.kindOf(c.root) != .block_stmt) return null;
+        const root = hir_mod_ns.blockStmts(&c.hir, c.root);
+        if (!boundSourceIsExternalModule(c)) {
+            if (interfaceMemberInStatements(c, root, interface_name, member_name)) |member| return member;
+        }
+        for (root) |statement| {
+            if (c.hir.kindOf(statement) != .module_decl and c.hir.kindOf(statement) != .namespace_decl) continue;
+            const namespace = hir_mod_ns.namespaceOf(&c.hir, statement);
+            if (namespace.is_string_named or c.hir.kindOf(namespace.name) != .identifier or
+                c.hir.spanOf(statement).start != c.hir.spanOf(namespace.name).start or
+                !std.mem.eql(u8, c.interner.get(hir_mod_ns.identifierOf(&c.hir, namespace.name).name), "global")) continue;
+            if (interfaceMemberInStatements(c, hir_mod_ns.namespaceBody(&c.hir, statement), interface_name, member_name)) |member| return member;
+        }
+        return null;
+    }
+
+    fn interfaceMemberInStatements(c: *const ts_driver.Compilation, statements: []const hir_mod_ns.NodeId, interface_name: []const u8, member_name: []const u8) ?hir_mod_ns.NodeId {
+        for (statements) |statement| {
+            if (c.hir.kindOf(statement) != .interface_decl) continue;
+            const name = hir_mod_ns.interfaceOf(&c.hir, statement).name;
+            if (name == hir_mod_ns.none_node_id or c.hir.kindOf(name) != .identifier or
+                !std.mem.eql(u8, c.interner.get(hir_mod_ns.identifierOf(&c.hir, name).name), interface_name)) continue;
+            for (hir_mod_ns.interfaceMembers(&c.hir, statement)) |member_node| {
+                if (c.hir.kindOf(member_node) != .interface_member) continue;
+                const member = hir_mod_ns.interfaceMemberOf(&c.hir, member_node);
+                if (member.name != 0 and std.mem.eql(u8, c.interner.get(member.name), member_name)) return member_node;
+            }
+        }
+        return null;
+    }
+
+    /// The member's type as written: `(v: PropertyKey) => boolean` for a
+    /// method. Empty when the declaration has no written type.
+    fn interfaceMemberTypeText(gpa: std.mem.Allocator, c: *const ts_driver.Compilation, source: []const u8, member_node: hir_mod_ns.NodeId) ProgramError![]u8 {
+        const member = hir_mod_ns.interfaceMemberOf(&c.hir, member_node);
+        const type_node = member.type_node;
+        if (type_node == hir_mod_ns.none_node_id) return try gpa.alloc(u8, 0);
+        if (!member.is_method or c.hir.kindOf(type_node) != .fn_type) return try gpa.dupe(u8, nodeText(c, source, type_node));
+        const signature = hir_mod_ns.fnTypeOf(&c.hir, type_node);
+        if (signature.type_params_len != 0 or signature.return_type == hir_mod_ns.none_node_id) return try gpa.alloc(u8, 0);
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        defer text.deinit(gpa);
+        try text.append(gpa, '(');
+        for (c.hir.childSlice(signature.params_start, signature.params_len), 0..) |parameter, i| {
+            if (i != 0) try text.appendSlice(gpa, ", ");
+            try text.appendSlice(gpa, nodeText(c, source, parameter));
+        }
+        try text.appendSlice(gpa, ") => ");
+        try text.appendSlice(gpa, nodeText(c, source, signature.return_type));
+        return try text.toOwnedSlice(gpa);
+    }
+
+    fn nodeText(c: *const ts_driver.Compilation, source: []const u8, node: hir_mod_ns.NodeId) []const u8 {
+        const span = c.hir.spanOf(node);
+        if (span.end > source.len or span.start >= span.end) return "";
+        return std.mem.trim(u8, source[span.start..span.end], " \t\r\n");
     }
 
     fn appendProgramGlobalInterfaceMemberDiagnostic(
@@ -34983,5 +35092,92 @@ test "Program: import types in JSDoc comments load their module and type callbac
             "a.js(3,35): TS2339",
             "a.js(5,19): TS2339",
         },
+    );
+}
+
+test "Program: an index signature checks the members of the interface's other files" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\interface Shared { name: string; run(): void }
+            \\interface Plain { name: string }
+            },
+            .{ .path = "/proj/b.ts", .source =
+            \\interface Shared { [key: string]: number }
+            \\interface Plain { other: number }
+            },
+        },
+        &.{
+            "a.ts(1,20): TS2411",
+            "a.ts(1,34): TS2411",
+        },
+    );
+}
+
+/// Every diagnostic as `file(line): TScode: message`, library files included.
+fn expectSplitLibraryDiagnostics(symbol_library: []const u8, entry_source: []const u8, expected: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+        \\{"compilerOptions":{"lib":["ES5","ES2015.Symbol","ES2015.Iterable"],"strict":true,"noEmit":true,"types":[]}}
+    );
+    cfg.file_path = "/proj/tsconfig.json";
+    var fs = ts_resolver.VirtualFs.init(T.allocator);
+    defer fs.deinit();
+    try fs.addFile("/libs/lib.es5.d.ts",
+        \\/// <reference lib="decorators.legacy" />
+        \\interface Object { toString(): string; valueOf(): Object; is(v: Object): boolean }
+        \\interface Function { length: number } interface CallableFunction extends Function {} interface NewableFunction extends Function {}
+        \\interface Array<T> { length: number; [n: number]: T } interface String { length: number } interface Number { toFixed(): string }
+        \\interface Boolean { valueOf(): boolean } interface RegExp { source: string } interface IArguments { length: number }
+        \\interface TypedPropertyDescriptor<T> { value?: T }
+        \\interface ArrayBuffer { readonly byteLength: number; slice(begin?: number, end?: number): ArrayBuffer }
+        \\interface ArrayBufferTypes { ArrayBuffer: ArrayBuffer }
+        \\type ArrayBufferLike = ArrayBufferTypes[keyof ArrayBufferTypes];
+        \\interface Bytes<T extends ArrayBufferLike = ArrayBufferLike> { readonly buffer: T }
+        \\
+    );
+    try fs.addFile("/libs/lib.decorators.legacy.d.ts",
+        \\declare type ClassDecorator = <F extends Function>(target: F) => F | void;
+        \\declare type MethodDecorator = <T>(target: Object, key: string, descriptor: TypedPropertyDescriptor<T>) => TypedPropertyDescriptor<T> | void;
+        \\
+    );
+    try fs.addFile("/libs/lib.es2015.symbol.d.ts", symbol_library);
+    try fs.addFile("/libs/lib.es2015.iterable.d.ts",
+        \\/// <reference lib="es2015.symbol" />
+        \\interface BytesConstructor { from(text: string): Bytes<ArrayBuffer>; wrong(text: string): Bytes<Number> }
+        \\
+    );
+    var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/proj/a.ts", entry_source);
+    _ = try program.loadImportClosure(.{ .pub_tsconfig = &cfg, .strict = true, .no_emit = true, .default_library_path = "/libs" });
+    var actual: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (program.files.items) |file| {
+        const c = file.compilation orelse continue;
+        for (c.diagnostics.items) |diagnostic| try actual.append(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "{s}({d}): TS{d}: {s}", .{
+            std.fs.path.basename(file.path), std.mem.count(u8, file.source[0..diagnostic.pos], "\n") + 1, diagnostic.code, diagnostic.message,
+        }));
+    }
+    std.mem.sort([]const u8, actual.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    try T.expectEqualStrings(expected, try std.mem.join(arena.allocator(), "\n", actual.items));
+}
+
+test "Program: an index signature in another file is named in its conflicts" {
+    try expectSplitLibraryDiagnostics(
+        \\interface Symbol { toString(): string }
+        \\
+    , "interface Boolean { [key: string]: Number }\ninterface Object { [key: string]: Object }",
+        \\lib.es2015.iterable.d.ts(2): TS2344: Type 'Number' does not satisfy the constraint 'ArrayBufferLike'.
+        \\lib.es5.d.ts(2): TS2411: Property 'is' of type '(v: Object) => boolean' is not assignable to 'string' index type 'Object'.
+        \\lib.es5.d.ts(2): TS2411: Property 'toString' of type '() => string' is not assignable to 'string' index type 'Object'.
+        \\lib.es5.d.ts(2): TS2411: Property 'valueOf' of type '() => Object' is not assignable to 'string' index type 'Object'.
+        \\lib.es5.d.ts(5): TS2411: Property 'valueOf' of type '() => boolean' is not assignable to 'string' index type 'Number'.
     );
 }

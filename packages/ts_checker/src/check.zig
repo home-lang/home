@@ -137,6 +137,19 @@ pub const RelatedInfo = struct {
     message: []const u8,
 };
 
+/// An index signature here that rejects a member the same global interface
+/// declares in another file. The program reports it at that declaration.
+pub const MergedIndexConflict = struct {
+    pub const Kind = enum { string, number };
+    interface_name: hir_mod.StringId,
+    member_name: hir_mod.StringId,
+    index_type: hir_mod.StringId,
+    kind: Kind,
+    /// The index signature, for a member that no other file declares.
+    pos: u32,
+    message: hir_mod.StringId,
+};
+
 pub const Diagnostic = struct {
     node: NodeId,
     /// Function whose return relation produced this report. An assignment
@@ -6282,6 +6295,7 @@ pub const Checker = struct {
     empty_apparent_object_type: TypeId = types.Primitive.none,
     cached_html_element_type: TypeId = types.Primitive.none,
     diagnostics: std.ArrayListUnmanaged(Diagnostic),
+    merged_index_conflicts: std.ArrayListUnmanaged(MergedIndexConflict) = .empty,
     diag_arena: std.heap.ArenaAllocator,
     /// Source bytes used for directive scanning (`// @ts-ignore` /
     /// `// @ts-expect-error`). Optional ÃÂ¢ÃÂÃÂ when null, no directive
@@ -8322,6 +8336,7 @@ pub const Checker = struct {
         self.unmodeled_any_sites.deinit(self.gpa);
         self.lib_cache.deinit(self.gpa);
         self.diagnostics.deinit(self.gpa);
+        self.merged_index_conflicts.deinit(self.gpa);
         self.virtual_section_start_cache.deinit(self.gpa);
         self.virtual_section_index.deinit(self.gpa);
         self.umd_export_lookup_cache.deinit(self.gpa);
@@ -81248,6 +81263,7 @@ pub const Checker = struct {
             const prop_str = self.classOrInterfaceMemberDisplayName(display_owner, m.name);
             const index_decl = self.mergedInterfaceIndexSignatureNode(node, index_kind);
             const msg = try self.formatPropertyNotAssignableToIndexType(prop_str, m.type, index_t, index_kind, m.decl_node, index_decl);
+            if (inherited and try self.recordMergedIndexConflict(node, m.name, index_t, if (numeric_only) .number else .string, final_anchor, msg)) continue;
             if (self.diagnosticExistsWithMessage(final_anchor, TsCodes.property_not_assignable_to_index_type, msg)) {
                 if (numeric_only) try reported_names.put(self.gpa, numeric_key, {});
                 continue;
@@ -81260,6 +81276,41 @@ pub const Checker = struct {
             });
             if (numeric_only) try reported_names.put(self.gpa, numeric_key, {});
         }
+    }
+
+    /// Whether another file's declaration of this global interface may own the
+    /// member. tsgo reports the member there, whatever the order of the files.
+    fn recordMergedIndexConflict(
+        self: *Checker,
+        node: NodeId,
+        member_name: hir_mod.StringId,
+        index_t: TypeId,
+        kind: MergedIndexConflict.Kind,
+        index_node: NodeId,
+        message: []const u8,
+    ) CheckError!bool {
+        if (self.hir.kindOf(node) != .interface_decl) return false;
+        const name_node = hir_mod.interfaceOf(self.hir, node).name;
+        if (name_node == hir_mod.none_node_id or self.hir.kindOf(name_node) != .identifier) return false;
+        const is_global = (self.declarationIsRootStatement(node) and !self.rootHasTopLevelExternalModuleMarker(node)) or
+            self.namespaceIsDeclareGlobalAugmentation(self.declarationContainer(node));
+        if (!is_global) return false;
+        const interface_name = hir_mod.identifierOf(self.hir, name_node).name;
+        const program_t = self.programGlobalType(interface_name) orelse return false;
+        if (self.interner.objectMember(program_t, member_name) == null) return false;
+        for (self.merged_index_conflicts.items) |known| {
+            if (known.interface_name == interface_name and known.member_name == member_name and known.kind == kind) return true;
+        }
+        const index_name = (try self.indexTypeDiagnosticText(index_t, index_node)) orelse "";
+        try self.merged_index_conflicts.append(self.gpa, .{
+            .interface_name = interface_name,
+            .member_name = member_name,
+            .index_type = self.string_interner.intern(index_name) catch return error.OutOfMemory,
+            .kind = kind,
+            .pos = self.hir.spanOf(index_node).start,
+            .message = self.string_interner.intern(message) catch return error.OutOfMemory,
+        });
+        return true;
     }
 
     fn mergedInterfaceHasPriorEquivalentNumericMember(

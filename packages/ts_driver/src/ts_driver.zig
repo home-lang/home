@@ -300,6 +300,8 @@ pub const Compilation = struct {
     js: []u8,
     /// All diagnostics from every phase, in source order.
     diagnostics: std.ArrayListUnmanaged(Diagnostic),
+    /// Conflicts with other files that the program reports where they belong.
+    merged_index_conflicts: std.ArrayListUnmanaged(ts_checker.check.MergedIndexConflict) = .empty,
     /// Triple-slash reference directives in this file, in source order.
     /// Populated during `compileSource`.
     references: std.ArrayListUnmanaged(ReferenceDirective),
@@ -314,6 +316,7 @@ pub const Compilation = struct {
             freeDiagnosticRelated(self.gpa, d.related);
         }
         self.diagnostics.deinit(self.gpa);
+        self.merged_index_conflicts.deinit(self.gpa);
         for (self.references.items) |r| self.gpa.free(r.name);
         self.references.deinit(self.gpa);
         self.jsx_comma_recovery_spans.deinit(self.gpa);
@@ -3386,6 +3389,7 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
             }, {});
         }
     }
+    if (!options.no_check) try c.merged_index_conflicts.appendSlice(gpa, checker.merged_index_conflicts.items);
     const suppress_declaration_semantic_diagnostics = options.skip_lib_check and c.is_declaration_file;
     checker_diagnostics: for (checker.diagnostics.items) |d| {
         // `skipLibCheck` skips semantic diagnostics originating in `.d.ts`
