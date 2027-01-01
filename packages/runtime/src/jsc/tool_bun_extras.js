@@ -547,79 +547,110 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     bunApi[clsName] = HashClass;
   }
 
-  // Bun.JSONC (JSON with // and /* */ comments and trailing commas)
+  // Bun.JSONC (single-pass O(N) JSON with // and /* */ comments, trailing commas, and depth guard)
   bunApi.JSONC = {
     parse(text) {
       if (typeof text !== 'string') {
         throw new TypeError('Bun.JSONC.parse requires a string argument');
       }
       const len = text.length;
-      let out = '';
+      const parts = [];
+      let segStart = 0;
       let i = 0;
-      let inString = false;
+      let depth = 0;
+      const MAX_JSONC_DEPTH = 1024;
       while (i < len) {
-        const ch = text[i];
-        if (inString) {
-          out += ch;
-          if (ch === '\\') {
-            if (i + 1 < len) { out += text[i + 1]; i += 2; continue; }
-          } else if (ch === '"') {
-            inString = false;
+        const c = text.charCodeAt(i);
+        if (c === 34) { // '"'
+          i++;
+          while (i < len) {
+            const sc = text.charCodeAt(i);
+            if (sc === 92) { i += 2; continue; } // '\\'
+            if (sc === 34) { i++; break; }
+            i++;
           }
-          i++;
           continue;
         }
-        if (ch === '"') {
-          inString = true;
-          out += ch;
-          i++;
-          continue;
-        }
-        if (ch === '/' && i + 1 < len) {
-          const next = text[i + 1];
-          if (next === '/') {
+        if (c === 47 && i + 1 < len) { // '/'
+          const next = text.charCodeAt(i + 1);
+          if (next === 47) { // '//'
+            if (i > segStart) parts.push(text.slice(segStart, i));
             i += 2;
-            while (i < len && text[i] !== '\n' && text[i] !== '\r') i++;
+            while (i < len) {
+              const cc = text.charCodeAt(i);
+              if (cc === 10 || cc === 13) break;
+              i++;
+            }
+            segStart = i;
             continue;
           }
-          if (next === '*') {
+          if (next === 42) { // '/*'
+            if (i > segStart) parts.push(text.slice(segStart, i));
             i += 2;
             let closed = false;
             while (i + 1 < len) {
-              if (text[i] === '*' && text[i + 1] === '/') {
+              if (text.charCodeAt(i) === 42 && text.charCodeAt(i + 1) === 47) {
                 i += 2;
                 closed = true;
                 break;
               }
-              if (text[i] === '\n' || text[i] === '\r') out += text[i];
               i++;
             }
             if (!closed) throw new SyntaxError('JSONC Parse error: Unterminated block comment');
+            parts.push(' ');
+            segStart = i;
             continue;
           }
         }
-        out += ch;
-        i++;
-      }
-      // Strip trailing commas before } or ] outside strings
-      let cleaned = '';
-      inString = false;
-      for (let j = 0; j < out.length; j++) {
-        const ch = out[j];
-        if (inString) {
-          cleaned += ch;
-          if (ch === '\\' && j + 1 < out.length) { cleaned += out[j + 1]; j++; continue; }
-          if (ch === '"') inString = false;
+        if (c === 123 || c === 91) { // '{' or '['
+          depth++;
+          if (depth > MAX_JSONC_DEPTH) {
+            throw new RangeError('JSONC Parse error: Maximum nesting depth exceeded');
+          }
+          i++;
           continue;
         }
-        if (ch === '"') { inString = true; cleaned += ch; continue; }
-        if (ch === ',') {
-          let k = j + 1;
-          while (k < out.length && (out[k] === ' ' || out[k] === '\t' || out[k] === '\n' || out[k] === '\r')) k++;
-          if (k < out.length && (out[k] === '}' || out[k] === ']')) continue;
+        if (c === 125 || c === 93) { // '}' or ']'
+          if (depth > 0) depth--;
+          i++;
+          continue;
         }
-        cleaned += ch;
+        if (c === 44) { // ',' - look ahead past whitespace & comments for '}' or ']'
+          let k = i + 1;
+          while (k < len) {
+            const kc = text.charCodeAt(k);
+            if (kc === 32 || kc === 9 || kc === 10 || kc === 13) { k++; continue; }
+            if (kc === 47 && k + 1 < len) {
+              const kn = text.charCodeAt(k + 1);
+              if (kn === 47) {
+                k += 2;
+                while (k < len && text.charCodeAt(k) !== 10 && text.charCodeAt(k) !== 13) k++;
+                continue;
+              }
+              if (kn === 42) {
+                k += 2;
+                let closed = false;
+                while (k + 1 < len) {
+                  if (text.charCodeAt(k) === 42 && text.charCodeAt(k + 1) === 47) { k += 2; closed = true; break; }
+                  k++;
+                }
+                if (!closed) throw new SyntaxError('JSONC Parse error: Unterminated block comment');
+                continue;
+              }
+            }
+            break;
+          }
+          if (k < len && (text.charCodeAt(k) === 125 || text.charCodeAt(k) === 93)) {
+            if (i > segStart) parts.push(text.slice(segStart, i));
+            i++;
+            segStart = i;
+            continue;
+          }
+        }
+        i++;
       }
+      if (segStart < len) parts.push(text.slice(segStart));
+      const cleaned = parts.length === 1 ? parts[0] : parts.join('');
       return JSON.parse(cleaned);
     },
   };
@@ -1232,31 +1263,418 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     },
   };
 
-  // Bun.JSONL
+  // Bun.JSONL (streaming & full JSON Lines parser supporting strings & Uint8Arrays with zero-copy byte scanning)
+  const MAX_JSONL_DEPTH = 1024;
+  function jsonlCodeAt(src, isBytes, i) {
+    return isBytes ? src[i] : src.charCodeAt(i);
+  }
+  function jsonlIsWs(c) {
+    return c === 32 || c === 9 || c === 10 || c === 13;
+  }
+  function jsonlIsHex(c) {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+  }
+  // Iterative JSON value boundary scanner: returns { status: 'ok'|'incomplete'|'error', end }
+  function jsonlScanValue(src, isBytes, pos, end) {
+    // Container stack entries: 1 = object expecting key or '}', 2 = object expecting ':', 3 = object expecting value, 4 = object expecting ',' or '}', 5 = array expecting value or ']', 6 = array expecting ',' or ']'
+    const stack = [];
+    let i = pos;
+    const scanString = () => {
+      i++; // skip opening '"'
+      while (i < end) {
+        const c = jsonlCodeAt(src, isBytes, i);
+        if (c === 34) { i++; return 0; } // ok
+        if (c < 32) return 2; // unescaped control char -> error
+        if (c === 92) { // '\\'
+          i++;
+          if (i >= end) return 1; // incomplete
+          const esc = jsonlCodeAt(src, isBytes, i);
+          if (esc === 34 || esc === 92 || esc === 47 || esc === 98 || esc === 102 || esc === 110 || esc === 114 || esc === 116) {
+            i++;
+            continue;
+          }
+          if (esc === 117) { // 'u'
+            if (i + 4 >= end) return 1;
+            if (!jsonlIsHex(jsonlCodeAt(src, isBytes, i + 1)) ||
+                !jsonlIsHex(jsonlCodeAt(src, isBytes, i + 2)) ||
+                !jsonlIsHex(jsonlCodeAt(src, isBytes, i + 3)) ||
+                !jsonlIsHex(jsonlCodeAt(src, isBytes, i + 4))) {
+              return 2;
+            }
+            i += 5;
+            continue;
+          }
+          return 2;
+        }
+        i++;
+      }
+      return 1; // incomplete
+    };
+
+    const scanKeyword = (kw) => {
+      const klen = kw.length;
+      for (let k = 0; k < klen; k++) {
+        if (i + k >= end) return 1; // incomplete prefix
+        if (jsonlCodeAt(src, isBytes, i + k) !== kw.charCodeAt(k)) return 2;
+      }
+      i += klen;
+      return 0;
+    };
+
+    const scanNumber = (inContainer) => {
+      if (jsonlCodeAt(src, isBytes, i) === 45) { // '-'
+        i++;
+        if (i >= end) return 1;
+      }
+      const d0 = jsonlCodeAt(src, isBytes, i);
+      if (d0 === 48) { // '0'
+        i++;
+      } else if (d0 >= 49 && d0 <= 57) { // '1'..'9'
+        i++;
+        while (i < end) {
+          const d = jsonlCodeAt(src, isBytes, i);
+          if (d >= 48 && d <= 57) i++;
+          else break;
+        }
+      } else {
+        return 2;
+      }
+      if (i < end && jsonlCodeAt(src, isBytes, i) === 46) { // '.'
+        i++;
+        if (i >= end) return 1;
+        const fd = jsonlCodeAt(src, isBytes, i);
+        if (fd < 48 || fd > 57) return 2;
+        i++;
+        while (i < end) {
+          const d = jsonlCodeAt(src, isBytes, i);
+          if (d >= 48 && d <= 57) i++;
+          else break;
+        }
+      }
+      if (i < end) {
+        const ec = jsonlCodeAt(src, isBytes, i);
+        if (ec === 101 || ec === 69) { // 'e' or 'E'
+          const preExp = i;
+          i++;
+          if (i < end && (jsonlCodeAt(src, isBytes, i) === 43 || jsonlCodeAt(src, isBytes, i) === 45)) {
+            i++;
+          }
+          if (i >= end) {
+            if (inContainer) return 1;
+            i = preExp;
+            return 0;
+          }
+          const ed = jsonlCodeAt(src, isBytes, i);
+          if (ed < 48 || ed > 57) {
+            if (inContainer) return 2;
+            i = preExp;
+            return 0;
+          }
+          i++;
+          while (i < end) {
+            const d = jsonlCodeAt(src, isBytes, i);
+            if (d >= 48 && d <= 57) i++;
+            else break;
+          }
+        }
+      }
+      return 0;
+    };
+
+    let mode = 0; // 0 = expecting value
+    while (true) {
+      while (i < end && jsonlIsWs(jsonlCodeAt(src, isBytes, i))) i++;
+      if (i >= end) return { status: 'incomplete', end: i };
+
+      if (mode === 0) {
+        const c = jsonlCodeAt(src, isBytes, i);
+        if (c === 123) { // '{'
+          if (stack.length >= MAX_JSONL_DEPTH) return { status: 'error', end: i };
+          stack.push(1);
+          i++;
+          mode = 1;
+          continue;
+        }
+        if (c === 91) { // '['
+          if (stack.length >= MAX_JSONL_DEPTH) return { status: 'error', end: i };
+          stack.push(5);
+          i++;
+          mode = 5;
+          continue;
+        }
+        let rc;
+        if (c === 34) rc = scanString();
+        else if (c === 116) rc = scanKeyword('true');
+        else if (c === 102) rc = scanKeyword('false');
+        else if (c === 110) rc = scanKeyword('null');
+        else if (c === 45 || (c >= 48 && c <= 57)) rc = scanNumber(stack.length > 0);
+        else return { status: 'error', end: i };
+
+        if (rc === 1) return { status: 'incomplete', end: i };
+        if (rc === 2) return { status: 'error', end: i };
+
+        if (stack.length === 0) return { status: 'ok', end: i };
+        const top = stack[stack.length - 1];
+        mode = top === 3 ? 4 : 6;
+        continue;
+      }
+
+      if (mode === 1) { // object expecting key or '}'
+        const c = jsonlCodeAt(src, isBytes, i);
+        if (c === 125) {
+          i++;
+          stack.pop();
+          if (stack.length === 0) return { status: 'ok', end: i };
+          mode = stack[stack.length - 1] === 3 ? 4 : 6;
+          continue;
+        }
+        if (c !== 34) return { status: 'error', end: i };
+        const rc = scanString();
+        if (rc === 1) return { status: 'incomplete', end: i };
+        if (rc === 2) return { status: 'error', end: i };
+        stack[stack.length - 1] = 2;
+        mode = 2;
+        continue;
+      }
+
+      if (mode === 2) { // object expecting ':'
+        if (jsonlCodeAt(src, isBytes, i) !== 58) return { status: 'error', end: i };
+        i++;
+        stack[stack.length - 1] = 3;
+        mode = 0;
+        continue;
+      }
+
+      if (mode === 4) { // object expecting ',' or '}'
+        const c = jsonlCodeAt(src, isBytes, i);
+        if (c === 125) {
+          i++;
+          stack.pop();
+          if (stack.length === 0) return { status: 'ok', end: i };
+          mode = stack[stack.length - 1] === 3 ? 4 : 6;
+          continue;
+        }
+        if (c !== 44) return { status: 'error', end: i };
+        i++;
+        while (i < end && jsonlIsWs(jsonlCodeAt(src, isBytes, i))) i++;
+        if (i >= end) return { status: 'incomplete', end: i };
+        if (jsonlCodeAt(src, isBytes, i) !== 34) return { status: 'error', end: i };
+        const rc = scanString();
+        if (rc === 1) return { status: 'incomplete', end: i };
+        if (rc === 2) return { status: 'error', end: i };
+        stack[stack.length - 1] = 2;
+        mode = 2;
+        continue;
+      }
+
+      if (mode === 5) { // array expecting value or ']'
+        const c = jsonlCodeAt(src, isBytes, i);
+        if (c === 93) {
+          i++;
+          stack.pop();
+          if (stack.length === 0) return { status: 'ok', end: i };
+          mode = stack[stack.length - 1] === 3 ? 4 : 6;
+          continue;
+        }
+        stack[stack.length - 1] = 6;
+        mode = 0;
+        continue;
+      }
+
+      if (mode === 6) { // array expecting ',' or ']'
+        const c = jsonlCodeAt(src, isBytes, i);
+        if (c === 93) {
+          i++;
+          stack.pop();
+          if (stack.length === 0) return { status: 'ok', end: i };
+          mode = stack[stack.length - 1] === 3 ? 4 : 6;
+          continue;
+        }
+        if (c !== 44) return { status: 'error', end: i };
+        i++;
+        mode = 0;
+        continue;
+      }
+    }
+  }
+
+  function jsonlParseInternal(input, startArg, endArg) {
+    if (input === undefined || input === null) {
+      throw new TypeError('Bun.JSONL expects a string or Uint8Array');
+    }
+    let src;
+    let isBytes = false;
+    if (input instanceof Uint8Array) {
+      if (input.buffer && input.buffer.detached) throw new TypeError('ArrayBuffer is detached');
+      src = input;
+      isBytes = true;
+    } else if (ArrayBuffer.isView(input)) {
+      if (input.buffer && input.buffer.detached) throw new TypeError('ArrayBuffer is detached');
+      src = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      isBytes = true;
+    } else if (input instanceof ArrayBuffer) {
+      if (input.detached) throw new TypeError('ArrayBuffer is detached');
+      src = new Uint8Array(input);
+      isBytes = true;
+    } else {
+      src = String(input);
+    }
+
+    const totalLen = isBytes ? src.byteLength : src.length;
+    let e = totalLen;
+    if (endArg !== undefined) {
+      const en = Number(endArg);
+      if (!Number.isNaN(en) && en >= 0) {
+        e = Number.isFinite(en) ? Math.min(totalLen, Math.floor(en)) : totalLen;
+      }
+    }
+    let s = 0;
+    if (startArg !== undefined) {
+      const sn = Number(startArg);
+      if (!Number.isNaN(sn) && sn >= 0) {
+        s = Number.isFinite(sn) ? Math.min(e, Math.floor(sn)) : e;
+      }
+    }
+
+    if (s >= e) {
+      return { values: [], read: s, done: true, error: null };
+    }
+
+    let pos = s;
+    let lastRead = s;
+
+    // Strip UTF-8 BOM at offset 0 for byte inputs only
+    if (isBytes && pos === 0 && e >= 3 && src[0] === 0xef && src[1] === 0xbb && src[2] === 0xbf) {
+      pos = 3;
+      lastRead = 3;
+    }
+
+    const values = [];
+    const FAST_LINE_LIMIT = 4 * 1024 * 1024;
+    while (pos < e) {
+      // Fast single-line path using native indexOf('\n') + JSON.parse for typical JSONL lines
+      // (avoids per-char JS loops on 1 MB strings, 100k-line inputs, and huge whitespace).
+      // Skip fast path on huge byte buffers (> 4 MB) so 4 GB inputs fail at byte 0 in O(1).
+      if (!isBytes || (e - pos) <= FAST_LINE_LIMIT) {
+        let nl = isBytes ? src.indexOf(10, pos) : src.indexOf('\n', pos);
+        if (nl === -1 || nl > e) nl = e;
+        let lineStart = pos;
+        let lineEnd = nl;
+        // Skip huge whitespace-only string lines in native code via .trim()
+        if (!isBytes && lineEnd - lineStart > 512 && src.slice(lineStart, lineEnd).trim().length === 0) {
+          pos = nl < e ? nl + 1 : e;
+          continue;
+        }
+        // Trim leading horizontal/CR whitespace and trailing horizontal/CR whitespace
+        while (lineEnd > lineStart) {
+          const tc = isBytes ? src[lineEnd - 1] : src.charCodeAt(lineEnd - 1);
+          if (tc === 32 || tc === 9 || tc === 13) lineEnd--;
+          else break;
+        }
+        if (lineEnd === lineStart) {
+          // Empty or whitespace-only line
+          pos = nl < e ? nl + 1 : e;
+          continue;
+        }
+        // Only take fast path when lineStart does not begin with invalid whitespace
+        let hasValidFast = true;
+        if (isBytes) {
+          // Ensure slice has no invalid UTF-8 bytes before passing to JSON.parse? Buffer handles UTF-8,
+          // so only use fast path if first non-ws byte is a valid JSON value starter.
+          while (lineStart < lineEnd) {
+            const lc = src[lineStart];
+            if (lc === 32 || lc === 9 || lc === 13) lineStart++;
+            else break;
+          }
+          if (lineStart === lineEnd) { pos = nl < e ? nl + 1 : e; continue; }
+          const fc = src[lineStart];
+          if (fc !== 123 && fc !== 91 && fc !== 34 && fc !== 116 && fc !== 102 && fc !== 110 && fc !== 45 && (fc < 48 || fc > 57)) {
+            hasValidFast = false;
+          }
+        } else {
+          while (lineStart < lineEnd) {
+            const lc = src.charCodeAt(lineStart);
+            if (lc === 32 || lc === 9 || lc === 13) lineStart++;
+            else break;
+          }
+          if (lineStart === lineEnd) { pos = nl < e ? nl + 1 : e; continue; }
+          const fc = src.charCodeAt(lineStart);
+          if (fc !== 123 && fc !== 91 && fc !== 34 && fc !== 116 && fc !== 102 && fc !== 110 && fc !== 45 && (fc < 48 || fc > 57)) {
+            hasValidFast = false;
+          }
+        }
+        if (hasValidFast) {
+          try {
+            const slice = isBytes
+              ? Buffer.from(src.buffer, src.byteOffset + lineStart, lineEnd - lineStart).toString('utf8')
+              : src.slice(lineStart, lineEnd);
+            const parsedFast = JSON.parse(slice);
+            values.push(parsedFast);
+            lastRead = lineEnd;
+            pos = nl < e ? nl + 1 : e;
+            continue;
+          } catch {
+            // Fall through to full iterative scanner (multi-line JSON, incomplete chunk, or error)
+          }
+        }
+      }
+
+      while (pos < e && jsonlIsWs(jsonlCodeAt(src, isBytes, pos))) pos++;
+      if (pos >= e) {
+        return { values, read: lastRead, done: true, error: null };
+      }
+      const valStart = pos;
+      const scanned = jsonlScanValue(src, isBytes, valStart, e);
+      if (scanned.status === 'incomplete') {
+        return { values, read: lastRead, done: false, error: null };
+      }
+      if (scanned.status === 'error') {
+        return { values, read: lastRead, done: false, error: new SyntaxError('Failed to parse JSONL') };
+      }
+      const valEnd = scanned.end;
+      let parsed;
+      try {
+        const slice = isBytes
+          ? Buffer.from(src.buffer, src.byteOffset + valStart, valEnd - valStart).toString('utf8')
+          : src.slice(valStart, valEnd);
+        parsed = JSON.parse(slice);
+      } catch (err) {
+        const syn = err instanceof SyntaxError ? err : new SyntaxError(String(err && err.message ? err.message : 'Failed to parse JSONL'));
+        return { values, read: lastRead, done: false, error: syn };
+      }
+      values.push(parsed);
+      lastRead = valEnd;
+      pos = valEnd;
+
+      // Skip horizontal whitespace (space / tab) after value; require EOF or newline (\n / \r)
+      while (pos < e) {
+        const c = jsonlCodeAt(src, isBytes, pos);
+        if (c === 32 || c === 9) pos++;
+        else break;
+      }
+      if (pos >= e) {
+        return { values, read: lastRead, done: true, error: null };
+      }
+      const sep = jsonlCodeAt(src, isBytes, pos);
+      if (sep !== 10 && sep !== 13) {
+        return { values, read: lastRead, done: false, error: new SyntaxError('Failed to parse JSONL') };
+      }
+      pos++;
+    }
+    return { values, read: lastRead, done: true, error: null };
+  }
+
   bunApi.JSONL = {
+    [Symbol.toStringTag]: 'JSONL',
     parse(input) {
-      const text = typeof input === 'string' ? input : Buffer.from(input).toString('utf8');
-      const results = [];
-      for (const line of text.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (trimmed.length > 0) results.push(JSON.parse(trimmed));
+      const res = jsonlParseInternal(input, undefined, undefined);
+      if (res.error !== null && res.values.length === 0) {
+        throw res.error;
       }
-      return results;
+      return res.values;
     },
-    parseChunk(input) {
-      const text = typeof input === 'string' ? input : Buffer.from(input).toString('utf8');
-      const values = [];
-      let read = 0;
-      let start = 0;
-      while (start < text.length) {
-        const nl = text.indexOf('\n', start);
-        if (nl === -1) break;
-        const line = text.slice(start, nl).trim();
-        if (line.length > 0) values.push(JSON.parse(line));
-        read = nl + 1;
-        start = nl + 1;
-      }
-      return { values, read, done: read === text.length, error: null };
+    parseChunk(input, start, end) {
+      return jsonlParseInternal(input, start, end);
     },
   };
 

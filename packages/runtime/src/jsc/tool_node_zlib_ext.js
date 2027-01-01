@@ -908,28 +908,99 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
           }
         }
         if (m === 'Gunzip' && this._zlibHeaderChecked && this.bytesWritten <= 262144) {
-          const all = this._zlibChunks.length === 1 ? this._zlibChunks[0] : Buffer.concat(this._zlibChunks);
-          if (all.byteLength >= 15 && all[0] === 0x1f && all[1] === 0x8b && all[2] === 8) {
-            const flg = all[3];
-            let pos = 10;
-            if ((flg & 4) && pos + 2 <= all.byteLength) pos += 2 + (all[pos] | (all[pos + 1] << 8));
-            if (flg & 8) { while (pos < all.byteLength && all[pos] !== 0) pos++; pos++; }
-            if (flg & 16) { while (pos < all.byteLength && all[pos] !== 0) pos++; pos++; }
-            if (flg & 2) pos += 2;
-            if (pos < all.byteLength) {
-              const partial = inflatePartialDeflate(all.subarray(pos));
-              const prevEmitted = this._gunzipEmittedLen || 0;
-              if (partial && partial.byteLength > prevEmitted) {
-                const delta = partial.subarray(prevEmitted);
-                this._gunzipEmittedLen = partial.byteLength;
-                this.bytesRead += delta.byteLength;
-                const pushCs = (this._zlibOpts && typeof this._zlibOpts.chunkSize === 'number' && this._zlibOpts.chunkSize > 0) ? this._zlibOpts.chunkSize : 16384;
-                if (delta.byteLength <= pushCs) {
-                  this.push(delta);
-                } else {
-                  for (let off = 0; off < delta.byteLength; off += pushCs) {
-                    if (this.destroyed || this._closed) break;
-                    this.push(delta.subarray(off, Math.min(delta.byteLength, off + pushCs)));
+          // Track trailing 4 bytes in O(1) so 1-byte streaming writes only run
+          // partial inflate at actual Z_SYNC_FLUSH / Z_FULL_FLUSH (00 00 ff ff) markers.
+          let hasSyncFlush = false;
+          if (!this._gzTail) this._gzTail = [0, 0, 0, 0];
+          const t = this._gzTail;
+          const bLen = b.byteLength;
+          if (bLen >= 4) {
+            for (let si = 0; si <= bLen - 4; si++) {
+              if (b[si] === 0 && b[si + 1] === 0 && b[si + 2] === 0xff && b[si + 3] === 0xff) {
+                hasSyncFlush = true;
+                break;
+              }
+            }
+            if (!hasSyncFlush) {
+              // Also check boundary spanning previous tail + first 3 bytes of b
+              const span = [t[1], t[2], t[3], b[0], b[1], b[2]];
+              for (let si = 0; si <= 2; si++) {
+                if (span[si] === 0 && span[si + 1] === 0 && span[si + 2] === 0xff && span[si + 3] === 0xff) {
+                  hasSyncFlush = true;
+                  break;
+                }
+              }
+            }
+            t[0] = b[bLen - 4]; t[1] = b[bLen - 3]; t[2] = b[bLen - 2]; t[3] = b[bLen - 1];
+          } else {
+            for (let bi = 0; bi < bLen; bi++) {
+              t[0] = t[1]; t[1] = t[2]; t[2] = t[3]; t[3] = b[bi];
+              if (t[0] === 0 && t[1] === 0 && t[2] === 0xff && t[3] === 0xff) hasSyncFlush = true;
+            }
+          }
+          if (hasSyncFlush && this.bytesWritten >= 15) {
+            const all = this._zlibChunks.length === 1 ? this._zlibChunks[0] : Buffer.concat(this._zlibChunks);
+            // Collapse chunks so subsequent flushes do not re-concat hundreds of tiny buffers
+            this._zlibChunks = [all];
+            if (all.byteLength >= 15 && all[0] === 0x1f && all[1] === 0x8b && all[2] === 8) {
+              let pos = this._gunzipHeaderEnd;
+              if (pos === undefined) {
+                const flg = all[3];
+                pos = 10;
+                if ((flg & 4) && pos + 2 <= all.byteLength) pos += 2 + (all[pos] | (all[pos + 1] << 8));
+                if (flg & 8) { while (pos < all.byteLength && all[pos] !== 0) pos++; pos++; }
+                if (flg & 16) { while (pos < all.byteLength && all[pos] !== 0) pos++; pos++; }
+                if (flg & 2) pos += 2;
+                if (pos <= all.byteLength) this._gunzipHeaderEnd = pos;
+              }
+              if (pos !== undefined && pos < all.byteLength) {
+                // Fast O(1) incremental decode for byte-aligned stored blocks (emitted by Gzip.flush)
+                let delta = null;
+                if (this._gunzipStoredPos !== -1) {
+                  let cur = this._gunzipStoredPos === undefined ? pos : this._gunzipStoredPos;
+                  const outParts = [];
+                  let isStoredOnly = true;
+                  while (cur < all.byteLength) {
+                    const hdr = all[cur];
+                    const btype = (hdr >> 1) & 3;
+                    if (btype !== 0) { isStoredOnly = false; break; }
+                    if (cur + 5 > all.byteLength) break;
+                    const blen = all[cur + 1] | (all[cur + 2] << 8);
+                    const nlen = all[cur + 3] | (all[cur + 4] << 8);
+                    if (((blen ^ nlen) & 0xffff) !== 0xffff) { isStoredOnly = false; break; }
+                    if (cur + 5 + blen > all.byteLength) break;
+                    if (blen > 0) outParts.push(all.subarray(cur + 5, cur + 5 + blen));
+                    cur += 5 + blen;
+                    if (hdr & 1) break;
+                  }
+                  if (isStoredOnly) {
+                    this._gunzipStoredPos = cur;
+                    if (outParts.length > 0) {
+                      delta = outParts.length === 1 ? outParts[0] : Buffer.concat(outParts);
+                      this._gunzipEmittedLen = (this._gunzipEmittedLen || 0) + delta.byteLength;
+                    }
+                  } else {
+                    this._gunzipStoredPos = -1;
+                  }
+                }
+                if (this._gunzipStoredPos === -1) {
+                  const partial = inflatePartialDeflate(all.subarray(pos));
+                  const prevEmitted = this._gunzipEmittedLen || 0;
+                  if (partial && partial.byteLength > prevEmitted) {
+                    delta = partial.subarray(prevEmitted);
+                    this._gunzipEmittedLen = partial.byteLength;
+                  }
+                }
+                if (delta && delta.byteLength > 0) {
+                  this.bytesRead += delta.byteLength;
+                  const pushCs = (this._zlibOpts && typeof this._zlibOpts.chunkSize === 'number' && this._zlibOpts.chunkSize > 0) ? this._zlibOpts.chunkSize : 16384;
+                  if (delta.byteLength <= pushCs) {
+                    this.push(delta);
+                  } else {
+                    for (let off = 0; off < delta.byteLength; off += pushCs) {
+                      if (this.destroyed || this._closed) break;
+                      this.push(delta.subarray(off, Math.min(delta.byteLength, off + pushCs)));
+                    }
                   }
                 }
               }
