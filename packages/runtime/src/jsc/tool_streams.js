@@ -735,6 +735,13 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer, testMode
   }
   Object.setPrototypeOf(Readable.prototype, Stream.prototype);
   Object.setPrototypeOf(Readable, Stream);
+  Object.defineProperty(Readable, Symbol.hasInstance, {
+    value(inst) {
+      if (this === Readable && inst && inst._isHomePipeReadable) return true;
+      return Function.prototype[Symbol.hasInstance].call(this, inst);
+    },
+    configurable: true,
+  });
   Readable.prototype._read = function() {
     throw error('ERR_METHOD_NOT_IMPLEMENTED', isTestMode ? 'The _read() method is not implemented' : '_read() is not implemented');
   };

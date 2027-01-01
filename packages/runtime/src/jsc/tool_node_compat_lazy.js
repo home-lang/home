@@ -11214,7 +11214,38 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
   // Native Non-blocking fetch()
   // -------------------------------------------------------------------------
 
+  function parseFetchCompressOption(opt) {
+    if (opt === undefined || opt === null || opt === false) return null;
+    if (opt === true) return { encoding: 'gzip', level: undefined };
+    const validEncodings = ['gzip', 'deflate', 'br', 'zstd'];
+    if (typeof opt === 'string') {
+      if (!validEncodings.includes(opt)) {
+        throw new TypeError("'compress' must be a boolean, 'gzip', 'deflate', 'br', 'zstd', or an options object");
+      }
+      return { encoding: opt, level: undefined };
+    }
+    if (typeof opt === 'object') {
+      const enc = opt.encoding;
+      if (typeof enc !== 'string' || !validEncodings.includes(enc)) {
+        throw new TypeError("'compress' must be a boolean, 'gzip', 'deflate', 'br', 'zstd', or an options object");
+      }
+      let lvl = opt.level;
+      if (lvl !== undefined) {
+        const minL = enc === 'zstd' ? 1 : 0;
+        const maxL = enc === 'zstd' ? 22 : (enc === 'br' ? 11 : 9);
+        if (typeof lvl !== 'number' || !Number.isInteger(lvl) || lvl < minL || lvl > maxL) {
+          throw new RangeError(`Invalid compress.level ${lvl} for ${enc} (expected integer ${minL}..${maxL})`);
+        }
+      }
+      return { encoding: enc, level: lvl };
+    }
+    throw new TypeError("'compress' must be a boolean, 'gzip', 'deflate', 'br', 'zstd', or an options object");
+  }
+
   const _fetchImpl = function fetch(input, init = undefined) {
+    const compressSpec = (init && typeof init === 'object' && init.compress !== undefined)
+      ? parseFetchCompressOption(init.compress)
+      : null;
     return new Promise((resolve, reject) => {
       let url;
       let method = 'GET';
@@ -11442,10 +11473,39 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
           reject(signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
           return;
         }
+        if (compressSpec && !pendingBodyStream && reqBody && reqBody.byteLength > 0 && !reqHeaders.has('content-encoding')) {
+          const zm = builtins['node:zlib'] || builtins.zlib;
+          let compressed = null;
+          if (zm) {
+            const rawBuf = BufferCtor.from(reqBody.buffer, reqBody.byteOffset, reqBody.byteLength);
+            if (compressSpec.encoding === 'gzip' && typeof zm.gzipSync === 'function') compressed = zm.gzipSync(rawBuf);
+            else if (compressSpec.encoding === 'deflate' && typeof zm.deflateSync === 'function') compressed = zm.deflateSync(rawBuf);
+            else if (compressSpec.encoding === 'br' && typeof zm.brotliCompressSync === 'function') compressed = zm.brotliCompressSync(rawBuf);
+            else if (compressSpec.encoding === 'zstd' && typeof zm.zstdCompressSync === 'function') compressed = zm.zstdCompressSync(rawBuf);
+          }
+          if (compressed) {
+            reqBody = new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength);
+            reqHeaders.set('content-encoding', compressSpec.encoding);
+            reqHeaders.set('content-length', String(reqBody.byteLength));
+          }
+        }
+        const verboseMode = (init && typeof init === 'object' && init.verbose) || (globalThis.process && globalThis.process.env && globalThis.process.env.BUN_CONFIG_VERBOSE_FETCH);
+        if (verboseMode === 'curl') {
+          const parts = ['curl', '--http1.1', `-X ${method}`];
+          for (const [hk, hv] of headersToPairs(reqHeaders)) {
+            parts.push(`-H "${hk}: ${String(hv).replace(/"/g, '\\"')}"`);
+          }
+          if (reqBody && reqBody.byteLength > 0) {
+            const bodyTxt = BufferCtor.from(reqBody.buffer, reqBody.byteOffset, reqBody.byteLength).toString('utf8').replace(/"/g, '\\"');
+            parts.push(`--data-raw "${bodyTxt}"`);
+          }
+          parts.push(`"${url}"`);
+          try { globalThis.process.stderr.write(parts.join(' ') + '\n'); } catch {}
+        }
         // Packaged apps have no node:tls. There, the native client encrypts, with the certificates of the system.
         const secure = /^https:/i.test(url);
         const options = secure && init && init.tls && typeof init.tls === 'object' && Object.keys(init.tls).length > 0;
-        if (proxyUrl || options || (secure && (unixSocketPath || builtins.tls?.[Symbol.for('home.tls.internals')]))) {
+        if (proxyUrl || options || compressSpec || (secure && (unixSocketPath || builtins.tls?.[Symbol.for('home.tls.internals')]))) {
           startNodeFetch();
           return;
         }
@@ -11705,6 +11765,13 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         httpFinish(reqId, 431, '[["content-type","text/plain"]]', encodeUtf8('Request Header Fields Too Large'), null);
         return;
       }
+      const maxReqBody = (typeof options.maxRequestBodySize === 'number' && options.maxRequestBodySize >= 0)
+        ? options.maxRequestBodySize
+        : 128 * 1024 * 1024;
+      if (bodyBytes && bodyBytes.byteLength > maxReqBody) {
+        httpFinish(reqId, 413, '[["content-length","0"]]', new Uint8Array(0), null);
+        return;
+      }
       const reqAbort = new globalThis.AbortController();
       const pendingRec = { reqAbort, settled: false };
       pendingReqs.set(reqId, pendingRec);
@@ -11739,6 +11806,9 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         const hasCt = hdrPairs.some(p => p[0].toLowerCase() === 'content-type');
         if (!hasCt && rs && rs.implicitContentType) {
           hdrPairs.push(['content-type', rs.implicitContentType]);
+        }
+        if (!hdrPairs.some(p => p[0].toLowerCase() === 'date')) {
+          hdrPairs.push(['Date', new Date().toUTCString()]);
         }
         // A connection that stays open would keep a stopped server busy.
         if (serverStopped && !hdrPairs.some(p => p[0].toLowerCase() === 'connection')) hdrPairs.push(['connection', 'close']);
@@ -11958,6 +12028,11 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
         return { fd: taken[0], rest: taken[1], session: taken[2] };
       },
       fetch(reqOrUrl, init) {
+        const tArg = typeof reqOrUrl;
+        if (tArg === 'bigint' || tArg === 'symbol' || tArg === 'boolean' || tArg === 'number') {
+          const typeNames = { bigint: 'BigInt', symbol: 'Symbol', boolean: 'Boolean', number: 'Number' };
+          return Promise.reject(new TypeError(`fetch() expects a string, but received ${typeNames[tArg]}`));
+        }
         const req = (reqOrUrl instanceof HomeRequest || (typeof globalThis.Request === 'function' && reqOrUrl instanceof globalThis.Request))
           ? reqOrUrl
           : new HomeRequest(reqOrUrl, init);
@@ -14130,6 +14205,11 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
         s.bodyStream = makeByteStream(s.bodyBytes);
         return watchStream(s.bodyStream);
       }
+      return null;
+    }
+    [Symbol.for('home.responseSyncBytes')] () {
+      const s = getRespState(this);
+      if (s && s.bodyBytes && !s.bodyStream && !s.bodyFormData && !s.bodyBlob && !s.bodyUsed) return s.bodyBytes;
       return null;
     }
     async _consumeBytes() {

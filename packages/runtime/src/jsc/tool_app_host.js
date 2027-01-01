@@ -947,6 +947,7 @@
       }
       return bufCopy;
     }
+    ee._isHomePipeReadable = true;
     const _pipeAls = (globalThis.__home_async_hooks_internal && builtins && (builtins['node:async_hooks'] || builtins.async_hooks)) ? (builtins['node:async_hooks'] || builtins.async_hooks).AsyncLocalStorage : null;
     const _pipeAlsSnap = (_pipeAls && typeof _pipeAls._hasActiveContext === 'function' && _pipeAls._hasActiveContext()) ? _pipeAls.snapshot() : null;
     if (_pipeAlsSnap) {

@@ -2696,6 +2696,27 @@
         configurable: true,
       });
     }
+    {
+      const blobReadOnlyErr = () => new Error('Cannot write to a Blob backed by bytes, which are always read-only');
+      for (const roName of ['write', 'unlink', 'delete', 'writer']) {
+        if (typeof Blob.prototype[roName] !== 'function') {
+          Object.defineProperty(Blob.prototype, roName, {
+            value: function () { throw blobReadOnlyErr(); },
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+      }
+      if (typeof Blob.prototype.stat !== 'function') {
+        Object.defineProperty(Blob.prototype, 'stat', {
+          value: async function stat() { return undefined; },
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+    }
     Object.defineProperty(Blob.prototype, 'constructor', { value: Blob, writable: true, enumerable: false, configurable: true });
     globalThis.Blob = Blob;
   }

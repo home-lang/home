@@ -19,7 +19,7 @@
       if (options === undefined || options === null) options = {};
       if (typeof options === 'string') options = { cwd: options };
       if (typeof options !== 'object') throw new TypeError('Glob options must be an object or cwd string');
-      const result = { cwd: process.cwd(), dot: false, absolute: false, onlyFiles: true };
+      const result = { cwd: process.cwd(), dot: false, absolute: false, onlyFiles: true, followSymlinks: false };
       for (const key of Object.keys(options)) {
         if (!['cwd', 'dot', 'absolute', 'onlyFiles', 'followSymlinks', 'throwErrorOnBrokenSymlink'].includes(key)) {
           const error = new Error(`Unsupported Glob option: ${key}`);
@@ -34,14 +34,7 @@
         }
         else {
           if (typeof value !== 'boolean') throw new TypeError(`Glob option ${key} must be boolean`);
-          if (key === 'followSymlinks' && value) {
-            const error = new Error('Glob symlink traversal is not implemented');
-            error.code = 'ERR_HOME_UNSUPPORTED_GLOB';
-            throw error;
-          }
-          // A broken symlink is inspected only during traversal. With
-          // followSymlinks:false it stays a link, as in native Bun.
-          if (key !== 'followSymlinks' && key !== 'throwErrorOnBrokenSymlink') result[key] = value;
+          if (key !== 'throwErrorOnBrokenSymlink') result[key] = value;
         }
       }
       return result;
@@ -72,7 +65,58 @@
         },
       };
     }
+    function makeNameTooLong() {
+      const err = new Error('ENAMETOOLONG: name too long');
+      err.code = 'ENAMETOOLONG';
+      return err;
+    }
+    function walkFollowSymlinks(pattern, options) {
+      const fsMod = (typeof require === 'function' ? require('node:fs') : null);
+      const pathMod = (typeof require === 'function' ? require('node:path') : null);
+      if (!fsMod || !pathMod) return [];
+      const root = pathMod.resolve(options.cwd || process.cwd());
+      const results = [];
+      const matchPat = (rel) => request('match', pattern, rel).matches;
+      const walk = (absDir, relDir) => {
+        if (absDir.length > 4096) throw makeNameTooLong();
+        let names;
+        try { names = fsMod.readdirSync(absDir); } catch (e) {
+          if (e && (e.code === 'ENAMETOOLONG' || e.code === 'ELOOP')) throw makeNameTooLong();
+          return;
+        }
+        for (let i = 0; i < names.length; i++) {
+          const name = names[i];
+          if (!options.dot && name.startsWith('.')) continue;
+          const childAbs = absDir.endsWith('/') ? (absDir + name) : (absDir + '/' + name);
+          if (childAbs.length > 4096) throw makeNameTooLong();
+          const childRel = relDir ? (relDir + '/' + name) : name;
+          let st;
+          try { st = fsMod.statSync(childAbs); } catch (e) {
+            if (e && (e.code === 'ENAMETOOLONG' || e.code === 'ELOOP')) throw makeNameTooLong();
+            continue;
+          }
+          if (st.isDirectory()) {
+            if (!options.onlyFiles && matchPat(childRel)) {
+              results.push(options.absolute ? childAbs : childRel);
+            }
+            walk(childAbs, childRel);
+          } else {
+            if (matchPat(childRel)) {
+              results.push(options.absolute ? childAbs : childRel);
+            }
+          }
+        }
+      };
+      walk(root, '');
+      return results;
+    }
     function files(pattern, options) {
+      if (pattern.length > 4096 || (options.cwd && (options.cwd.length + pattern.length) > 4096)) {
+        throw makeNameTooLong();
+      }
+      if (options.followSymlinks) {
+        return walkFollowSymlinks(pattern, options);
+      }
       const split = splitAbsoluteCompatPattern(pattern, options);
       return JSON.parse(request('scan', split.pattern, split.options.cwd, split.options.dot, split.options.absolute, split.options.onlyFiles).json);
     }

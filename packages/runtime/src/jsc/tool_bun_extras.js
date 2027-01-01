@@ -2760,6 +2760,13 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         const statusText = typeof input.statusText === 'string' ? input.statusText : '';
         const headers = new globalThis.Headers(input.headers);
         headers.delete('content-length');
+        const syncBytes = typeof input[Symbol.for('home.responseSyncBytes')] === 'function'
+          ? input[Symbol.for('home.responseSyncBytes')] ()
+          : (input._bodyBytes instanceof Uint8Array ? input._bodyBytes : null);
+        if (syncBytes) {
+          const rewritten = rewriteHtmlString(Buffer.from(syncBytes.buffer, syncBytes.byteOffset, syncBytes.byteLength).toString('utf8'), elemHandlers, docHandlers);
+          return new RespCtor(rewritten, { status, statusText, headers });
+        }
         const body = input.body;
         const reader = body && typeof body.getReader === 'function' ? body.getReader() : null;
         const rewriter = createHtmlRewriter(elemHandlers, docHandlers);
