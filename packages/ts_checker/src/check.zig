@@ -25039,6 +25039,10 @@ pub const Checker = struct {
                     !(self.isContextualFunctionExpressionLike(f.body) and
                         (try self.functionExpressionReturnMismatchSignature(f.body, declared)) != null and
                         self.functionReturnMismatchAlreadyReported(f.body)) and
+                    // `() => () => ({ ok: true })`: the body's literals are
+                    // read against the declared type, not widened first.
+                    !(self.isContextualFunctionExpressionLike(f.body) and
+                        try self.functionExpressionAssignableToSignatureTarget(f.body, body_expr_t, declared)) and
                     !(try self.checkerAssignableTo(body_expr_t, declared)))
                 {
                     if (!(self.hir.kindOf(f.body) == .conditional and
@@ -52079,9 +52083,10 @@ pub const Checker = struct {
                         const declared_t = field_t;
                         if (op.value != hir_mod.none_node_id and field_initializer_t != types.Primitive.none) {
                             const assignable =
-                                (try self.expressionNodeAssignableToTarget(op.value, field_initializer_t, declared_t)) or
+                                (try self.returnedExpressionAssignableToTarget(op.value, field_initializer_t, declared_t)) or
                                 (try self.literalExpressionAssignableToTarget(op.value, declared_t)) or
-                                (self.engine.isAssignableTo(field_initializer_t, declared_t) catch false);
+                                (self.engine.isAssignableTo(field_initializer_t, declared_t) catch false) or
+                                try self.callbackReturnMismatchAlreadyReported(op.value, declared_t);
                             if (!assignable) {
                                 const report_source = try self.sourceTypeForVarDeclAssignmentReport(op.value, field_initializer_t, declared_t);
                                 const diag_node = if (op.key != hir_mod.none_node_id) op.key else m;
@@ -213714,6 +213719,14 @@ pub const Checker = struct {
         return true;
     }
 
+    /// A function given to a typed place is compared by its own body, at any
+    /// depth, so its literals and `throw` bodies fit the declared result.
+    fn returnedExpressionAssignableToTarget(self: *Checker, value: NodeId, value_t: TypeId, target_t: TypeId) CheckError!bool {
+        if (self.isContextualFunctionExpressionLike(value) and
+            try self.functionExpressionAssignableToSignatureTarget(value, value_t, target_t)) return true;
+        return self.expressionNodeAssignableToTarget(value, value_t, target_t);
+    }
+
     fn contextualFunctionBodyAssignableToTargetReturn(
         self: *Checker,
         fn_node: NodeId,
@@ -213733,7 +213746,7 @@ pub const Checker = struct {
                 self.hir.typeOf(function.body)
             else
                 try self.checkExpression(function.body);
-            return try self.expressionNodeAssignableToTarget(function.body, body_t, target_ret);
+            return try self.returnedExpressionAssignableToTarget(function.body, body_t, target_ret);
         }
 
         var return_expressions: std.ArrayListUnmanaged(NodeId) = .empty;
@@ -213745,7 +213758,7 @@ pub const Checker = struct {
                 self.hir.typeOf(expression)
             else
                 try self.checkExpression(expression);
-            if (!try self.expressionNodeAssignableToTarget(expression, expression_t, target_ret)) return false;
+            if (!try self.returnedExpressionAssignableToTarget(expression, expression_t, target_ret)) return false;
         }
         if (self.bodyMayReturnWithoutValue(function.body)) {
             return target_ret == types.Primitive.void_t or
@@ -218051,6 +218064,14 @@ pub const Checker = struct {
             hir_mod.assignmentOf(self.hir, outer).value == inner;
     }
 
+    /// `[() => 1]` for `(() => string)[]`: the callback's own body carries the
+    /// error, so the value that holds the callback adds none.
+    fn callbackReturnMismatchAlreadyReported(self: *Checker, value: NodeId, target_t: TypeId) CheckError!bool {
+        return self.isContextualFunctionExpressionLike(value) and
+            (try self.functionExpressionReturnMismatchSignature(value, target_t)) != null and
+            self.functionReturnMismatchAlreadyReported(value);
+    }
+
     fn functionReturnMismatchAlreadyReported(self: *Checker, fn_node: NodeId) bool {
         for (self.diagnostics.items) |diagnostic| {
             if ((diagnostic.code == TsCodes.type_not_assignable or
@@ -221088,6 +221109,10 @@ pub const Checker = struct {
                 continue;
             }
             if (try self.checkerAssignableExpressionTo(elem_node, report_elem_t, elem_target_t)) continue;
+            if (try self.callbackReturnMismatchAlreadyReported(elem_node, elem_target_t)) {
+                emitted = true;
+                continue;
+            }
             // An object literal element owns the diagnostic at its own
             // failing property, which is what the tuple element path already
             // reports; reuse it so an array target and a tuple target cannot
@@ -340726,6 +340751,19 @@ test "checker: a method with an optional any parameter fits one without it" {
     const b = try newBoundSetup(
         \\interface Each<T> { forEach(cb: (v: T, k: T, s: ReadonlySet<T>) => void): void } declare const s: Set<number>; const a: Each<number> = s; const b: { forEach(cb: (v: number) => void): void } = s;
         \\const c: Each<string> = s;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a returned function is checked by its own body" {
+    const b = try newBoundSetup(
+        \\type R = { ok: true; v: number | null }; const a = (): (() => R) => () => ({ ok: true, v: null }); const b = (): (() => () => R) => () => () => { return { ok: true, v: 1 }; }; class F { h: () => R = () => ({ ok: true, v: null }); t: () => R = () => { throw 1; }; }
+        \\const c = (): (() => () => R) => () => () => ({ ok: false, v: null });
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
