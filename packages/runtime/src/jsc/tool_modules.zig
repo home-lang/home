@@ -61,11 +61,18 @@ const TranspileBundleModuleOut = extern struct {
     top_await: u8 = 0,
 };
 
-extern fn home_tsc_transpile_module(
+extern fn home_tsc_transpile_module_ex(
     src_ptr: [*]const u8,
     src_len: usize,
     path_ptr: [*]const u8,
     path_len: usize,
+    jsx_runtime_code: u8,
+    jsx_import_source_ptr: ?[*]const u8,
+    jsx_import_source_len: usize,
+    jsx_factory_ptr: ?[*]const u8,
+    jsx_factory_len: usize,
+    jsx_fragment_factory_ptr: ?[*]const u8,
+    jsx_fragment_factory_len: usize,
     out: *TranspileModuleOut,
 ) callconv(.c) c_int;
 extern fn home_tsc_transpile_bundle_module(
@@ -428,20 +435,41 @@ fn resolveModule(allocator: std.mem.Allocator, specifier: []const u8, parent_pat
 /// How many modules this process has added to the cache of emitted ones.
 var emits_stored: std.atomic.Value(usize) = .init(0);
 
-fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8) ?emit_cache.Module {
+fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8, tsconfig_override: []const u8) ?emit_cache.Module {
     if (std.mem.eql(u8, std.fs.path.extension(path), ".json")) return .{
         .emitted = allocator.dupe(u8, source) catch return null,
         .texts = @splat(null),
         .is_esm = false,
         .top_await = false,
     };
+    const is_tsx = std.mem.endsWith(u8, path, ".tsx") or std.mem.endsWith(u8, path, ".jsx");
     var directory_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const directory = if (source.len >= emit_cache.min_source_len) emit_cache.directory(&directory_buffer, "home-js-emit") else null;
+    // Skip disk emit cache for .tsx/.jsx because emitted JSX depends on nearest tsconfig.json options.
+    const directory = if (!is_tsx and source.len >= emit_cache.min_source_len) emit_cache.directory(&directory_buffer, "home-js-emit") else null;
     const key = if (directory != null) emit_cache.keyOf(g_io, source, path) else null;
     if (key) |*known| if (emit_cache.load(allocator, g_io, directory.?, known)) |module| return module;
 
+    var jsx_opts: @import("tool_paths.zig").JsxOptions = if (is_tsx)
+        @import("tool_paths.zig").resolveJsxOptions(allocator, path, tsconfig_override)
+    else
+        .{};
+    defer jsx_opts.deinit(allocator);
+
     var out: TranspileModuleOut = .{};
-    if (home_tsc_transpile_module(source.ptr, source.len, path.ptr, path.len, &out) != 0) return null;
+    if (home_tsc_transpile_module_ex(
+        source.ptr,
+        source.len,
+        path.ptr,
+        path.len,
+        @intFromEnum(jsx_opts.runtime),
+        if (jsx_opts.import_source) |s| s.ptr else null,
+        if (jsx_opts.import_source) |s| s.len else 0,
+        if (jsx_opts.factory) |s| s.ptr else null,
+        if (jsx_opts.factory) |s| s.len else 0,
+        if (jsx_opts.fragment_factory) |s| s.ptr else null,
+        if (jsx_opts.fragment_factory) |s| s.len else 0,
+        &out,
+    ) != 0) return null;
     defer {
         home_tsc_free_bytes(out.emitted_ptr, out.emitted_len);
         home_tsc_free_bytes(out.meta_ptr, out.meta_len);
@@ -569,7 +597,7 @@ fn resolveModuleNative(
     const source = std.Io.Dir.cwd().readFileAlloc(g_io, path, allocator, std.Io.Limit.unlimited) catch
         return extern_fns.JSValueMakeNull(c);
     defer allocator.free(source);
-    const module = emitModule(allocator, source, path) orelse return extern_fns.JSValueMakeNull(c);
+    const module = emitModule(allocator, source, path, tsconfig_override) orelse return extern_fns.JSValueMakeNull(c);
     defer module.deinit(allocator);
 
     const object = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
@@ -668,7 +696,12 @@ fn transpileVirtualModuleNative(
     defer allocator.free(source);
     const path = valueToOwnedUtf8(c, arguments[1].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
     defer allocator.free(path);
-    const module = emitModule(allocator, source, path) orelse return extern_fns.JSValueMakeNull(c);
+    const v_tsconfig = if (argument_count > 2 and arguments[2] != null and extern_fns.JSValueIsString(c, arguments[2]))
+        valueToOwnedUtf8(c, arguments[2].?, allocator) orelse return extern_fns.JSValueMakeNull(c)
+    else
+        allocator.dupe(u8, "") catch return extern_fns.JSValueMakeNull(c);
+    defer allocator.free(v_tsconfig);
+    const module = emitModule(allocator, source, path, v_tsconfig) orelse return extern_fns.JSValueMakeNull(c);
     defer module.deinit(allocator);
     const object = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
     setProperty(c, object, "path", stringValue(c, path));

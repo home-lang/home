@@ -681,6 +681,138 @@
     return error;
   }
   const mockedRecords = Object.create(null);
+  function getBunPluginHooks() {
+    const reg = globalThis.__home_bun_plugins;
+    if (!reg || typeof reg !== 'object') return null;
+    const onLoad = Array.isArray(reg.onLoad) ? reg.onLoad : [];
+    const onResolve = Array.isArray(reg.onResolve) ? reg.onResolve : [];
+    if (onLoad.length === 0 && onResolve.length === 0) return null;
+    return { onLoad, onResolve };
+  }
+  function hasBunPluginHooks() {
+    return getBunPluginHooks() !== null;
+  }
+  function isThenable(value) {
+    return value !== null && (typeof value === 'object' || typeof value === 'function') && typeof value.then === 'function';
+  }
+  function pluginFilterMatches(hook, target, namespace) {
+    const hookNs = hook.namespace || 'file';
+    if (hookNs !== namespace) return false;
+    if (!(hook.filter instanceof RegExp)) return false;
+    hook.filter.lastIndex = 0;
+    return hook.filter.test(target);
+  }
+  function decodePluginContents(contents) {
+    if (typeof contents === 'string') return contents;
+    if (ArrayBuffer.isView(contents)) {
+      const BufCtor = globalThis.Buffer || (builtins.buffer && builtins.buffer.Buffer);
+      if (BufCtor) return BufCtor.from(contents.buffer, contents.byteOffset, contents.byteLength).toString('utf8');
+      if (typeof globalThis.TextDecoder === 'function') return new globalThis.TextDecoder().decode(contents);
+    }
+    if (contents instanceof ArrayBuffer) {
+      const BufCtor = globalThis.Buffer || (builtins.buffer && builtins.buffer.Buffer);
+      if (BufCtor) return BufCtor.from(contents).toString('utf8');
+      if (typeof globalThis.TextDecoder === 'function') return new globalThis.TextDecoder().decode(new Uint8Array(contents));
+    }
+    return String(contents);
+  }
+  function buildPayloadFromPluginResult(loaded, resolvedPath) {
+    if (!loaded || typeof loaded !== 'object') return null;
+    const loader = String(loaded.loader || (loaded.exports !== undefined && loaded.contents === undefined ? 'object' : 'js')).toLowerCase();
+    if (loader === 'object' || (loaded.exports !== undefined && loaded.contents === undefined)) {
+      return { __pluginObjectExports: loaded.exports !== undefined ? loaded.exports : {} };
+    }
+    if (loaded.contents === undefined || loaded.contents === null) return null;
+    const codeStr = decodePluginContents(loaded.contents);
+    if (loader === 'json') {
+      return { path: resolvedPath, esModule: false, topLevelAwait: false, format: 'json', source: codeStr, staticImports: '[]' };
+    }
+    if (typeof rawTranspileVirtual !== 'function') throw new Error('Virtual module transpiler unavailable');
+    if (loader === 'text') {
+      const textPayload = rawTranspileVirtual(`export default ${JSON.stringify(codeStr)};\n`, `${resolvedPath}.__bun_plugin__.mjs`, tsconfigOverride);
+      if (textPayload === null) throw new Error(`cannot emit plugin text module ${resolvedPath}`);
+      textPayload.path = resolvedPath;
+      return textPayload;
+    }
+    const extMap = { js: '.js', jsx: '.jsx', ts: '.ts', tsx: '.tsx', mjs: '.mjs', cjs: '.cjs' };
+    const wantExt = extMap[loader] || '.js';
+    const syntheticPath = resolvedPath.endsWith(wantExt) ? resolvedPath : `${resolvedPath}.__bun_plugin__${wantExt}`;
+    const payload = rawTranspileVirtual(codeStr, syntheticPath, tsconfigOverride);
+    if (payload === null) throw new Error(`cannot emit plugin module ${resolvedPath}`);
+    payload.path = resolvedPath;
+    return payload;
+  }
+  function makePluginObjectRecord(exportsVal, logicalPath, cacheKey, suffix) {
+    const mod = new Module(logicalPath, null);
+    mod.filename = logicalPath;
+    mod.loaded = true;
+    applyMockExportsInPlace(mod.exports, exportsVal, true);
+    Module._cache[cacheKey] = mod;
+    return {
+      payload: { path: logicalPath, esModule: true, topLevelAwait: false, format: 'commonjs', staticImports: '[]' },
+      logicalPath: logicalPath,
+      cacheKey: cacheKey,
+      urlSuffix: suffix,
+      dependencies: [],
+      asynchronous: false,
+      state: 'evaluated',
+      module: mod,
+    };
+  }
+  function runPluginOnResolveSync(specifier, parentPath, namespace) {
+    const hooks = getBunPluginHooks();
+    if (!hooks || hooks.onResolve.length === 0) return null;
+    for (let i = 0; i < hooks.onResolve.length; i++) {
+      const hook = hooks.onResolve[i];
+      if (!pluginFilterMatches(hook, specifier, namespace)) continue;
+      const res = hook.callback({ path: specifier, importer: parentPath || '', namespace });
+      if (isThenable(res)) {
+        throw moduleError('ERR_HOME_ASYNC_PLUGIN', `Async Bun.plugin onResolve hook cannot run in synchronous require() for '${specifier}'`);
+      }
+      if (res && typeof res === 'object' && typeof res.path === 'string') {
+        return { path: res.path, namespace: res.namespace || namespace };
+      }
+    }
+    return null;
+  }
+  async function runPluginOnResolveAsync(specifier, parentPath, namespace) {
+    const hooks = getBunPluginHooks();
+    if (!hooks || hooks.onResolve.length === 0) return null;
+    for (let i = 0; i < hooks.onResolve.length; i++) {
+      const hook = hooks.onResolve[i];
+      if (!pluginFilterMatches(hook, specifier, namespace)) continue;
+      const res = await hook.callback({ path: specifier, importer: parentPath || '', namespace });
+      if (res && typeof res === 'object' && typeof res.path === 'string') {
+        return { path: res.path, namespace: res.namespace || namespace };
+      }
+    }
+    return null;
+  }
+  function runPluginOnLoadSync(resolvedPath, namespace) {
+    const hooks = getBunPluginHooks();
+    if (!hooks || hooks.onLoad.length === 0) return null;
+    for (let i = 0; i < hooks.onLoad.length; i++) {
+      const hook = hooks.onLoad[i];
+      if (!pluginFilterMatches(hook, resolvedPath, namespace)) continue;
+      const res = hook.callback({ path: resolvedPath, namespace });
+      if (isThenable(res)) {
+        throw moduleError('ERR_HOME_ASYNC_PLUGIN', `Async Bun.plugin onLoad hook cannot run in synchronous require() for '${resolvedPath}'`);
+      }
+      if (res && typeof res === 'object') return res;
+    }
+    return null;
+  }
+  async function runPluginOnLoadAsync(resolvedPath, namespace) {
+    const hooks = getBunPluginHooks();
+    if (!hooks || hooks.onLoad.length === 0) return null;
+    for (let i = 0; i < hooks.onLoad.length; i++) {
+      const hook = hooks.onLoad[i];
+      if (!pluginFilterMatches(hook, resolvedPath, namespace)) continue;
+      const res = await hook.callback({ path: resolvedPath, namespace });
+      if (res && typeof res === 'object') return res;
+    }
+    return null;
+  }
   function link(specifier, parentPath, importMode, urlSuffix, isMainEntry) {
     if (Object.prototype.hasOwnProperty.call(mockedRecords, specifier)) {
       return mockedRecords[specifier];
@@ -750,7 +882,18 @@
     if (isCompatMode() && typeof specifier === 'string' && specifier.startsWith('node:')) {
       throw moduleError('ERR_UNKNOWN_BUILTIN_MODULE', `No such built-in module: ${specifier}`);
     }
-    const resolved = resolveNative(specifier, parentPath || '', true, importMode);
+    let resolvedNamespace = 'file';
+    let resolved = null;
+    if (hasBunPluginHooks()) {
+      const pluginResolved = runPluginOnResolveSync(specifier, parentPath || '', 'file');
+      if (pluginResolved) {
+        resolvedNamespace = pluginResolved.namespace || 'file';
+        resolved = { path: pluginResolved.path };
+      }
+    }
+    if (resolved === null) {
+      resolved = resolveNative(specifier, parentPath || '', true, importMode);
+    }
     if (resolved === null) {
       const kind = isCompatMode() && !isPathRequest(specifier) && specifier !== '.' && specifier !== '..' ? missingKind(specifier) : 'module';
       throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND',
@@ -758,10 +901,11 @@
     }
     const suffix = urlSuffix || '';
     const preserveThis = isMainEntry ? isPreserveSymlinksMain() : isPreserveSymlinks();
-    const logicalPath = (isCompatMode() && preserveThis && typeof specifier === 'string' && pathApi.isAbsolute(specifier) && statIsFile(specifier))
+    const logicalPath = (resolvedNamespace === 'file' && isCompatMode() && preserveThis && typeof specifier === 'string' && pathApi.isAbsolute(specifier) && statIsFile(specifier))
       ? specifier
       : resolved.path;
-    const cacheKey = suffix ? `${logicalPath}${suffix}` : logicalPath;
+    const baseKey = resolvedNamespace === 'file' ? logicalPath : `${resolvedNamespace}:${logicalPath}`;
+    const cacheKey = suffix ? `${baseKey}${suffix}` : baseKey;
     if (Object.prototype.hasOwnProperty.call(records, cacheKey)) {
       if (isCompatMode()) {
         const existing = records[cacheKey];
@@ -771,7 +915,23 @@
       }
       if (Object.prototype.hasOwnProperty.call(records, cacheKey)) return records[cacheKey];
     }
-    let payload = resolveNative(resolved.path, '');
+    let payload = null;
+    if (hasBunPluginHooks()) {
+      const pluginLoaded = runPluginOnLoadSync(resolved.path, resolvedNamespace);
+      if (pluginLoaded) {
+        const built = buildPayloadFromPluginResult(pluginLoaded, resolved.path);
+        if (built && built.__pluginObjectExports !== undefined) {
+          const objRec = makePluginObjectRecord(built.__pluginObjectExports, logicalPath, cacheKey, suffix);
+          records[cacheKey] = objRec;
+          linkedRecords = true;
+          return objRec;
+        }
+        payload = built;
+      }
+    }
+    if (payload === null && resolvedNamespace === 'file') {
+      payload = resolveNative(resolved.path, '');
+    }
     if (payload === null) {
       if (isCompatMode() && /\.(?:js|cjs)$/i.test(resolved.path) && builtins['node:fs'] && typeof builtins['node:fs'].readFileSync === 'function') {
         const rawSrc = builtins['node:fs'].readFileSync(resolved.path, 'utf8');
@@ -818,6 +978,153 @@
     linkedRecords = false;
     // Async evaluation propagates through static ESM edges, including cycles.
     // This fixed point never executes module bodies.
+    while (changed) {
+      changed = false;
+      Object.keys(records).forEach(function(path) {
+        const record = records[path];
+        if (!record.asynchronous && record.dependencies.some(function(edge) {
+          return edge.record.asynchronous;
+        })) {
+          record.asynchronous = true;
+          changed = true;
+        }
+      });
+    }
+    return root;
+  }
+  const pendingAsyncLoads = new Map();
+  async function linkAsync(specifier, parentPath, importMode, urlSuffix, isMainEntry) {
+    if (Object.prototype.hasOwnProperty.call(mockedRecords, specifier)) {
+      return mockedRecords[specifier];
+    }
+    if (isCompatMode() && typeof specifier === 'string' && specifier.slice(0, 5).toLowerCase() === 'file:') {
+      try {
+        const parsed = new builtins['node:url'].URL(specifier);
+        parsed.search = '';
+        parsed.hash = '';
+        specifier = builtins['node:url'].fileURLToPath(parsed.href);
+      } catch {
+        specifier = builtins['node:url'].fileURLToPath(specifier);
+      }
+    }
+    if (isCompatMode() && importMode && typeof specifier === 'string' && specifier.slice(0, 5).toLowerCase() === 'data:') {
+      return link(specifier, parentPath, importMode, urlSuffix, isMainEntry);
+    }
+    if (isBuiltin(specifier)) {
+      const key = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
+      if (!builtinRecords[key]) builtinRecords[key] = { builtin: true, exports: builtins[specifier] };
+      return builtinRecords[key];
+    }
+    if (isCompatMode() && typeof specifier === 'string' && specifier.startsWith('node:')) {
+      throw moduleError('ERR_UNKNOWN_BUILTIN_MODULE', `No such built-in module: ${specifier}`);
+    }
+    let resolvedNamespace = 'file';
+    let resolved = null;
+    if (hasBunPluginHooks()) {
+      const pluginResolved = await runPluginOnResolveAsync(specifier, parentPath || '', 'file');
+      if (pluginResolved) {
+        resolvedNamespace = pluginResolved.namespace || 'file';
+        resolved = { path: pluginResolved.path };
+      }
+    }
+    if (resolved === null) {
+      resolved = resolveNative(specifier, parentPath || '', true, importMode);
+    }
+    if (resolved === null) {
+      const kind = isCompatMode() && !isPathRequest(specifier) && specifier !== '.' && specifier !== '..' ? missingKind(specifier) : 'module';
+      throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND',
+        `Cannot find ${kind} '${specifier}' from '${parentPath || ''}'`);
+    }
+    const suffix = urlSuffix || '';
+    const preserveThis = isMainEntry ? isPreserveSymlinksMain() : isPreserveSymlinks();
+    const logicalPath = (resolvedNamespace === 'file' && isCompatMode() && preserveThis && typeof specifier === 'string' && pathApi.isAbsolute(specifier) && statIsFile(specifier))
+      ? specifier
+      : resolved.path;
+    const baseKey = resolvedNamespace === 'file' ? logicalPath : `${resolvedNamespace}:${logicalPath}`;
+    const cacheKey = suffix ? `${baseKey}${suffix}` : baseKey;
+    if (Object.prototype.hasOwnProperty.call(records, cacheKey)) {
+      if (isCompatMode()) {
+        const existing = records[cacheKey];
+        if ((existing.state === 'evaluated' && !existing.mocked && !Object.prototype.hasOwnProperty.call(Module._cache, cacheKey)) || existing.state === 'failed') {
+          delete records[cacheKey];
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(records, cacheKey)) return records[cacheKey];
+    }
+    if (pendingAsyncLoads.has(cacheKey)) {
+      return await pendingAsyncLoads.get(cacheKey);
+    }
+    const loadPromise = (async () => {
+      let payload = null;
+      if (hasBunPluginHooks()) {
+        const pluginLoaded = await runPluginOnLoadAsync(resolved.path, resolvedNamespace);
+        if (pluginLoaded) {
+          const built = buildPayloadFromPluginResult(pluginLoaded, resolved.path);
+          if (built && built.__pluginObjectExports !== undefined) {
+            const objRec = makePluginObjectRecord(built.__pluginObjectExports, logicalPath, cacheKey, suffix);
+            records[cacheKey] = objRec;
+            linkedRecords = true;
+            return objRec;
+          }
+          payload = built;
+        }
+      }
+      if (payload === null && resolvedNamespace === 'file') {
+        payload = resolveNative(resolved.path, '');
+      }
+      if (payload === null) {
+        if (resolvedNamespace === 'file' && isCompatMode() && /\.(?:js|cjs)$/i.test(resolved.path) && builtins['node:fs'] && typeof builtins['node:fs'].readFileSync === 'function') {
+          const rawSrc = builtins['node:fs'].readFileSync(resolved.path, 'utf8');
+          const cleaned = rawSrc.charCodeAt(0) === 0xFEFF ? rawSrc.slice(1) : rawSrc;
+          payload = {
+            path: resolved.path,
+            format: 'cjs',
+            esModule: false,
+            topLevelAwait: false,
+            source: cleaned.replace(/^#![^\n]*/, ''),
+            originalSource: cleaned,
+            sourceMap: '',
+            staticImports: '[]',
+            metaBinding: '__home_meta',
+            moduleBinding: 'module',
+            importBinding: '__home_unused_import',
+            dynamicImportBinding: '__home_unused_dynamic_import',
+            evalDepsBinding: '__home_unused_eval_deps',
+          };
+        } else {
+          throw new Error(`cannot emit module ${resolved.path}`);
+        }
+      }
+      const record = { payload: payload, logicalPath: logicalPath, cacheKey: cacheKey, urlSuffix: suffix, dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
+      records[cacheKey] = record;
+      linkedRecords = true;
+      return record;
+    })();
+    pendingAsyncLoads.set(cacheKey, loadPromise);
+    let record;
+    try {
+      record = await loadPromise;
+    } finally {
+      pendingAsyncLoads.delete(cacheKey);
+    }
+    if (record.state === 'evaluated') return record;
+    try {
+      const staticRequests = JSON.parse(record.payload.staticImports || '[]');
+      for (let i = 0; i < staticRequests.length; i++) {
+        const request = staticRequests[i];
+        record.dependencies.push({ request: request, record: await linkAsync(request, record.payload.path, true) });
+      }
+    } catch (error) {
+      record.state = 'failed';
+      record.error = error;
+      throw error;
+    }
+    return record;
+  }
+  async function graphAsync(specifier, parentPath, importMode, urlSuffix, isMainEntry) {
+    const root = await linkAsync(specifier, parentPath, importMode, urlSuffix, isMainEntry);
+    let changed = linkedRecords;
+    linkedRecords = false;
     while (changed) {
       changed = false;
       Object.keys(records).forEach(function(path) {
@@ -1020,7 +1327,10 @@
       // Defer linkage and evaluation until after the current execution turn.
       // The static graph and explicit source require() remain independent.
       return Promise.resolve().then(function() {
-        const root = graph(request, payload.path, true, urlSuffix);
+        return hasBunPluginHooks()
+          ? graphAsync(request, payload.path, true, urlSuffix)
+          : graph(request, payload.path, true, urlSuffix);
+      }).then(function(root) {
         if (!compatMode && !root.builtin && root.payload.format === 'json') throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic JSON imports require attribute support');
         return evaluateAsync(root, false, [], callerAncestry);
       }).then(namespaceFor);
@@ -1700,24 +2010,39 @@
     let state = 'pending';
     let failure;
     let settledPromise = null;
-    const root = graph(String(specifier), '', true, '', true);
-    if (!root.asynchronous) {
-      try {
-        evaluateSync(root, true);
-        state = 'fulfilled';
-      } catch (error) {
-        state = 'rejected';
-        failure = error;
-      }
-      settledPromise = Promise.resolve();
-    }
-    else {
-      settledPromise = evaluateAsync(root, true, [], null).then(function() {
+    if (hasBunPluginHooks()) {
+      settledPromise = graphAsync(String(specifier), '', true, '', true).then(function(root) {
+        if (!root.asynchronous) {
+          evaluateSync(root, true);
+          return;
+        }
+        return evaluateAsync(root, true, [], null);
+      }).then(function() {
         state = 'fulfilled';
       }, function(error) {
         state = 'rejected';
         failure = error;
       });
+    } else {
+      const root = graph(String(specifier), '', true, '', true);
+      if (!root.asynchronous) {
+        try {
+          evaluateSync(root, true);
+          state = 'fulfilled';
+        } catch (error) {
+          state = 'rejected';
+          failure = error;
+        }
+        settledPromise = Promise.resolve();
+      }
+      else {
+        settledPromise = evaluateAsync(root, true, [], null).then(function() {
+          state = 'fulfilled';
+        }, function(error) {
+          state = 'rejected';
+          failure = error;
+        });
+      }
     }
     // The native runner protects this closure across the engine's microtask
     // checkpoint, then invokes it. A pending or rejected entry cannot exit 0.
@@ -2076,7 +2401,10 @@
       ? referrerPath
       : ((globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '') + '/__home_vm_eval__.mjs');
     return Promise.resolve().then(function() {
-      const root = graph(request, basePath, true, urlSuffix);
+      return hasBunPluginHooks()
+        ? graphAsync(request, basePath, true, urlSuffix)
+        : graph(request, basePath, true, urlSuffix);
+    }).then(function(root) {
       if (!compatMode && !root.builtin && root.payload.format === 'json') throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic JSON imports require attribute support');
       return evaluateAsync(root, false, [], null);
     }).then(namespaceFor);

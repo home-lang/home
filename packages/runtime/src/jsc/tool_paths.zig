@@ -194,3 +194,90 @@ fn resolveFromConfigPath(
     }
     return null;
 }
+
+pub const JsxRuntimeKind = enum(u8) {
+    classic = 0,
+    automatic = 1,
+    automatic_dev = 2,
+};
+
+pub const JsxOptions = struct {
+    runtime: JsxRuntimeKind = .classic,
+    import_source: ?[]u8 = null,
+    factory: ?[]u8 = null,
+    fragment_factory: ?[]u8 = null,
+
+    pub fn deinit(self: *JsxOptions, allocator: std.mem.Allocator) void {
+        if (self.import_source) |s| allocator.free(s);
+        if (self.factory) |s| allocator.free(s);
+        if (self.fragment_factory) |s| allocator.free(s);
+        self.* = .{};
+    }
+};
+
+const SilentDisk = struct {
+    fn fs(self: *SilentDisk) resolver.FileSystem {
+        return .{ .ptr = self, .vtable = &.{ .fileExists = Disk.fileExists, .directoryExists = Disk.directoryExists, .readFile = readFile, .readDir = Disk.readDir, .realpath = Disk.realpath } };
+    }
+    fn readFile(_: *anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u8 {
+        return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024));
+    }
+};
+
+fn jsxOptionsFromCompilerOptions(allocator: std.mem.Allocator, co: tsconfig.CompilerOptions) JsxOptions {
+    var out: JsxOptions = .{};
+    out.runtime = switch (co.jsx orelse .react) {
+        .react_jsx => .automatic,
+        .react_jsxdev => .automatic_dev,
+        .react => .classic,
+        .preserve, .react_native => if (co.jsx_import_source != null) .automatic else .classic,
+    };
+    if (co.jsx_import_source) |s| {
+        if (s.len > 0) out.import_source = allocator.dupe(u8, s) catch null;
+    }
+    if (co.jsx_factory) |s| {
+        if (s.len > 0) out.factory = allocator.dupe(u8, s) catch null;
+    }
+    if (co.jsx_fragment_factory) |s| {
+        if (s.len > 0) out.fragment_factory = allocator.dupe(u8, s) catch null;
+    }
+    return out;
+}
+
+fn resolveJsxFromConfigPath(allocator: std.mem.Allocator, temporary: std.mem.Allocator, disk: *SilentDisk, path: []const u8) JsxOptions {
+    const result = config_graph.resolve(allocator, temporary, disk.fs(), path) catch return .{};
+    if (result.failure) |failure| {
+        if (failure.kind == .missing) {
+            const local_src = std.Io.Dir.cwd().readFileAlloc(io, path, temporary, .limited(4 * 1024 * 1024)) catch return .{};
+            const local_parsed = tsconfig.parseString(allocator, temporary, local_src) catch return .{};
+            return jsxOptionsFromCompilerOptions(allocator, local_parsed.compiler_options);
+        }
+        return .{};
+    }
+    const config = result.config orelse return .{};
+    return jsxOptionsFromCompilerOptions(allocator, config.compiler_options);
+}
+
+pub fn resolveJsxOptions(allocator: std.mem.Allocator, importer: []const u8, tsconfig_override: []const u8) JsxOptions {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const temporary = arena.allocator();
+    const parent = if (importer.len == 0) "." else std.fs.path.dirname(importer) orelse ".";
+    const cwd = std.process.currentPathAlloc(io, temporary) catch return .{};
+    var directory: []const u8 = std.fs.path.resolvePosix(temporary, &.{ cwd, parent }) catch return .{};
+    var disk: SilentDisk = .{};
+    if (tsconfig_override.len > 0) {
+        const override_path = std.fs.path.resolvePosix(temporary, &.{ cwd, tsconfig_override }) catch return .{};
+        if (!Disk.fileExists(&disk, override_path)) return .{};
+        return resolveJsxFromConfigPath(allocator, temporary, &disk, override_path);
+    }
+    while (true) {
+        const path = std.fs.path.join(temporary, &.{ directory, "tsconfig.json" }) catch return .{};
+        if (Disk.fileExists(&disk, path)) {
+            return resolveJsxFromConfigPath(allocator, temporary, &disk, path);
+        }
+        const next = std.fs.path.dirname(directory) orelse return .{};
+        if (std.mem.eql(u8, next, directory)) return .{};
+        directory = next;
+    }
+}

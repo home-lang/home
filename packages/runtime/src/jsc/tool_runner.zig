@@ -2661,6 +2661,11 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             } else if (std.mem.startsWith(u8, arg, "--preload=")) {
                 const v = arg["--preload=".len..];
                 if (v.len > 0) try preloads.append(allocator, v);
+            } else if (std.mem.eql(u8, arg, "--conditions")) {
+                if (iterator.next()) |v| try conditions.append(allocator, v);
+            } else if (std.mem.startsWith(u8, arg, "--conditions=")) {
+                const v = arg["--conditions=".len..];
+                if (v.len > 0) try conditions.append(allocator, v);
             } else if (std.mem.startsWith(u8, arg, "-r=")) {
                 const v = arg["-r=".len..];
                 if (v.len > 0) try preloads.append(allocator, v);
