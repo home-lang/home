@@ -145170,7 +145170,28 @@ pub const Checker = struct {
             if (ex.expression == hir_mod.none_node_id) return false;
             inner = ex.expression;
         }
-        return try self.literalExpressionAssignableToTarget(inner, prop_t);
+        return try self.nestedLiteralAssignableToTarget(inner, prop_t);
+    }
+
+    /// Whether a literal fits `target_t`, reading the literals inside an
+    /// object or array in the light of the target's members.
+    fn nestedLiteralAssignableToTarget(self: *Checker, node: NodeId, target_t: TypeId) CheckError!bool {
+        return switch (self.hir.kindOf(node)) {
+            .object_literal => self.objectLiteralAssignableToTarget(node, try self.checkedExpressionType(node), target_t) catch return error.OutOfMemory,
+            .array_literal => try self.arrayLiteralAssignableToTarget(node, target_t),
+            else => try self.literalExpressionAssignableToTarget(node, target_t),
+        };
+    }
+
+    /// The type an object or array literal has as the value of a prop, when
+    /// only its contextual type makes it fit: `{ kind: "a" }` for
+    /// `{ kind: "a" | "b" }`.
+    fn jsxContextualLiteralType(self: *Checker, node: NodeId, prop_t: TypeId) CheckError!?TypeId {
+        const value_t = try self.checkedExpressionType(node);
+        if (self.engine.isAssignableTo(value_t, prop_t) catch false) return null;
+        if (!try self.nestedLiteralAssignableToTarget(node, prop_t)) return null;
+        const literal_t = self.literalizeForAsConst(node, value_t) catch return error.OutOfMemory;
+        return if (self.engine.isAssignableTo(literal_t, prop_t) catch false) literal_t else prop_t;
     }
 
     fn jsxAttributeDiagnosticValueType(self: *Checker, value: NodeId, fallback: TypeId, prop_t: TypeId) CheckError!TypeId {
@@ -145407,6 +145428,7 @@ pub const Checker = struct {
 
     fn jsxAppendInferenceAttribute(
         self: *Checker,
+        target: TypeId,
         members: *std.ArrayListUnmanaged(types.ObjectMember),
         attr: NodeId,
         want_annotated_callback: bool,
@@ -145424,13 +145446,24 @@ pub const Checker = struct {
 
         const value_t = try self.checkJsxAttributeValue(a.value);
         const bag_t = try self.jsxAttributeBagValueType(a.value, value_t);
+        const literal_t = try self.jsxObjectAttributeForConstraint(target, a.name, expr, value_t);
         try self.appendOrReplaceObjectMember(members, .{
             .name = a.name,
-            .type = self.widenForInference(bag_t),
+            .type = literal_t orelse self.widenForInference(bag_t),
             .is_optional = false,
             .is_readonly = false,
             .is_method = false,
         });
+    }
+
+    /// `<C value={{ kind: "a" }} />` keeps `"a"` for `value: T` when the
+    /// constraint of `T` asks for it, as the argument of a call does.
+    fn jsxObjectAttributeForConstraint(self: *Checker, target: TypeId, name: hir_mod.StringId, expr: NodeId, value_t: TypeId) CheckError!?TypeId {
+        if (expr == hir_mod.none_node_id or self.hir.kindOf(expr) != .object_literal) return null;
+        const prop_t = (try self.jsxTargetPropType(target, name)) orelse return null;
+        const constraint_t = self.typeParameterConstraint(prop_t) orelse return null;
+        const literal_t = (try self.contextualLiteralizedObjectForConstraint(expr, value_t, constraint_t)) orelse return null;
+        return if (self.engine.isAssignableTo(literal_t, constraint_t) catch false) literal_t else null;
     }
 
     /// JSX generic inference is ordered like a call inference context:
@@ -145461,7 +145494,7 @@ pub const Checker = struct {
                     try self.appendJsxSpreadMembers(&members, spread_t);
                     continue;
                 }
-                try self.jsxAppendInferenceAttribute(&members, attr, want_annotated_callback);
+                try self.jsxAppendInferenceAttribute(target, &members, attr, want_annotated_callback);
             }
             if (members.items.len == 0) continue;
             for (members.items) |member| try self.appendOrReplaceObjectMember(&all_evidence, member);
@@ -146972,6 +147005,7 @@ pub const Checker = struct {
             try self.checkFunctionWithContextualSignatureMode(ex.expression, sig, false, &inferred_t);
             return .{ .value_type = if (inferred_t != types.Primitive.none) inferred_t else null };
         }
+        if (k == .object_literal) return .{ .value_type = try self.jsxContextualLiteralType(ex.expression, prop_t) };
         if (k != .array_literal) return .{};
 
         const elem_target = try self.arrayElementType(prop_t);
@@ -146979,7 +147013,7 @@ pub const Checker = struct {
         var reported = false;
         for (hir_mod.arrayLiteralElements(self.hir, ex.expression)) |element| {
             if (element == hir_mod.none_node_id or self.hir.kindOf(element) == .spread) continue;
-            if (try self.literalExpressionAssignableToTarget(element, elem_target)) continue;
+            if (try self.nestedLiteralAssignableToTarget(element, elem_target)) continue;
             const element_t = try self.checkedExpressionType(element);
             if (self.engine.isAssignableTo(element_t, elem_target) catch false) continue;
             try self.reportTypeNotAssignable(
@@ -146990,7 +147024,10 @@ pub const Checker = struct {
             );
             reported = true;
         }
-        return .{ .reported_error = reported };
+        return .{
+            .value_type = if (reported) null else try self.jsxContextualLiteralType(ex.expression, prop_t),
+            .reported_error = reported,
+        };
     }
 
     fn firstSignatureType(self: *Checker, t: TypeId) ?TypeId {
@@ -341068,6 +341105,19 @@ test "checker: an interface merged with a class decides how many type arguments 
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
     try b.base.checker.checkSourceFile(b.base.root);
     try expectOnlyDiagnosticOnLine(b.base, 4);
+}
+
+test "checker: JSX inference keeps the literals its constraint asks for" {
+    const b = try newTsxSetup(
+        \\declare namespace JSX { interface Element {} interface IntrinsicElements {} }
+        \\type Kinds = { [k: string]: { kind: "a"; f?(): void } | { kind: "b" } }; declare function C<T extends Kinds>(p: { animations: T; style: (v: { [K in keyof T]: string }) => string }): JSX.Element;
+        \\const ok = <C animations={{ test: { kind: "a" } }} style={(v) => v.test} />;
+        \\const wrong = <C animations={{ test: { kind: "c" } }} style={(v) => v.test} />;
+    );
+    defer destroySetup(b);
+    b.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try b.checker.checkSourceFile(b.root);
+    try expectOnlyDiagnosticOnLine(b, 4);
 }
 
 test "checker: a type assertion gives nested callbacks their parameter types" {
