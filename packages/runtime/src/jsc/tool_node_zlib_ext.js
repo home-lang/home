@@ -1725,8 +1725,9 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
         if (this._handle && typeof this._handle.close === 'function') {
           this._handle.close();
         }
-        this._handle = null;
-        this._closed = true;
+        if (typeof this.close === 'function') {
+          this.close();
+        }
       }
     };
     ZlibBase.prototype.close = function close(cb) {

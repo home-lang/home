@@ -555,6 +555,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           bunfigPath = cand;
           break;
         }
+        if (fs.existsSync(path.join(dir, 'package.json'))) break;
         const parent = path.dirname(dir);
         if (parent === dir) break;
         dir = parent;
