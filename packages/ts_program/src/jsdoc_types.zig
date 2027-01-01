@@ -1433,3 +1433,96 @@ test "JSDoc topLevelTypedefs extracts inline object, union, and @property typede
     try std.testing.expect(hasTopLevelTypedef(std.testing.allocator, src, "Status"));
     try std.testing.expect(!hasTopLevelTypedef(std.testing.allocator, src, "LocalOnly"));
 }
+
+/// The quoted specifier of an `import("...")` type, as source offsets.
+pub const ModuleImport = struct { start: u32, end: u32, type_end: u32 };
+
+/// The modules that JSDoc types of a JavaScript file import:
+/// `/** @type {import("./lib").Options} */`. They belong to the program like
+/// those of an `import` statement. Comments are what the scanner left between
+/// two tokens, so text in strings and templates never counts.
+pub fn moduleImports(gpa: std.mem.Allocator, source: []const u8, tokens: anytype) ![]ModuleImport {
+    var out: std.ArrayListUnmanaged(ModuleImport) = .empty;
+    errdefer out.deinit(gpa);
+    if (std.mem.indexOf(u8, source, "/**") == null or std.mem.indexOf(u8, source, "import(") == null) return out.toOwnedSlice(gpa);
+    var gap_start: usize = 0;
+    for (tokens) |token| {
+        const gap_end = @min(@as(usize, token.span.start), source.len);
+        if (gap_start < gap_end) try appendCommentImports(gpa, source, gap_start, gap_end, &out);
+        gap_start = @max(gap_start, token.span.end);
+    }
+    if (gap_start < source.len) try appendCommentImports(gpa, source, gap_start, source.len, &out);
+    return out.toOwnedSlice(gpa);
+}
+
+fn appendCommentImports(gpa: std.mem.Allocator, source: []const u8, start: usize, end: usize, out: *std.ArrayListUnmanaged(ModuleImport)) !void {
+    var i = start;
+    while (i + 1 < end) {
+        if (source[i] != '/') {
+            i += 1;
+            continue;
+        }
+        if (source[i + 1] == '/') {
+            i = std.mem.indexOfScalarPos(u8, source[0..end], i, '\n') orelse return;
+            continue;
+        }
+        if (source[i + 1] != '*') {
+            i += 1;
+            continue;
+        }
+        const close = std.mem.indexOfPos(u8, source[0..end], i + 2, "*/") orelse return;
+        if (close > i + 2 and source[i + 2] == '*') {
+            const tags = try jsdoc.parse(gpa, source[i + 3 .. close]);
+            defer gpa.free(tags);
+            for (tags) |tag| try appendTypeImports(gpa, source, tag.type_text, out);
+        }
+        i = close + 2;
+    }
+}
+
+fn appendTypeImports(gpa: std.mem.Allocator, source: []const u8, type_text: []const u8, out: *std.ArrayListUnmanaged(ModuleImport)) !void {
+    if (type_text.len == 0) return;
+    const base = @intFromPtr(type_text.ptr) -% @intFromPtr(source.ptr);
+    if (base >= source.len) return;
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, type_text, i, "import")) |keyword| {
+        i = keyword + "import".len;
+        if (keyword > 0 and (isIdentChar(type_text[keyword - 1]) or type_text[keyword - 1] == '.')) continue;
+        var open = i;
+        while (open < type_text.len and std.ascii.isWhitespace(type_text[open])) : (open += 1) {}
+        if (open >= type_text.len or type_text[open] != '(') continue;
+        open += 1;
+        while (open < type_text.len and std.ascii.isWhitespace(type_text[open])) : (open += 1) {}
+        if (open >= type_text.len or (type_text[open] != '"' and type_text[open] != '\'')) continue;
+        const close = std.mem.indexOfScalarPos(u8, type_text, open + 1, type_text[open]) orelse return;
+        i = close + 1;
+        if (close == open + 1) continue;
+        try out.append(gpa, .{
+            .start = @intCast(base + open),
+            .end = @intCast(base + close + 1),
+            .type_end = @intCast(base + type_text.len),
+        });
+    }
+}
+
+test "module imports come from JSDoc types only" {
+    const Lexer = @import("ts_lexer");
+    const source =
+        \\const glob = "src/**/*.js {import('./string')} */";
+        \\// /** @type {import("./commented-out")} */
+        \\/** Not a type: import("./prose") */
+        \\/** @type {import("./a").A | typeof import('./b')} */
+        \\let value;
+        \\/** @typedef {import("./c")} C */
+    ;
+    var scanner = Lexer.Scanner.init(std.testing.allocator, source);
+    defer scanner.deinit(std.testing.allocator);
+    var tokens = try scanner.tokenize(std.testing.allocator);
+    defer tokens.deinit(std.testing.allocator);
+    const imports = try moduleImports(std.testing.allocator, source, tokens.items);
+    defer std.testing.allocator.free(imports);
+    try std.testing.expectEqual(@as(usize, 3), imports.len);
+    for (imports, [_][]const u8{ "\"./a\"", "'./b'", "\"./c\"" }) |import, expected| {
+        try std.testing.expectEqualStrings(expected, source[import.start..import.end]);
+    }
+}

@@ -118118,7 +118118,43 @@ pub const Checker = struct {
         }
         const member_id = self.string_interner.intern(member_text) catch return error.OutOfMemory;
         const member_pos = self.sliceStartPos(src, member_text);
-        return try self.virtualCommonJsImportMemberByName(anchor, spec_text, member_id, space, member_pos);
+        if (try self.virtualCommonJsImportMemberByName(anchor, spec_text, member_id, space, member_pos)) |member_t| return member_t;
+        return try self.programJsDocImportMember(anchor, spec_text, member_text, space);
+    }
+
+    /// `import("./lib").Bar` in JSDoc, from the declarations of the program.
+    fn programJsDocImportMember(
+        self: *Checker,
+        anchor: NodeId,
+        spec: []const u8,
+        member: []const u8,
+        space: CommonJsImportMemberSpace,
+    ) CheckError!?TypeId {
+        if (space == .value) {
+            const member_id = self.string_interner.intern(member) catch return error.OutOfMemory;
+            for ([_][]const u8{ "", export_assignment_route }) |namespace_path| {
+                for (self.program_exported_values) |value| {
+                    if (!std.mem.eql(u8, value.namespace_path, namespace_path) or !std.mem.eql(u8, value.export_name, member)) continue;
+                    if (!try self.programExportRouteMatches(anchor, spec, value.target_path, value.ambient_module_name)) continue;
+                    if (try self.programExportedValueType(value)) |value_t| return value_t;
+                }
+            }
+            return try self.programExportAssignmentStaticMember(anchor, spec, member_id);
+        }
+        for (self.program_exported_types) |entry| {
+            if (entry.contextual_only or entry.projection_only or !std.mem.eql(u8, entry.export_name, member) or
+                (entry.namespace_path.len != 0 and !std.mem.eql(u8, entry.namespace_path, export_assignment_route))) continue;
+            if (!try self.programExportRouteMatches(anchor, spec, entry.target_path, entry.ambient_module_name)) continue;
+            // JSDoc fills missing type arguments with `any`.
+            const arguments = try self.gpa.alloc(TypeId, entry.declaration.parameters.len);
+            defer self.gpa.free(arguments);
+            @memset(arguments, types.Primitive.any);
+            return self.instantiateProgramDeclaration(entry.declaration, arguments, &.{}) catch |err| switch (err) {
+                error.UnsupportedProgramType => return null,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+        }
+        return null;
     }
 
     fn reportJsDocImportFileIsNotModule(

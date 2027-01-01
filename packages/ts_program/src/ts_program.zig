@@ -1723,7 +1723,7 @@ pub const Program = struct {
             const compilation = importer.compilation orelse continue;
             if (compilation.hir.kindOf(compilation.root) != .block_stmt) continue;
             references.clearRetainingCapacity();
-            try appendStaticModuleReferences(self.gpa, compilation, &references);
+            try appendStaticModuleReferences(self.gpa, compilation, importer.path, &references);
             for (references.items) |reference| {
                 const resolved = self.resolveReference(reference, importer.path) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -4361,7 +4361,7 @@ pub const Program = struct {
             {
                 var references: std.ArrayListUnmanaged(StaticModuleReference) = .empty;
                 defer references.deinit(self.gpa);
-                try appendStaticModuleReferences(self.gpa, compilation, &references);
+                try appendStaticModuleReferences(self.gpa, compilation, file.path, &references);
                 if (references.items.len != 0) needs_full_graph = true;
             }
         }
@@ -7739,7 +7739,7 @@ pub const Program = struct {
                 }
                 if (c.hir.kindOf(c.root) == .block_stmt) {
                     specifiers.clearRetainingCapacity();
-                    try appendStaticModuleReferences(self.gpa, c, &specifiers);
+                    try appendStaticModuleReferences(self.gpa, c, f.path, &specifiers);
                     for (specifiers.items) |reference| {
                         const module_name = reference.specifier;
                         if (module_name.len == 0) continue;
@@ -7944,7 +7944,7 @@ pub const Program = struct {
             if (c.hir.kindOf(root) != .block_stmt) continue;
             try self.recordBoundReferenceReasons(f, options);
             specifiers.clearRetainingCapacity();
-            try appendStaticModuleReferences(self.gpa, c, &specifiers);
+            try appendStaticModuleReferences(self.gpa, c, f.path, &specifiers);
             try self.recordUsageModes(specifiers.items, f.path);
             for (specifiers.items) |reference| {
                 const module_name = reference.specifier;
@@ -8253,6 +8253,7 @@ pub const Program = struct {
     fn appendStaticModuleReferences(
         gpa: std.mem.Allocator,
         c: *ts_driver.Compilation,
+        path: []const u8,
         out: *std.ArrayListUnmanaged(StaticModuleReference),
     ) !void {
         if (c.hir.kindOf(c.root) != .block_stmt) return;
@@ -8320,6 +8321,17 @@ pub const Program = struct {
                     .syntax = if (dynamic_import) .dynamic_import else .require,
                 });
             }
+        }
+        if (jsdoc_types.isJavaScriptPath(path)) {
+            const imports = try jsdoc_types.moduleImports(gpa, c.source, c.tokens.items);
+            defer gpa.free(imports);
+            for (imports) |import| try out.append(gpa, .{
+                .specifier = c.source[import.start + 1 .. import.end - 1],
+                .order = import.start,
+                .position = import.start,
+                .token_end = import.end,
+                .syntax = resolutionModeSyntax(c.source[import.end..import.type_end]),
+            });
         }
         std.mem.sort(StaticModuleReference, out.items, {}, struct {
             fn lessThan(_: void, left: StaticModuleReference, right: StaticModuleReference) bool {
@@ -8447,7 +8459,7 @@ pub const Program = struct {
                 if (c.hir.kindOf(c.root) != .block_stmt) continue;
                 var specifiers: std.ArrayListUnmanaged(StaticModuleReference) = .empty;
                 defer specifiers.deinit(self.gpa);
-                try appendStaticModuleReferences(self.gpa, c, &specifiers);
+                try appendStaticModuleReferences(self.gpa, c, f.path, &specifiers);
                 try self.recordUsageModes(specifiers.items, f.path);
                 if (!self.no_resolve) for (specifiers.items) |reference| {
                     const module_name = reference.specifier;
@@ -34075,6 +34087,8 @@ fn expectDeclarationFileDiagnostics(files: []const DeclarationFileCase, expected
         .pub_tsconfig = &cfg,
         .strict = true,
         .no_emit = true,
+        .allow_js = true,
+        .check_js = true,
         .default_library_path = "/libs",
         .external_resolver = .{ .ptr = &external, .vtable = &SourceExportResolver.vtable },
     });
@@ -34944,6 +34958,30 @@ test "Program: an import type reaches the members of an exported class and its n
             "a.ts(5,7): TS2322",
             "a.ts(6,7): TS2322",
             "a.ts(7,32): TS2694",
+        },
+    );
+}
+
+test "Program: import types in JSDoc comments load their module and type callbacks" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.js", .source =
+            \\const bar = /** @type {import("./lib").Bar} */({ doer: q => { q.nope; } });
+            \\/** @type {import("./lib").Fn} */
+            \\const f = (a, b) => { a.length; b.nope; };
+            \\/** @param {import("./lib").Bar} b */
+            \\function g(b) { b.nope; }
+            },
+            .{ .path = "/proj/lib.d.ts", .source =
+            \\export interface Bar { doer: (x: string) => void }
+            \\export type Fn = (x: string, y?: number) => void;
+            },
+        },
+        &.{
+            "a.js(1,65): TS2339",
+            "a.js(3,33): TS18048",
+            "a.js(3,35): TS2339",
+            "a.js(5,19): TS2339",
         },
     );
 }
