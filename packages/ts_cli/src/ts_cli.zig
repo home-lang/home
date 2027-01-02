@@ -1271,19 +1271,12 @@ fn parseNumberOption(value: []const u8, option: []const u8, ctx: *ParseContext) 
     return number;
 }
 
-/// Match `--flag` (consuming optional `true`/`false` next arg) as well as
-/// `--flag=true` / `--flag=false` (case-insensitive flag name and boolean value).
+/// Match `--flag`, consuming an optional `true`/`false` next argument. Both
+/// TypeScript compilers reject `--flag=true` as an unknown option (TS5023).
 fn parseBooleanFlag(args: []const []const u8, index: *usize, canonical_flag: []const u8) ?bool {
     const a = args[index.*];
     if (optionIs(a, canonical_flag)) {
         return parseOptionalBooleanArg(args, index);
-    }
-    if (std.mem.indexOfScalar(u8, a, '=')) |eq| {
-        if (optionIs(a[0..eq], canonical_flag)) {
-            const val = a[eq + 1 ..];
-            if (std.ascii.eqlIgnoreCase(val, "true")) return true;
-            if (std.ascii.eqlIgnoreCase(val, "false")) return false;
-        }
     }
     return null;
 }
@@ -2769,6 +2762,14 @@ test "parseArgs: verbatimModuleSyntax reaches compile options and overrides conf
     );
     try applyConfigOverrides(T.allocator, &config, disabled);
     try T.expectEqual(@as(?bool, false), config.compiler_options.verbatim_module_syntax);
+}
+
+test "parseArgs: a boolean flag takes its value as the next argument only" {
+    for ([_][]const u8{ "--noEmit=true", "--strict=false", "--watch=true" }) |flag| {
+        var ctx: ParseContext = .{};
+        try T.expectError(error.UnknownFlag, parseArgsCtx(T.allocator, &.{ flag, "a.ts" }, &ctx));
+        try T.expectEqualStrings(flag, ctx.unknown_option);
+    }
 }
 
 test "parseArgs: --watch and -w both work" {

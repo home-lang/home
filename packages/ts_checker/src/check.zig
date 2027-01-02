@@ -35561,10 +35561,11 @@ pub const Checker = struct {
         const cb_sig = self.interner.internSignature(&cb_params, types.Primitive.any, false) catch return error.OutOfMemory;
         if (self.perf_caches.promise_optional_reject_cb == types.Primitive.none) {
             const reject_cb_sig = self.interner.internSignature(&[_]TypeId{types.Primitive.any}, types.Primitive.any, false) catch return error.OutOfMemory;
-            const optional_reject_cb = self.interner.internUnion(&.{ reject_cb_sig, types.Primitive.undefined_t }) catch return error.OutOfMemory;
+            const optional_reject_cb = self.interner.internUnion(&.{ reject_cb_sig, types.Primitive.null_t, types.Primitive.undefined_t }) catch return error.OutOfMemory;
             const finally_cb_sig = self.interner.internSignature(&[_]TypeId{}, types.Primitive.any, false) catch return error.OutOfMemory;
             self.perf_caches.promise_optional_reject_cb = optional_reject_cb;
-            self.perf_caches.promise_finally_sig = self.interner.internSignature(&[_]TypeId{finally_cb_sig}, types.Primitive.any, false) catch return error.OutOfMemory;
+            const optional_finally_cb = self.interner.internUnion(&.{ finally_cb_sig, types.Primitive.null_t, types.Primitive.undefined_t }) catch return error.OutOfMemory;
+            self.perf_caches.promise_finally_sig = self.interner.internSignature(&[_]TypeId{optional_finally_cb}, types.Primitive.any, false) catch return error.OutOfMemory;
             self.perf_caches.promise_catch_sig = self.interner.internSignature(&[_]TypeId{optional_reject_cb}, types.Primitive.any, false) catch return error.OutOfMemory;
             self.perf_caches.promise_then_id = self.string_interner.intern("then") catch return error.OutOfMemory;
             self.perf_caches.promise_catch_id = self.string_interner.intern("catch") catch return error.OutOfMemory;
@@ -35573,7 +35574,11 @@ pub const Checker = struct {
             self.perf_caches.promise_name_id = self.string_interner.intern("Promise") catch return error.OutOfMemory;
             self.perf_caches.promise_to_string_tag_id = self.string_interner.intern("Symbol.toStringTag") catch return error.OutOfMemory;
         }
-        const then_params = [_]TypeId{ cb_sig, self.perf_caches.promise_optional_reject_cb };
+        // `onfulfilled?: ((value: T) => ...) | null | undefined`. Callbacks are
+        // only compared as callbacks when both sides accept the same nullish
+        // values, so the library's `Promise` needs them here as well.
+        const optional_cb = self.interner.internUnion(&.{ cb_sig, types.Primitive.null_t, types.Primitive.undefined_t }) catch return error.OutOfMemory;
+        const then_params = [_]TypeId{ optional_cb, self.perf_caches.promise_optional_reject_cb };
         const then_sig = self.interner.internSignature(&then_params, types.Primitive.any, false) catch return error.OutOfMemory;
         try self.signature_min_args.put(self.gpa, then_sig, 0);
         const members = [_]types.ObjectMember{
@@ -35641,7 +35646,8 @@ pub const Checker = struct {
             }
             self.perf_caches.promise_like_name_id = self.string_interner.intern("PromiseLike") catch return error.OutOfMemory;
         }
-        const then_sig = self.interner.internSignature(&.{ cb_sig, self.perf_caches.promise_like_optional_any }, types.Primitive.any, false) catch return error.OutOfMemory;
+        const optional_cb = self.interner.internUnion(&.{ cb_sig, types.Primitive.null_t, types.Primitive.undefined_t }) catch return error.OutOfMemory;
+        const then_sig = self.interner.internSignature(&.{ optional_cb, self.perf_caches.promise_like_optional_any }, types.Primitive.any, false) catch return error.OutOfMemory;
         try self.signature_min_args.put(self.gpa, then_sig, 0);
         const members = [_]types.ObjectMember{.{
             .name = self.perf_caches.promise_then_id.?,
@@ -56649,6 +56655,244 @@ pub const Checker = struct {
         return common_class;
     }
 
+    /// TS2341 / TS2445 / TS2446 for a private or protected member declared by a
+    /// class of another file. The tables behind the checks below hold only the
+    /// classes of this file; the member itself records where it was declared.
+    /// Returns whether the member is such a one.
+    fn checkImportedMemberAccess(
+        self: *Checker,
+        node: NodeId,
+        obj_t: TypeId,
+        prop_name: hir_mod.StringId,
+    ) CheckError!bool {
+        const receiver_t = self.resolveGenericType(obj_t) catch obj_t;
+        if (receiver_t < types.Primitive.first_dynamic or receiver_t >= self.interner.pool.typeCount()) return false;
+        if (self.memberNameIsEcmaPrivate(prop_name) or self.hir.kindOf(node) != .member_access) return false;
+        const member = self.receiverMemberInfo(receiver_t, prop_name, 0) orelse return false;
+        if (member.visibility == .public) {
+            // A derived class can make an inherited protected member public.
+            const class = self.program_class_declarations.get(receiver_t) orelse return false;
+            return !std.mem.eql(u8, class.path, self.importer_path);
+        }
+        if (member.declaration_origin == 0 or self.programOriginIsInThisFile(member.declaration_origin)) return false;
+
+        const object = hir_mod.memberOf(self.hir, node).object;
+        const through_super = self.hir.kindOf(object) == .identifier and
+            std.mem.eql(u8, self.string_interner.get(hir_mod.identifierOf(self.hir, object).name), "super");
+        const is_static = self.class_name_by_static.contains(receiver_t);
+        const receiver_class = self.program_class_declarations.get(receiver_t);
+        const receiver_name = self.class_name_by_instance.get(receiver_t) orelse self.class_name_by_static.get(receiver_t);
+        const declaring: ?*const ProgramClassSchema.Declaration = if (receiver_class) |class|
+            try self.programClassWithOrigin(class, member.declaration_origin)
+        else if (receiver_name) |name| blk: {
+            const class_node = self.class_decl_by_instance.get(receiver_t) orelse self.findClassDeclByName(node, name);
+            if (class_node == hir_mod.none_node_id) break :blk null;
+            break :blk switch (try self.classDerivesFromOrigin(class_node, member.declaration_origin, 0)) {
+                .yes => |class| class,
+                .no, .unknown => null,
+            };
+        } else null;
+        const class_display = if (declaring) |class|
+            try self.programClassDisplayName(class)
+        else if (receiver_name) |name|
+            self.string_interner.get(name)
+        else
+            return false;
+        const prop_str = self.string_interner.get(prop_name);
+
+        // No class of this file can be the one that declares the member.
+        if (member.visibility == .private) {
+            // TS2340 and TS2855 cover a field read through `super`.
+            if (through_super and !is_static and !member.is_method) return true;
+            const msg = try std.fmt.allocPrint(
+                self.diag_arena.allocator(),
+                "Property '{s}' is private and only accessible within class '{s}'.",
+                .{ prop_str, class_display },
+            );
+            try self.diagnostics.append(self.gpa, .{
+                .node = node,
+                .pos = self.memberAccessPropertyNamePos(node),
+                .code = TsCodes.private_member_access,
+                .message = msg,
+            });
+            return true;
+        }
+
+        if (through_super) return true;
+        var cur = self.hir.parentOf(node);
+        while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+            const kind = self.hir.kindOf(cur);
+            if (kind != .class_decl and kind != .class_expr) continue;
+            switch (try self.classDerivesFromOrigin(cur, member.declaration_origin, 0)) {
+                .no => continue,
+                .unknown => return true,
+                .yes => {},
+            }
+            // A static member needs no particular receiver.
+            if (is_static or self.nodeIsThisReference(object)) return true;
+            const access_name = self.declarationName(cur) orelse return true;
+            const receiver_is_imported = if (receiver_class) |class| !std.mem.eql(u8, class.path, self.importer_path) else false;
+            if (receiver_is_imported) {
+                // Its file may import this one in turn.
+                if (try self.programClassReachesThisFile(receiver_class.?)) return true;
+            } else {
+                if (self.classIsOrExtendsClass(receiver_name orelse return true, access_name)) return true;
+            }
+            const access_display = try self.classDisplayName(node, access_name);
+            defer self.gpa.free(access_display);
+            const receiver_display = (try self.allocPropertyMissingTargetTypeName(receiver_t)) orelse return true;
+            const msg = try std.fmt.allocPrint(
+                self.diag_arena.allocator(),
+                "Property '{s}' is protected and only accessible through an instance of class '{s}'. This is an instance of class '{s}'.",
+                .{ prop_str, access_display, receiver_display },
+            );
+            try self.diagnostics.append(self.gpa, .{
+                .node = node,
+                .pos = self.memberAccessPropertyNamePos(node),
+                .code = TsCodes.protected_member_wrong_receiver,
+                .message = msg,
+            });
+            return true;
+        }
+        if (!is_static and self.nodeIsThisReference(object) and self.enclosingThisHostHasExplicitThisParam(object)) return true;
+        const msg = try std.fmt.allocPrint(
+            self.diag_arena.allocator(),
+            "Property '{s}' is protected and only accessible within class '{s}' and its subclasses.",
+            .{ prop_str, class_display },
+        );
+        try self.diagnostics.append(self.gpa, .{
+            .node = node,
+            .pos = self.memberAccessPropertyNamePos(node),
+            .code = TsCodes.protected_member_access,
+            .message = msg,
+        });
+        return true;
+    }
+
+    /// The member an access on `receiver_t` reaches. A class of another file
+    /// can be the intersection of its bases and its own members, in that order.
+    /// Any other intersection has no single declaration to report.
+    fn receiverMemberInfo(self: *Checker, receiver_t: TypeId, name: hir_mod.StringId, depth: u8) ?types.ObjectMember {
+        if (receiver_t >= self.interner.pool.typeCount() or depth > 32) return null;
+        if (!self.interner.pool.flagsOf(receiver_t).is_intersection) return self.interner.objectMemberInfo(receiver_t, name);
+        const is_class = self.program_class_declarations.contains(receiver_t);
+        var found: ?types.ObjectMember = null;
+        for (self.interner.intersectionMembers(receiver_t)) |part| {
+            const member = self.receiverMemberInfo(part, name, depth + 1) orelse continue;
+            if (found != null and !is_class) return null;
+            found = member;
+        }
+        return found;
+    }
+
+    /// `Box<T>`, as TypeScript names a class in its own declaration.
+    fn programClassDisplayName(self: *Checker, class: *const ProgramClassSchema.Declaration) CheckError![]const u8 {
+        if (class.parameters.len == 0) return class.name;
+        const alloc = self.diag_arena.allocator();
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        try text.appendSlice(alloc, class.name);
+        for (class.parameters, 0..) |parameter, index| {
+            try text.appendSlice(alloc, if (index == 0) "<" else ", ");
+            try text.appendSlice(alloc, parameter.name);
+        }
+        try text.append(alloc, '>');
+        return text.items;
+    }
+
+    /// Instance and static members of one class differ only in this prefix.
+    fn programOriginPlace(origin: []const u8) []const u8 {
+        for ([_][]const u8{ "decl:", "value:" }) |prefix| {
+            if (std.mem.startsWith(u8, origin, prefix)) return origin[prefix.len..];
+        }
+        return origin;
+    }
+
+    const ProgramClassSearch = union(enum) {
+        /// The class declared at this place.
+        place: []const u8,
+        /// Any class of this file.
+        this_file,
+    };
+
+    fn programClassWithOrigin(
+        self: *Checker,
+        class: *const ProgramClassSchema.Declaration,
+        origin: hir_mod.StringId,
+    ) CheckError!?*const ProgramClassSchema.Declaration {
+        var active: std.AutoHashMapUnmanaged(*const ProgramClassSchema.Declaration, void) = .empty;
+        defer active.deinit(self.gpa);
+        return self.searchProgramClassBases(class, .{ .place = programOriginPlace(self.string_interner.get(origin)) }, &active);
+    }
+
+    fn programClassReachesThisFile(self: *Checker, class: *const ProgramClassSchema.Declaration) CheckError!bool {
+        var active: std.AutoHashMapUnmanaged(*const ProgramClassSchema.Declaration, void) = .empty;
+        defer active.deinit(self.gpa);
+        return (try self.searchProgramClassBases(class, .this_file, &active)) != null;
+    }
+
+    /// The first of `class` and its bases that `search` describes.
+    fn searchProgramClassBases(
+        self: *Checker,
+        class: *const ProgramClassSchema.Declaration,
+        search: ProgramClassSearch,
+        active: *std.AutoHashMapUnmanaged(*const ProgramClassSchema.Declaration, void),
+    ) CheckError!?*const ProgramClassSchema.Declaration {
+        const entry = try active.getOrPut(self.gpa, class);
+        if (entry.found_existing) return null;
+        const found = switch (search) {
+            .this_file => std.mem.eql(u8, class.path, self.importer_path),
+            .place => |place| blk: {
+                const origin = try self.programSchemaDeclarationOrigin(class);
+                break :blk std.mem.eql(u8, programOriginPlace(self.string_interner.get(origin)), place);
+            },
+        };
+        if (found) return class;
+        const body = class.body orelse return null;
+        return self.searchProgramClassExpression(body, search, active);
+    }
+
+    fn searchProgramClassExpression(
+        self: *Checker,
+        expression: *const ProgramClassSchema.Expression,
+        search: ProgramClassSearch,
+        active: *std.AutoHashMapUnmanaged(*const ProgramClassSchema.Declaration, void),
+    ) CheckError!?*const ProgramClassSchema.Declaration {
+        switch (expression.*) {
+            .reference => |reference| return self.searchProgramClassBases(reference.declaration, search, active),
+            .intersection => |parts| for (parts) |part| {
+                if (try self.searchProgramClassExpression(part, search, active)) |found| return found;
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    const ClassDerivation = union(enum) { yes: *const ProgramClassSchema.Declaration, no, unknown };
+
+    /// Whether the class of this file at `class_node` derives from the class of
+    /// another file that `origin` names.
+    fn classDerivesFromOrigin(
+        self: *Checker,
+        class_node: NodeId,
+        origin: hir_mod.StringId,
+        depth: u16,
+    ) CheckError!ClassDerivation {
+        if (depth >= 256) return .unknown;
+        const extends = hir_mod.classOf(self.hir, class_node).extends;
+        if (extends == hir_mod.none_node_id) return .no;
+        const base_t = (try self.classExtendsInstanceType(extends)) orelse return .unknown;
+        if (self.program_class_declarations.get(base_t)) |base| {
+            if (!std.mem.eql(u8, base.path, self.importer_path)) {
+                if (try self.programClassWithOrigin(base, origin)) |class| return .{ .yes = class };
+                return if (base.body == null) .unknown else .no;
+            }
+        }
+        const base_node = self.class_decl_by_instance.get(base_t) orelse
+            self.findClassDeclByName(class_node, self.classExtendsName(extends) orelse return .unknown);
+        if (base_node == hir_mod.none_node_id or base_node == class_node) return .unknown;
+        return self.classDerivesFromOrigin(base_node, origin, depth + 1);
+    }
+
     fn checkPrivateMemberAccess(
         self: *Checker,
         node: NodeId,
@@ -71297,6 +71541,12 @@ pub const Checker = struct {
         const message = if (ambient and self.programAmbientModuleHasDefaultExport(spec)) blk: {
             code = TsCodes.no_exported_member_default_import_suggestion;
             break :blk try std.fmt.allocPrint(alloc, "Module '\"{s}\"' has no exported member '{s}'. Did you mean to use 'import {s} from \"{s}\"' instead?", .{ spec, requested, requested, spec });
+        } else if (ambient and info.local_exported_as.len != 0) blk: {
+            code = TsCodes.module_declares_locally_exported_as;
+            break :blk try std.fmt.allocPrint(alloc, "Module '{s}' declares '{s}' locally, but it is exported as '{s}'.", .{ info.module_name, requested, info.local_exported_as });
+        } else if (ambient and info.declares_local) blk: {
+            code = TsCodes.module_declares_locally_not_exported;
+            break :blk try std.fmt.allocPrint(alloc, "Module '{s}' declares '{s}' locally, but it is not exported.", .{ info.module_name, requested });
         } else if (ambient)
             try std.fmt.allocPrint(alloc, "Module '{s}' has no exported member '{s}'.", .{ info.module_name, requested })
         else if (self.closestExternalExportedName(node, spec, sp.imported)) |suggested| blk: {
@@ -139461,7 +139711,8 @@ pub const Checker = struct {
                         break :blk try self.recordUnmodeledAny(node);
                     }
                 }
-                const intersection_access_handled = try self.checkIntersectionMemberAccessibility(node, access_obj_t, m.name);
+                const member_access_handled = try self.checkImportedMemberAccess(node, access_obj_t, m.name) or
+                    try self.checkIntersectionMemberAccessibility(node, access_obj_t, m.name);
                 if (self.memberNameIsEcmaPrivate(m.name)) {
                     try self.checkPrivateMethodWrite(node, access_obj_t, m.name);
                 }
@@ -139477,7 +139728,7 @@ pub const Checker = struct {
                         break :blk types.Primitive.any;
                     }
                 }
-                if (!intersection_access_handled and self.class_private_members.count() > 0) {
+                if (!member_access_handled and self.class_private_members.count() > 0) {
                     try self.checkPrivateMemberAccess(node, access_obj_t, m.name);
                 }
                 if (try self.reportInheritedStaticEcmaPrivateMissing(node, m.object, access_obj_t, m.name)) {
@@ -139490,7 +139741,7 @@ pub const Checker = struct {
                 if (self.memberNameIsEcmaPrivate(m.name)) {
                     try self.checkPrivateSetOnlyAccessorRead(node, access_obj_t, m.name);
                 }
-                if (!intersection_access_handled and self.class_protected_members.count() > 0) {
+                if (!member_access_handled and self.class_protected_members.count() > 0) {
                     try self.checkProtectedMemberAccess(node, access_obj_t, m.name);
                 }
                 if (try self.checkJsObjectLiteralExpandoMemberKey(node)) |key| {
@@ -186990,6 +187241,52 @@ pub const Checker = struct {
         return buf.items;
     }
 
+    /// The library interface behind a global such as `Object` or `Math`, which
+    /// its `declare var Object: ObjectConstructor` names.
+    fn globalValueDeclaredTypeName(self: *Checker, node: NodeId, target_t: TypeId) ?[]const u8 {
+        if (self.hir.kindOf(node) != .member_access or target_t < types.Primitive.first_dynamic) return null;
+        const object = hir_mod.memberOf(self.hir, node).object;
+        const object_name = if (self.hir.kindOf(object) == .identifier) hir_mod.identifierOf(self.hir, object).name else 0;
+        for (self.program_global_value_types) |binding| {
+            const type_name = self.string_interner.get(binding.declared_type_name orelse continue);
+            if (!std.mem.endsWith(u8, type_name, "Constructor") and binding.declared_type_name.? != binding.name) continue;
+            if (binding.type == target_t) return type_name;
+            // The checker has shapes of its own for some of these globals.
+            if (binding.name == object_name and !self.programGlobalThisNameIsShadowed(object, object_name)) return type_name;
+        }
+        return null;
+    }
+
+    /// The first library that declares a member of a global constructor, as
+    /// TypeScript's `getScriptTargetFeatures` lists them.
+    fn laterLibraryForMember(type_name: []const u8, member_name: []const u8) ?[]const u8 {
+        const Feature = struct { []const u8, []const u8, []const []const u8 };
+        const features = [_]Feature{
+            .{ "ArrayConstructor", "es2015", &.{ "from", "of" } },
+            .{ "ArrayConstructor", "esnext", &.{"fromAsync"} },
+            .{ "ObjectConstructor", "es2015", &.{ "assign", "getOwnPropertySymbols", "keys", "is", "setPrototypeOf" } },
+            .{ "ObjectConstructor", "es2017", &.{ "values", "entries", "getOwnPropertyDescriptors" } },
+            .{ "ObjectConstructor", "es2019", &.{"fromEntries"} },
+            .{ "ObjectConstructor", "es2022", &.{"hasOwn"} },
+            .{ "ObjectConstructor", "es2024", &.{"groupBy"} },
+            .{ "NumberConstructor", "es2015", &.{ "isFinite", "isInteger", "isNaN", "isSafeInteger", "parseFloat", "parseInt" } },
+            .{ "MapConstructor", "es2024", &.{"groupBy"} },
+            .{ "Math", "es2015", &.{ "clz32", "imul", "sign", "log10", "log2", "log1p", "expm1", "cosh", "sinh", "tanh", "acosh", "asinh", "atanh", "hypot", "trunc", "fround", "cbrt" } },
+            .{ "PromiseConstructor", "es2015", &.{ "all", "race", "reject", "resolve" } },
+            .{ "PromiseConstructor", "es2020", &.{"allSettled"} },
+            .{ "PromiseConstructor", "es2021", &.{"any"} },
+            .{ "PromiseConstructor", "es2024", &.{"withResolvers"} },
+            .{ "StringConstructor", "es2015", &.{ "fromCodePoint", "raw" } },
+            .{ "SymbolConstructor", "es2020", &.{"matchAll"} },
+            .{ "SymbolConstructor", "esnext", &.{ "metadata", "dispose", "asyncDispose" } },
+        };
+        for (features) |feature| {
+            if (!std.mem.eql(u8, feature[0], type_name)) continue;
+            for (feature[2]) |name| if (std.mem.eql(u8, name, member_name)) return feature[1];
+        }
+        return null;
+    }
+
     fn reportPropertyDoesNotExistOnType(self: *Checker, node: NodeId, name: hir_mod.StringId, target_t: TypeId) CheckError!void {
         if (self.resolved_flow_member_accesses.contains(node)) return;
         if (std.mem.eql(u8, self.string_interner.get(name), "prototype") and
@@ -187017,6 +187314,25 @@ pub const Checker = struct {
         }
         if (try self.checkJsVoidExpandoCreatesProperty(node)) return;
         const name_str = self.string_interner.get(name);
+        if (self.globalValueDeclaredTypeName(node, target_t)) |type_name| {
+            if (self.diagnosticExists(node, TsCodes.property_does_not_exist_target_library)) return;
+            const later = laterLibraryForMember(type_name, name_str) orelse {
+                try self.reportPropertyDoesNotExistOnTypeText(node, name, type_name);
+                return;
+            };
+            const msg = try std.fmt.allocPrint(
+                self.diag_arena.allocator(),
+                "Property '{s}' does not exist on type '{s}'. Do you need to change your target library? Try changing the 'lib' compiler option to '{s}' or later.",
+                .{ name_str, type_name, later },
+            );
+            try self.diagnostics.append(self.gpa, .{
+                .node = node,
+                .pos = self.memberAccessNamePos(node),
+                .code = TsCodes.property_does_not_exist_target_library,
+                .message = msg,
+            });
+            return;
+        }
         if (self.memberAccessRootNameIs(node, "Symbol")) {
             const msg = try std.fmt.allocPrint(
                 self.diag_arena.allocator(),

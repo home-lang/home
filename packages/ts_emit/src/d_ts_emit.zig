@@ -2704,6 +2704,8 @@ pub const Emitter = struct {
         return try buf.toOwnedSlice(self.gpa);
     }
 
+    /// Print the type of a function expression. TypeScript rebuilds it from the
+    /// signature, so a declaration map records the written types but no names.
     fn emitInferredFunctionExprType(self: *Emitter, fn_node: NodeId) !void {
         const f = hir_mod.fnDeclOf(self.hir, fn_node);
         try self.emitTypeParameters(hir_mod.fnTypeParams(self.hir, fn_node));
@@ -2714,7 +2716,12 @@ pub const Emitter = struct {
             const p = hir_mod.parameterOf(self.hir, p_node);
             if (p.flags.is_computed_binding_key) continue;
             if (p.flags.is_rest) try self.write("...");
-            if (p.name != hir_mod.none_node_id) try self.emitBindingName(p.name);
+            if (p.name != hir_mod.none_node_id) {
+                const source_map = self.options.source_map;
+                defer self.options.source_map = source_map;
+                self.options.source_map = null;
+                try self.emitBindingName(p.name);
+            }
             const form = self.parameterForm(params[i..]);
             if (form.is_optional) try self.write("?");
             var type_start = self.out.items.len;
@@ -5724,6 +5731,41 @@ test "d.ts: enum literal initializers and declaration map segments match TypeScr
         res.dts,
     );
     try T.expect(std.mem.indexOf(u8, res.map_json, "\"mappings\":\"AAAA,oBAAY,SAAS;IACnB,EAAE,IAAI;IACN,IAAI,SAAS;CACd\"") != null);
+}
+
+test "d.ts: a declaration map records only the written types of a function expression" {
+    const src =
+        "export const pick = (flag: boolean, left: number): number => left;\n" ++
+        "export function named(flag: boolean): number { return 1; }\n";
+    const setup = try newSetup(src);
+    defer destroySetup(setup);
+    var types = try ts_checker.Interner.init(T.allocator);
+    defer types.deinit();
+    var engine = try ts_checker.Engine.init(T.allocator, &types);
+    defer engine.deinit();
+    var checker = ts_checker.Checker.init(T.allocator, &setup.hir, &types, &setup.sint, &engine);
+    defer checker.deinit();
+    try checker.checkSourceFile(setup.root);
+    var map = SourceMap.init(T.allocator, "index.d.ts");
+    defer map.deinit();
+    map.include_sources_content = false;
+    const source_index = try map.addSource("../src/index.ts", src);
+    var emitter = Emitter.initWithTypes(T.allocator, &setup.hir, &setup.sint, &types, .{
+        .source_map = &map,
+        .source_map_src_idx = source_index,
+    });
+    defer emitter.deinit();
+    emitter.setSource(src);
+    try emitter.emitSourceFile(setup.root);
+    try T.expectEqualStrings(
+        "export declare const pick: (flag: boolean, left: number) => number;\n" ++
+            "export declare function named(flag: boolean): number;\n",
+        emitter.out.items,
+    );
+    const json = try map.toJson();
+    defer T.allocator.free(json);
+    // TypeScript 5.7.3 and 7.0.2 both write this map.
+    try T.expect(std.mem.indexOf(u8, json, "\"mappings\":\"AAAA,eAAO,MAAM,IAAI,SAAU,OAAO,QAAQ,MAAM,KAAG,MAAc,CAAC;AAClE,wBAAgB,KAAK,CAAC,IAAI,EAAE,OAAO,GAAG,MAAM,CAAc\"") != null);
 }
 
 test "d.ts: non-ASCII literal string escaping matches TypeScript uppercase \\uXXXX" {

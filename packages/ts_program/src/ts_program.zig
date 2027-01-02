@@ -1319,7 +1319,9 @@ pub const Program = struct {
             return id;
         }
         const translated_home = isHomeModulePath(path) and d_hm.looksLikeHomeDeclarations(owned_source);
-        if (translated_home) {
+        // The kept text starts after a byte-order mark, so it needs a copy.
+        const has_bom = stripUtf8Bom(owned_source).len != owned_source.len;
+        if (translated_home or has_bom) {
             const id = try self.addWithOrigin(path, owned_source, true);
             self.gpa.free(owned_source);
             return id;
@@ -33141,6 +33143,10 @@ test "Program: add and updateSource strip leading UTF-8 BOM" {
     defer resolver.deinit();
     var program = Program.init(T.allocator, &resolver);
     defer program.deinit();
+    const owned = try T.allocator.dupe(u8, "\xEF\xBB\xBFexport const o: number = 1;\n");
+    const owned_id = try program.addOwned("/owned-bom.ts", owned);
+    try T.expectEqualStrings("export const o: number = 1;\n", program.files.items[owned_id].source);
+
     const id = try program.add("/bom.ts", "\xEF\xBB\xBFexport const v: number = 1;\n");
     try T.expectEqualStrings("export const v: number = 1;\n", program.fileById(id).source);
     _ = try program.updateSource("/bom.ts", "\xEF\xBB\xBFexport const v: number = 2;\n");

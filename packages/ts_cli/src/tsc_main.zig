@@ -3328,7 +3328,25 @@ fn resolverConfigFromConfig(
         resolver_config.declaration_dir = out_dir_value;
     }
     if (co.root_dir) |root_dir| resolver_config.root_dir = root_dir;
-    if (co.root_dirs) |root_dirs| resolver_config.root_dirs = root_dirs;
+    if (co.root_dirs) |root_dirs| {
+        resolver_config.root_dirs = root_dirs;
+        // The resolver compares these with absolute module paths, and `-p .`
+        // leaves the config's own path relative.
+        if (cfg.file_path.len != 0 and !std.fs.path.isAbsolute(cfg.file_path)) {
+            const cwd = std.process.currentPathAlloc(std.Options.debug_io, arena) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (cwd) |base| {
+                const project_dir = std.fs.path.dirname(cfg.file_path) orelse ".";
+                const absolute = try arena.alloc([]const u8, root_dirs.len);
+                for (root_dirs, absolute) |root, *out| {
+                    out.* = if (root.len == 0) root else try slash_path.resolve(arena, &.{ base, project_dir, root });
+                }
+                resolver_config.root_dirs = absolute;
+            }
+        }
+    }
     if (co.type_roots) |type_roots| {
         if (cfg.file_path.len == 0) {
             resolver_config.type_roots = type_roots;
@@ -5398,9 +5416,6 @@ fn printExplainFiles(
     // The file-inclusion reason codes this renders (referenced here so the
     // status scanner credits them as emitted).
     const code_root_specified: u32 = 1427;
-    const code_files_list: u32 = 1409;
-    const code_default_include: u32 = 1457;
-    const code_include_pattern: u32 = 1407;
     // TS1393/TS1394 `Imported via {0} from file '{1}'` — the reason a
     // transitively-included (non-root) file is in the program. Mirrors
     // tsgo's `fileIncludeKindImport` branch of `computeReferenceFileDiagnostic`.
@@ -5479,6 +5494,8 @@ fn printExplainFiles(
     _ = code_cjs_package_not_found;
     var inclusions = try program.inclusions.view(gpa);
     defer inclusions.deinit();
+    const first_roots = try firstRootsOfFiles(gpa, program, &inclusions);
+    defer gpa.free(first_roots);
     const order = try sourceFileDisplayOrder(gpa, program);
     defer gpa.free(order);
     for (order) |file_id| {
@@ -5488,26 +5505,19 @@ fn printExplainFiles(
         printStdout("{s}\n", .{rel_display});
         const is_root = f.root_input;
         const reasons = inclusions.forTarget(file_id);
+        // TypeScript loads each root with everything it imports before the next
+        // one, so what an earlier root led to comes before the root reason.
         if (is_root) {
-            if (root.code == code_include_pattern) {
-                // "Matched by include pattern '{0}' in '{1}'."
-                const cfg_display = paths.display(root.config_path) catch std.fs.path.basename(root.config_path);
-                const spec = matchingRootIncludeSpec(root, f.path);
-                const msg = std.fmt.allocPrint(gpa, "  Matched by include pattern '{s}' in '{s}'", .{ spec, cfg_display }) catch |err| return err;
-                defer gpa.free(msg);
-                printStdout("{s}\n", .{msg});
-            } else {
-                const code = switch (root.code) {
-                    code_files_list => code_files_list,
-                    code_default_include => code_default_include,
-                    else => code_root_specified,
-                };
-                printStdout("  {s}\n", .{(ts_diagnostics.codes.lookup(code) orelse unreachable).message});
+            for (reasons) |id| {
+                const reason = program.inclusions.get(id).?.reason;
+                if (reasonPrecedesRoot(reason, first_roots, file_id)) try printIncludeReasonLine(gpa, program, reason, paths);
             }
+            try printRootInclusion(gpa, f, root, paths);
         }
         for (reasons) |id| {
             const reason = program.inclusions.get(id).?.reason;
-            if (reason.kind != .root) try printIncludeReasonLine(gpa, program, reason, paths);
+            if (reason.kind == .root or (is_root and reasonPrecedesRoot(reason, first_roots, file_id))) continue;
+            try printIncludeReasonLine(gpa, program, reason, paths);
         }
         if (!is_root) {
             if (reasons.len == 0) printStdout("  {s}\n", .{(ts_diagnostics.codes.lookup(code_root_specified) orelse unreachable).message});
@@ -5515,6 +5525,73 @@ fn printExplainFiles(
             printRedirectExplain(program, f, paths);
         }
         printNodeFormatExplain(gpa, fs, f, module, paths);
+    }
+}
+
+/// The first root file that leads to each file, itself included. Roots come
+/// first in the program, in the order the project lists them.
+fn firstRootsOfFiles(
+    gpa: std.mem.Allocator,
+    program: *const ts_program.Program,
+    inclusions: anytype,
+) error{OutOfMemory}![]?ts_program.FileId {
+    const result = try gpa.alloc(?ts_program.FileId, program.files.items.len);
+    errdefer gpa.free(result);
+    @memset(result, null);
+    var pending: std.ArrayListUnmanaged(ts_program.FileId) = .empty;
+    defer pending.deinit(gpa);
+    for (program.files.items) |root| {
+        if (!root.root_input or result[root.id] != null) continue;
+        result[root.id] = root.id;
+        try pending.append(gpa, root.id);
+        while (pending.pop()) |file_id| {
+            for (inclusions.forImporter(file_id)) |id| {
+                const target = program.inclusions.get(id).?.target_id orelse continue;
+                if (result[target] != null) continue;
+                result[target] = root.id;
+                try pending.append(gpa, target);
+            }
+        }
+    }
+    return result;
+}
+
+/// Whether `reason` was met while loading a root listed before `root_id`.
+fn reasonPrecedesRoot(reason: ts_program.IncludeReason, first_roots: []const ?ts_program.FileId, root_id: ts_program.FileId) bool {
+    switch (reason.kind) {
+        .import, .reference_file, .type_reference, .lib_reference, .imported_helper, .jsx_runtime_import => {},
+        else => return false,
+    }
+    const first = first_roots[reason.importer] orelse return false;
+    return first < root_id;
+}
+
+/// Why a root file is in the program: an `include` pattern, the `files` list,
+/// the default `include`, or the command line.
+fn printRootInclusion(
+    gpa: std.mem.Allocator,
+    f: *const ts_program.File,
+    root: RootInclusion,
+    paths: *DiagnosticPaths,
+) error{OutOfMemory}!void {
+    const code_root_specified: u32 = 1427;
+    const code_files_list: u32 = 1409;
+    const code_default_include: u32 = 1457;
+    const code_include_pattern: u32 = 1407;
+    if (root.code == code_include_pattern) {
+        // "Matched by include pattern '{0}' in '{1}'."
+        const cfg_display = paths.display(root.config_path) catch std.fs.path.basename(root.config_path);
+        const spec = matchingRootIncludeSpec(root, f.path);
+        const msg = std.fmt.allocPrint(gpa, "  Matched by include pattern '{s}' in '{s}'", .{ spec, cfg_display }) catch |err| return err;
+        defer gpa.free(msg);
+        printStdout("{s}\n", .{msg});
+    } else {
+        const code = switch (root.code) {
+            code_files_list => code_files_list,
+            code_default_include => code_default_include,
+            else => code_root_specified,
+        };
+        printStdout("  {s}\n", .{(ts_diagnostics.codes.lookup(code) orelse unreachable).message});
     }
 }
 
@@ -17613,6 +17690,111 @@ test "tsc_main: a re-export of a missing name is reported like an import" {
         .{ "/proj/a.ts", "export default 1;" },
         .{ "/proj/b.ts", "export { missing } from './a';\nimport { absent } from './a';\nexport { default as d } from './a';" },
     }, .codes = &.{ 2614, 2614 } });
+}
+
+test "tsc_main: explainFiles lists what an earlier root led to before the root reason" {
+    const gpa = std.testing.allocator;
+    var vfs = ts_resolver.VirtualFs.init(gpa);
+    defer vfs.deinit();
+    const files = [_][2][]const u8{
+        .{ "/proj/a.ts", "import './b';" },
+        .{ "/proj/b.ts", "import './c';" },
+        .{ "/proj/c.ts", "export {};" },
+        .{ "/proj/d.ts", "import './c'; import './a';" },
+    };
+    for (files) |file| try vfs.addFile(file[0], file[1]);
+    var resolver = ts_resolver.Resolver.init(gpa, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = ts_program.Program.init(gpa, &resolver);
+    defer program.deinit();
+    // `b.ts` is no root of its own: it leads from the first root to the third.
+    const a = try program.add(files[0][0], files[0][1]);
+    const d = try program.add(files[3][0], files[3][1]);
+    const c = try program.add(files[2][0], files[2][1]);
+    for ([_]ts_program.FileId{ a, c, d }) |id| program.files.items[id].root_input = true;
+    _ = try program.loadImportClosure(.{});
+    var inclusions = try program.inclusions.view(gpa);
+    defer inclusions.deinit();
+    const first_roots = try firstRootsOfFiles(gpa, &program, &inclusions);
+    defer gpa.free(first_roots);
+    const b = program.lookupPath("/proj/b.ts").?;
+    try std.testing.expectEqual(@as(?ts_program.FileId, a), first_roots[b]);
+    try std.testing.expectEqual(@as(?ts_program.FileId, a), first_roots[c]);
+    try std.testing.expectEqual(@as(?ts_program.FileId, d), first_roots[d]);
+    var earlier: usize = 0;
+    for (inclusions.forTarget(c)) |id| {
+        const reason = program.inclusions.get(id).?.reason;
+        if (reason.kind == .import and reasonPrecedesRoot(reason, first_roots, c)) earlier += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), earlier);
+    for (inclusions.forTarget(a)) |id| {
+        try std.testing.expect(!reasonPrecedesRoot(program.inclusions.get(id).?.reason, first_roots, a));
+    }
+}
+
+test "tsc_main: rootDirs are absolute when the config path is relative" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var config = try tsconfig_mod.parseString(std.testing.allocator, arena.allocator(), "{\"compilerOptions\":{\"rootDirs\":[\"src\",\"./generated\"]}}");
+    config.file_path = "app/tsconfig.json";
+    const resolved = try resolverConfigFromConfig(arena.allocator(), config, null);
+    try std.testing.expectEqual(@as(usize, 2), resolved.root_dirs.len);
+    for (resolved.root_dirs, [_][]const u8{ "/app/src", "/app/generated" }) |root, end| {
+        try std.testing.expect(std.fs.path.isAbsolute(root));
+        try std.testing.expect(std.mem.endsWith(u8, root, end));
+    }
+}
+
+test "tsc_main: private and protected members of an imported class are checked" {
+    const lib = .{ "/proj/lib.ts", "export class Base { private secret = 1; protected guarded = 2; protected run() {} open = 3; }\nexport class Derived extends Base { protected own = 4; }\nexport class Box<T> { protected value!: T; }\nexport const made = new Derived();" };
+    const cases = [_]struct { main: []const u8, codes: []const u32 }{
+        .{ .main = "import { Base } from './lib'; declare const b: Base; b.secret; b.guarded; b.run(); b.open;", .codes = &.{ 2341, 2445, 2445 } },
+        .{ .main = "import { Derived, made } from './lib'; declare const d: Derived; d.secret; d.guarded; d.own; made.guarded;", .codes = &.{ 2341, 2445, 2445, 2445 } },
+        .{ .main = "import { Box } from './lib'; declare const b: Box<string>; b.value; class C<T> extends Box<T> { m(o: Box<T>, p: C<string>) { this.value; p.value; o.value; } }", .codes = &.{ 2445, 2446 } },
+        // A derived class reaches protected members through itself only.
+        .{ .main = "import { Derived } from './lib'; export class E extends Derived { m(o: E, p: Derived) { this.guarded; o.guarded; super.run(); p.guarded; this.secret; } }", .codes = &.{ 2341, 2446 } },
+        .{ .main = "import * as ns from './lib'; export class E extends ns.Derived { m() { this.guarded; this.own; } }", .codes = &.{} },
+    };
+    for (cases) |case| try expectProjectCodes(.{
+        .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"",
+        .files = &.{ lib, .{ "/proj/a.ts", case.main } },
+        .codes = case.codes,
+    });
+}
+
+test "tsc_main: promises are compared by what they resolve to" {
+    const cases = [_]struct { main: []const u8, codes: []const u32 }{
+        .{ .main = "async function f() { return { a: 1 }; } export const x: Promise<unknown> = f(); export const y: Promise<{ a: number }> = f(); export const z: PromiseLike<unknown> = f();", .codes = &.{} },
+        .{ .main = "async function one(): Promise<1> { return 1; } export const x: Promise<1 | 2> = one(); one().then(null, undefined).catch(null).finally(undefined);", .codes = &.{} },
+        .{ .main = "async function f() { return 1; } export const x: Promise<string> = f();", .codes = &.{2322} },
+        .{ .main = "async function f() { return { ok: false } as { ok: false }; } export const x: Promise<{ ok: true }> = f();", .codes = &.{2322} },
+        .{ .main = "async function f() { return 1; } f().then((v: string) => v);", .codes = &.{2345} },
+    };
+    for (cases) |case| try expectProjectCodes(.{
+        .options = "\"strict\":true,\"module\":\"esnext\",\"moduleResolution\":\"bundler\"",
+        .files = &.{.{ "/proj/a.ts", case.main }},
+        .codes = case.codes,
+    });
+}
+
+test "tsc_main: a name an ambient module declares but does not export is named as such" {
+    const base = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"";
+    const cases = [_]struct { module: []const u8, main: []const u8, code: u32 }{
+        .{ .module = "type Hidden = string; type Visible = number; export { Visible };", .main = "/// <reference path='./owner.d.ts' />\nimport type { Hidden } from 'owner';\nexport {};", .code = 2459 },
+        .{ .module = "function take(path: string): void; export {};", .main = "/// <reference path='./owner.d.ts' />\nimport { take } from 'owner';\nexport {};", .code = 2459 },
+        .{ .module = "type Hidden = string; export { Hidden as Visible };", .main = "/// <reference path='./owner.d.ts' />\nimport type { Hidden } from 'owner';\nexport {};", .code = 2460 },
+        // A default export is suggested first, and its own name is no import.
+        .{ .module = "export default function take(path: string): void;", .main = "/// <reference path='./owner.d.ts' />\nimport { take } from 'owner';\nexport {};", .code = 2614 },
+        .{ .module = "export type Visible = string;", .main = "/// <reference path='./owner.d.ts' />\nimport type { Missing } from 'owner';\nexport {};", .code = 2305 },
+    };
+    for (cases) |case| {
+        var buffer: [256]u8 = undefined;
+        const declaration = try std.fmt.bufPrint(&buffer, "declare module 'owner' {{ {s} }}", .{case.module});
+        try expectProjectCodes(.{ .options = base, .files = &.{
+            .{ "/proj/owner.d.ts", declaration },
+            .{ "/proj/a.ts", case.main },
+        }, .codes = &.{case.code} });
+    }
 }
 
 test "tsc_main: a shorthand ambient module provides every name" {
