@@ -126,6 +126,9 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         return;
       }
       if (typeof body !== 'function' && !base.todo) {
+        if (base.failing) {
+          throw new TypeError('test.failing expects a function as the second argument');
+        }
         addTest(name, null, { ...base, todo: true });
         return;
       }
@@ -176,13 +179,13 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         beforeEach: [],
         afterEach: [],
         only: Boolean(base.only),
-        skip: Boolean(base.skip || base.todo),
+        skip: Boolean(base.skip),
+        todo: Boolean(base.todo),
         concurrent: base.concurrent !== undefined ? Boolean(base.concurrent) : undefined,
       };
       if (suite.only) hasOnly = true;
       currentSuite.suites.push(suite);
       currentSuite.items.push({ kind: 'suite', suite });
-      if (base.todo) return;
       const prev = currentSuite;
       currentSuite = suite;
       suiteNameStack.push(suite.name);
@@ -198,7 +201,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     Object.defineProperties(desc, {
       skip: { get() { return skipDesc || (skipDesc = derive({ skip: true })); }, configurable: true },
       only: { get() { return onlyDesc || (onlyDesc = derive({ only: true })); }, configurable: true },
-      todo: { get() { return todoDesc || (todoDesc = derive({ skip: true, todo: true })); }, configurable: true },
+      todo: { get() { return todoDesc || (todoDesc = derive({ todo: true })); }, configurable: true },
       concurrent: { get() { return concDesc || (concDesc = derive({ concurrent: true })); }, configurable: true },
       serial: { get() { return serDesc || (serDesc = derive({ concurrent: false })); }, configurable: true },
     });
@@ -1412,11 +1415,12 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       });
     }
 
-    async function runSuite(suite, prefix, snapPrefix, inheritedBeforeEach, inheritedAfterEach, parentOnly, parentSkip, parentConcurrent) {
+    async function runSuite(suite, prefix, snapPrefix, inheritedBeforeEach, inheritedAfterEach, parentOnly, parentSkip, parentConcurrent, parentTodo) {
       if (stats.bailed) return;
       const fullPrefix = suite.name ? (prefix ? `${prefix} > ${suite.name}` : suite.name) : prefix;
       const fullSnapPrefix = suite.name ? (snapPrefix ? `${snapPrefix} ${suite.name}` : suite.name) : snapPrefix;
       const effectiveSkip = parentSkip || suite.skip;
+      const effectiveTodo = Boolean(parentTodo || suite.todo);
       const effectiveOnly = parentOnly || suite.only;
       const effectiveConcurrent = suite.concurrent !== undefined ? suite.concurrent : Boolean(parentConcurrent);
       if (hasOnly && !effectiveOnly && !suiteHasOnly(suite)) return;
@@ -1424,7 +1428,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       const myBeforeEach = inheritedBeforeEach.concat(suite.beforeEach);
       const myAfterEach = suite.afterEach.concat(inheritedAfterEach);
 
-      if (!effectiveSkip) {
+      if (!effectiveSkip && (!effectiveTodo || runTodo)) {
         for (let i = 0; i < suite.beforeAll.length; i++) await invokeHookOrTest(suite.beforeAll[i]);
       }
 
@@ -1468,7 +1472,6 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
                   if (requireAtLeastOneAssertion && assertionCount === 0) {
                     throw new Error('Expected at least one assertion to be called');
                   }
-                  if (t.failing) throw new Error('Expected failing test to fail, but it passed');
                 } finally {
                   currentTestInnerAfterAllHooks = null;
                   currentTestFinishedHooks = null;
@@ -1492,10 +1495,39 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
             }
             succeeded = true;
           }
-          if (succeeded) {
-            stats.pass++;
-            stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: nowReal() - caseStart });
+          const isTodoTest = Boolean(effectiveTodo || t.todo);
+          if (isTodoTest && runTodo) {
+            if (succeeded) {
+              stats.fail++;
+              const msg = 'Error: this test is marked as todo but passes';
+              stats.failures.push({ label, error: msg });
+              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'fail', durationMs: nowReal() - caseStart, error: msg });
+              if (bailLimit > 0 && stats.fail >= bailLimit) stats.bailed = true;
+              console.error(`FAIL ${label} (todo)\n  ${msg}`);
+            } else {
+              stats.todo++;
+              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'todo', durationMs: nowReal() - caseStart });
+            }
           } else if (t.failing) {
+            if (succeeded) {
+              stats.fail++;
+              const msg = 'Error: Expected failing test to fail, but it passed';
+              stats.failures.push({ label, error: msg });
+              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'fail', durationMs: nowReal() - caseStart, error: msg });
+              if (bailLimit > 0 && stats.fail >= bailLimit) stats.bailed = true;
+              console.error(`FAIL ${label}\n  ${msg}`);
+            } else if (finalErr && finalErr.code === 'ERR_TEST_TIMEOUT') {
+              stats.fail++;
+              const msg = finalErr && finalErr.stack ? finalErr.stack : String(finalErr);
+              stats.failures.push({ label, error: msg });
+              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'fail', durationMs: nowReal() - caseStart, error: msg });
+              if (bailLimit > 0 && stats.fail >= bailLimit) stats.bailed = true;
+              console.error(`FAIL ${label}\n  ${msg}`);
+            } else {
+              stats.pass++;
+              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: nowReal() - caseStart });
+            }
+          } else if (succeeded) {
             stats.pass++;
             stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: nowReal() - caseStart });
           } else {
@@ -1523,7 +1555,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           const node = items[ii];
           if (node.kind === 'suite') {
             ii++;
-            await runSuite(node.suite, fullPrefix, fullSnapPrefix, myBeforeEach, myAfterEach, effectiveOnly, effectiveSkip, effectiveConcurrent);
+            await runSuite(node.suite, fullPrefix, fullSnapPrefix, myBeforeEach, myAfterEach, effectiveOnly, effectiveSkip, effectiveConcurrent, effectiveTodo);
             continue;
           }
           const t = node.entry;
@@ -1533,7 +1565,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
             ii++;
             continue;
           }
-          if (t.todo && !runTodo) {
+          if ((effectiveTodo || t.todo) && !runTodo) {
             stats.todo++;
             stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'todo', durationMs: 0 });
             ii++;

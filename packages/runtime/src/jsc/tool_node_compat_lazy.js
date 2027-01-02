@@ -16070,33 +16070,56 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
     }
     const WrappedHeaders = function Headers(init) {
       if (!new.target) throw new TypeError("Class constructor Headers cannot be invoked without 'new'");
-      if (init !== undefined && init !== null && typeof init === 'object' && Symbol.iterator in init && typeof init[Symbol.iterator] !== 'function') {
-        throw new TypeError('Headers init object has non-callable Symbol.iterator');
-      }
-      if (Array.isArray(init)) {
-        let cookieCount = 0;
-        for (let i = 0; i < init.length; i++) {
-          if (Array.isArray(init[i]) && init[i].length >= 2 && String(init[i][0]).toLowerCase() === 'cookie') {
-            cookieCount++;
+      if (init !== undefined && init !== null && typeof init === 'object') {
+        if (init instanceof OrigHeaders) {
+          const inst = new OrigHeaders(init);
+          recordWireCaseFromInit(inst, init);
+          if (new.target !== WrappedHeaders && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
+            Object.setPrototypeOf(inst, new.target.prototype);
           }
+          return inst;
         }
-        if (cookieCount > 1) {
+        const iterMethod = init[Symbol.iterator];
+        if (iterMethod !== undefined || Object.prototype.hasOwnProperty.call(init, Symbol.iterator)) {
+          if (typeof iterMethod !== 'function') {
+            throw new TypeError('Headers init object has non-callable Symbol.iterator');
+          }
           const inst = new OrigHeaders();
-          for (let i = 0; i < init.length; i++) {
-            const pair = init[i];
-            if (!Array.isArray(pair) || pair.length !== 2) return new OrigHeaders(init);
-            inst.append(pair[0], pair[1]);
+          const iter = iterMethod.call(init);
+          if (!iter || typeof iter.next !== 'function') {
+            throw new TypeError('Headers init iterator is not an object');
+          }
+          while (true) {
+            const step = iter.next();
+            if (step.done) break;
+            const pair = step.value;
+            if (!pair || typeof pair !== 'object') {
+              throw new TypeError('Headers init sequence item must be a [name, value] pair');
+            }
+            const arr = Array.isArray(pair) ? pair : Array.from(pair);
+            if (arr.length !== 2) {
+              throw new TypeError('Headers init sequence item must have length 2');
+            }
+            inst.append(arr[0], arr[1]);
           }
           if (new.target !== WrappedHeaders && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
             Object.setPrototypeOf(inst, new.target.prototype);
           }
           return inst;
         }
+        const inst = new OrigHeaders();
+        const keys = Object.keys(init);
+        for (let i = 0; i < keys.length; i++) {
+          inst.append(keys[i], init[keys[i]]);
+        }
+        if (new.target !== WrappedHeaders && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
+          Object.setPrototypeOf(inst, new.target.prototype);
+        }
+        return inst;
       }
       let inst;
       try {
         inst = init === undefined ? new OrigHeaders() : new OrigHeaders(init);
-        if (init !== undefined) recordWireCaseFromInit(inst, init);
       } catch (e) {
         if (init && typeof init === 'object' && !(init instanceof OrigHeaders)) {
           inst = new OrigHeaders();

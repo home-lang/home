@@ -793,20 +793,25 @@
         consumed = true;
         return data ? data.slice() : new Uint8Array(0);
       },
+      _rejectAlreadyUsed() {
+        const err = new TypeError('Body already used');
+        err.code = 'ERR_BODY_ALREADY_USED';
+        return Promise.reject(err);
+      },
       bytes() {
         const b = stream._homeConsumeSyncBytes();
         if (b !== null) return Promise.resolve(b);
-        return Promise.resolve(new Uint8Array(0));
+        return stream._rejectAlreadyUsed();
       },
       arrayBuffer() {
         const b = stream._homeConsumeSyncBytes();
         if (b !== null) return Promise.resolve(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
-        return Promise.resolve(new ArrayBuffer(0));
+        return stream._rejectAlreadyUsed();
       },
       text() {
         const b = stream._homeConsumeSyncBytes();
         if (b !== null) return Promise.resolve(decodeUtf8StripBom(b));
-        return Promise.resolve('');
+        return stream._rejectAlreadyUsed();
       },
       json() {
         const b = stream._homeConsumeSyncBytes();
@@ -814,12 +819,12 @@
           try { return Promise.resolve(JSON.parse(decodeUtf8StripBom(b))); }
           catch (err) { return Promise.reject(err); }
         }
-        return Promise.reject(new SyntaxError('Unexpected end of JSON input'));
+        return stream._rejectAlreadyUsed();
       },
       blob() {
         const b = stream._homeConsumeSyncBytes();
         if (b !== null) return Promise.resolve(new globalThis.Blob([b], { type: stream._homeBlobType || '' }));
-        return Promise.resolve(new globalThis.Blob([], { type: stream._homeBlobType || '' }));
+        return stream._rejectAlreadyUsed();
       },
       getReader() {
         if (stream.locked) throw new TypeError('ReadableStream is locked');
@@ -848,7 +853,7 @@
       tee() {
         if (stream.locked) throw new TypeError('ReadableStream is locked');
         consumed = true;
-        return [makeByteStream(data ? data.slice() : null), makeByteStream(data ? data.slice() : null)];
+        return [makeByteStream(data ? data.slice() : null, stream._homeBlobType), makeByteStream(data ? data.slice() : null, stream._homeBlobType)];
       },
       async cancel() { consumed = true; },
       pipeThrough(transform) { return pipeThroughStream(stream, transform); },
@@ -860,6 +865,9 @@
         };
       },
     };
+    if (typeof globalThis.ReadableStream === 'function' && globalThis.ReadableStream.prototype) {
+      Object.setPrototypeOf(stream, globalThis.ReadableStream.prototype);
+    }
     return stream;
   }
 
