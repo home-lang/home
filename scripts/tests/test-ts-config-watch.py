@@ -40,7 +40,26 @@ def publish(path: Path, content: str) -> None:
     os.replace(temporary, path)
 
 
-def wait(process: subprocess.Popen, selector: selectors.BaseSelector, quiet: bool = False) -> dict:
+CHANGED = 'File change detected. Starting incremental compilation...\n'
+END = 'Watching for file changes.\n'
+
+
+def is_reference_stream(payload: str, stale: str, expected: str) -> bool:
+    """Whether a reference compiler printed `expected`, allowing for late events.
+
+    Several file events can follow one publication. TypeScript then repeats a
+    complete cycle, and the last ones for the previous state may only appear
+    after the next edit. Every byte of each cycle is still compared.
+    """
+    cycles = [cycle + END for cycle in payload.split(END)[:-1]]
+    if not cycles or ''.join(cycles) != payload:
+        return False
+    first = cycles.index(expected) if expected in cycles else len(cycles)
+    later = expected.replace('Starting compilation in watch mode...\n', CHANGED)
+    return first < len(cycles) <= 8 and all(cycle == stale for cycle in cycles[:first]) and all(cycle == later for cycle in cycles[first + 1:])
+
+
+def wait(process: subprocess.Popen, selector: selectors.BaseSelector, quiet: bool = False, done=None) -> dict:
     chunks = {'stdout': b'', 'stderr': b''}
     deadline = time.monotonic() + (2 if quiet else 30)
     settled = None
@@ -54,7 +73,9 @@ def wait(process: subprocess.Popen, selector: selectors.BaseSelector, quiet: boo
             return {**{k: v.decode() for k, v in chunks.items()}, 'exit': process.returncode}
         if not quiet and b'Watching for file changes.' in chunks['stdout']:
             settled = settled or time.monotonic()
-            if time.monotonic() - settled > .6:
+            waited = time.monotonic() - settled
+            # Without `done`, or long after it should have held, take what came.
+            if waited > .6 and (done is None or waited > 8 or done(chunks['stdout'].decode())):
                 return {k: v.decode() for k, v in chunks.items()}
     return {**{k: v.decode() for k, v in chunks.items()}, **({} if quiet else {'timeout': True})}
 
@@ -64,7 +85,8 @@ def expected_diagnostics(case: str, phase: str, engine: str, directory: Path) ->
         return "main.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
     if case == 'root-options' and phase == 'option-error':
         lines = (directory / 'tsconfig.json').read_text().splitlines()
-        keys = ('declaration',) if engine == 'native' else ('declaration', 'declarationMap')
+        # Classic TypeScript reports both keys; TypeScript 7 and Home only the first.
+        keys = ('declaration', 'declarationMap') if engine == 'classic' else ('declaration',)
         return ''.join(f"tsconfig.json({next(i + 1 for i, line in enumerate(lines) if chr(34) + key + chr(34) + ':' in line)},5): error TS5069: Option 'declarationMap' cannot be specified without specifying option 'declaration' or option 'composite'.\n" for key in keys)
     if case in ('broken-root', 'missing-base') and phase == 'malformed':
         path = 'tsconfig.json' if case == 'broken-root' else 'base.json'
@@ -154,6 +176,7 @@ def main() -> None:
             selector.register(process.stdout, selectors.EVENT_READ, 'stdout')
             selector.register(process.stderr, selectors.EVENT_READ, 'stderr')
             previous_outputs = {}
+            stale_stream = ''
             expected_files = set()
             try:
                 for phase in phases:
@@ -186,7 +209,17 @@ def main() -> None:
                     elif phase != 'initial' and not quiet and phase not in ('active-base', 'clean'):
                         save_config()
                     authored_before = snapshot(directory)
-                    run = wait(process, selector, quiet)
+                    diag = expected_diagnostics(case, phase, engine, directory)
+                    count = diag.count('error TS')
+                    if quiet:
+                        expected_stream = ''
+                    elif case == 'broken-root' and phase == 'deleted':
+                        expected_stream = diag + ('' if engine == 'classic' else 'Found 1 error. ' + END)
+                    else:
+                        header = 'Starting compilation in watch mode...\n' if phase == 'initial' else CHANGED
+                        expected_stream = header + diag + f'Found {count} error{"" if count == 1 else "s"}. ' + END
+                    matches = lambda text: is_reference_stream(controls.watch_payload(text), stale_stream, expected_stream)
+                    run = wait(process, selector, quiet, matches if engine != 'home' else None)
                     after = snapshot(directory)
                     label = f'{case}/{engine}/{phase}'
                     capture = root / 'captures' / case / engine / phase
@@ -202,21 +235,11 @@ def main() -> None:
                     for name in inputs:
                         check(authored_before.get(name) == after.get(name), f'{label}: modified input {name}')
                     check(not run['stderr'] and not run.get('timeout'), f'{label}: stderr/timeout')
-                    diag = expected_diagnostics(case, phase, engine, directory)
-                    count = diag.count('error TS')
-                    if quiet:
-                        expected_stream = ''
-                    elif case == 'broken-root' and phase == 'deleted':
-                        expected_stream = diag + ('' if engine == 'classic' else 'Found 1 error. Watching for file changes.\n')
-                    else:
-                        header = 'Starting compilation in watch mode...' if phase == 'initial' else 'File change detected. Starting incremental compilation...'
-                        expected_stream = header + '\n' + diag + f'Found {count} error{"" if count == 1 else "s"}. Watching for file changes.\n'
                     payload = controls.watch_payload(run['stdout']) if run['stdout'] else ''
-                    # Native filesystem notifications may produce repeated
-                    # complete cycles for one atomic publication. Validate
-                    # every byte in each cycle; never discard a diagnostic.
-                    repeats = (1,) if engine == 'home' or quiet else (1, 2, 3)
-                    check(any(payload == expected_stream * n for n in repeats), f'{label}: complete watch stream')
+                    # Home prints each cycle exactly once.
+                    check(payload == expected_stream or (engine != 'home' and not quiet and matches(run['stdout'])), f'{label}: complete watch stream')
+                    if not quiet:
+                        stale_stream = expected_stream.replace('Starting compilation in watch mode...\n', CHANGED)
                     terminal = case == 'broken-root' and phase == 'deleted' and engine == 'classic'
                     check(run.get('exit') == (1 if terminal else None), f'{label}: process lifetime/status')
                     suppressed = (case == 'inherit-cli' or (case == 'inherit' and phase in ('initial', 'base-on', 'child-on')) or

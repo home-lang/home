@@ -377,39 +377,28 @@ def compare_watch_phase(h_row: dict, c_row: dict, n_row: dict) -> bool:
     return False
 
 
-def drain_fd(fd: int, seconds: float) -> str:
-    end = time.monotonic() + seconds
-    chunks: list[bytes] = []
-    while True:
-        rem = end - time.monotonic()
-        if rem <= 0:
-            break
-        r, _, _ = select.select([fd], [], [], min(rem, 0.05))
-        if not r:
-            continue
-        data = os.read(fd, 65536)
-        if not data:
-            break
-        chunks.append(data)
-    return b"".join(chunks).decode("utf-8", errors="replace")
+def wait_for_watch_cycle(proc: subprocess.Popen, timeout: float = 25.0, quiet_s: float = 0.65) -> str:
+    """Return the last complete cycle once the watcher has gone quiet.
 
-
-def wait_for_watch_cycle(proc: subprocess.Popen, timeout: float = 25.0) -> str:
+    One edit can reach a compiler as several file events. TypeScript 7 then
+    reports an earlier cycle again before the one that has every edit.
+    """
     assert proc.stdout is not None
     fd = proc.stdout.fileno()
     buf = ""
     deadline = time.monotonic() + timeout
+    settled: float | None = None
     while time.monotonic() < deadline:
-        r, _, _ = select.select([fd], [], [], 0.1)
+        r, _, _ = select.select([fd], [], [], 0.05)
         if r:
             chunk = os.read(fd, 65536)
             if not chunk:
                 break
             buf += chunk.decode("utf-8", errors="replace")
-            if "Watching for file changes." in buf:
-                buf += drain_fd(fd, 0.25)
-                return buf
-    return buf
+            settled = time.monotonic() if "Watching for file changes." in buf else None
+        elif settled is not None and time.monotonic() - settled >= quiet_s:
+            break
+    return buf.rsplit("File change detected.", 1)[-1]
 
 
 def load_controls() -> dict:

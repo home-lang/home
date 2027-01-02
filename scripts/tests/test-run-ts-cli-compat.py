@@ -15,7 +15,10 @@ SUITES = {
                           "p.add_argument('--output', required=True)\nprint('mode', p.parse_args().mode)\n",
     # Has a default mode, so the runner must leave it alone.
     "test-ts-b-default.py": ARGUMENTS + "p.add_argument('--mode', choices=['build', 'all'], default='all')\n"
-                            "assert p.parse_args().mode == 'all'\n",
+                            "assert p.parse_args().mode == 'all'\n"
+                            # TypeScript watches no folder as shallow as `/tmp/project`.
+                            "import tempfile\nfrom pathlib import Path\n"
+                            "assert len(Path(tempfile.mkdtemp()).resolve().parts) > 4\n",
     "test-ts-c-fails.py": ARGUMENTS + "p.parse_args()\nprint('the reason\\n]')\nsys.exit(1)\n",
     "test-ts-d-classic.py": ARGUMENTS + "p.add_argument('--classic', required=True)\n"
                             "assert open(p.parse_args().classic).read() == 'classic'\n",

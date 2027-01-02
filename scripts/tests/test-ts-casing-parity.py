@@ -83,10 +83,12 @@ def run_node_check(work_dir: Path, script: str | None) -> dict | None:
         text=True,
         timeout=20,
     )
+    # On a case-sensitive disk Node cannot find a wrongly cased module. Every
+    # compiler gives it the same one, so the folder each ran in must not differ.
     return {
         "exit": proc.returncode,
-        "stdout": proc.stdout.strip(),
-        "stderr": proc.stderr.strip(),
+        "stdout": normalize_output(proc.stdout, work_dir).strip(),
+        "stderr": normalize_output(proc.stderr, work_dir).strip(),
     }
 
 
@@ -556,7 +558,8 @@ def run_matrix(args: argparse.Namespace) -> dict:
                 if h["node_check"] is not None:
                     if h["node_check"] != c["node_check"] and h["node_check"] != n["node_check"]:
                         reasons.append(f"node_check mismatch: home={h['node_check']} classic={c['node_check']} native={n['node_check']}")
-                    if h["node_check"]["exit"] != 0:
+                    # On a case-sensitive disk TypeScript's own output cannot load either.
+                    if h["node_check"]["exit"] != 0 and 0 in (c["node_check"]["exit"], n["node_check"]["exit"]):
                         reasons.append(f"node_check exited non-zero: {h['node_check']}")
                 if reasons:
                     failures.append({"case": key, "reasons": reasons})
@@ -665,7 +668,8 @@ def run_watch(args: argparse.Namespace) -> dict:
                 if h["node_check"] is not None:
                     if h["node_check"] != c["node_check"] and h["node_check"] != n["node_check"]:
                         reasons.append(f"node_check mismatch: home={h['node_check']} classic={c['node_check']} native={n['node_check']}")
-                    if h["node_check"]["exit"] != 0:
+                    # On a case-sensitive disk TypeScript's own output cannot load either.
+                    if h["node_check"]["exit"] != 0 and 0 in (c["node_check"]["exit"], n["node_check"]["exit"]):
                         reasons.append(f"node_check exited non-zero: {h['node_check']}")
                 if reasons:
                     failures.append({"case": key, "reasons": reasons})

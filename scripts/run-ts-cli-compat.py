@@ -112,7 +112,12 @@ def run_suite(
     if "--output" in help_txt:
         cmd += ["--output", str(out_dir)]
     t0 = time.monotonic()
-    rc, stdout, stderr = run_captured(cmd, timeout=timeout)
+    # TypeScript does not watch a folder this close to the root of the disk, such
+    # as `/tmp/project`, so give the suites' projects a deeper temporary folder.
+    with tempfile.TemporaryDirectory(prefix="home-ts-suite-") as scratch:
+        work = Path(scratch) / "projects"
+        work.mkdir()
+        rc, stdout, stderr = run_captured(cmd, timeout=timeout, env={**os.environ, "TMPDIR": str(work)})
     dt = time.monotonic() - t0
     logs = out_root / "logs"
     logs.mkdir(exist_ok=True)

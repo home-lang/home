@@ -443,6 +443,8 @@ def watch_cases() -> list[dict]:
             "trace_dir": "trace",
             "files": {"tsconfig.json": cfg({}, ["src/**/*"]), **base_src()},
             "phases": [
+                # Without this, the edit can land during the first build.
+                {"name": "initial", "edits": None, "node_check": None},
                 {
                     "name": "introduce_error",
                     "edits": {"src/a.ts": "export const y: number = 'bad';\n"},
