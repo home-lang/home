@@ -13,6 +13,16 @@ describe('Bun.hash', () => {
     expect(hash.rapidhash('hello world')).toBe(0x58A89BDCEE89C08Cn)
   })
 
+  test('hashes a string as its UTF-8, whatever its length', () => {
+    const lone = `a${String.fromCharCode(0xD83D)}b`
+    for (const text of ['', 'plain', 'é'.repeat(5000), '😀'.repeat(900), lone, `nul${String.fromCharCode(0)}nul`]) {
+      const bytes = new TextEncoder().encode(text)
+      expect(Bun.hash(text)).toBe(Bun.hash(bytes))
+      expect(Bun.hash(text, 7n)).toBe(Bun.hash(bytes, 7n))
+      expect(Bun.hash.crc32(text)).toBe(Bun.hash.crc32(bytes))
+    }
+  })
+
   test('reads only the part of a buffer it is given', () => {
     const bytes = new Uint8Array([1, 2, 3, 4])
     for (const part of [bytes.subarray(1, 3), new DataView(bytes.buffer, 1, 2), new Uint8Array([2, 3]).buffer, new Blob([new Uint8Array([2, 3])])])

@@ -53,6 +53,7 @@ pub extern "c" fn JSGlobalContextRetain(ctx: ?*JSContextRef) ?*JSContextRef;
 pub extern "c" fn JSContextGetGlobalObject(ctx: ?*JSContextRef) ?*JSObject;
 pub extern "c" fn JSEvaluateScript(ctx: ?*JSContextRef, script: ?*JSString, this_object: ?*JSObject, source_url: ?*JSString, starting_line_number: c_int, exception: ExceptionRef) ?*JSValue;
 pub extern "c" fn ZJSEvaluateScriptUTF8(ctx: ?*JSContextRef, utf8: [*c]const u8, length: usize, this_object: ?*JSObject, source_url: ?*JSString, starting_line_number: c_int, exception: ExceptionRef) ?*JSValue;
+pub extern "c" fn JSBigIntCreateWithUInt64(ctx: ?*JSContextRef, integer: u64, exception: ExceptionRef) ?*JSValue;
 pub extern "c" fn ZJSBlobCopyBytes(ctx: ?*JSContextRef, blob: ?*JSValue, out: ?[*]u8, capacity: usize) usize;
 pub extern "c" fn ZJSContextSetImportHandler(ctx: ?*JSContextRef, handler: ?*JSObject) bool;
 pub extern "c" fn ZJSContextSetStepBudget(ctx: ?*JSContextRef, steps: u64) bool;

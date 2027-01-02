@@ -47,6 +47,46 @@ fn makeUint8Array(ctx: *types.JSContextRef, bytes: []const u8, exception: api.Ex
     return @ptrCast(arr);
 }
 
+/// `chars` as UTF-8 in `buf`, which has room for three bytes each. A surrogate
+/// without its other half becomes U+FFFD. Returns the length.
+pub fn encodeUtf8(buf: []u8, chars: []const u16) usize {
+    var out_i: usize = 0;
+    var i: usize = 0;
+    while (i < chars.len) : (i += 1) {
+        var cp: u21 = chars[i];
+        if (cp >= 0xd800 and cp <= 0xdbff) {
+            if (i + 1 < chars.len and chars[i + 1] >= 0xdc00 and chars[i + 1] <= 0xdfff) {
+                cp = 0x10000 + ((@as(u21, cp) - 0xd800) << 10) + (@as(u21, chars[i + 1]) - 0xdc00);
+                i += 1;
+            } else {
+                cp = 0xfffd;
+            }
+        } else if (cp >= 0xdc00 and cp <= 0xdfff) {
+            cp = 0xfffd;
+        }
+        if (cp <= 0x7f) {
+            buf[out_i] = @truncate(cp);
+            out_i += 1;
+        } else if (cp <= 0x7ff) {
+            buf[out_i] = @intCast(0xc0 | (cp >> 6));
+            buf[out_i + 1] = @intCast(0x80 | (cp & 0x3f));
+            out_i += 2;
+        } else if (cp <= 0xffff) {
+            buf[out_i] = @intCast(0xe0 | (cp >> 12));
+            buf[out_i + 1] = @intCast(0x80 | ((cp >> 6) & 0x3f));
+            buf[out_i + 2] = @intCast(0x80 | (cp & 0x3f));
+            out_i += 3;
+        } else {
+            buf[out_i] = @intCast(0xf0 | (cp >> 18));
+            buf[out_i + 1] = @intCast(0x80 | ((cp >> 12) & 0x3f));
+            buf[out_i + 2] = @intCast(0x80 | ((cp >> 6) & 0x3f));
+            buf[out_i + 3] = @intCast(0x80 | (cp & 0x3f));
+            out_i += 4;
+        }
+    }
+    return out_i;
+}
+
 fn bufFromStr(
     ctx: ?*types.JSContextRef,
     _: ?*types.JSObject,
@@ -147,41 +187,7 @@ fn bufFromStr(
             }
             const buf = allocator.alloc(u8, len * 3) catch return api.JSValueMakeNull(c);
             defer allocator.free(buf);
-            var out_i: usize = 0;
-            var i: usize = 0;
-            while (i < len) : (i += 1) {
-                var cp: u21 = chars[i];
-                if (cp >= 0xd800 and cp <= 0xdbff) {
-                    if (i + 1 < len and chars[i + 1] >= 0xdc00 and chars[i + 1] <= 0xdfff) {
-                        cp = 0x10000 + ((@as(u21, cp) - 0xd800) << 10) + (@as(u21, chars[i + 1]) - 0xdc00);
-                        i += 1;
-                    } else {
-                        cp = 0xfffd;
-                    }
-                } else if (cp >= 0xdc00 and cp <= 0xdfff) {
-                    cp = 0xfffd;
-                }
-                if (cp <= 0x7f) {
-                    buf[out_i] = @truncate(cp);
-                    out_i += 1;
-                } else if (cp <= 0x7ff) {
-                    buf[out_i] = @intCast(0xc0 | (cp >> 6));
-                    buf[out_i + 1] = @intCast(0x80 | (cp & 0x3f));
-                    out_i += 2;
-                } else if (cp <= 0xffff) {
-                    buf[out_i] = @intCast(0xe0 | (cp >> 12));
-                    buf[out_i + 1] = @intCast(0x80 | ((cp >> 6) & 0x3f));
-                    buf[out_i + 2] = @intCast(0x80 | (cp & 0x3f));
-                    out_i += 3;
-                } else {
-                    buf[out_i] = @intCast(0xf0 | (cp >> 18));
-                    buf[out_i + 1] = @intCast(0x80 | ((cp >> 12) & 0x3f));
-                    buf[out_i + 2] = @intCast(0x80 | ((cp >> 6) & 0x3f));
-                    buf[out_i + 3] = @intCast(0x80 | (cp & 0x3f));
-                    out_i += 4;
-                }
-            }
-            return makeUint8Array(c, buf[0..out_i], exception);
+            return makeUint8Array(c, buf[0..encodeUtf8(buf, chars)], exception);
         },
         else => return api.JSValueMakeNull(c),
     }

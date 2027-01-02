@@ -446,11 +446,15 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     if (input === undefined || input === null) throw new TypeError('data must be a string, ArrayBuffer, ArrayBufferView or Blob');
     return Buffer.from(String(input), 'utf8');
   }
+  function hashAnswer(answer) {
+    return typeof answer === 'object' ? (BigInt(answer[1]) << 32n) | BigInt(answer[0]) : answer;
+  }
   function hashWith(algorithm, wide) {
     return (input, seed = 0) => {
+      const isText = typeof input === 'string';
+      if (isText && seed === 0) return hashAnswer(nativeBunHash(algorithm, input, 0, 0, wide));
       const bits = BigInt.asUintN(64, typeof seed === 'bigint' ? seed : BigInt(Math.trunc(Number(seed)) || 0));
-      const [low, high] = nativeBunHash(algorithm, hashBytes(input), Number(bits & 0xffffffffn), Number(bits >> 32n));
-      return wide ? (BigInt(high) << 32n) | BigInt(low) : low;
+      return hashAnswer(nativeBunHash(algorithm, isText ? input : hashBytes(input), Number(bits & 0xffffffffn), Number(bits >> 32n), wide));
     };
   }
   const bunHash = hashWith(0, true);
