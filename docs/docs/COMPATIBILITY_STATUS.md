@@ -5,7 +5,7 @@ description: Live per-category pass counts across the complete upstream TypeScri
 
 # Compatibility & 100% Coverage Roadmap
 
-_Generated on 2027-01-02 15:40 UTC against commit `4cfb614b2` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
+_Generated on 2027-01-02 17:07 UTC against commit `f45f037e4` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
 
 > **100% honest accounting:** Every upstream test suite required for true 100% compatibility is included in the denominator — including suites we have not wired yet (such as TypeScript `fourslash/`, Bun `napi/`, or Node.js `http2`/`tls`/`dgram`/`cluster`). Platform or environment skips (`1..0 # Skipped:`, Windows/Linux-only guards, or Bun `*.test.*` files with `0 pass`) are reported strictly under **Skipped** and are **never** counted as passing.
 
@@ -14,9 +14,9 @@ _Generated on 2027-01-02 15:40 UTC against commit `4cfb614b2` (`zig-js@0.2.4`) d
 | Ecosystem | Genuine Passed | Skipped / Env | Remaining to 100% | Full 100% Denominator | Runnable Pass Rate | Overall 100% Progress |
 |---|---:|---:|---:|---:|---:|---|
 | **TypeScript** (`tsc` / `tsgo` + LSP) | 5,522 | 354 | 5,241 | 10,763 | **53.1%** (wired) | `█████░░░░░` **51.3%** |
-| **Node.js** (`nodejs/node` + Bun `js/node`) | 2,929 | 125 | 204 | 3,133 | **97.4%** | `█████████░` **93.5%** |
-| **Bun** (all 17 Bun suites) | 388 | 66 | 996 | 1,384 | **29.4%** | `███░░░░░░░` **28.0%** |
-| **Web Platform** (`js/web`) | 69 | 6 | 82 | 151 | **47.6%** | `█████░░░░░` **45.7%** |
+| **Node.js** (`nodejs/node` + Bun `js/node`) | 2,930 | 125 | 203 | 3,133 | **97.4%** | `█████████░` **93.5%** |
+| **Bun** (all 17 Bun suites) | 396 | 66 | 988 | 1,384 | **30.0%** | `███░░░░░░░` **28.6%** |
+| **Web Platform** (`js/web`) | 73 | 6 | 78 | 151 | **50.3%** | `█████░░░░░` **48.3%** |
 
 ## 1. TypeScript Compatibility Roadmap
 
@@ -80,7 +80,7 @@ _Generated on 2027-01-02 15:40 UTC against commit `4cfb614b2` (`zig-js@0.2.4`) d
 |---|---|---:|---:|---:|---:|---:|---|
 | **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,695 | 97 | 26 | 2,818 | **99.0%** | `██████████` 95.6% |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 36 | 12 | 2 | 50 | **94.7%** | `███████░░░` 72.0% |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 198 | 16 | 51 | 265 | **79.5%** | `███████░░░` 74.7% |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 199 | 16 | 50 | 265 | **79.9%** | `████████░░` 75.1% |
 
 ### Complete 47-Module Node.js Core Roadmap
 
@@ -257,18 +257,18 @@ _Generated on 2027-01-02 15:40 UTC against commit `4cfb614b2` (`zig-js@0.2.4`) d
 
 | Suite | Source | Genuine Passed | Skipped / 0-pass | Failed | Total | Runnable Pass Rate | Overall Progress |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Bun Core Runtime (js/bun)** | `packages/runtime/test/test/js/bun/**` | 151 | 15 | 262 | 428 | **36.6%** | `████░░░░░░` 35.3% |
-| **Bun Regressions (regression/)** | `packages/runtime/test/test/regression/**` | 202 | 18 | 176 | 396 | **53.4%** | `█████░░░░░` 51.0% |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 198 | 16 | 51 | 265 | **79.5%** | `███████░░░` 74.7% |
+| **Bun Core Runtime (js/bun)** | `packages/runtime/test/test/js/bun/**` | 155 | 15 | 258 | 428 | **37.5%** | `████░░░░░░` 36.2% |
+| **Bun Regressions (regression/)** | `packages/runtime/test/test/regression/**` | 203 | 18 | 175 | 396 | **53.7%** | `█████░░░░░` 51.3% |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 199 | 16 | 50 | 265 | **79.9%** | `████████░░` 75.1% |
 | **Bun CLI (cli/)** | `packages/runtime/test/test/cli/**` | 7 | 3 | 142 | 152 | **4.7%** | `░░░░░░░░░░` 4.6% |
-| **Web Platform APIs (js/web)** | `packages/runtime/test/test/js/web/**` | 69 | 6 | 76 | 151 | **47.6%** | `█████░░░░░` 45.7% |
+| **Web Platform APIs (js/web)** | `packages/runtime/test/test/js/web/**` | 73 | 6 | 72 | 151 | **50.3%** | `█████░░░░░` 48.3% |
 | **Bun Third-Party Ecosystem (js/third_party/)** | `packages/runtime/test/test/js/third_party/**` | 0 | 2 | 118 | 120 | **0.0%** | `░░░░░░░░░░` 0.0% |
 | **Bun Bundler (bundler/)** | `packages/runtime/test/test/bundler/**` | 4 | 0 | 88 | 92 | **4.3%** | `░░░░░░░░░░` 4.3% |
 | **Bun N-API (napi/)** | `packages/runtime/test/test/napi/**` | 0 | 0 | 60 | 60 | **0.0%** | `░░░░░░░░░░` 0.0% |
-| **Bun SQL (js/sql/)** | `packages/runtime/test/test/js/sql/**` | 6 | 14 | 15 | 35 | **28.6%** | `██░░░░░░░░` 17.1% |
+| **Bun SQL (js/sql/)** | `packages/runtime/test/test/js/sql/**` | 8 | 14 | 13 | 35 | **38.1%** | `██░░░░░░░░` 22.9% |
 | **Bun Bake / DevServer (bake/)** | `packages/runtime/test/test/bake/**` | 1 | 0 | 23 | 24 | **4.2%** | `░░░░░░░░░░` 4.2% |
 | **Bun Integration (integration/)** | `packages/runtime/test/test/integration/**` | 2 | 1 | 18 | 21 | **10.0%** | `█░░░░░░░░░` 9.5% |
-| **Bun Deno Compat (js/deno/)** | `packages/runtime/test/test/js/deno/**` | 11 | 1 | 4 | 16 | **73.3%** | `███████░░░` 68.8% |
+| **Bun Deno Compat (js/deno/)** | `packages/runtime/test/test/js/deno/**` | 12 | 1 | 3 | 16 | **80.0%** | `████████░░` 75.0% |
 | **Bun Valkey / Redis (js/valkey/)** | `packages/runtime/test/test/js/valkey/**` | 2 | 11 | 2 | 15 | **50.0%** | `█░░░░░░░░░` 13.3% |
 | **Bun Internals (internal/)** | `packages/runtime/test/test/internal/**` | 0 | 1 | 13 | 14 | **0.0%** | `░░░░░░░░░░` 0.0% |
 | **Bun First-Party (js/first_party/)** | `packages/runtime/test/test/js/first_party/**` | 0 | 0 | 5 | 5 | **0.0%** | `░░░░░░░░░░` 0.0% |
@@ -281,8 +281,8 @@ _Generated on 2027-01-02 15:40 UTC against commit `4cfb614b2` (`zig-js@0.2.4`) d
 
 | Category | Genuine Passed | Skipped / 0-pass | Failed | Total | Runnable Pass Rate | Progress |
 |---|---:|---:|---:|---:|---:|---|
-| `test` | 35 | 4 | 36 | 75 | **49.3%** | `█████░░░░░` |
-| `util` | 25 | 1 | 30 | 56 | **45.5%** | `█████░░░░░` |
+| `test` | 38 | 4 | 33 | 75 | **53.5%** | `█████░░░░░` |
+| `util` | 26 | 1 | 29 | 56 | **47.3%** | `█████░░░░░` |
 | `http` | 17 | 2 | 29 | 48 | **37.0%** | `████░░░░░░` |
 | `spawn` | 19 | 1 | 20 | 40 | **48.7%** | `█████░░░░░` |
 | `shell` | 9 | 0 | 29 | 38 | **23.7%** | `██░░░░░░░░` |
@@ -334,8 +334,8 @@ _Generated on 2027-01-02 15:40 UTC against commit `4cfb614b2` (`zig-js@0.2.4`) d
 
 | Category | Genuine Passed | Skipped / 0-pass | Failed | Total | Runnable Pass Rate | Progress |
 |---|---:|---:|---:|---:|---:|---|
-| `fetch` | 26 | 2 | 33 | 61 | **44.1%** | `████░░░░░░` |
-| `websocket` | 8 | 3 | 12 | 23 | **40.0%** | `████░░░░░░` |
+| `fetch` | 29 | 2 | 30 | 61 | **49.2%** | `█████░░░░░` |
+| `websocket` | 9 | 3 | 11 | 23 | **45.0%** | `████░░░░░░` |
 | `workers` | 3 | 0 | 9 | 12 | **25.0%** | `██░░░░░░░░` |
 | `encoding` | 6 | 0 | 2 | 8 | **75.0%** | `████████░░` |
 | `timers` | 6 | 0 | 2 | 8 | **75.0%** | `████████░░` |
@@ -371,7 +371,7 @@ _Generated on 2027-01-02 15:40 UTC against commit `4cfb614b2` (`zig-js@0.2.4`) d
 
 | Count | Top Error |
 |---:|---|
-| 53 | `TIMEOUT (12.0s)` |
+| 56 | `TIMEOUT (12.0s)` |
 | 7 | `Error: Expected function to throw` |
 | 7 | `Error: Inline snapshot mismatch:` |
 | 7 | `Error: Expected 1 to be 0` |

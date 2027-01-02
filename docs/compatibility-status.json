@@ -1,6 +1,6 @@
 {
-  "generated_at": "2027-01-02 15:40 UTC",
-  "git_sha": "4cfb614b2",
+  "generated_at": "2027-01-02 17:07 UTC",
+  "git_sha": "f45f037e4",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -553,12 +553,12 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 151,
+      "passed": 155,
       "skipped": 15,
-      "failed": 262,
-      "pass_rate_pct": 36.56,
-      "coverage_pct": 35.28,
-      "elapsed_sec": 170.5,
+      "failed": 258,
+      "pass_rate_pct": 37.53,
+      "coverage_pct": 36.21,
+      "elapsed_sec": 187.4,
       "categories": {
         "(root)": {
           "passed": 3,
@@ -873,12 +873,12 @@
           "coverage_pct": 0.0
         },
         "test": {
-          "passed": 35,
+          "passed": 38,
           "skipped": 4,
-          "failed": 36,
+          "failed": 33,
           "total": 75,
-          "pass_rate_pct": 49.3,
-          "coverage_pct": 46.7
+          "pass_rate_pct": 53.5,
+          "coverage_pct": 50.7
         },
         "transpiler": {
           "passed": 2,
@@ -905,12 +905,12 @@
           "coverage_pct": 0.0
         },
         "util": {
-          "passed": 25,
+          "passed": 26,
           "skipped": 1,
-          "failed": 30,
+          "failed": 29,
           "total": 56,
-          "pass_rate_pct": 45.5,
-          "coverage_pct": 44.6
+          "pass_rate_pct": 47.3,
+          "coverage_pct": 46.4
         },
         "wasm": {
           "passed": 0,
@@ -948,7 +948,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (12.0s)",
-          "count": 53
+          "count": 56
         },
         {
           "error": "Error: Expected function to throw",
@@ -1015,15 +1015,15 @@
           "count": 2
         },
         {
+          "error": "AggregateError: Cannot resolve \"default\" from \"/tmp/yaml-build-api_ogdp8J/input.js\"",
+          "count": 1
+        },
+        {
           "error": "Error: Snapshot \"inspect.table (with colors in 2nd position) { a: 1, b: 2 } 2\" mismatch:",
           "count": 1
         },
         {
           "error": "Error: Expected 1183316 < 196608",
-          "count": 1
-        },
-        {
-          "error": "AggregateError: Cannot resolve \"default\" from \"/tmp/yaml-build-api_98sL8G/input.js\"",
           "count": 1
         }
       ],
@@ -1033,12 +1033,12 @@
     "web": {
       "name": "web",
       "total": 151,
-      "passed": 69,
+      "passed": 73,
       "skipped": 6,
-      "failed": 76,
-      "pass_rate_pct": 47.59,
-      "coverage_pct": 45.7,
-      "elapsed_sec": 129.4,
+      "failed": 72,
+      "pass_rate_pct": 50.34,
+      "coverage_pct": 48.34,
+      "elapsed_sec": 134.1,
       "categories": {
         "(root)": {
           "passed": 2,
@@ -1089,12 +1089,12 @@
           "coverage_pct": 75.0
         },
         "fetch": {
-          "passed": 26,
+          "passed": 29,
           "skipped": 2,
-          "failed": 33,
+          "failed": 30,
           "total": 61,
-          "pass_rate_pct": 44.1,
-          "coverage_pct": 42.6
+          "pass_rate_pct": 49.2,
+          "coverage_pct": 47.5
         },
         "html": {
           "passed": 2,
@@ -1161,12 +1161,12 @@
           "coverage_pct": 100.0
         },
         "websocket": {
-          "passed": 8,
+          "passed": 9,
           "skipped": 3,
-          "failed": 12,
+          "failed": 11,
           "total": 23,
-          "pass_rate_pct": 40.0,
-          "coverage_pct": 34.8
+          "pass_rate_pct": 45.0,
+          "coverage_pct": 39.1
         },
         "workers": {
           "passed": 3,
@@ -1219,7 +1219,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected undefined to be 'InvalidHTTPResponse'",
+          "error": "Error: Expected 'ECONNRESET' to be 'InvalidHTTPResponse'",
           "count": 1
         },
         {
@@ -1247,7 +1247,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected '36726' to be '36712'",
+          "error": "Error: Expected '48516' to be '48514'",
           "count": 1
         },
         {
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 198,
+      "passed": 199,
       "skipped": 16,
-      "failed": 51,
-      "pass_rate_pct": 79.52,
-      "coverage_pct": 74.72,
-      "elapsed_sec": 105.1,
+      "failed": 50,
+      "pass_rate_pct": 79.92,
+      "coverage_pct": 75.09,
+      "elapsed_sec": 117.3,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1529,12 +1529,12 @@
           "coverage_pct": 42.9
         },
         "watch": {
-          "passed": 3,
+          "passed": 4,
           "skipped": 1,
-          "failed": 1,
+          "failed": 0,
           "total": 5,
-          "pass_rate_pct": 75.0,
-          "coverage_pct": 60.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 80.0
         },
         "worker_threads": {
           "passed": 3,
@@ -1587,7 +1587,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c1f::64', family: 6 } to equal { address: '2a00:<line>:c1f::8a', family: 6 }",
+          "error": "Error: Expected { address: '2a00:<line>:c25::64', family: 6 } to equal { address: '2a00:<line>:c25::8a', family: 6 }",
           "count": 1
         },
         {
@@ -1599,11 +1599,11 @@
           "count": 1
         },
         {
-          "error": "Error: Cannot find package 'node-fetch' from '<path>'",
+          "error": "Uncaught uncaughtException: Error: Cannot find module '@vercel/fetch' from '<path>'",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find module '@vercel/fetch' from '<path>'",
+          "error": "Error: Cannot find package 'node-fetch' from '<path>'",
           "count": 1
         },
         {
@@ -1631,7 +1631,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected null to contain 'Invalid source index value'",
+          "error": "Error: Expected null to contain 'Missing generated column value'",
           "count": 1
         }
       ],
@@ -2829,12 +2829,12 @@
     "bun_regression": {
       "name": "bun_regression",
       "total": 396,
-      "passed": 202,
+      "passed": 203,
       "skipped": 18,
-      "failed": 176,
-      "pass_rate_pct": 53.44,
-      "coverage_pct": 51.01,
-      "elapsed_sec": 54.9,
+      "failed": 175,
+      "pass_rate_pct": 53.7,
+      "coverage_pct": 51.26,
+      "elapsed_sec": 90.5,
       "categories": {
         "(root)": {
           "passed": 2,
@@ -2845,12 +2845,12 @@
           "coverage_pct": 100.0
         },
         "issue": {
-          "passed": 200,
+          "passed": 201,
           "skipped": 18,
-          "failed": 176,
+          "failed": 175,
           "total": 394,
-          "pass_rate_pct": 53.2,
-          "coverage_pct": 50.8
+          "pass_rate_pct": 53.5,
+          "coverage_pct": 51.0
         }
       },
       "top_errors": [
@@ -2863,7 +2863,7 @@
           "count": 12
         },
         {
-          "error": "TIMEOUT (12.0s)",
+          "error": "TIMEOUT (15.0s)",
           "count": 9
         },
         {
@@ -2872,10 +2872,6 @@
         },
         {
           "error": "TypeError: The \"path\" argument must be of type string or an instance of Buffer or URL. Received an instance of Disposabl",
-          "count": 3
-        },
-        {
-          "error": "Error: Expected NOT: Expected 0 to be 0",
           "count": 3
         },
         {
@@ -2888,6 +2884,10 @@
         },
         {
           "error": "Uncaught uncaughtException: Error: Cannot find package 'node-fetch' from '<path>'",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected NOT: Expected 0 to be 0",
           "count": 2
         },
         {
@@ -2923,15 +2923,15 @@
           "count": 1
         },
         {
+          "error": "Error: Expected NOT: Expected 'thread 2135712 panic: attempt to unwrap error: Utf8InvalidStartByte\\n' +",
+          "count": 1
+        },
+        {
           "error": "Error: Expected 'error: Script not found \"install\"' to contain 'warn: Duplicate dependency'",
           "count": 1
         },
         {
           "error": "Error: Expected 'error: Script not found \"install\"\\n' to contain 'Saved lockfile'",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected NOT: Expected 'thread 1540347 panic: attempt to unwrap error: Utf8InvalidStartByte\\n' +",
           "count": 1
         }
       ],
@@ -3773,37 +3773,33 @@
     "bun_sql": {
       "name": "bun_sql",
       "total": 35,
-      "passed": 6,
+      "passed": 8,
       "skipped": 14,
-      "failed": 15,
-      "pass_rate_pct": 28.57,
-      "coverage_pct": 17.14,
-      "elapsed_sec": 8.2,
+      "failed": 13,
+      "pass_rate_pct": 38.1,
+      "coverage_pct": 22.86,
+      "elapsed_sec": 15.5,
       "categories": {
         "(root)": {
-          "passed": 6,
+          "passed": 8,
           "skipped": 14,
-          "failed": 15,
+          "failed": 13,
           "total": 35,
-          "pass_rate_pct": 28.6,
-          "coverage_pct": 17.1
+          "pass_rate_pct": 38.1,
+          "coverage_pct": 22.9
         }
       },
       "top_errors": [
         {
+          "error": "Error: Native network driver for adapter \"postgres\" requires a reachable postgres server at 127.0.0.1:35721",
+          "count": 1
+        },
+        {
+          "error": "Error: Native network driver for adapter \"postgres\" requires a reachable postgres server at 127.0.0.1:35829",
+          "count": 1
+        },
+        {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
-          "count": 1
-        },
-        {
-          "error": "Error: Native network driver for adapter \"postgres\" requires a reachable postgres server at 127.0.0.1:35847",
-          "count": 1
-        },
-        {
-          "error": "Error: Native network driver for adapter \"postgres\" requires a reachable postgres server at 127.0.0.1:35041",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected 'sqlite:///tmp/test.db' to be '/tmp/test.db'",
           "count": 1
         },
         {
@@ -3823,7 +3819,11 @@
           "count": 1
         },
         {
-          "error": "'query rejected: ERR_MYSQL_CONNECTION_CLOSED\\n'",
+          "error": "'query rejected: ERR_MYSQL_CONNECTION_REFUSED\\n'",
+          "count": 1
+        },
+        {
+          "error": "Error: attempt to write a readonly database",
           "count": 1
         },
         {
@@ -3831,23 +3831,15 @@
           "count": 1
         },
         {
-          "error": "TypeError: db.connect is not a function. (In 'db.connect()', 'db.connect' is undefined)",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected 'sqlite' to be 'postgres'",
-          "count": 1
-        },
-        {
-          "error": "Uncaught unhandledRejection: TypeError: SQLite readonly contradicts create/readwrite",
-          "count": 1
-        },
-        {
           "error": "'FULL_ROW_ERROR ERR_SQL_CONNECT\\n' +",
           "count": 1
         },
         {
-          "error": "TIMEOUT (8.0s)",
+          "error": "TypeError: db.connect is not a function. (In 'db.connect()', 'db.connect' is undefined)",
+          "count": 1
+        },
+        {
+          "error": "TIMEOUT (15.0s)",
           "count": 1
         }
       ],
@@ -4089,11 +4081,11 @@
     "bun_deno": {
       "name": "bun_deno",
       "total": 16,
-      "passed": 11,
+      "passed": 12,
       "skipped": 1,
-      "failed": 4,
-      "pass_rate_pct": 73.33,
-      "coverage_pct": 68.75,
+      "failed": 3,
+      "pass_rate_pct": 80.0,
+      "coverage_pct": 75.0,
       "elapsed_sec": 5.2,
       "categories": {
         "abort": {
@@ -4137,12 +4129,12 @@
           "coverage_pct": 80.0
         },
         "performance": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "url": {
           "passed": 1,
@@ -4168,10 +4160,6 @@
         },
         {
           "error": "Error: Expected 'file:///b' to equal 'file:///C:/b'",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected 1 to equal 2",
           "count": 1
         },
         {
