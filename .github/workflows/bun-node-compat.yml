@@ -2,7 +2,7 @@ name: Bun & Node.js runtime compatibility
 
 on:
   push:
-    branches: [main]
+    branches: [main, try/compat]
     paths:
       - 'packages/runtime/**'
       - 'packages/ts_*/**'
