@@ -206,7 +206,8 @@ pub const PosixSpawn = struct {
         // A controlling PTY needs setsid + TIOCSCTTY before exec. Darwin's
         // posix_spawn file actions cannot do that; use the native fork/exec
         // implementation with its error pipe, keeping ordinary spawn unchanged.
-        if (attr.pty_slave_fd >= 0) {
+        // Other systems always use it, as upstream does.
+        if (!bun.Environment.isMac or attr.pty_slave_fd >= 0) {
             const request = BunSpawnRequest{
                 .chdir_buf = actions.chdir_buf,
                 .detached = attr.detached,
@@ -220,6 +221,7 @@ pub const PosixSpawn = struct {
             if (rc != 0) return .{ .err = M.errno(@as(std.posix.E, @fromBackingInt(@intCast(rc))), .posix_spawn).err.withPath(std.mem.span(path)) };
             return .{ .result = pid };
         }
+        if (comptime !bun.Environment.isMac) unreachable;
         var native_actions = switch (PosixSpawnActions.init()) {
             .result => |value| value,
             .err => |err| return .{ .err = err.withPath(std.mem.span(path)) },
@@ -469,7 +471,27 @@ test "spawn: PosixSpawn.WaitPidResult pins pid/status fields" {
     try std.testing.expectEqual(@as(u32, 9), result.status);
 }
 
+test "spawn: spawnZ runs a program in its folder and reports a missing one" {
+    var actions = try BunSpawn.Actions.init();
+    defer actions.deinit();
+    try actions.chdir("/");
+    var attr = try BunSpawn.Attr.init();
+    defer attr.deinit();
+    try attr.resetSignals();
+
+    var argv = [_:null]?[*:0]const u8{ "sh", "-c", "[ \"$(pwd)\" = / ] && exit 7" };
+    var envp = [_:null]?[*:0]const u8{"PATH=/usr/bin:/bin"};
+    const pid = try PosixSpawn.spawnZ("/bin/sh", actions, attr, &argv, &envp).unwrap();
+    const waited = try PosixSpawn.wait4(pid, 0, null).unwrap();
+    try std.testing.expectEqual(pid, waited.pid);
+    try std.testing.expectEqual(@as(u32, 7 << 8), waited.status);
+
+    const missing = PosixSpawn.spawnZ("/no/such/program", actions, attr, &argv, &envp);
+    try std.testing.expectEqual(std.posix.E.NOENT, missing.err.getErrno());
+}
+
 test "spawn: PosixSpawnAttr init/get/set/deinit round-trips flags" {
+    if (comptime !bun.Environment.isMac) return error.SkipZigTest;
     var attr = try PosixSpawn.PosixSpawnAttr.init().unwrap();
     defer attr.deinit();
 
@@ -478,6 +500,7 @@ test "spawn: PosixSpawnAttr init/get/set/deinit round-trips flags" {
 }
 
 test "spawn: PosixSpawnActions init/deinit and file action helpers" {
+    if (comptime !bun.Environment.isMac) return error.SkipZigTest;
     var actions = try PosixSpawn.PosixSpawnActions.init().unwrap();
     defer actions.deinit();
 

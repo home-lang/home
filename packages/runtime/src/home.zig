@@ -4589,6 +4589,19 @@ pub fn openFile(path_: []const u8, open_flags: anytype) !std.Io.File {
     return (try sys.openA(path_, O.CLOEXEC | O.RDONLY, 0).unwrap()).stdFile();
 }
 
+// Which kernel copy calls work is found out once and shared by every caller.
+pub const canUseCopyFileRangeSyscall = @import("sys/copy_file.zig").canUseCopyFileRangeSyscall;
+pub const disableCopyFileRangeSyscall = @import("sys/copy_file.zig").disableCopyFileRangeSyscall;
+pub const can_use_ioctl_ficlone = @import("sys/copy_file.zig").can_use_ioctl_ficlone;
+pub const disable_ioctl_ficlone = @import("sys/copy_file.zig").disable_ioctl_ficlone;
+
+/// Upstream asks WebKit for the memory size. Builds without it read the same
+/// number from the system.
+pub fn getTotalMemorySize() usize {
+    if (comptime enable_jsc_link) return cpp.Bun__ramSize();
+    return @intCast(@import("runtime/node/node_os.zig").totalmem());
+}
+
 /// Faithful to upstream `bun.linuxKernelVersion`.
 pub fn linuxKernelVersion() Semver.Version {
     if (comptime !Environment.isLinux) @compileError("linuxKernelVersion() is only available on Linux");
@@ -5732,6 +5745,8 @@ pub const sys = struct {
     pub const Sigaction = @import("sys/sys.zig").Sigaction;
     pub const sigaction = @import("sys/sys.zig").sigaction;
     pub const sigemptyset = @import("sys/sys.zig").sigemptyset;
+    pub const sigaddset = @import("sys/sys.zig").sigaddset;
+    pub const lseek = @import("sys/sys.zig").lseek;
     pub const WindowsSymlinkOptions = @import("sys/sys.zig").WindowsSymlinkOptions;
     pub const existsAt = @import("sys/sys.zig").existsAt;
     // Linux only; callers check `Environment.isLinux` first.
@@ -5744,6 +5759,9 @@ pub const sys = struct {
     pub const canUseMemfd = @import("sys/sys.zig").canUseMemfd;
     pub const memfd_create = @import("sys/sys.zig").memfd_create;
     pub const preallocate_length = @import("sys/sys.zig").preallocate_length;
+    pub const preallocate_file = @import("sys/sys.zig").preallocate_file;
+    pub const sendfile = @import("sys/sys.zig").sendfile;
+    pub const writeNonblocking = @import("sys/sys.zig").writeNonblocking;
     pub const symlinkRunningExecutable = @import("sys/sys.zig").symlinkRunningExecutable;
 
     // Faithful to upstream `bun.sys.workaround_symbols`
@@ -6020,8 +6038,6 @@ pub const sys = struct {
             return .{ .err = errnoFromPosix(.readlink, err).withFd(fd) };
         } };
     }
-
-    pub fn preallocate_file(_: fd_t, _: usize, _: usize) !void {}
 
     pub fn moveFileZWithHandle(fd: FD, from_dir: FD, filename: [:0]const u8, to_dir: FD, destination: [:0]const u8) !void {
         _ = fd;

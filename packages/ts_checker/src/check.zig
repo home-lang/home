@@ -214313,8 +214313,21 @@ pub const Checker = struct {
     /// A function given to a typed place is compared by its own body, at any
     /// depth, so its literals and `throw` bodies fit the declared result.
     fn returnedExpressionAssignableToTarget(self: *Checker, value: NodeId, value_t: TypeId, target_t: TypeId) CheckError!bool {
-        if (self.isContextualFunctionExpressionLike(value) and
-            try self.functionExpressionAssignableToSignatureTarget(value, value_t, target_t)) return true;
+        if (self.isContextualFunctionExpressionLike(value)) {
+            // The comparison checks the body again and drops what was reported
+            // there. An error it does not find again, such as an `unknown`
+            // result, still stands.
+            const reported: []const Diagnostic = if (self.functionReturnMismatchAlreadyReported(value))
+                try self.gpa.dupe(Diagnostic, self.diagnostics.items)
+            else
+                &.{};
+            defer self.gpa.free(reported);
+            if (try self.functionExpressionAssignableToSignatureTarget(value, value_t, target_t)) return true;
+            if (reported.len != 0 and !self.functionReturnMismatchAlreadyReported(value)) {
+                self.diagnostics.clearRetainingCapacity();
+                try self.diagnostics.appendSlice(self.gpa, reported);
+            }
+        }
         return self.expressionNodeAssignableToTarget(value, value_t, target_t);
     }
 
@@ -341372,6 +341385,20 @@ test "checker: a method with an optional any parameter fits one without it" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a returned function keeps the error on its unknown result" {
+    const b = try newBoundSetup(
+        \\type Read = (v: number) => string | undefined; declare const box: { value: unknown };
+        \\const read: () => Read = () => (v) =>
+        \\  box.value;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expectEqual(@as(usize, 1), b.base.checker.diagnostics.items.len);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
 
 test "checker: a returned function is checked by its own body" {

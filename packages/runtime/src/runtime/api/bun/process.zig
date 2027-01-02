@@ -994,7 +994,7 @@ const WaiterThreadPosix = struct {
         thread.detach();
     }
 
-    fn wakeup(_: c_int) callconv(.c) void {
+    fn wakeup(_: if (Environment.isAndroid) i32 else std.posix.SIG) callconv(.c) void {
         const one = @as([8]u8, @bitCast(@as(usize, 1)));
         _ = bun.sys.write(instance.eventfd, &one).unwrap() catch 0;
     }
@@ -1006,13 +1006,14 @@ const WaiterThreadPosix = struct {
 
         if (comptime Environment.isLinux) {
             var current_mask = bun.sys.sigemptyset();
-            bun.sys.sigaddset(&current_mask, std.posix.SIG.CHLD);
+            const sigchld: u8 = @intCast(@backingInt(std.posix.SIG.CHLD));
+            bun.sys.sigaddset(&current_mask, sigchld);
             const act = bun.sys.Sigaction{
                 .handler = .{ .handler = &wakeup },
                 .mask = current_mask,
                 .flags = std.posix.SA.NOCLDSTOP,
             };
-            bun.sys.sigaction(std.posix.SIG.CHLD, &act, null);
+            bun.sys.sigaction(sigchld, &act, null);
         }
     }
 
@@ -1496,7 +1497,7 @@ pub fn spawnProcessPosix(
 
                         to_close_on_error.append(fd) catch {};
                         to_set_cloexec.append(fd) catch {};
-                        try actions.dup2(fd, fileno);
+                        try actions.dup2(fd.native(), fileno.native());
                         stdio.* = fd;
                         spawned.memfds[i] = true;
                         continue;

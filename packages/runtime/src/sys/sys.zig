@@ -2308,7 +2308,7 @@ pub inline fn sigaddset(set: *sigset_t, sig: u8) void {
         set.* |= @as(c_ulong, 1) << @as(u6, @intCast(sig - 1));
         return;
     }
-    posix.sigaddset(set, sig);
+    posix.sigaddset(set, @enumFromInt(sig));
 }
 
 pub fn sigaction(sig: u8, noalias act: ?*const Sigaction, noalias oact: ?*Sigaction) void {

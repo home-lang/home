@@ -3040,6 +3040,19 @@ pub fn build(b: *std.Build) void {
     home_rt_pkg.addImport("build_options", build_options_module);
     home_test_pkg.addImport("build_options", build_options_module);
     home_rt_pkg.link_libc = true;
+    // Bun's own process spawning. Its compiled bindings bring it along; other
+    // builds compile the same sources.
+    switch (target.result.os.tag) {
+        .linux, .macos, .freebsd => if (!use_bun_jsc) {
+            home_rt_pkg.link_libcpp = true;
+            home_rt_pkg.addCSourceFile(.{
+                .file = b.path("packages/runtime/src/native/spawn.cpp"),
+                .flags = &.{"-std=c++20"},
+                .language = .cpp,
+            });
+        },
+        else => {},
+    }
     if (target.result.os.tag == .macos) {
         const hb_io = std.Io.Threaded.global_single_threaded.io();
         if (std.Io.Dir.cwd().access(hb_io, "/opt/homebrew/lib", .{})) |_| {

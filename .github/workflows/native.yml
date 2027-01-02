@@ -1,7 +1,7 @@
 name: Native build and tests
 
 # Temporary, for the test branch only: the failing Linux test programs, each in
-# a job of its own, and one checker test with variants of the suspected code.
+# a job of its own, and the later steps of the Linux job next to them.
 on:
   workflow_dispatch:
 
@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        filter: [home_rt, home_test, ts_program]
+        filter: [home_rt, home_test, ts_program, ts_checker]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6
@@ -40,13 +40,9 @@ jobs:
       - name: Run the tests
         run: zig build test -Dfilter=${{ matrix.filter }} --summary all -freference-trace=8
 
-  variant:
+  diagnostics:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [asis, nocond, recheck, after]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6
@@ -62,58 +58,63 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: '0.17.0-dev.2163+89ff10d56'
-      - name: Add the trace
-        env:
-          VARIANT: ${{ matrix.variant }}
-        run: |
-          python3 - <<'PY'
-          import os
-          v=os.environ['VARIANT']; P='packages/ts_checker/src/check.zig'
-          s=open(P,encoding='utf-8',errors='surrogateescape').read()
-          def r(a,b):
-              global s
-              assert s.count(a)==1,(s.count(a),a[:80]); s=s.replace(a,b)
-          new="""                    !(self.isContextualFunctionExpressionLike(f.body) and
-                                  try self.functionExpressionAssignableToSignatureTarget(f.body, body_expr_t, declared)) and
-                              !(try self.checkerAssignableTo(body_expr_t, declared)))
-          """
-          if v=='nocond': r(new,"                    !(try self.checkerAssignableTo(body_expr_t, declared)))\n")
-          if v=='recheck': r(new,"""                    !(self.isContextualFunctionExpressionLike(f.body) and
-                                  ((try self.functionExpressionAssignableToSignatureTarget(f.body, body_expr_t, declared)) or
-                                      self.functionReturnMismatchAlreadyReported(f.body))) and
-                              !(try self.checkerAssignableTo(body_expr_t, declared)))
-          """)
-          if v=='after': r(new,"""                    !(try self.checkerAssignableTo(body_expr_t, declared)) and
-                              !(self.isContextualFunctionExpressionLike(f.body) and
-                                  try self.functionExpressionAssignableToSignatureTarget(f.body, body_expr_t, declared)))
-          """)
-          r("""                if (self.hir.kindOf(f.body) == .satisfies_expr) {
-                              _ = try self.checkSatisfies""","""                if (self.isContextualFunctionExpressionLike(f.body)) {
-                              std.debug.print("BODY at {d} body_t {d} declared {d}\\n", .{ self.hir.spanOf(f.body).start, body_expr_t, declared });
-                              for (self.diagnostics.items) |d| std.debug.print("  had TS{d} {s}\\n", .{ d.code, d.message });
-                          }
-                          if (self.hir.kindOf(f.body) == .satisfies_expr) {
-                              _ = try self.checkSatisfies""")
-          r("""        if (self.assignmentNodeIsMatchingEnumReturn(node)) return;
-                  const source = try self.unionContextLiteralSource(node, checked_source, target);
-          ""","""        std.debug.print("REPORT at {d} source {d} target {d}\\n", .{ self.hir.spanOf(node).start, checked_source, target });
-                  std.debug.dumpCurrentStackTrace(.{});
-                  if (self.assignmentNodeIsMatchingEnumReturn(node)) return;
-                  const source = try self.unionContextLiteralSource(node, checked_source, target);
-          """)
-          r("""        if (ret_t == types.Primitive.none) return null;
-                  return self.engine.isAssignableTo(ret_t, target_ret) catch false;
-          ""","""        if (ret_t == types.Primitive.none) return null;
-                  const dbg_ok = self.engine.isAssignableTo(ret_t, target_ret) catch false;
-                  std.debug.print("RETURN ret {d} target {d} ok {} reported {}\\n", .{ ret_t, target_ret, dbg_ok, self.functionReturnMismatchAlreadyReported(arg_node) });
-                  return dbg_ok;
-          """)
-          open(P,'w',encoding='utf-8',errors='surrogateescape').write(s)
-          Q='packages/ts_program/src/ts_program.zig'; t=open(Q,encoding='utf-8',errors='surrogateescape').read()
-          i=t.index('fn expectReturnedImportedCallableReadContracts'); a='    const compilation = p.fileById(consumer_id).compilation.?;\n'; j=t.index(a,i)+len(a)
-          t=t[:j]+'    for (compilation.diagnostics.items) |d| std.debug.print("FINAL {d} TS{d} {s}\\n", .{ d.pos, d.code, d.message });\n'+t[j:]
-          open(Q,'w',encoding='utf-8',errors='surrogateescape').write(t)
+      - name: Install the compression libraries
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libbrotli-dev libzstd-dev
+      - name: Run Diagnostic Snapshot Tests (Native only)
+        run: zig build test-diagnostics --summary all
 
-          PY
-      - name: Run the test
-        run: zig build test -Dfilter=ts_program -Dts-program-test-filter="source-owned utility declarations retain" --summary all
+  later:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: zig-utils/zig-tls
+          ref: v0.2.0
+          path: pantry/zig-tls
+      - uses: actions/checkout@v6
+        with:
+          repository: pickier/pickier
+          ref: v0.4.6
+          path: pantry/pickier
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.0-dev.2163+89ff10d56'
+      - name: Install the compression libraries
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libbrotli-dev libzstd-dev
+      - name: Build Home Compiler (Native)
+        run: zig build
+      - name: Run Integration Tests (Unix)
+        if: success() || failure()
+        run: |
+          chmod +x tests/integration/test_runner.sh
+          ./tests/integration/test_runner.sh
+      - name: Verify aarch64-freestanding Kernel Cross-Assembly (#582, #583, #584)
+        if: success() || failure()
+        run: |
+          cat <<'EOF' > /tmp/ci_kernel_arm64.home
+          export fn kmain(uart: u64) u32 {
+              mmio_write32(uart, 0x41)
+              barrier_full()
+              let v: u32 = mmio_read32(uart)
+              barrier_loads()
+              barrier_stores()
+              barrier_sync()
+              return v
+          }
+          EOF
+          ./zig-out/bin/home build --kernel --target=aarch64-freestanding --emit=obj /tmp/ci_kernel_arm64.home -o /tmp/ci_kernel_arm64.o
+          readelf -h /tmp/ci_kernel_arm64.o | grep -q 'AArch64'
+          rm -f /tmp/ci_kernel_arm64.home /tmp/ci_kernel_arm64.o
+      - name: Run Runtime Regression Tests (Unix)
+        if: success() || failure()
+        run: |
+          chmod +x scripts/runtime-regression.sh
+          ./scripts/runtime-regression.sh
+      - name: Test Native Codegen (Unix)
+        if: success() || failure()
+        run: |
+          ./zig-out/bin/home parse tests/integration/11_ternary_advanced.home
+          ./zig-out/bin/home parse tests/integration/17_switch_advanced.home
+          ./zig-out/bin/home parse tests/integration/20_combined_features.home

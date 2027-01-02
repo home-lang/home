@@ -478,7 +478,7 @@ const Linux = struct {
         }
         const wd: i32 = @intCast(rc);
         const gop = bun.handleOom(plat.wd_map.getOrPut(bun.default_allocator, wd));
-        if (!gop.found_existing) gop.value_ptr.* = .{};
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
         // This wd may already have this watcher as an owner:
         //   - IN_CREATE raced the initial walk (same subpath → the reassign is a no-op)
         //   - a subdirectory was *renamed* within the tree: IN_MOVED_TO re-adds it,
@@ -561,10 +561,9 @@ const Linux = struct {
                         .syscall = .read,
                     };
                     manager.mutex.lock();
-                    var iter = manager.watchers.valueIterator();
-                    while (iter.next()) |w| {
-                        w.*.emitError(err);
-                        w.*.flush();
+                    for (manager.watchers.values()) |w| {
+                        w.emitError(err);
+                        w.flush();
                     }
                     manager.mutex.unlock();
                     return;
@@ -575,7 +574,7 @@ const Linux = struct {
 
             manager.mutex.lock();
             // Track which PathWatchers got at least one event so we flush() each once.
-            var touched: std.AutoArrayHashMapUnmanaged(*PathWatcher, void) = .{};
+            var touched: std.AutoArrayHashMapUnmanaged(*PathWatcher, void) = .empty;
             defer touched.deinit(bun.default_allocator);
 
             var i: usize = 0;
@@ -887,7 +886,7 @@ const Kqueue = struct {
             if (count <= 0) continue;
 
             manager.mutex.lock();
-            var touched: std.AutoArrayHashMapUnmanaged(*PathWatcher, void) = .{};
+            var touched: std.AutoArrayHashMapUnmanaged(*PathWatcher, void) = .empty;
             defer touched.deinit(bun.default_allocator);
 
             for (events[0..@intCast(count)]) |kev| {

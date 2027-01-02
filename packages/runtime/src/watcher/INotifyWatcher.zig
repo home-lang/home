@@ -246,7 +246,7 @@ pub fn stop(this: *INotifyWatcher) void {
     Futex.wake(&this.watch_count, std.math.maxInt(u32));
     if (this.loaded) {
         this.loaded = false;
-        bun.default_allocator.free(@as([*]align(@alignOf(Event)) EventListBytes, @ptrCast(this.eventlist_bytes))[0..1]);
+        bun.default_allocator.free(@as([*]align(@alignOf(Event)) EventListBytes, @ptrCast(@alignCast(this.eventlist_bytes)))[0..1]);
     }
 }
 
