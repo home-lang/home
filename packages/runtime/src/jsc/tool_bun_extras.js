@@ -1901,23 +1901,40 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     return chunks;
   }
   bunApi.readableStreamToArray = collectStream;
-  bunApi.readableStreamToBytes = async function readableStreamToBytes(stream) {
-    const chunks = await collectStream(stream);
-    return new Uint8Array(bunApi.concatArrayBuffers(chunks.map(c => typeof c === 'string' ? Buffer.from(c) : c)));
-  };
-  bunApi.readableStreamToArrayBuffer = async function readableStreamToArrayBuffer(stream) {
-    const bytes = await bunApi.readableStreamToBytes(stream);
-    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-  };
-  bunApi.readableStreamToText = async function readableStreamToText(stream) {
-    const bytes = await bunApi.readableStreamToBytes(stream);
+  function _tryConsumeSyncStreamBytes(stream) {
+    if (stream && typeof stream._homeConsumeSyncBytes === 'function') {
+      return stream._homeConsumeSyncBytes();
+    }
+    return null;
+  }
+  function _decodeUtf8NoBom(bytes) {
     const view = bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
       ? bytes.subarray(3)
       : bytes;
     return Buffer.from(view.buffer, view.byteOffset, view.byteLength).toString('utf8');
+  }
+  bunApi.readableStreamToBytes = function readableStreamToBytes(stream) {
+    const syncBytes = _tryConsumeSyncStreamBytes(stream);
+    if (syncBytes !== null) return Promise.resolve(syncBytes);
+    return collectStream(stream).then((chunks) => new Uint8Array(bunApi.concatArrayBuffers(chunks.map(c => typeof c === 'string' ? Buffer.from(c) : c))));
   };
-  bunApi.readableStreamToJSON = async function readableStreamToJSON(stream) {
-    return JSON.parse(await bunApi.readableStreamToText(stream));
+  bunApi.readableStreamToArrayBuffer = function readableStreamToArrayBuffer(stream) {
+    const syncBytes = _tryConsumeSyncStreamBytes(stream);
+    if (syncBytes !== null) return Promise.resolve(syncBytes.buffer.slice(syncBytes.byteOffset, syncBytes.byteOffset + syncBytes.byteLength));
+    return bunApi.readableStreamToBytes(stream).then((bytes) => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+  };
+  bunApi.readableStreamToText = function readableStreamToText(stream) {
+    const syncBytes = _tryConsumeSyncStreamBytes(stream);
+    if (syncBytes !== null) return Promise.resolve(_decodeUtf8NoBom(syncBytes));
+    return bunApi.readableStreamToBytes(stream).then(_decodeUtf8NoBom);
+  };
+  bunApi.readableStreamToJSON = function readableStreamToJSON(stream) {
+    const syncBytes = _tryConsumeSyncStreamBytes(stream);
+    if (syncBytes !== null) {
+      try { return Promise.resolve(JSON.parse(_decodeUtf8NoBom(syncBytes))); }
+      catch (err) { return Promise.reject(err); }
+    }
+    return bunApi.readableStreamToText(stream).then((t) => JSON.parse(t));
   };
 
   // ---- Bun.stripANSI ----
@@ -3557,7 +3574,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         parseSqliteUrl(urlStr);
       } else if (/^(postgres|postgresql|mysql|mysql2|mariadb):\/\//i.test(urlStr)) {
         parseNetworkUrl(urlStr, adapter || 'postgres');
-      } else if (urlStr === ':memory:' || (!adapter && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(urlStr) && (urlStr === '' || urlStr.endsWith('.sqlite') || urlStr.endsWith('.sqlite3') || urlStr.endsWith('.db')) && !urlStr.includes('@'))) {
+      } else if (urlStr === ':memory:' || (!adapter && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(urlStr) && (urlStr === '' || ((urlStr.endsWith('.sqlite') || urlStr.endsWith('.sqlite3') || urlStr.endsWith('.db')) && (!urlStr.includes('/') || urlStr.startsWith('/') || urlStr.startsWith('./') || urlStr.startsWith('../') || urlStr.startsWith('~/')))) && !urlStr.includes('@'))) {
         adapter = adapter || 'sqlite';
         parseSqliteUrl(urlStr);
       } else {
@@ -5091,8 +5108,12 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     for (const c of chunks) { merged.set(c, offset); offset += c.byteLength; }
     return merged;
   }
-  bunApi.readableStreamToBlob = async function readableStreamToBlob(stream) {
-    return new Blob([await readAllStreamBytes(stream)]);
+  bunApi.readableStreamToBlob = function readableStreamToBlob(stream) {
+    const syncBytes = _tryConsumeSyncStreamBytes(stream);
+    if (syncBytes !== null) {
+      return Promise.resolve(new Blob([syncBytes], { type: (stream && stream._homeBlobType) || '' }));
+    }
+    return readAllStreamBytes(stream).then((bytes) => new Blob([bytes]));
   };
   bunApi.readableStreamToFormData = async function readableStreamToFormData(stream, boundary) {
     const bytes = await readAllStreamBytes(stream);

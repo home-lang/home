@@ -14059,7 +14059,7 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
       async formData() { return parseFormDataBytes(this._bytes, this.type || 'application/x-www-form-urlencoded'); }
       async bytes() { return this._bytes.slice(); }
       async arrayBuffer() { return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength); }
-      stream() { return makeByteStream(this._bytes); }
+      stream() { return makeByteStream(this._bytes, this.type); }
       slice(start, end, type) {
         const b = new HomeBlob([], { type: type || '' });
         b._bytes = this._bytes.slice(start, end);
@@ -14070,7 +14070,7 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
   } else if (globalThis.Blob.prototype && typeof globalThis.Blob.prototype.stream !== 'function') {
     globalThis.Blob.prototype.stream = function stream() {
       const self = this;
-      if (self._bytes instanceof Uint8Array) return makeByteStream(self._bytes);
+      if (self._bytes instanceof Uint8Array) return makeByteStream(self._bytes, self.type);
       return new globalThis.ReadableStream({
         async start(controller) {
           try {

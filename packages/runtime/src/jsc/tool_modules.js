@@ -897,6 +897,11 @@
       }
       const resolved = resolveNative(request, basePath, true, true);
       if (resolved === null) {
+        if (isPathRequest(request)) {
+          const baseDir = basePath ? pathApi.dirname(basePath) : (typeof process !== 'undefined' && typeof process.cwd === 'function' ? process.cwd() : '/');
+          const absTarget = pathApi.isAbsolute(request) ? request : pathApi.resolve(baseDir, request);
+          return fileURL(absTarget) + urlSuffix;
+        }
         throw moduleError('ERR_MODULE_NOT_FOUND', `Cannot find module '${specifier}' from '${basePath}'`);
       }
       return fileURL(resolved.path) + urlSuffix;

@@ -768,11 +768,45 @@
     return [makeBranch(0), makeBranch(1)];
   }
 
-  function makeByteStream(bytes) {
+  function makeByteStream(bytes, blobType) {
     let consumed = false;
     const data = bytes && bytes.byteLength > 0 ? bytes : null;
     const stream = {
       locked: false,
+      _homeBlobType: typeof blobType === 'string' ? blobType : '',
+      _homeConsumeSyncBytes() {
+        if (consumed || stream.locked) return null;
+        consumed = true;
+        return data ? data.slice() : new Uint8Array(0);
+      },
+      bytes() {
+        const b = stream._homeConsumeSyncBytes();
+        if (b !== null) return Promise.resolve(b);
+        return Promise.resolve(new Uint8Array(0));
+      },
+      arrayBuffer() {
+        const b = stream._homeConsumeSyncBytes();
+        if (b !== null) return Promise.resolve(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
+        return Promise.resolve(new ArrayBuffer(0));
+      },
+      text() {
+        const b = stream._homeConsumeSyncBytes();
+        if (b !== null) return Promise.resolve(decodeUtf8StripBom(b));
+        return Promise.resolve('');
+      },
+      json() {
+        const b = stream._homeConsumeSyncBytes();
+        if (b !== null) {
+          try { return Promise.resolve(JSON.parse(decodeUtf8StripBom(b))); }
+          catch (err) { return Promise.reject(err); }
+        }
+        return Promise.reject(new SyntaxError('Unexpected end of JSON input'));
+      },
+      blob() {
+        const b = stream._homeConsumeSyncBytes();
+        if (b !== null) return Promise.resolve(new globalThis.Blob([b], { type: stream._homeBlobType || '' }));
+        return Promise.resolve(new globalThis.Blob([], { type: stream._homeBlobType || '' }));
+      },
       getReader() {
         if (stream.locked) throw new TypeError('ReadableStream is locked');
         stream.locked = true;
@@ -1506,7 +1540,16 @@
               continue;
             }
           }
-          f.reject(new TypeError(res.error));
+          const fErr = new TypeError(res.error);
+          const errStr = String(res.error || '');
+          if (errStr.includes('HttpChunkTruncated') || errStr.includes('EndOfStream') || errStr.includes('ConnectionResetByPeer')) {
+            fErr.code = 'ECONNRESET';
+          } else if (errStr.includes('HttpChunkInvalid') || errStr.includes('HttpHeadersInvalid') || errStr.includes('HttpStatusInvalid')) {
+            fErr.code = 'InvalidHTTPResponse';
+          } else if (errStr.includes('ConnectionRefused')) {
+            fErr.code = 'ConnectionRefused';
+          }
+          f.reject(fErr);
         } else {
           let hdrs = [];
           try { hdrs = JSON.parse(res.headersJson || '[]'); } catch {}

@@ -357,15 +357,39 @@ fn ipcListen(
 
     var addr: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
     addr.un.family = c.AF.UNIX;
-    if (p.len >= addr.un.path.len) return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
-    @memcpy(addr.un.path[0..p.len], p);
-    addr.un.path[p.len] = 0;
+    var dir_fd: c_int = -1;
+    defer if (dir_fd >= 0) {
+        _ = c.close(dir_fd);
+    };
+    var eff_len: usize = p.len;
+    if (p.len >= addr.un.path.len) {
+        if (comptime builtin.os.tag == .linux) {
+            if (p.len == 0 or p[0] == 0) return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
+            const dir_name = std.fs.path.dirname(p) orelse return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
+            const base_name = std.fs.path.basename(p);
+            if (base_name.len == 0 or base_name.len >= 64) return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
+            const dir_z = allocator.dupeSentinel(u8, dir_name, 0) catch return errnoJson(cx, @intFromEnum(c.E.NOMEM));
+            defer allocator.free(dir_z);
+            const o_flags: c.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true };
+            dir_fd = c.open(dir_z.ptr, o_flags, @as(c.mode_t, 0));
+            if (dir_fd < 0) return errnoJson(cx, getErrno());
+            const fd_path = std.fmt.bufPrint(&addr.un.path, "/proc/self/fd/{d}/{s}", .{ dir_fd, base_name }) catch return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
+            if (fd_path.len >= addr.un.path.len) return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
+            addr.un.path[fd_path.len] = 0;
+            eff_len = fd_path.len;
+        } else {
+            return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
+        }
+    } else {
+        @memcpy(addr.un.path[0..p.len], p);
+        addr.un.path[p.len] = 0;
+    }
 
     const fd = socket(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (fd < 0) return errnoJson(cx, getErrno());
     configureNonBlocking(fd);
 
-    const len: c.socklen_t = @intCast(@offsetOf(c.sockaddr.un, "path") + p.len + 1);
+    const len: c.socklen_t = @intCast(@offsetOf(c.sockaddr.un, "path") + eff_len + 1);
     if (c.bind(fd, &addr.sa, len) != 0) {
         const err = getErrno();
         _ = c.close(fd);
@@ -519,15 +543,39 @@ fn ipcConnect(
 
     var addr: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
     addr.un.family = c.AF.UNIX;
-    if (p.len >= addr.un.path.len) return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
-    @memcpy(addr.un.path[0..p.len], p);
-    addr.un.path[p.len] = 0;
+    var dir_fd: c_int = -1;
+    defer if (dir_fd >= 0) {
+        _ = c.close(dir_fd);
+    };
+    var eff_len: usize = p.len;
+    if (p.len >= addr.un.path.len) {
+        if (comptime builtin.os.tag == .linux) {
+            if (p.len == 0 or p[0] == 0) return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
+            const dir_name = std.fs.path.dirname(p) orelse return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
+            const base_name = std.fs.path.basename(p);
+            if (base_name.len == 0 or base_name.len >= 64) return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
+            const dir_z = allocator.dupeSentinel(u8, dir_name, 0) catch return errnoJson(cx, @intFromEnum(c.E.NOMEM));
+            defer allocator.free(dir_z);
+            const o_flags: c.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true };
+            dir_fd = c.open(dir_z.ptr, o_flags, @as(c.mode_t, 0));
+            if (dir_fd < 0) return errnoJson(cx, getErrno());
+            const fd_path = std.fmt.bufPrint(&addr.un.path, "/proc/self/fd/{d}/{s}", .{ dir_fd, base_name }) catch return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
+            if (fd_path.len >= addr.un.path.len) return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
+            addr.un.path[fd_path.len] = 0;
+            eff_len = fd_path.len;
+        } else {
+            return errnoJson(cx, @intFromEnum(c.E.NAMETOOLONG));
+        }
+    } else {
+        @memcpy(addr.un.path[0..p.len], p);
+        addr.un.path[p.len] = 0;
+    }
 
     const fd = socket(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (fd < 0) return errnoJson(cx, getErrno());
     configureNonBlocking(fd);
 
-    const len: c.socklen_t = @intCast(@offsetOf(c.sockaddr.un, "path") + p.len + 1);
+    const len: c.socklen_t = @intCast(@offsetOf(c.sockaddr.un, "path") + eff_len + 1);
     var connecting = false;
     if (connect(fd, &addr.sa, len) != 0) {
         const err = getErrno();
