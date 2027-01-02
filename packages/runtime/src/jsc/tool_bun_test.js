@@ -1421,7 +1421,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       const fullSnapPrefix = suite.name ? (snapPrefix ? `${snapPrefix} ${suite.name}` : suite.name) : snapPrefix;
       const effectiveSkip = parentSkip || suite.skip;
       const effectiveTodo = Boolean(parentTodo || suite.todo);
-      const effectiveOnly = parentOnly || suite.only;
+      const suiteChildrenHaveOnly = suite.tests.some(t => t.only) || suite.suites.some(suiteHasOnly);
+      const effectiveOnly = suiteChildrenHaveOnly ? false : (parentOnly || suite.only);
       const effectiveConcurrent = suite.concurrent !== undefined ? suite.concurrent : Boolean(parentConcurrent);
       if (hasOnly && !effectiveOnly && !suiteHasOnly(suite)) return;
 

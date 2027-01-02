@@ -5303,8 +5303,58 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
           }
           this._loader = ldr;
           this._target = options.target || 'browser';
+          this._trimUnusedImports = Boolean(options.trimUnusedImports);
           this._define = options.define && typeof options.define === 'object' ? Object.entries(options.define) : null;
           this._inner = new OrigTranspiler({ loader: 'ts' });
+        }
+        _filterUnusedImports(code, imports) {
+          if (!this._trimUnusedImports || !Array.isArray(imports) || imports.length === 0) return imports;
+          const src = typeof code === 'string' ? code : (code instanceof Uint8Array ? Buffer.from(code).toString('utf8') : String(code));
+          const importRe = /^\s*import\s+(?:(type)\s+)?([\s\S]*?)\s+from\s+(['"])([^'"]+)\3\s*;?/gm;
+          const usedPaths = new Set();
+          const boundPaths = new Set();
+          const stripped = src.replace(/^\s*import\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?(['"])[^'"]+\1\s*;?/gm, '');
+          const isIdentUsed = (ident) => {
+            if (!ident) return false;
+            const esc = ident.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return new RegExp(`(?<![A-Za-z0-9_$.])${esc}(?![A-Za-z0-9_$])`).test(stripped);
+          };
+          let m;
+          while ((m = importRe.exec(src)) !== null) {
+            const isTypeOnly = Boolean(m[1]);
+            const clause = m[2].trim();
+            const specPath = m[4];
+            boundPaths.add(specPath);
+            if (isTypeOnly) continue;
+            const idents = [];
+            const nsM = /\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(clause);
+            if (nsM) idents.push(nsM[1]);
+            const braceM = /\{([\s\S]*?)\}/.exec(clause);
+            if (braceM) {
+              const parts = braceM[1].split(',');
+              for (let pi = 0; pi < parts.length; pi++) {
+                const seg = parts[pi].trim();
+                if (!seg || /^type\s+/.test(seg)) continue;
+                const asM = /\bas\s+([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(seg);
+                idents.push(asM ? asM[1] : seg);
+              }
+            }
+            const beforeBrace = clause.replace(/\{[\s\S]*\}/, '').replace(/\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*/, '').replace(/,/g, '').trim();
+            if (beforeBrace && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(beforeBrace)) {
+              idents.push(beforeBrace);
+            }
+            if (idents.some(isIdentUsed)) usedPaths.add(specPath);
+          }
+          // Bare side-effect imports (`import "./foo"`) are never in boundPaths, or explicitly kept
+          const bareRe = /^\s*import\s+(['"])([^'"]+)\1\s*;?/gm;
+          while ((m = bareRe.exec(src)) !== null) {
+            usedPaths.add(m[2]);
+          }
+          return imports.filter((item) => {
+            if (!item || item.kind !== 'import-statement') return true;
+            if (!boundPaths.has(item.path)) return true;
+            return usedPaths.has(item.path);
+          });
         }
         transformSync(code, loader) {
           if (typeof code !== 'string') throw new TypeError('Transpiler source must be a string');
@@ -5329,12 +5379,12 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
           return this.transformSync(code, loader);
         }
         scanImports(code, loader) {
-          return scanSource('scanImports', this._loader, code, loader).imports;
+          return this._filterUnusedImports(code, scanSource('scanImports', this._loader, code, loader).imports);
         }
         scan(code, loader) {
           const { imports, exports } = scanSource('scan', this._loader, code, loader);
           // Bun leaves require() to scanImports.
-          return { exports, imports: imports.filter(item => item.kind !== 'require-call') };
+          return { exports, imports: this._filterUnusedImports(code, imports.filter(item => item.kind !== 'require-call')) };
         }
       };
     }

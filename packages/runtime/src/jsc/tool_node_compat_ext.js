@@ -4693,7 +4693,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const inputStr = String(args[0]).replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
             const baseTrim = baseStr.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
             const baseSchemeM = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/.exec(baseTrim);
-            if (baseSchemeM && !/^(?:http|https|ws|wss|ftp|file)$/i.test(baseSchemeM[1]) && !baseSchemeM[2].startsWith('//')) {
+            if (baseSchemeM && !/^(?:http|https|ws|wss|ftp|file)$/i.test(baseSchemeM[1]) && !baseSchemeM[2].startsWith('/')) {
               if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(inputStr) && !inputStr.startsWith('#')) {
                 const e = new TypeError('Invalid URL');
                 e.code = 'ERR_INVALID_URL';
@@ -4702,23 +4702,81 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
           }
+          const normalizeFileDrivePath = (rawUrlStr) => {
+            const m = /^(file:\/\/\/)([a-zA-Z]:)(\/.*?)([?#].*)?$/i.exec(rawUrlStr);
+            if (!m) return rawUrlStr;
+            const prefix = m[1];
+            const drive = m[2];
+            const restPath = m[3];
+            const suffix = m[4] || '';
+            if (!restPath.includes('/..') && !restPath.includes('/.') && !restPath.endsWith('/.')) return rawUrlStr;
+            const segs = restPath.split('/');
+            const out = [];
+            for (let i = 0; i < segs.length; i++) {
+              const seg = segs[i];
+              if (seg === '' && i === 0) continue;
+              if (seg === '.') {
+                if (i === segs.length - 1) out.push('');
+                continue;
+              }
+              if (seg === '..') {
+                if (out.length > 0) out.pop();
+                if (i === segs.length - 1) out.push('');
+                continue;
+              }
+              out.push(seg);
+            }
+            const joined = '/' + out.join('/');
+            return prefix + drive + joined + suffix;
+          };
           let ctorArgs = args;
           if (typeof args[0] !== 'symbol') {
-            const s0 = String(args[0]);
+            let s0 = String(args[0]);
+            const hasBase = args.length >= 2 && args[1] !== undefined;
+            if (!hasBase) {
+              const trimmed0 = s0.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
+              if (/^file:(?!\/)/i.test(trimmed0)) {
+                s0 = 'file:///' + trimmed0.slice(5);
+              } else if (/^file:\/\/\/[a-zA-Z]:\//i.test(trimmed0)) {
+                s0 = normalizeFileDrivePath(trimmed0);
+              }
+            } else {
+              const trimmed0 = s0.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
+              const baseTrim = String(args[1]).replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
+              const drvM = /^file:\/\/\/([a-zA-Z]):(?:\/|$)/i.exec(baseTrim);
+              if (drvM && trimmed0.startsWith('/') && !trimmed0.startsWith('//') && !/^\/[a-zA-Z][:|](?:\/|$)/.test(trimmed0)) {
+                s0 = '/' + drvM[1] + ':' + trimmed0;
+              }
+            }
             const n0 = normalizeNfcAngleHost(s0, false);
-            if (n0 !== s0) ctorArgs = args.length >= 2 ? [n0, args[1]] : [n0];
+            if (n0 !== String(args[0])) ctorArgs = hasBase ? [n0, args[1]] : [n0];
           }
           let inst;
           try {
             inst = Reflect.construct(target, ctorArgs, newTarget);
           } catch (err) {
-            if (err instanceof TypeError) {
+            let recovered = null;
+            if (err instanceof TypeError && ctorArgs.length >= 2 && ctorArgs[1] !== undefined) {
+              const inTrim = String(ctorArgs[0]).replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
+              const bTrim = String(ctorArgs[1]).replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
+              const bm = /^([a-zA-Z][a-zA-Z0-9+.-]*):(\/[^?#]*)(?:\?[^#]*)?(?:#.*)?$/.exec(bTrim);
+              if (bm && !/^(?:http|https|ws|wss|ftp|file)$/i.test(bm[1]) && !bm[2].startsWith('//') && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(inTrim)) {
+                const scheme = bm[1].toLowerCase();
+                if (inTrim.startsWith('/')) {
+                  try { recovered = Reflect.construct(target, [`${scheme}:${inTrim}`], newTarget); } catch {}
+                }
+              }
+            }
+            if (recovered) {
+              inst = recovered;
+            } else if (err instanceof TypeError) {
               const e = new TypeError('Invalid URL');
               e.code = 'ERR_INVALID_URL';
               try { e.input = String(args[0]); } catch {}
               throw e;
+            } else {
+              throw err;
             }
-            throw err;
           }
           if (newTarget && newTarget !== target && newTarget.prototype && Object.getPrototypeOf(inst) !== newTarget.prototype) {
             Object.setPrototypeOf(inst, newTarget.prototype);

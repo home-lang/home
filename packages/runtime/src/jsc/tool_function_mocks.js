@@ -17,22 +17,25 @@ globalThis.__home_tool_function_mocks_factory = function() {
       state = history;
     }
     clear();
-    function fn(...args) {
-      if (new.target) unsupported('Home function mocks do not support construction');
-      // Capture the entry state: mockClear/reset during a call must not publish
-      // that call's completion into a different, freshly cleared history.
-      const entry = state, index = entry.calls.length;
-      const result = { type: 'incomplete', value: undefined };
-      entry.calls[index] = args; entry.contexts[index] = this;
-      entry.invocationCallOrder[index] = ++order; entry.results[index] = result;
-      const impl = cursor < once.length ? once[cursor++] : current;
-      try {
-        const value = impl === undefined ? undefined : apply(impl, this, args);
-        result.type = 'return'; result.value = value;
-        return value;
-      } catch (error) { result.type = 'throw'; result.value = error; throw error; }
-    }
-    define(fn, 'name', { configurable: true, value: implementation && implementation.name || 'mockConstructor' });
+    const initialName = (implementation && implementation.name) || 'mockConstructor';
+    const fn = ({
+      [initialName]: function(...args) {
+        if (new.target) unsupported('Home function mocks do not support construction');
+        // Capture the entry state: mockClear/reset during a call must not publish
+        // that call's completion into a different, freshly cleared history.
+        const entry = state, index = entry.calls.length;
+        const result = { type: 'incomplete', value: undefined };
+        entry.calls[index] = args; entry.contexts[index] = this;
+        entry.invocationCallOrder[index] = ++order; entry.results[index] = result;
+        const impl = cursor < once.length ? once[cursor++] : current;
+        try {
+          const value = impl === undefined ? undefined : apply(impl, this, args);
+          result.type = 'return'; result.value = value;
+          return value;
+        } catch (error) { result.type = 'throw'; result.value = error; throw error; }
+      },
+    })[initialName];
+    define(fn, 'name', { configurable: true, value: initialName });
     define(fn, 'length', { configurable: true, value: implementation ? implementation.length : 0 });
     define(fn, 'mock', { get() { return state; } });
     function method(name, body) { define(fn, name, { configurable: true, writable: true, value: body }); }
