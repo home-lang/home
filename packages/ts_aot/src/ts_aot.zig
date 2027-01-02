@@ -33,6 +33,7 @@ const NativeTarget = codegen.NativeTarget;
 
 // Whole-program JS/TS AOT compiler pipeline modules (Epic #1070, Phases 2–5).
 pub const module_graph = @import("module_graph.zig");
+pub const function_consts = @import("function_consts.zig");
 pub const sema = @import("sema.zig");
 pub const const_pool = @import("const_pool.zig");
 pub const ir = @import("ir.zig");
@@ -2156,6 +2157,7 @@ test "ts_aot HirAotCompiler: formats INT64_MIN via udiv+msub, executes bitwise/s
 test {
     // Pull in all Phase 2–5 whole-program AOT compiler test suites (#1079–#1091).
     _ = module_graph;
+    _ = function_consts;
     _ = sema;
     _ = const_pool;
     _ = ir;

@@ -1584,6 +1584,56 @@ test "AOT native binary matches Node.js on timers and parameters taken apart" {
     , "x:y:c:d\n");
 }
 
+test "AOT native binary matches Node.js on functions in constants that other functions call" {
+    if (!can_run_compiled_programs) return error.SkipZigTest;
+    const io = std.testing.io;
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+    try expectNativeOutput("function constants",
+        \\const twice = (x: number) => x * 2;
+        \\function run(n: number) { return twice(n) + 1; }
+        \\const half = (n: number) => n / 2;
+        \\const shout = (s: string, mark = "!") => s + mark;
+        \\class Greeter {
+        \\  name: string;
+        \\  constructor(name: string) { this.name = name; }
+        \\  greet() { return shout(this.name) + shout("ho", "?"); }
+        \\}
+        \\const factorial = (n: number): number => n <= 1 ? 1 : n * factorial(n - 1);
+        \\const early = (n: number) => late(n) + 1;
+        \\const late = function (n: number) { return n * 3; };
+        \\let calls = 0;
+        \\const prefix = "#" + String(calls);
+        \\const note = (text: string) => { calls++; return prefix + text; };
+        \\function noteTwice(text: string) { return note(text) + note(text); }
+        \\const sum = (...ns: number[]) => { let t = 0; for (const n of ns) t += n; return t; };
+        \\const size: (s: string) => number = (s) => s.length;
+        \\function all() { return [run(4), half(3), factorial(5), sum(1, 2, 3.5), size("four")].join(" "); }
+        \\console.log(all());
+        \\console.log(new Greeter("hi").greet(), early(2), ["a", "b"].map(note).join(), noteTwice("c"), calls);
+        \\const local = (n: number) => n + 100;
+        \\function useLocal(local: (n: number) => number) { return local(1); }
+        \\console.log(useLocal((n) => n * 3), local(1));
+    , "9 1.5 120 6.5 4\nhi!ho? 7 #0a,#0b #0c#0c 4\n3 101\n");
+
+    const library = "/tmp/home_aot_native_output_lib.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = library, .data =
+        \\let made = 0;
+        \\const step = (n: number) => n + 1;
+        \\export const make = (name: string) => { made = step(made); return name + made; };
+        \\export const count = () => made;
+        \\export const internal = (n: number) => n * 10;
+        \\export function big(n: number) { return internal(n) + 1; }
+    });
+    defer Io.Dir.cwd().deleteFile(io, library) catch {};
+    try expectNativeOutput("function constants of another module",
+        \\import { make, count, big } from "../home_aot_native_output_lib.ts";
+        \\const show = (s: string) => { console.log(s, count()); };
+        \\function run() { show(make("a") + make("b")); }
+        \\run();
+        \\console.log(big(2));
+    , "a1b2 2\n21\n");
+}
+
 test "AOT native HTTP server answers from handlers by name and after they returned" {
     if (!can_run_compiled_programs) return error.SkipZigTest;
     const io = std.testing.io;
@@ -1614,7 +1664,8 @@ test "AOT native HTTP server answers from handlers by name and after they return
         \\  if (req.url === "/none") return notFound(req, res);
         \\  setTimeout(() => send(res, 200, req.method + " " + req.url), 1);
         \\}
-        \\const arrow = (req, res) => { const half = 0.5; res.end(req.url + half); };
+        \\const finish = (out: http.ServerResponse, text: string) => { out.end(text); };
+        \\const arrow = (req, res) => { const half = 0.5; finish(res, req.url + half); };
         \\const short = http.createServer(arrow);
         \\const parts = http.createServer(({ url }, res) => { setTimeout(() => res.end(url), 1); });
         \\parts.listen(0, () => {

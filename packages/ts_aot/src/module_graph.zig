@@ -15,6 +15,7 @@ const ts_lexer = @import("ts_lexer");
 const ts_parser = @import("ts_parser");
 const aot_rt = @import("aot_rt");
 const RuntimeFeatureMask = aot_rt.RuntimeFeatureMask;
+const function_consts = @import("function_consts.zig");
 
 pub const ModuleId = u32;
 
@@ -99,6 +100,7 @@ pub const ModuleGraph = struct {
         _ = try graph.loadModuleRecursive(io, resolved_entry, true);
         try graph.computeInitOrder();
         graph.treeShakeExports();
+        try function_consts.declare(allocator, &graph);
         return graph;
     }
 
@@ -122,6 +124,7 @@ pub const ModuleGraph = struct {
         graph.init_order.appendAssumeCapacity(id);
         committed = true;
         graph.treeShakeExports();
+        try function_consts.declare(allocator, &graph);
         return graph;
     }
 
