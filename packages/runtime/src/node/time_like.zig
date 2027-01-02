@@ -82,7 +82,7 @@ pub fn fromNow() TimeLike {
     //        timestamps are not modified, but other error conditions may still
     return .{
         .sec = 0,
-        .nsec = if (Environment.isLinux) std.os.linux.UTIME.NOW else UTIME_NOW,
+        .nsec = if (Environment.isLinux) std.os.linux.UTIME.NOW.nsec else UTIME_NOW,
     };
 }
 
@@ -107,7 +107,7 @@ test "time_like: fromNow uses UTIME_NOW sentinel on POSIX" {
     const t = fromNow();
     try std.testing.expectEqual(@as(@TypeOf(t.sec), 0), t.sec);
     const expected: @TypeOf(t.nsec) = if (Environment.isLinux)
-        @intCast(std.os.linux.UTIME.NOW)
+        std.os.linux.UTIME.NOW.nsec
     else
         @intCast(UTIME_NOW);
     try std.testing.expectEqual(expected, t.nsec);

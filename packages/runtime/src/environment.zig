@@ -29,7 +29,9 @@ pub const isBrowser = false;
 // `Environment.isX64` predicates. Mirrors upstream `Environment.isAarch64`.
 pub const isAarch64 = builtin.cpu.arch == .aarch64;
 pub const isX64 = builtin.cpu.arch == .x86_64;
-pub const isMusl = false;
+pub const isMusl = builtin.target.abi.isMusl();
+/// Mirrors upstream `bun_core/env.zig`.
+pub const isGlibc = isLinux and builtin.target.abi.isGnu();
 pub const isAndroid = false; // Home does not currently target Android.
 /// Upstream ties this to `build_options.baseline`, the pre-AVX2 x64 variant
 /// published as a separate `-baseline` download. Home builds no such variant,

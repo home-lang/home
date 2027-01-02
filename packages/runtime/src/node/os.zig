@@ -317,9 +317,8 @@ pub fn uptime() f64 {
     }
     if (Environment.isLinux) {
         // CLOCK_BOOTTIME on Linux gives time since boot including suspend.
-        // std.posix.CLOCK is the enum on 0.17; older shapes don't expose
-        // BOOTTIME so fall back to MONOTONIC if missing.
-        const ts = std.posix.clock_gettime(.MONOTONIC) catch return 0.0;
+        var ts: std.os.linux.timespec = undefined;
+        if (std.os.linux.errno(std.os.linux.clock_gettime(.BOOTTIME, &ts)) != .SUCCESS) return 0.0;
         const sec_f: f64 = @floatFromInt(ts.sec);
         const nsec_f: f64 = @floatFromInt(ts.nsec);
         return sec_f + nsec_f / 1.0e9;

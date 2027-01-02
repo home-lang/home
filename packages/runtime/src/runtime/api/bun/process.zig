@@ -970,7 +970,7 @@ const WaiterThreadPosix = struct {
 
         if (comptime Environment.isLinux) {
             const one = @as([8]u8, @bitCast(@as(usize, 1)));
-            _ = std.posix.write(instance.eventfd.cast(), &one) catch @panic("Failed to write to eventfd");
+            _ = bun.sys.write(instance.eventfd, &one).unwrap() catch @panic("Failed to write to eventfd");
         }
     }
 
@@ -987,7 +987,7 @@ const WaiterThreadPosix = struct {
 
         if (comptime Environment.isLinux) {
             const linux = std.os.linux;
-            instance.eventfd = .fromNative(try std.posix.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC | 0));
+            instance.eventfd = try @import("../../../io/posix_event_loop.zig").createEventFd(linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
         }
 
         var thread = try std.Thread.spawn(.{ .stack_size = stack_size }, loop, .{});
@@ -1309,7 +1309,7 @@ pub const PosixSpawnResult = struct {
                         // That would cause Zombie processes to accumulate.
                         else => {
                             while (true) {
-                                var status: u32 = 0;
+                                var status: i32 = 0;
                                 const rc = std.os.linux.wait4(this.pid, &status, 0, null);
 
                                 switch (bun.sys.getErrno(rc)) {
@@ -1403,7 +1403,7 @@ pub fn spawnProcessPosix(
         attr.linux_pdeathsig = if (options.linux_pdeathsig) |sig|
             @intCast(sig)
         else if (bun.ParentDeathWatchdog.shouldDefaultSpawnPdeathsig())
-            std.posix.SIG.KILL
+            @intFromEnum(std.posix.SIG.KILL)
         else
             0;
     }
@@ -2786,7 +2786,7 @@ pub const sync = struct {
             var kmask = linux.sigemptyset();
             linux.sigaddset(&kmask, std.posix.SIG.CHLD);
             const rc = linux.signalfd(-1, &kmask, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK);
-            switch (linux.E.init(rc)) {
+            switch (linux.errno(rc)) {
                 .SUCCESS => break :blk bun.FD.fromNative(@intCast(rc)),
                 else => break :blk bun.invalid_fd,
             }
@@ -2815,7 +2815,7 @@ pub const sync = struct {
             _ = std.posix.prctl(.SET_PDEATHSIG, .{0}) catch {};
         }
         defer if (ppid > 1) {
-            _ = std.posix.prctl(.SET_PDEATHSIG, .{std.posix.SIG.KILL}) catch {};
+            _ = std.posix.prctl(.SET_PDEATHSIG, .{@intFromEnum(std.posix.SIG.KILL)}) catch {};
         };
         if (ppid > 1 and std.c.getppid() != ppid)
             bun.Global.exit(bun.ParentDeathWatchdog.exit_code);

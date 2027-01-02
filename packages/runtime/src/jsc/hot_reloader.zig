@@ -541,10 +541,7 @@ pub fn NewHotReloader(comptime Ctx: type, comptime EventLoopType: type, comptime
                                 for (affected) |changed_name_| {
                                     const changed_name = changed_name_ orelse continue;
                                     if (!std.mem.eql(u8, changed_name, main_basename)) continue;
-                                    const main_exists = exists: {
-                                        std.posix.access(this.main.file, std.posix.F_OK) catch break :exists false;
-                                        break :exists true;
-                                    };
+                                    const main_exists = bun.sys.exists(this.main.file);
                                     if (main_exists) {
                                         recordChangedPath(this.main.file);
                                         current_task.append(this.main.hash);

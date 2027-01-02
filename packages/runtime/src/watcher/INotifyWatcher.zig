@@ -100,7 +100,14 @@ pub fn init(this: *INotifyWatcher, _: []const u8) !void {
     this.coalesce_interval = std.math.cast(isize, bun.env_var.BUN_INOTIFY_COALESCE_INTERVAL.get()) orelse 100_000;
 
     // TODO: convert to bun.sys.Error
-    const fd = bun.FD.fromNative(try std.posix.inotify_init1(IN.CLOEXEC));
+    const rc = std.os.linux.inotify_init1(IN.CLOEXEC);
+    const fd = switch (std.os.linux.errno(rc)) {
+        .SUCCESS => bun.FD.fromNative(@intCast(rc)),
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .NFILE => return error.SystemFdQuotaExceeded,
+        .NOMEM => return error.SystemResources,
+        else => return error.Unexpected,
+    };
     errdefer fd.close();
     const buf = try bun.default_allocator.alignedAlloc(EventListBytes, .of(Event), 1);
     this.fd = fd;

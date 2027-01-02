@@ -81560,7 +81560,10 @@ pub const Checker = struct {
             }
             break :blk self.declaredIndexMemberTypeName(prop_decl, true) orelse try self.writtenMethodTypeText(prop_decl);
         };
-        const index_type_text = try self.indexTypeDiagnosticText(index_type, index_decl) orelse
+        // Without a declaration here the signature is another file's, and only
+        // that file knows the name it was written with.
+        const written_elsewhere = if (index_decl == hir_mod.none_node_id) self.programIndexTypeText(prop_decl, index_kind) else null;
+        const index_type_text = written_elsewhere orelse try self.indexTypeDiagnosticText(index_type, index_decl) orelse
             self.programIndexTypeText(prop_decl, index_kind);
         if (prop_type_text != null and index_type_text != null) {
             return try std.fmt.allocPrint(

@@ -248,8 +248,9 @@ pub fn getErrno(rc: anytype) E {
     return switch (Type) {
         // raw system calls from std.os.linux.* will return usize
         // the errno is stored in this value
-        usize => {
-            const signed: isize = @bitCast(rc);
+        // (`lseek` returns u64, because its offset is 64 bits everywhere)
+        usize, u64 => {
+            const signed: isize = @bitCast(@as(usize, @truncate(rc)));
             const int = if (signed > -4096 and signed < 0) -signed else 0;
             return @enumFromInt(int);
         },

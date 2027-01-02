@@ -10,9 +10,9 @@ pub const linux = struct {
         return if (signed > -4096 and signed < 0) -1 else int;
     }
 
-    pub export fn stat(path: [*:0]const u8, buf: *std.os.linux.Stat) c_int {
+    pub export fn stat(path: [*:0]const u8, buf: *bun.linux.Stat) c_int {
         // https://git.musl-libc.org/cgit/musl/tree/src/stat/stat.c
-        const rc = std.os.linux.fstatat(std.os.linux.AT.FDCWD, path, buf, 0);
+        const rc = bun.linux.fstatat(std.os.linux.AT.FDCWD, path, buf, 0);
         return simulateLibcErrno(rc);
     }
 
@@ -21,24 +21,24 @@ pub const linux = struct {
     pub const fstat64 = fstat;
     pub const fstatat64 = fstatat;
 
-    pub export fn lstat(path: [*:0]const u8, buf: *std.os.linux.Stat) c_int {
+    pub export fn lstat(path: [*:0]const u8, buf: *bun.linux.Stat) c_int {
         // https://git.musl-libc.org/cgit/musl/tree/src/stat/lstat.c
-        const rc = std.os.linux.fstatat(std.os.linux.AT.FDCWD, path, buf, std.os.linux.AT.SYMLINK_NOFOLLOW);
+        const rc = bun.linux.fstatat(std.os.linux.AT.FDCWD, path, buf, std.os.linux.AT.SYMLINK_NOFOLLOW);
         return simulateLibcErrno(rc);
     }
 
-    pub export fn fstat(fd: c_int, buf: *std.os.linux.Stat) c_int {
-        const rc = std.os.linux.fstat(fd, buf);
+    pub export fn fstat(fd: c_int, buf: *bun.linux.Stat) c_int {
+        const rc = bun.linux.fstat(fd, buf);
         return simulateLibcErrno(rc);
     }
 
-    pub export fn fstatat(dirfd: i32, path: [*:0]const u8, buf: *std.os.linux.Stat, flags: u32) c_int {
-        const rc = std.os.linux.fstatat(dirfd, path, buf, flags);
+    pub export fn fstatat(dirfd: i32, path: [*:0]const u8, buf: *bun.linux.Stat, flags: u32) c_int {
+        const rc = bun.linux.fstatat(dirfd, path, buf, flags);
         return simulateLibcErrno(rc);
     }
 
     pub export fn statx(dirfd: i32, path: [*:0]const u8, flags: u32, mask: u32, buf: *std.os.linux.Statx) c_int {
-        const rc = std.os.linux.statx(dirfd, path, flags, mask, buf);
+        const rc = std.os.linux.statx(dirfd, path, flags, @bitCast(mask), buf);
         return simulateLibcErrno(rc);
     }
 

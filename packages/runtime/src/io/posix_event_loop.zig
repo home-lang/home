@@ -1287,11 +1287,23 @@ pub const Waker = switch (Environment.os) {
     .windows, .wasm => @compileError("unreachable"),
 };
 
+/// `flags` are `EFD_*` bits, which Linux and FreeBSD both define.
+pub fn createEventFd(flags: c_uint) !bun.FD {
+    const rc = std.c.eventfd(0, flags);
+    return switch (std.c.errno(rc)) {
+        .SUCCESS => .fromNative(rc),
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NOMEM => error.SystemResources,
+        else => error.Unexpected,
+    };
+}
+
 pub const LinuxWaker = struct {
     fd: bun.FD,
 
     pub fn init() !Waker {
-        return initWithFileDescriptor(.fromNative(try std.posix.eventfd(0, 0)));
+        return initWithFileDescriptor(try createEventFd(0));
     }
 
     pub fn getFd(this: *const Waker) bun.FD {
@@ -1309,10 +1321,7 @@ pub const LinuxWaker = struct {
 
     pub fn wake(this: *const Waker) void {
         var bytes: usize = 1;
-        _ = std.posix.write(
-            this.fd.cast(),
-            @as(*[8]u8, @ptrCast(&bytes)),
-        ) catch 0;
+        _ = bun.sys.write(this.fd, @as(*[8]u8, @ptrCast(&bytes)));
     }
 };
 

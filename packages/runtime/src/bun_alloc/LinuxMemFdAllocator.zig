@@ -64,7 +64,7 @@ const AllocatorInterface = struct {
         var self: *Self = @ptrCast(@alignCast(ptr));
         defer self.deref();
         bun.sys.munmap(@ptrCast(@alignCast(buf))).unwrap() catch |err| {
-            bun.Output.debugWarn("Failed to munmap memfd: {}", .{err});
+            bun.Output.debugWarn("Failed to munmap memfd: {s}", .{@errorName(err)});
         };
     }
 
@@ -93,7 +93,7 @@ pub fn alloc(self: *Self, len: usize, offset: usize, flags: std.posix.MAP) bun.s
     switch (bun.sys.mmap(
         null,
         map_len,
-        std.posix.PROT.READ | std.posix.PROT.WRITE,
+        .{ .READ = true, .WRITE = true },
         flags,
         self.fd,
         offset,

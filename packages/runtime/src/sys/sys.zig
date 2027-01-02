@@ -407,7 +407,14 @@ pub fn fchmodat(fd: bun.FD, path: [:0]const u8, mode: bun.Mode, flags: if (Envir
     if (comptime Environment.isWindows) @compileError("Use fchmod instead");
 
     while (true) {
-        const rc = syscall_or_c.fchmodat(fd.cast(), path.ptr, mode, flags);
+        const rc = if (comptime Environment.isLinux)
+            // The older system call has no flags argument.
+            (if (flags == 0)
+                linux.fchmodat(fd.cast(), path.ptr, mode)
+            else
+                linux.fchmodat2(fd.cast(), path.ptr, mode, flags))
+        else
+            bun.c.fchmodat(fd.cast(), path.ptr, mode, flags);
         if (Maybe(void).errnoSysFd(rc, .fchmodat, fd)) |err| {
             if (err.getErrno() == .INTR) continue;
             return err;
@@ -551,7 +558,7 @@ pub fn stat(path: [:0]const u8) Maybe(bun.Stat) {
             var stat_ = mem.zeroes(bun.Stat);
             const rc = if (Environment.isLinux)
                 // aarch64 linux doesn't implement a "stat" syscall. It's all fstatat.
-                linux.fstatat(std.posix.AT.FDCWD, path, &stat_, 0)
+                bun.linux.fstatat(std.posix.AT.FDCWD, path, &stat_, 0)
             else
                 workaround_symbols.stat(path, &stat_);
 
@@ -635,19 +642,19 @@ pub fn fstat(fd: bun.FD) Maybe(bun.Stat) {
     }
 }
 
-pub const StatxField = enum(comptime_int) {
-    type = linux.STATX_TYPE,
-    mode = linux.STATX_MODE,
-    nlink = linux.STATX_NLINK,
-    uid = linux.STATX_UID,
-    gid = linux.STATX_GID,
-    atime = linux.STATX_ATIME,
-    mtime = linux.STATX_MTIME,
-    ctime = linux.STATX_CTIME,
-    btime = linux.STATX_BTIME,
-    ino = linux.STATX_INO,
-    size = linux.STATX_SIZE,
-    blocks = linux.STATX_BLOCKS,
+pub const StatxField = enum(u32) {
+    type = @bitCast(std.os.linux.STATX{ .TYPE = true }),
+    mode = @bitCast(std.os.linux.STATX{ .MODE = true }),
+    nlink = @bitCast(std.os.linux.STATX{ .NLINK = true }),
+    uid = @bitCast(std.os.linux.STATX{ .UID = true }),
+    gid = @bitCast(std.os.linux.STATX{ .GID = true }),
+    atime = @bitCast(std.os.linux.STATX{ .ATIME = true }),
+    mtime = @bitCast(std.os.linux.STATX{ .MTIME = true }),
+    ctime = @bitCast(std.os.linux.STATX{ .CTIME = true }),
+    btime = @bitCast(std.os.linux.STATX{ .BTIME = true }),
+    ino = @bitCast(std.os.linux.STATX{ .INO = true }),
+    size = @bitCast(std.os.linux.STATX{ .SIZE = true }),
+    blocks = @bitCast(std.os.linux.STATX{ .BLOCKS = true }),
 };
 
 // Linux Kernel v4.11
@@ -725,7 +732,7 @@ fn statxImpl(fd: bun.FD, path: ?[*:0]const u8, flags: u32, mask: u32) Maybe(Posi
     var buf: linux.Statx = undefined;
 
     while (true) {
-        const rc = linux.statx(@intCast(fd.cast()), if (path) |p| p else "", flags, mask, &buf);
+        const rc = linux.statx(@intCast(fd.cast()), if (path) |p| p else "", flags, @bitCast(mask), &buf);
 
         // On some setups (QEMU user-mode, S390 RHEL docker), statx returns a
         // positive value other than 0 with errno unset — neither a normal
@@ -771,7 +778,7 @@ fn statxImpl(fd: bun.FD, path: ?[*:0]const u8, flags: u32, mask: u32) Maybe(Posi
             .atim = .{ .sec = buf.atime.sec, .nsec = buf.atime.nsec },
             .mtim = .{ .sec = buf.mtime.sec, .nsec = buf.mtime.nsec },
             .ctim = .{ .sec = buf.ctime.sec, .nsec = buf.ctime.nsec },
-            .birthtim = if (buf.mask & linux.STATX_BTIME != 0)
+            .birthtim = if (buf.mask.BTIME)
                 .{ .sec = buf.btime.sec, .nsec = buf.btime.nsec }
             else
                 .{ .sec = 0, .nsec = 0 },
@@ -859,6 +866,8 @@ pub fn mkdiratW(dir_fd: bun.FD, file_path: [:0]const u16, _: i32) Maybe(void) {
     return .success;
 }
 
+const fstatat_sym = if (Environment.isLinux) bun.linux.fstatat else syscall.fstatat;
+
 pub fn fstatat(fd: bun.FD, path: [:0]const u8) Maybe(bun.Stat) {
     if (Environment.isWindows) {
         return switch (openatWindowsA(fd, path, 0, 0)) {
@@ -872,7 +881,7 @@ pub fn fstatat(fd: bun.FD, path: [:0]const u8) Maybe(bun.Stat) {
     const fd_valid = if (fd == bun.invalid_fd) std.posix.AT.FDCWD else fd.native();
     while (true) {
         var stat_buf = mem.zeroes(bun.Stat);
-        if (Maybe(bun.Stat).errnoSysFP(syscall.fstatat(fd_valid, path, &stat_buf, 0), .fstatat, fd, path)) |err| {
+        if (Maybe(bun.Stat).errnoSysFP(fstatat_sym(fd_valid, path, &stat_buf, 0), .fstatat, fd, path)) |err| {
             if (err.getErrno() == .INTR) continue;
             log("fstatat({f}, {s}) = {s}", .{ fd, path, @tagName(err.getErrno()) });
             return err;
@@ -898,7 +907,7 @@ pub fn lstatat(fd: bun.FD, path: [:0]const u8) Maybe(bun.Stat) {
     const fd_valid = if (fd == bun.invalid_fd) std.posix.AT.FDCWD else fd.native();
     while (true) {
         var stat_buf = mem.zeroes(bun.Stat);
-        if (Maybe(bun.Stat).errnoSysFP(syscall.fstatat(fd_valid, path, &stat_buf, std.posix.AT.SYMLINK_NOFOLLOW), .fstatat, fd, path)) |err| {
+        if (Maybe(bun.Stat).errnoSysFP(fstatat_sym(fd_valid, path, &stat_buf, std.posix.AT.SYMLINK_NOFOLLOW), .fstatat, fd, path)) |err| {
             if (err.getErrno() == .INTR) continue;
             log("lstatat({f}, {s}) = {s}", .{ fd, path, @tagName(err.getErrno()) });
             return err;
@@ -2643,7 +2652,7 @@ pub fn renameat2(from_dir: bun.FD, from: [:0]const u8, to_dir: bun.FD, to: [:0]c
 
     while (true) {
         const rc = switch (comptime Environment.os) {
-            .linux => std.os.linux.renameat2(@intCast(from_dir.cast()), from.ptr, @intCast(to_dir.cast()), to.ptr, flags.int()),
+            .linux => std.os.linux.renameat2(@intCast(from_dir.cast()), from.ptr, @intCast(to_dir.cast()), to.ptr, @bitCast(flags.int())),
             .mac => bun.c.renameatx_np(@intCast(from_dir.cast()), from.ptr, @intCast(to_dir.cast()), to.ptr, flags.int()),
             .freebsd => unreachable, // returned above
             .windows, .wasm => @compileError("renameat2() is not implemented on this platform"),
@@ -3188,7 +3197,7 @@ pub fn setNoSigpipe(fd: bun.FD) Maybe(void) {
     return .success;
 }
 
-const socketpair_t = if (Environment.isLinux) i32 else c_uint;
+const socketpair_t = if (Environment.isLinux) u32 else c_uint;
 const NonblockingStatus = enum { blocking, nonblocking };
 
 /// libc socketpair() except it defaults to:
@@ -3238,7 +3247,7 @@ pub fn socketpairImpl(domain: socketpair_t, socktype: socketpair_t, protocol: so
 
     if (comptime Environment.isLinux) {
         while (true) {
-            const nonblock_flag: i32 = if (nonblocking_status == .nonblocking) linux.SOCK.NONBLOCK else 0;
+            const nonblock_flag: u32 = if (nonblocking_status == .nonblocking) linux.SOCK.NONBLOCK else 0;
             const rc = std.os.linux.socketpair(domain, socktype | linux.SOCK.CLOEXEC | nonblock_flag, protocol, &fds_i);
             if (Maybe([2]bun.FD).errnoSys(rc, .socketpair)) |err| {
                 if (err.getErrno() == .INTR) continue;
@@ -4127,15 +4136,6 @@ pub fn linkatTmpfile(tmpfd: bun.FD, dirfd: bun.FD, name: [:0]const u8) Maybe(voi
     }
 }
 
-/// c-bindings.cpp
-extern "c" fn sys_preadv2(
-    fd: c_int,
-    iov: [*]const std.posix.iovec,
-    iovcnt: c_int,
-    offset: std.posix.off_t,
-    flags: c_uint,
-) isize;
-
 /// On Linux, this `preadv2(2)` to attempt to read a blocking file descriptor without blocking.
 ///
 /// On other platforms, this is just a wrapper around `read(2)`.
@@ -4149,7 +4149,7 @@ pub fn readNonblocking(fd: bun.FD, buf: []u8) Maybe(usize) {
             var debug_timer = bun.Output.DebugTimer.start();
 
             // Note that there is a bug on Linux Kernel 5
-            const rc = sys_preadv2(fd.native(), &iovec, 1, -1, std.os.linux.RWF.NOWAIT);
+            const rc = std.os.linux.preadv2(fd.native(), &iovec, 1, -1, std.os.linux.RWF.NOWAIT);
 
             if (comptime Environment.isDebug) {
                 log("preadv2({f}, {d}) = {d} ({f})", .{ fd, buf.len, rc, debug_timer });
@@ -4180,15 +4180,6 @@ pub fn readNonblocking(fd: bun.FD, buf: []u8) Maybe(usize) {
     return read(fd, buf);
 }
 
-/// c-bindings.cpp
-pub extern "c" fn sys_pwritev2(
-    fd: c_int,
-    iov: [*]const std.posix.iovec_const,
-    iovcnt: c_int,
-    offset: std.posix.off_t,
-    flags: c_uint,
-) isize;
-
 /// On Linux, this `pwritev(2)` to attempt to read a blocking file descriptor without blocking.
 ///
 /// On other platforms, this is just a wrapper around `read(2)`.
@@ -4202,7 +4193,7 @@ pub fn writeNonblocking(fd: bun.FD, buf: []const u8) Maybe(usize) {
 
             var debug_timer = bun.Output.DebugTimer.start();
 
-            const rc = sys_pwritev2(fd.native(), &iovec, 1, -1, std.os.linux.RWF.NOWAIT);
+            const rc = std.os.linux.pwritev2(fd.native(), &iovec, 1, -1, std.os.linux.RWF.NOWAIT);
 
             if (comptime Environment.isDebug) {
                 log("pwritev2({f}, {d}) = {d} ({f})", .{ fd, buf.len, rc, debug_timer });

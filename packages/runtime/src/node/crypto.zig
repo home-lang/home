@@ -144,7 +144,7 @@ fn fillRandomBytes(buf: []u8) CryptoError!void {
             var i: usize = 0;
             while (i < buf.len) {
                 const rc = std.os.linux.getrandom(buf[i..].ptr, buf.len - i, 0);
-                switch (std.os.linux.E.init(rc)) {
+                switch (std.os.linux.errno(rc)) {
                     .SUCCESS => i += @intCast(rc),
                     .INTR => continue,
                     else => return error.EntropyUnavailable,

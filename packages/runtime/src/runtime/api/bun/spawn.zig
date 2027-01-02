@@ -24,7 +24,8 @@ const mode_t = std.posix.mode_t;
 const pid_t = std.posix.pid_t;
 const system = std.posix.system;
 
-const SpawnFlags = @TypeOf(std.mem.zeroes(system.POSIX_SPAWN));
+// Only Darwin spawns through libc attributes; elsewhere the bits are our own.
+const SpawnFlags = if (bun.Environment.isMac) @TypeOf(std.mem.zeroes(system.POSIX_SPAWN)) else u16;
 
 fn spawnFlagsFromBits(flags: u16) SpawnFlags {
     return @bitCast(flags);

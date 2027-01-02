@@ -483,13 +483,12 @@ fn hostUsesNixStoreInterpreter() bool {
             if (selfInterpIsNixStore()) return true;
             // Canonical NixOS marker — present even when bun itself was not
             // installed via Nix (statically-linked bun, downloaded tarball).
-            if (std.fs.accessAbsolute("/etc/NIXOS", .{}) == .{}) return true;
+            if (std.c.access("/etc/NIXOS", std.c.F_OK) == 0) return true;
             // Guix equivalent.
-            if (std.fs.openDirAbsolute("/gnu/store", .{})) |dir| {
-                dir.close();
-                return true;
-            } else |_| {}
-            return false;
+            const store = std.c.open("/gnu/store", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+            if (store < 0) return false;
+            _ = std.c.close(store);
+            return true;
         }
 
         fn selfInterpIsNixStore() bool {
@@ -497,9 +496,10 @@ fn hostUsesNixStoreInterpreter() bool {
             // the first page. Read just the leading bytes to avoid slurping
             // the whole bun binary.
             var buf: [4096]u8 = undefined;
-            const file = std.fs.openFileAbsolute("/proc/self/exe", .{}) catch return false;
-            defer file.close();
-            const n = file.read(&buf) catch return false;
+            const fd = std.c.open("/proc/self/exe", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+            if (fd < 0) return false;
+            defer _ = std.c.close(fd);
+            const n = std.posix.read(fd, &buf) catch return false;
             if (n < @sizeOf(Elf64_Ehdr)) return false;
             const data = buf[0..n];
 

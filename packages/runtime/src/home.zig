@@ -209,6 +209,7 @@ pub const trait = @import("meta/traits.zig");
 pub const brotli = @import("brotli/brotli.zig");
 pub const ci = @import("runtime/cli/ci_info.zig");
 pub const darwin = @import("platform/darwin.zig");
+pub const linux = @import("platform/linux.zig");
 pub const FormData = @import("runtime/webcore/FormData.zig").FormData;
 pub const LOLHTML = @import("lolhtml_sys/lol_html.zig");
 pub const MovableIfWindowsFd = @import("sys/fd.zig").MovableIfWindowsFd;
@@ -4414,8 +4415,8 @@ pub const BoringSSL = @import("boringssl/boringssl.zig");
 pub const fd_t = std.posix.fd_t;
 pub const Mode = std.posix.mode_t;
 // Faithful to upstream `bun.Stat` (`bun.zig:2005`): the platform stat struct.
-// Home targets posix; `std.c.Stat` matches what `sys.stat`/`sys.fstat` return.
-pub const Stat = std.c.Stat;
+// Home targets posix. Zig has no `stat` layout for Linux, so that one is ours.
+pub const Stat = if (Environment.isLinux) linux.Stat else std.c.Stat;
 pub const StatFS = @import("sys/StatFS.zig").StatFS;
 pub const bytecode_extension = ".jsc";
 pub const StringJoiner = @import("string/StringJoiner.zig");
@@ -4588,6 +4589,12 @@ pub fn openFile(path_: []const u8, open_flags: anytype) !std.Io.File {
     return (try sys.openA(path_, O.CLOEXEC | O.RDONLY, 0).unwrap()).stdFile();
 }
 
+/// Faithful to upstream `bun.linuxKernelVersion`.
+pub fn linuxKernelVersion() Semver.Version {
+    if (comptime !Environment.isLinux) @compileError("linuxKernelVersion() is only available on Linux");
+    return analytics.GenerateHeader.GeneratePlatform.kernelVersion();
+}
+
 pub fn getFdPath(fd: FD, buf: *PathBuffer) ![]u8 {
     if (comptime Environment.isWindows) {
         return error.Unsupported;
@@ -4612,7 +4619,15 @@ pub fn getFdPath(fd: FD, buf: *PathBuffer) ![]u8 {
         var proc_buf: ["/proc/self/fd/-2147483648".len + 1:0]u8 = undefined;
         const proc_path = std.fmt.bufPrintSentinel(&proc_buf, "/proc/self/fd/{d}", .{fd.native()}, 0) catch unreachable;
         const rc = std.c.readlink(proc_path.ptr, buf.ptr, buf.len);
-        if (rc < 0) return error.Unexpected;
+        switch (std.c.errno(rc)) {
+            .SUCCESS => {},
+            .ACCES => return error.AccessDenied,
+            // a closed descriptor has no entry in /proc/self/fd
+            .BADF, .NOENT => return error.FileNotFound,
+            .NOMEM => return error.SystemResources,
+            .NAMETOOLONG => return error.NameTooLong,
+            else => return error.Unexpected,
+        }
         return buf[0..@intCast(rc)];
     }
 }
@@ -4832,6 +4847,7 @@ pub const alloc = struct {
 pub const memory = @import("bun_alloc/memory.zig");
 pub const allocators = struct {
     pub const MimallocArena = @import("bun_alloc/MimallocArena.zig");
+    pub const LinuxMemFdAllocator = @import("bun_alloc/LinuxMemFdAllocator.zig");
     pub const AllocationScope = @import("bun_alloc/allocation_scope.zig").AllocationScope;
     pub const AllocationScopeIn = @import("bun_alloc/allocation_scope.zig").AllocationScopeIn;
     pub const IndexType = packed struct(u32) {
@@ -5617,8 +5633,22 @@ pub const c = struct {
     pub const PROCESSOR_CPU_LOAD_INFO_COUNT: natural_t = @sizeOf(processor_cpu_load_info) / @sizeOf(natural_t);
     pub extern "c" fn host_processor_info(host: std.c.mach_port_t, flavor: c_int, out_processor_count: *natural_t, out_processor_info: *processor_info_array_t, out_processor_infoCnt: *std.c.mach_msg_type_number_t) c_int;
 
+    // Linux sys/sysinfo.h (totalmem / loadavg / uptime)
+    pub const struct_sysinfo = std.os.linux.Sysinfo;
+    pub extern "c" fn sysinfo(info: *struct_sysinfo) c_int;
+    // glibc and musl string.h
+    pub extern "c" fn memrchr(haystack: [*]const u8, needle: c_int, len: usize) ?[*]const u8;
+
     // pwd.h (userInfo / homedir)
-    pub const passwd = extern struct {
+    pub const passwd = if (Environment.isLinux) extern struct {
+        pw_name: ?[*:0]u8,
+        pw_passwd: ?[*:0]u8,
+        pw_uid: u32,
+        pw_gid: u32,
+        pw_gecos: ?[*:0]u8,
+        pw_dir: ?[*:0]u8,
+        pw_shell: ?[*:0]u8,
+    } else extern struct {
         pw_name: ?[*:0]u8,
         pw_passwd: ?[*:0]u8,
         pw_uid: u32,
@@ -5704,6 +5734,16 @@ pub const sys = struct {
     pub const sigemptyset = @import("sys/sys.zig").sigemptyset;
     pub const WindowsSymlinkOptions = @import("sys/sys.zig").WindowsSymlinkOptions;
     pub const existsAt = @import("sys/sys.zig").existsAt;
+    // Linux only; callers check `Environment.isLinux` first.
+    pub const syscall = @import("sys/sys.zig").syscall;
+    pub const supports_statx_on_linux = &@import("sys/sys.zig").supports_statx_on_linux;
+    pub const statx = @import("sys/sys.zig").statx;
+    pub const fstatx = @import("sys/sys.zig").fstatx;
+    pub const lstatx = @import("sys/sys.zig").lstatx;
+    pub const linkatTmpfile = @import("sys/sys.zig").linkatTmpfile;
+    pub const canUseMemfd = @import("sys/sys.zig").canUseMemfd;
+    pub const memfd_create = @import("sys/sys.zig").memfd_create;
+    pub const preallocate_length = @import("sys/sys.zig").preallocate_length;
     pub const symlinkRunningExecutable = @import("sys/sys.zig").symlinkRunningExecutable;
 
     // Faithful to upstream `bun.sys.workaround_symbols`
@@ -6024,9 +6064,9 @@ pub const sys = struct {
         return .{ .result = total_read };
     }
 
-    pub fn fstat(fd: FD) Maybe(std.c.Stat) {
-        var stat_: std.c.Stat = std.mem.zeroes(std.c.Stat);
-        const e = std.c.errno(std.c.fstat(fd.native(), &stat_));
+    pub fn fstat(fd: FD) Maybe(Stat) {
+        var stat_ = std.mem.zeroes(Stat);
+        const e = std.c.errno(workaround_symbols.fstat(fd.native(), &stat_));
         if (e != .SUCCESS) {
             return .{ .err = errFromE(.fstat, e).withFd(fd) };
         }
@@ -6036,8 +6076,8 @@ pub const sys = struct {
     /// Faithful to upstream `sys.stat` (`src/sys/sys.zig:522`): path-based stat.
     /// Routes through `workaround_symbols.stat` (libc `stat`/`stat64`) on posix,
     /// preserving the real errno so callers can branch on `.NOENT` etc.
-    pub fn stat(path_: [:0]const u8) Maybe(std.c.Stat) {
-        var stat_: std.c.Stat = std.mem.zeroes(std.c.Stat);
+    pub fn stat(path_: [:0]const u8) Maybe(Stat) {
+        var stat_ = std.mem.zeroes(Stat);
         const rc = workaround_symbols.stat(path_.ptr, &stat_);
         const err = std.posix.errno(rc);
         if (err != .SUCCESS) {
@@ -6216,7 +6256,7 @@ pub const sys = struct {
             return @import("sys/File.zig").getPath(.{ .handle = this.handle }, out_buffer);
         }
 
-        pub fn stat(this: File) Maybe(std.c.Stat) {
+        pub fn stat(this: File) Maybe(Stat) {
             return Sys.fstat(this.handle);
         }
 
