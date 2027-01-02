@@ -14352,6 +14352,7 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
       if (s.bodyStream) {
         const [b1, b2] = teeStream(s.bodyStream);
         s.bodyStream = b1;
+        this._homeCachedBody = undefined;
         return new Request(s.url, {
           method: s.method,
           headers: s.headers,
@@ -14684,6 +14685,7 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
       if (s.bodyStream) {
         const [b1, b2] = teeStream(s.bodyStream);
         s.bodyStream = b1;
+        this._homeCachedBody = undefined;
         clonedBody = b2;
       }
       const r = new Response(clonedBody, {

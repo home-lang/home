@@ -52,7 +52,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   bunApi.escapeHTML = function escapeHTML(value) {
     // A page escapes every value it shows, and most hold none of these. Both
     // calls read the text natively, so nothing is looked at one by one here.
-    let s = String(value);
+    let s = '' + value;
     if (s.includes('&')) s = s.replaceAll('&', '&amp;');
     if (s.includes('<')) s = s.replaceAll('<', '&lt;');
     if (s.includes('>')) s = s.replaceAll('>', '&gt;');
@@ -3633,24 +3633,77 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
             sqlText += v.text;
             for (const p of v.params) params.push(p);
           } else if (v.kind === 'values') {
-            const rows = Array.isArray(v.data) ? v.data : [v.data];
-            const cols = v.cols || (rows[0] ? Object.keys(rows[0]) : []);
-            const prevTrim = sqlText.trimEnd().toUpperCase();
-            if (prevTrim.endsWith('SET')) {
+            const prevTrim = sqlText.trimEnd();
+            const prevUpper = prevTrim.toUpperCase();
+            const isIn = /\bIN$/i.test(prevTrim);
+            const isUpdate = !isIn && (
+              /\bSET$/i.test(prevTrim) ||
+              (/^\s*UPDATE\b/i.test(prevTrim) && (/\bSET\b[\s\S]*,\s*$/i.test(prevTrim) || !/\bSET\b/i.test(prevTrim)))
+            );
+            if (isUpdate) {
+              if (v.data === null || v.data === undefined) {
+                throw new SyntaxError('Cannot use null or undefined as an item in UPDATE helper');
+              }
+              let obj = v.data;
+              if (Array.isArray(obj)) {
+                if (obj.length === 0 || obj.some(item => item === null || item === undefined)) {
+                  throw new SyntaxError('Cannot use null or undefined as an item in UPDATE helper');
+                }
+                obj = obj[0];
+              }
+              if (!obj || typeof obj !== 'object') {
+                throw new SyntaxError('Cannot use null or undefined as an item in UPDATE helper');
+              }
+              const cols = v.cols || Object.keys(obj);
               const sets = [];
               for (const col of cols) {
-                sets.push(`"${col.replace(/"/g, '""')}" = ?`);
-                params.push(rows[0][col]);
+                const val = obj[col];
+                if (val === undefined) continue;
+                sets.push(`"${String(col).replace(/"/g, '""')}" = ?`);
+                params.push(val);
               }
-              sqlText += ' ' + sets.join(', ');
-            } else if (prevTrim.endsWith('IN')) {
-              const items = Array.isArray(v.data) ? v.data : Object.values(v.data);
-              sqlText += ' (' + items.map(() => '?').join(', ') + ')';
-              for (const item of items) params.push(item);
+              if (sets.length === 0) {
+                throw new SyntaxError('Update needs to have at least one column');
+              }
+              const needsSet = !/\bSET\b/i.test(prevTrim);
+              const sep = sqlText.length > 0 && !/\s$/.test(sqlText) ? ' ' : '';
+              sqlText += sep + (needsSet ? 'SET ' : '') + sets.join(', ');
+            } else if (isIn) {
+              const items = Array.isArray(v.data) ? v.data : (v.data && typeof v.data === 'object' ? Object.values(v.data) : [v.data]);
+              const colKey = v.cols && v.cols.length > 0 ? v.cols[0] : null;
+              if (colKey !== null) {
+                for (const item of items) {
+                  if (item === null) {
+                    throw new SyntaxError('Cannot use null as an item in WHERE IN helper with a column');
+                  }
+                  if (item === undefined) {
+                    params.push(null);
+                  } else if (typeof item === 'object') {
+                    const val = item[colKey];
+                    params.push(val === undefined ? null : val);
+                  } else {
+                    params.push(item);
+                  }
+                }
+              } else {
+                for (const item of items) {
+                  params.push(item === undefined ? null : item);
+                }
+              }
+              const sep = sqlText.length > 0 && !/\s$/.test(sqlText) ? ' ' : '';
+              sqlText += sep + '(' + items.map(() => '?').join(', ') + ')';
             } else {
-              const colList = cols.map(c => `"${c.replace(/"/g, '""')}"`).join(', ');
+              const rows = Array.isArray(v.data) ? v.data : [v.data];
+              if (rows.some(r => r === null || r === undefined)) {
+                throw new SyntaxError('Cannot use null or undefined as an item in INSERT helper');
+              }
+              const cols = v.cols || (rows[0] && typeof rows[0] === 'object' ? Object.keys(rows[0]) : []);
+              const colList = cols.map(c => `"${String(c).replace(/"/g, '""')}"`).join(', ');
               const valGroups = rows.map(row => {
-                for (const c of cols) params.push(row[c]);
+                for (const c of cols) {
+                  const val = row[c];
+                  params.push(val === undefined ? null : val);
+                }
                 return '(' + cols.map(() => '?').join(', ') + ')';
               }).join(', ');
               sqlText += `(${colList}) VALUES ${valGroups}`;
@@ -3687,7 +3740,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       return db;
     };
 
-    function runQuery(sqlText, params, mode) {
+    function runQuery(sqlText, params, mode, buildLazy) {
       let cancelled = false;
       let currentMode = mode || 'objects';
       let simpleFlag = false;
@@ -3696,6 +3749,12 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         if (promise) return promise;
         promise = Promise.resolve().then(() => {
           if (cancelled) throw new SQLError('Query cancelled', 'ERR_SQL_CANCELLED');
+          if (typeof buildLazy === 'function') {
+            const built = buildLazy();
+            sqlText = built.sqlText;
+            params = built.params;
+            buildLazy = null;
+          }
           const conn = ensureDb();
           if (simpleFlag) {
             conn.exec(sqlText);
@@ -3734,8 +3793,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
 
     function sqlTag(strings, ...values) {
       if (Array.isArray(strings) && Object.prototype.hasOwnProperty.call(strings, 'raw')) {
-        const { sqlText, params } = buildParameterizedSql(strings, values);
-        return runQuery(sqlText, params, 'objects');
+        return runQuery('', [], 'objects', () => buildParameterizedSql(strings, values));
       }
       // Helper call: sql({ a: 1 }) or sql([1, 2, 3]) or sql(obj, 'col1', 'col2')
       return { [kSqlHelper]: true, kind: 'values', data: strings, cols: values.length > 0 ? values : null };

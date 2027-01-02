@@ -2246,9 +2246,39 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       if (typeof ctrLen !== 'number' || !Number.isInteger(ctrLen) || ctrLen < 1 || ctrLen > 128) {
         throw subtleErr('AES-CTR algorithm.length must be between 1 and 128', 'OperationError');
       }
-      const res = nativeCipher(2, true, key._raw, counter, new Uint8Array(0), new Uint8Array(plain.buffer, plain.byteOffset, plain.byteLength));
-      if (!(res instanceof Uint8Array)) throw subtleErr('AES-CTR encryption failed', 'OperationError');
-      return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+      const inputU8 = new Uint8Array(plain.buffer, plain.byteOffset, plain.byteLength);
+      if (ctrLen === 128 || inputU8.byteLength <= 16) {
+        const res = nativeCipher(2, true, key._raw, counter, new Uint8Array(0), inputU8);
+        if (!(res instanceof Uint8Array)) throw subtleErr('AES-CTR encryption failed', 'OperationError');
+        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+      }
+      const totalBlocks = BigInt(Math.ceil(inputU8.byteLength / 16));
+      const maxBlocks = 1n << BigInt(ctrLen);
+      if (totalBlocks > maxBlocks) throw subtleErr('AES-CTR counter overflow', 'OperationError');
+      let fullCtr = 0n;
+      for (let i = 0; i < 16; i++) fullCtr = (fullCtr << 8n) | BigInt(counter[i]);
+      const mask = maxBlocks - 1n;
+      const nonceBits = fullCtr & ~mask;
+      let ctrVal = fullCtr & mask;
+      const out = new Uint8Array(inputU8.byteLength);
+      const emptyAad = new Uint8Array(0);
+      let off = 0;
+      while (off < inputU8.byteLength) {
+        const remBlocks = BigInt(Math.ceil((inputU8.byteLength - off) / 16));
+        const untilWrap = maxBlocks - ctrVal;
+        const takeBlocks = remBlocks < untilWrap ? remBlocks : untilWrap;
+        const takeBytes = Number(takeBlocks * 16n);
+        const end = Math.min(inputU8.byteLength, off + takeBytes);
+        const blkCtr = new Uint8Array(16);
+        let cur = nonceBits | ctrVal;
+        for (let i = 15; i >= 0; i--) { blkCtr[i] = Number(cur & 0xffn); cur >>= 8n; }
+        const chunk = nativeCipher(2, true, key._raw, blkCtr, emptyAad, inputU8.subarray(off, end));
+        if (!(chunk instanceof Uint8Array)) throw subtleErr('AES-CTR encryption failed', 'OperationError');
+        out.set(chunk, off);
+        off = end;
+        ctrVal = (ctrVal + takeBlocks) & mask;
+      }
+      return out.buffer;
     }
     if (name !== 'AES-GCM') throw subtleErr(`Unsupported SubtleCrypto encrypt algorithm: ${name}`, 'NotSupportedError');
     if (typeof nativeAesGcm !== 'function' && typeof nativeCipher !== 'function') throw subtleErr('Native AES-GCM unavailable', 'NotSupportedError');
@@ -2302,9 +2332,39 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       if (typeof ctrLen !== 'number' || !Number.isInteger(ctrLen) || ctrLen < 1 || ctrLen > 128) {
         throw subtleErr('AES-CTR algorithm.length must be between 1 and 128', 'OperationError');
       }
-      const res = nativeCipher(2, false, key._raw, counter, new Uint8Array(0), new Uint8Array(cipher.buffer, cipher.byteOffset, cipher.byteLength));
-      if (!(res instanceof Uint8Array)) throw subtleErr('AES-CTR decryption failed', 'OperationError');
-      return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+      const inputU8 = new Uint8Array(cipher.buffer, cipher.byteOffset, cipher.byteLength);
+      if (ctrLen === 128 || inputU8.byteLength <= 16) {
+        const res = nativeCipher(2, false, key._raw, counter, new Uint8Array(0), inputU8);
+        if (!(res instanceof Uint8Array)) throw subtleErr('AES-CTR decryption failed', 'OperationError');
+        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+      }
+      const totalBlocks = BigInt(Math.ceil(inputU8.byteLength / 16));
+      const maxBlocks = 1n << BigInt(ctrLen);
+      if (totalBlocks > maxBlocks) throw subtleErr('AES-CTR counter overflow', 'OperationError');
+      let fullCtr = 0n;
+      for (let i = 0; i < 16; i++) fullCtr = (fullCtr << 8n) | BigInt(counter[i]);
+      const mask = maxBlocks - 1n;
+      const nonceBits = fullCtr & ~mask;
+      let ctrVal = fullCtr & mask;
+      const out = new Uint8Array(inputU8.byteLength);
+      const emptyAad = new Uint8Array(0);
+      let off = 0;
+      while (off < inputU8.byteLength) {
+        const remBlocks = BigInt(Math.ceil((inputU8.byteLength - off) / 16));
+        const untilWrap = maxBlocks - ctrVal;
+        const takeBlocks = remBlocks < untilWrap ? remBlocks : untilWrap;
+        const takeBytes = Number(takeBlocks * 16n);
+        const end = Math.min(inputU8.byteLength, off + takeBytes);
+        const blkCtr = new Uint8Array(16);
+        let cur = nonceBits | ctrVal;
+        for (let i = 15; i >= 0; i--) { blkCtr[i] = Number(cur & 0xffn); cur >>= 8n; }
+        const chunk = nativeCipher(2, false, key._raw, blkCtr, emptyAad, inputU8.subarray(off, end));
+        if (!(chunk instanceof Uint8Array)) throw subtleErr('AES-CTR decryption failed', 'OperationError');
+        out.set(chunk, off);
+        off = end;
+        ctrVal = (ctrVal + takeBlocks) & mask;
+      }
+      return out.buffer;
     }
     if (name !== 'AES-GCM') throw subtleErr(`Unsupported SubtleCrypto decrypt algorithm: ${name}`, 'NotSupportedError');
     if (typeof nativeAesGcm !== 'function' && typeof nativeCipher !== 'function') throw subtleErr('Native AES-GCM unavailable', 'NotSupportedError');
@@ -2473,8 +2533,8 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
         const fullAlg = { name: 'ECDSA', namedCurve: curve.jwkCrv };
         const usages = Array.from(keyUsages || []);
         return {
-          publicKey: { type: 'public', extractable: true, algorithm: fullAlg, usages: usages.filter(u => u === 'verify'), _ec: { curve, pub } },
-          privateKey: { type: 'private', extractable: Boolean(extractable), algorithm: fullAlg, usages: usages.filter(u => u === 'sign'), _ec: { curve, priv, pub } },
+          publicKey: makeCryptoKey('public', true, fullAlg, usages.filter(u => u === 'verify'), { _ec: { curve, pub } }),
+          privateKey: makeCryptoKey('private', Boolean(extractable), fullAlg, usages.filter(u => u === 'sign'), { _ec: { curve, priv, pub } }),
         };
       }
       throw subtleErr(`Unsupported SubtleCrypto generateKey algorithm: ${algName}`, 'NotSupportedError');
@@ -2598,6 +2658,7 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
           const bytes = keyData instanceof ArrayBuffer ? Buffer.from(keyData) : Buffer.from(toBytes(keyData));
           const parsed = parseRsaDer(bytes);
           if (!parsed) throw subtleErr(`Invalid RSA ${format} key`, 'DataError');
+          if (parsed.isPss) throw subtleErr('unsupported algorithm', 'DataError');
           if (format === 'spki' && parsed.type !== 'public') throw subtleErr('Expected SPKI public key', 'DataError');
           if (format === 'pkcs8' && parsed.type !== 'private') throw subtleErr('Expected PKCS8 private key', 'DataError');
           const fullAlg = { name: alg.name, modulusLength: rsaModBitLen(parsed.rsa), publicExponent: hexToBytes(parsed.rsa.e), hash: hashObj };
@@ -2620,7 +2681,20 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
           return makeCryptoKey(keyType, Boolean(extractable), fullAlg, keyUsages, { _rsa: rsa });
         }
       }
-      if (algName === 'ECDSA' && typeof nativeEcdsa === 'function') {
+      if ((algName === 'ECDSA' || algName === 'ECDH') && typeof nativeEcdsa === 'function') {
+        const isEcdh = algName === 'ECDH';
+        const canonAlgName = isEcdh ? 'ECDH' : 'ECDSA';
+        const ecdhCurveMap = { 'P-256': 'prime256v1', 'P-384': 'secp384r1', 'P-521': 'secp521r1' };
+        const wrapEcKey = (type, curveObj, priv, pub) => {
+          const fullAlg = { name: canonAlgName, namedCurve: curveObj.jwkCrv };
+          const extra = { _ec: { curve: curveObj, priv, pub } };
+          if (isEcdh) {
+            const nodeCurve = ecdhCurveMap[curveObj.jwkCrv];
+            if (!nodeCurve) throw subtleErr(`Unsupported ECDH curve: ${curveObj.jwkCrv}`, 'NotSupportedError');
+            extra._ecdh = { nodeCurve, namedCurve: curveObj.jwkCrv, priv, pub };
+          }
+          return makeCryptoKey(type, Boolean(extractable), fullAlg, keyUsages, extra);
+        };
         const curve = resolveEcCurve(alg.namedCurve);
         if (format === 'spki' || format === 'pkcs8') {
           const bytes = keyData instanceof ArrayBuffer ? Buffer.from(keyData) : Buffer.from(toBytes(keyData));
@@ -2628,18 +2702,16 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
           if (!parsed) throw subtleErr(`Invalid EC ${format} key`, 'DataError');
           if (format === 'spki' && parsed.type !== 'public') throw subtleErr('Expected SPKI public key', 'DataError');
           if (format === 'pkcs8' && parsed.type !== 'private') throw subtleErr('Expected PKCS8 private key', 'DataError');
-          const fullAlg = { name: 'ECDSA', namedCurve: parsed.curve.jwkCrv };
-          return { type: parsed.type, extractable: Boolean(extractable), algorithm: fullAlg, usages: Array.from(keyUsages || []), _ec: parsed };
+          return wrapEcKey(parsed.type, parsed.curve, parsed.priv, parsed.pub);
         }
         if (format === 'jwk') {
           const parsed = parseEcJwk(keyData);
           if (!parsed) throw subtleErr('Invalid EC JWK', 'DataError');
-          const fullAlg = { name: 'ECDSA', namedCurve: parsed.curve.jwkCrv };
-          return { type: parsed.type, extractable: Boolean(extractable), algorithm: fullAlg, usages: Array.from(keyUsages || []), _ec: parsed };
+          return wrapEcKey(parsed.type, parsed.curve, parsed.priv, parsed.pub);
         }
         if (format === 'raw' && curve) {
           const pub = keyData instanceof ArrayBuffer ? new Uint8Array(keyData.slice(0)) : new Uint8Array(toBytes(keyData));
-          return { type: 'public', extractable: Boolean(extractable), algorithm: { name: 'ECDSA', namedCurve: curve.jwkCrv }, usages: Array.from(keyUsages || []), _ec: { curve, pub } };
+          return wrapEcKey('public', curve, null, pub);
         }
       }
       throw subtleErr(`Unsupported SubtleCrypto key format: ${format}`, 'NotSupportedError');
@@ -2757,25 +2829,29 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
           return jwk;
         }
       }
-      if (key._ec) {
+      const ecInfo = key._ec || (key._ecdh ? (() => {
+        const c = resolveEcCurve(key._ecdh.namedCurve);
+        return c ? { curve: c, priv: key._ecdh.priv, pub: key._ecdh.pub } : null;
+      })() : null);
+      if (ecInfo) {
         if (format === 'spki') {
           if (key.type !== 'public') throw subtleErr('Cannot export private key as spki', 'InvalidAccessError');
-          const der = encodeEcSpki(key._ec.curve, key._ec.pub);
+          const der = encodeEcSpki(ecInfo.curve, ecInfo.pub);
           return der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength);
         }
         if (format === 'pkcs8') {
           if (key.type !== 'private') throw subtleErr('Cannot export public key as pkcs8', 'InvalidAccessError');
-          const der = encodeEcPkcs8(key._ec.curve, key._ec.priv, key._ec.pub);
+          const der = encodeEcPkcs8(ecInfo.curve, ecInfo.priv, ecInfo.pub);
           return der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength);
         }
         if (format === 'jwk') {
-          const jwk = makeEcKeyObject(key.type, key._ec.curve, key._ec.priv, key._ec.pub).export({ format: 'jwk' });
+          const jwk = makeEcKeyObject(key.type, ecInfo.curve, ecInfo.priv, ecInfo.pub).export({ format: 'jwk' });
           jwk.ext = true;
           jwk.key_ops = Array.from(key.usages || []);
           return jwk;
         }
         if (format === 'raw' && key.type === 'public') {
-          return key._ec.pub.buffer.slice(key._ec.pub.byteOffset, key._ec.pub.byteOffset + key._ec.pub.byteLength);
+          return ecInfo.pub.buffer.slice(ecInfo.pub.byteOffset, ecInfo.pub.byteOffset + ecInfo.pub.byteLength);
         }
       }
       throw subtleErr(`Unsupported key export format: ${format}`, 'NotSupportedError');

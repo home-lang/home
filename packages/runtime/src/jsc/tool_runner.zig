@@ -2760,6 +2760,18 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             if (std.process.executablePath(g_io, &exe_buf)) |exe_len| {
                 const exe_path = exe_buf[0..exe_len];
                 var any_failed = false;
+                var tmp_outcome_buf: [128]u8 = undefined;
+                const tmp_outcome_path: ?[]const u8 = if (outcome_file == null)
+                    std.fmt.bufPrint(&tmp_outcome_buf, "/tmp/home-test-agg-{d}-{d}.jsonl", .{
+                        std.c.getpid(),
+                        @as(u64, @intCast(@max(0, std.Io.Timestamp.now(g_io, .real).nanoseconds))),
+                    }) catch null
+                else
+                    null;
+                defer if (tmp_outcome_path) |tp| {
+                    std.Io.Dir.cwd().deleteFile(g_io, tp) catch {};
+                };
+                const effective_outcome = outcome_file orelse tmp_outcome_path;
                 for (discovered.items) |entry_path| {
                     const code = try spawnIsolatedTestFile(
                         allocator,
@@ -2781,7 +2793,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                         name_pattern,
                         reporter,
                         reporter_outfile,
-                        outcome_file,
+                        effective_outcome,
                         // `exec_argv` already carries the preloads given before `test`.
                         preloads.items[top_preloads.items.len..],
                         entry_path,
@@ -2790,6 +2802,39 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                         any_failed = true;
                         if (bail) break;
                     }
+                }
+                if (effective_outcome) |ef| {
+                    if (std.Io.Dir.cwd().readFileAlloc(g_io, ef, allocator, .limited(8 * 1024 * 1024))) |raw| {
+                        defer allocator.free(raw);
+                        var total_pass: usize = 0;
+                        var total_fail: usize = 0;
+                        var lines_it = std.mem.splitScalar(u8, raw, '\n');
+                        while (lines_it.next()) |line| {
+                            if (line.len == 0) continue;
+                            if (std.mem.indexOf(u8, line, "\"pass\":")) |pi| {
+                                var idx = pi + 7;
+                                var val: usize = 0;
+                                while (idx < line.len and line[idx] >= '0' and line[idx] <= '9') : (idx += 1) {
+                                    val = val * 10 + (line[idx] - '0');
+                                }
+                                total_pass += val;
+                            }
+                            if (std.mem.indexOf(u8, line, "\"fail\":")) |fi| {
+                                var idx = fi + 7;
+                                var val: usize = 0;
+                                while (idx < line.len and line[idx] >= '0' and line[idx] <= '9') : (idx += 1) {
+                                    val = val * 10 + (line[idx] - '0');
+                                }
+                                total_fail += val;
+                            }
+                        }
+                        const total_ran = total_pass + total_fail;
+                        const t_word: []const u8 = if (total_ran == 1) "test" else "tests";
+                        const f_word: []const u8 = if (discovered.items.len == 1) "file" else "files";
+                        std.debug.print("\n {d} pass\n {d} fail\nRan {d} {s} across {d} {s}.\n", .{
+                            total_pass, total_fail, total_ran, t_word, discovered.items.len, f_word,
+                        });
+                    } else |_| {}
                 }
                 if (any_failed) std.process.exit(1);
                 return;
@@ -2949,14 +2994,16 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\      }) + '\n';
             \\      require('node:fs').appendFileSync(outFile, record);
             \\    }
+            \\    const ranTotal = (stats.pass || 0) + (stats.fail || 0);
+            \\    const ranLine = `Ran ${ranTotal} ${ranTotal === 1 ? 'test' : 'tests'} across 1 file.`;
             \\    if (stats.fail > 0) {
-            \\      console.error(`FAIL ${_entryPath} (${stats.pass} pass, ${stats.fail} fail, ${stats.skip} skip)\n ${stats.pass} pass\n ${stats.fail} fail`);
+            \\      console.error(`FAIL ${_entryPath} (${stats.pass} pass, ${stats.fail} fail, ${stats.skip} skip)\n ${stats.pass} pass\n ${stats.fail} fail\n${ranLine}`);
             \\      _origProcess.exitCode = 1;
             \\    } else if (!opts.onlyFailures) {
             \\      const filt = stats.filtered ? `, ${stats.filtered} filtered` : '';
-            \\      console.error(`PASS ${_entryPath} (${stats.pass} pass, 0 fail, ${stats.skip} skip, ${stats.todo} todo${filt})\n ${stats.pass} pass\n 0 fail`);
+            \\      console.error(`PASS ${_entryPath} (${stats.pass} pass, 0 fail, ${stats.skip} skip, ${stats.todo} todo${filt})\n ${stats.pass} pass\n 0 fail\n${ranLine}`);
             \\    } else {
-            \\      console.error(` ${stats.pass} pass\n 0 fail`);
+            \\      console.error(` ${stats.pass} pass\n 0 fail\n${ranLine}`);
             \\    }
             \\    const totalCases = (stats.pass || 0) + (stats.fail || 0) + (stats.skip || 0) + (stats.todo || 0);
             \\    const allowNodeTestDrain = stats.fail === 0 && _origProcess && _origProcess._homeNodeTestUsed;
