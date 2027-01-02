@@ -1,6 +1,6 @@
 {
-  "generated_at": "2027-01-02 04:09 UTC",
-  "git_sha": "8261dccf9",
+  "generated_at": "2027-01-02 15:40 UTC",
+  "git_sha": "4cfb614b2",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -8,20 +8,20 @@
     "transpile": 0
   },
   "node_api_surface": {
-    "node_version": "v24.24.0",
+    "node_version": "v22.18.0",
     "modules_checked": 53,
-    "covered_exports": 1231,
-    "total_exports": 1231,
+    "covered_exports": 1213,
+    "total_exports": 1213,
     "surface_pct": 100,
     "per_module": {
       "node:assert": {
-        "covered": 22,
-        "total": 22,
+        "covered": 21,
+        "total": 21,
         "pct": 100
       },
       "node:assert/strict": {
-        "covered": 22,
-        "total": 22,
+        "covered": 21,
+        "total": 21,
         "pct": 100
       },
       "node:async_hooks": {
@@ -50,13 +50,13 @@
         "pct": 100
       },
       "node:constants": {
-        "covered": 240,
-        "total": 240,
+        "covered": 235,
+        "total": 235,
         "pct": 100
       },
       "node:crypto": {
-        "covered": 73,
-        "total": 73,
+        "covered": 67,
+        "total": 67,
         "pct": 100
       },
       "node:dgram": {
@@ -90,18 +90,18 @@
         "pct": 100
       },
       "node:fs": {
-        "covered": 103,
-        "total": 103,
+        "covered": 105,
+        "total": 105,
         "pct": 100
       },
       "node:fs/promises": {
-        "covered": 33,
-        "total": 33,
+        "covered": 32,
+        "total": 32,
         "pct": 100
       },
       "node:http": {
-        "covered": 22,
-        "total": 22,
+        "covered": 19,
+        "total": 19,
         "pct": 100
       },
       "node:https": {
@@ -115,8 +115,8 @@
         "pct": 100
       },
       "node:inspector": {
-        "covered": 9,
-        "total": 9,
+        "covered": 7,
+        "total": 7,
         "pct": 100
       },
       "node:module": {
@@ -125,8 +125,8 @@
         "pct": 100
       },
       "node:net": {
-        "covered": 16,
-        "total": 16,
+        "covered": 15,
+        "total": 15,
         "pct": 100
       },
       "node:os": {
@@ -150,8 +150,8 @@
         "pct": 100
       },
       "node:perf_hooks": {
-        "covered": 15,
-        "total": 15,
+        "covered": 11,
+        "total": 11,
         "pct": 100
       },
       "node:process": {
@@ -180,13 +180,13 @@
         "pct": 100
       },
       "node:repl": {
-        "covered": 7,
-        "total": 7,
+        "covered": 6,
+        "total": 6,
         "pct": 100
       },
       "node:sqlite": {
-        "covered": 5,
-        "total": 5,
+        "covered": 4,
+        "total": 4,
         "pct": 100
       },
       "node:stream": {
@@ -195,8 +195,8 @@
         "pct": 100
       },
       "node:stream/consumers": {
-        "covered": 6,
-        "total": 6,
+        "covered": 5,
+        "total": 5,
         "pct": 100
       },
       "node:stream/promises": {
@@ -205,8 +205,8 @@
         "pct": 100
       },
       "node:stream/web": {
-        "covered": 18,
-        "total": 18,
+        "covered": 17,
+        "total": 17,
         "pct": 100
       },
       "node:string_decoder": {
@@ -215,8 +215,8 @@
         "pct": 100
       },
       "node:timers": {
-        "covered": 7,
-        "total": 7,
+        "covered": 10,
+        "total": 10,
         "pct": 100
       },
       "node:timers/promises": {
@@ -225,8 +225,8 @@
         "pct": 100
       },
       "node:tls": {
-        "covered": 19,
-        "total": 19,
+        "covered": 18,
+        "total": 18,
         "pct": 100
       },
       "node:trace_events": {
@@ -240,13 +240,13 @@
         "pct": 100
       },
       "node:url": {
-        "covered": 14,
-        "total": 14,
+        "covered": 13,
+        "total": 13,
         "pct": 100
       },
       "node:util": {
-        "covered": 35,
-        "total": 35,
+        "covered": 45,
+        "total": 45,
         "pct": 100
       },
       "node:util/types": {
@@ -255,8 +255,8 @@
         "pct": 100
       },
       "node:v8": {
-        "covered": 23,
-        "total": 23,
+        "covered": 22,
+        "total": 22,
         "pct": 100
       },
       "node:vm": {
@@ -270,8 +270,8 @@
         "pct": 100
       },
       "node:worker_threads": {
-        "covered": 21,
-        "total": 21,
+        "covered": 19,
+        "total": 19,
         "pct": 100
       },
       "node:zlib": {
@@ -553,12 +553,12 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 140,
+      "passed": 151,
       "skipped": 15,
-      "failed": 273,
-      "pass_rate_pct": 33.9,
-      "coverage_pct": 32.71,
-      "elapsed_sec": 107.3,
+      "failed": 262,
+      "pass_rate_pct": 36.56,
+      "coverage_pct": 35.28,
+      "elapsed_sec": 170.5,
       "categories": {
         "(root)": {
           "passed": 3,
@@ -601,12 +601,12 @@
           "coverage_pct": 33.3
         },
         "cookie": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 5,
-          "pass_rate_pct": 40.0,
-          "coverage_pct": 40.0
+          "pass_rate_pct": 60.0,
+          "coverage_pct": 60.0
         },
         "cron": {
           "passed": 1,
@@ -625,12 +625,12 @@
           "coverage_pct": 33.3
         },
         "css": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 16,
+          "failed": 15,
           "total": 16,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 6.2,
+          "coverage_pct": 6.2
         },
         "dns": {
           "passed": 0,
@@ -649,12 +649,12 @@
           "coverage_pct": 100.0
         },
         "ffi": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 5,
-          "pass_rate_pct": 20.0,
-          "coverage_pct": 20.0
+          "pass_rate_pct": 40.0,
+          "coverage_pct": 40.0
         },
         "glob": {
           "passed": 4,
@@ -665,12 +665,12 @@
           "coverage_pct": 66.7
         },
         "http": {
-          "passed": 14,
+          "passed": 17,
           "skipped": 2,
-          "failed": 32,
+          "failed": 29,
           "total": 48,
-          "pass_rate_pct": 30.4,
-          "coverage_pct": 29.2
+          "pass_rate_pct": 37.0,
+          "coverage_pct": 35.4
         },
         "image": {
           "passed": 0,
@@ -697,12 +697,12 @@
           "coverage_pct": 0.0
         },
         "io": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 33.3,
-          "coverage_pct": 33.3
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "jsc": {
           "passed": 3,
@@ -809,12 +809,12 @@
           "coverage_pct": 19.4
         },
         "s3": {
-          "passed": 6,
+          "passed": 7,
           "skipped": 1,
-          "failed": 4,
+          "failed": 3,
           "total": 11,
-          "pass_rate_pct": 60.0,
-          "coverage_pct": 54.5
+          "pass_rate_pct": 70.0,
+          "coverage_pct": 63.6
         },
         "shell": {
           "passed": 9,
@@ -833,12 +833,12 @@
           "coverage_pct": 0.0
         },
         "spawn": {
-          "passed": 18,
+          "passed": 19,
           "skipped": 1,
-          "failed": 21,
+          "failed": 20,
           "total": 40,
-          "pass_rate_pct": 46.2,
-          "coverage_pct": 45.0
+          "pass_rate_pct": 48.7,
+          "coverage_pct": 47.5
         },
         "sqlite": {
           "passed": 0,
@@ -873,12 +873,12 @@
           "coverage_pct": 0.0
         },
         "test": {
-          "passed": 34,
+          "passed": 35,
           "skipped": 4,
-          "failed": 37,
+          "failed": 36,
           "total": 75,
-          "pass_rate_pct": 47.9,
-          "coverage_pct": 45.3
+          "pass_rate_pct": 49.3,
+          "coverage_pct": 46.7
         },
         "transpiler": {
           "passed": 2,
@@ -905,12 +905,12 @@
           "coverage_pct": 0.0
         },
         "util": {
-          "passed": 24,
+          "passed": 25,
           "skipped": 1,
-          "failed": 31,
+          "failed": 30,
           "total": 56,
-          "pass_rate_pct": 43.6,
-          "coverage_pct": 42.9
+          "pass_rate_pct": 45.5,
+          "coverage_pct": 44.6
         },
         "wasm": {
           "passed": 0,
@@ -947,8 +947,8 @@
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (8.0s)",
-          "count": 66
+          "error": "TIMEOUT (12.0s)",
+          "count": 53
         },
         {
           "error": "Error: Expected function to throw",
@@ -959,11 +959,11 @@
           "count": 7
         },
         {
-          "error": "Uncaught uncaughtException: TypeError: Cannot destructure property 'minifyTest' from null or undefined value",
-          "count": 6
+          "error": "Error: Expected 1 to be 0",
+          "count": 7
         },
         {
-          "error": "Error: Expected 1 to be 0",
+          "error": "Uncaught uncaughtException: TypeError: Cannot destructure property 'minifyTest' from null or undefined value",
           "count": 6
         },
         {
@@ -1015,15 +1015,15 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 1183316 < 196608",
-          "count": 1
-        },
-        {
           "error": "Error: Snapshot \"inspect.table (with colors in 2nd position) { a: 1, b: 2 } 2\" mismatch:",
           "count": 1
         },
         {
-          "error": "Error: Expected '\u250c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2510\\n' +",
+          "error": "Error: Expected 1183316 < 196608",
+          "count": 1
+        },
+        {
+          "error": "AggregateError: Cannot resolve \"default\" from \"/tmp/yaml-build-api_98sL8G/input.js\"",
           "count": 1
         }
       ],
@@ -1033,12 +1033,12 @@
     "web": {
       "name": "web",
       "total": 151,
-      "passed": 68,
+      "passed": 69,
       "skipped": 6,
-      "failed": 77,
-      "pass_rate_pct": 46.9,
-      "coverage_pct": 45.03,
-      "elapsed_sec": 126.4,
+      "failed": 76,
+      "pass_rate_pct": 47.59,
+      "coverage_pct": 45.7,
+      "elapsed_sec": 129.4,
       "categories": {
         "(root)": {
           "passed": 2,
@@ -1089,12 +1089,12 @@
           "coverage_pct": 75.0
         },
         "fetch": {
-          "passed": 25,
+          "passed": 26,
           "skipped": 2,
-          "failed": 34,
+          "failed": 33,
           "total": 61,
-          "pass_rate_pct": 42.4,
-          "coverage_pct": 41.0
+          "pass_rate_pct": 44.1,
+          "coverage_pct": 42.6
         },
         "html": {
           "passed": 2,
@@ -1247,7 +1247,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected '50466' to be '50452'",
+          "error": "Error: Expected '36726' to be '36712'",
           "count": 1
         },
         {
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 191,
-      "skipped": 17,
-      "failed": 57,
-      "pass_rate_pct": 77.02,
-      "coverage_pct": 72.08,
-      "elapsed_sec": 85.9,
+      "passed": 198,
+      "skipped": 16,
+      "failed": 51,
+      "pass_rate_pct": 79.52,
+      "coverage_pct": 74.72,
+      "elapsed_sec": 105.1,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1289,12 +1289,12 @@
           "coverage_pct": 100.0
         },
         "async_hooks": {
-          "passed": 4,
+          "passed": 5,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 5,
-          "pass_rate_pct": 80.0,
-          "coverage_pct": 80.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "child_process": {
           "passed": 7,
@@ -1353,20 +1353,20 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 15,
+          "passed": 16,
           "skipped": 2,
-          "failed": 4,
+          "failed": 3,
           "total": 21,
-          "pass_rate_pct": 78.9,
-          "coverage_pct": 71.4
+          "pass_rate_pct": 84.2,
+          "coverage_pct": 76.2
         },
         "http": {
-          "passed": 11,
-          "skipped": 2,
+          "passed": 12,
+          "skipped": 1,
           "failed": 9,
           "total": 22,
-          "pass_rate_pct": 55.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 57.1,
+          "coverage_pct": 54.5
         },
         "http2": {
           "passed": 4,
@@ -1489,20 +1489,20 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 14,
+          "passed": 15,
           "skipped": 3,
-          "failed": 5,
+          "failed": 4,
           "total": 22,
-          "pass_rate_pct": 73.7,
-          "coverage_pct": 63.6
+          "pass_rate_pct": 78.9,
+          "coverage_pct": 68.2
         },
         "url": {
-          "passed": 10,
+          "passed": 11,
           "skipped": 5,
-          "failed": 2,
+          "failed": 1,
           "total": 17,
-          "pass_rate_pct": 83.3,
-          "coverage_pct": 58.8
+          "pass_rate_pct": 91.7,
+          "coverage_pct": 64.7
         },
         "util": {
           "passed": 14,
@@ -1521,20 +1521,20 @@
           "coverage_pct": 50.0
         },
         "vm": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 7,
-          "pass_rate_pct": 28.6,
-          "coverage_pct": 28.6
+          "pass_rate_pct": 42.9,
+          "coverage_pct": 42.9
         },
         "watch": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 1,
-          "failed": 2,
+          "failed": 1,
           "total": 5,
-          "pass_rate_pct": 50.0,
-          "coverage_pct": 40.0
+          "pass_rate_pct": 75.0,
+          "coverage_pct": 60.0
         },
         "worker_threads": {
           "passed": 3,
@@ -1555,11 +1555,15 @@
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (6.0s)",
-          "count": 21
+          "error": "TIMEOUT (15.0s)",
+          "count": 11
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected 1 to be 0",
           "count": 2
         },
         {
@@ -1571,15 +1575,19 @@
           "count": 2
         },
         {
+          "error": "'TypeError: The \"encoding\" argument must be of type string. Received an instance of Object\\n' +",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected thrown error (error:1E08010C:DECODER routines::unsupported) to match 'error:06000066:public key routines",
+          "count": 1
+        },
+        {
           "error": "Error: Expected function to throw",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '172.253.62.138', family: 4 } to equal { address: '172.253.62.101', family: 4 }",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected '' to be '{\"size\":5,\"isFile\":true,\"isSymbolicLink\":false}'",
+          "error": "Error: Expected { address: '2a00:<line>:c1f::64', family: 6 } to equal { address: '2a00:<line>:c1f::8a', family: 6 }",
           "count": 1
         },
         {
@@ -1599,15 +1607,15 @@
           "count": 1
         },
         {
+          "error": "TypeError: fetch failed: HttpChunkInvalid",
+          "count": 1
+        },
+        {
           "error": "Error: Expected 'FAIL: could not find internal handle\\n' to be ''",
           "count": 1
         },
         {
           "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '<path>'",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected 1 to be 0",
           "count": 1
         },
         {
@@ -1625,14 +1633,6 @@
         {
           "error": "Error: Expected null to contain 'Invalid source index value'",
           "count": 1
-        },
-        {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: Cannot load native addon because loading addons is disabled.\\n' +",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected \"Uncaught uncaughtException: TypeError: undefined is not an object (evaluating 'heapStats().mimalloc.pag",
-          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2694,
-      "skipped": 93,
-      "failed": 31,
-      "pass_rate_pct": 98.86,
-      "coverage_pct": 95.6,
-      "elapsed_sec": 281.0,
+      "passed": 2695,
+      "skipped": 97,
+      "failed": 26,
+      "pass_rate_pct": 99.04,
+      "coverage_pct": 95.64,
+      "elapsed_sec": 541.8,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 320,
-          "skipped": 7,
+          "passed": 317,
+          "skipped": 10,
           "failed": 1,
           "total": 328,
           "pass_rate_pct": 99.7,
-          "coverage_pct": 97.6
+          "coverage_pct": 96.6
         },
         "global": {
           "passed": 4,
@@ -2033,12 +2033,12 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 354,
-          "skipped": 0,
+          "passed": 353,
+          "skipped": 1,
           "failed": 3,
           "total": 357,
           "pass_rate_pct": 99.2,
-          "coverage_pct": 99.2
+          "coverage_pct": 98.9
         },
         "http2": {
           "passed": 268,
@@ -2169,12 +2169,12 @@
           "coverage_pct": 95.6
         },
         "net": {
-          "passed": 142,
+          "passed": 141,
           "skipped": 0,
-          "failed": 1,
+          "failed": 2,
           "total": 143,
-          "pass_rate_pct": 99.3,
-          "coverage_pct": 99.3
+          "pass_rate_pct": 98.6,
+          "coverage_pct": 98.6
         },
         "no": {
           "passed": 2,
@@ -2273,12 +2273,12 @@
           "coverage_pct": 100.0
         },
         "process": {
-          "passed": 79,
+          "passed": 82,
           "skipped": 1,
-          "failed": 4,
+          "failed": 1,
           "total": 84,
-          "pass_rate_pct": 95.2,
-          "coverage_pct": 94.0
+          "pass_rate_pct": 98.8,
+          "coverage_pct": 97.6
         },
         "promise": {
           "passed": 10,
@@ -2353,12 +2353,12 @@
           "coverage_pct": 100.0
         },
         "repl": {
-          "passed": 3,
+          "passed": 5,
           "skipped": 0,
-          "failed": 2,
+          "failed": 0,
           "total": 5,
-          "pass_rate_pct": 60.0,
-          "coverage_pct": 60.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "resource": {
           "passed": 1,
@@ -2513,12 +2513,12 @@
           "coverage_pct": 0.0
         },
         "url": {
-          "passed": 36,
+          "passed": 37,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 38,
-          "pass_rate_pct": 94.7,
-          "coverage_pct": 94.7
+          "pass_rate_pct": 97.4,
+          "coverage_pct": 97.4
         },
         "utf8": {
           "passed": 1,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "at new NodeAssertionError (<eval>:<line>)",
-          "count": 15
+          "count": 9
         },
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 7
+          "count": 8
         },
         {
           "error": "AssertionError: Missing expected exception.",
@@ -2674,7 +2674,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 26.0,
+      "elapsed_sec": 33.3,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2829,12 +2829,12 @@
     "bun_regression": {
       "name": "bun_regression",
       "total": 396,
-      "passed": 193,
+      "passed": 202,
       "skipped": 18,
-      "failed": 185,
-      "pass_rate_pct": 51.06,
-      "coverage_pct": 48.74,
-      "elapsed_sec": 37.9,
+      "failed": 176,
+      "pass_rate_pct": 53.44,
+      "coverage_pct": 51.01,
+      "elapsed_sec": 54.9,
       "categories": {
         "(root)": {
           "passed": 2,
@@ -2845,12 +2845,12 @@
           "coverage_pct": 100.0
         },
         "issue": {
-          "passed": 191,
+          "passed": 200,
           "skipped": 18,
-          "failed": 185,
+          "failed": 176,
           "total": 394,
-          "pass_rate_pct": 50.8,
-          "coverage_pct": 48.5
+          "pass_rate_pct": 53.2,
+          "coverage_pct": 50.8
         }
       },
       "top_errors": [
@@ -2863,8 +2863,8 @@
           "count": 12
         },
         {
-          "error": "TIMEOUT (8.0s)",
-          "count": 11
+          "error": "TIMEOUT (12.0s)",
+          "count": 9
         },
         {
           "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '<path>'",
@@ -2887,10 +2887,6 @@
           "count": 3
         },
         {
-          "error": "Error: Expected function to throw",
-          "count": 2
-        },
-        {
           "error": "Uncaught uncaughtException: Error: Cannot find package 'node-fetch' from '<path>'",
           "count": 2
         },
@@ -2911,7 +2907,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 'var __defProp = Object.defineProperty;\\n' +",
+          "error": "Error: Expected function to throw",
           "count": 1
         },
         {
@@ -2923,6 +2919,10 @@
           "count": 1
         },
         {
+          "error": "Error: Expected 'var __defProp = Object.defineProperty;\\n' +",
+          "count": 1
+        },
+        {
           "error": "Error: Expected 'error: Script not found \"install\"' to contain 'warn: Duplicate dependency'",
           "count": 1
         },
@@ -2931,7 +2931,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 'Error: a\\n' +",
+          "error": "Error: Expected NOT: Expected 'thread 1540347 panic: attempt to unwrap error: Utf8InvalidStartByte\\n' +",
           "count": 1
         }
       ],
