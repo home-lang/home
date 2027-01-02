@@ -1,7 +1,7 @@
 name: Native build and tests
 
 # Temporary, for the test branch only: the failing Linux test programs, each in
-# a job of its own, and the later steps of the Linux job next to them.
+# jobs of their own, with different ways to link them.
 on:
   workflow_dispatch:
 
@@ -19,7 +19,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        filter: [home_rt, home_test, ts_program, ts_checker]
+        filter: [home_rt, home_test]
+        link: [lld, lld-strip, own-strip]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6
@@ -37,84 +38,31 @@ jobs:
           version: '0.17.0-dev.2163+89ff10d56'
       - name: Install the compression libraries
         run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libbrotli-dev libzstd-dev
+      - name: Drop unused functions at link time
+        env:
+          LINK: ${{ matrix.link }}
+        run: |
+          python3 - <<'PY'
+          import os
+          link=os.environ['LINK']; s=open('build.zig').read()
+          def opts(name, root):
+              o=f"""
+              {name}.link_function_sections = true;
+              {name}.link_data_sections = true;
+              {name}.link_gc_sections = true;
+              {name}.use_llvm = true;
+              {name}.use_lld = {'true' if link.startswith('lld') else 'false'};
+          """
+              if link.endswith('strip'): o+=f"    {root}.strip = true;\n"
+              return o
+          a="""        .filters = home_rt_test_filters,
+              });
+          """
+          assert s.count(a)==1; s=s.replace(a,a+opts('home_rt_tests','home_rt_pkg'))
+          a="""    const home_test_tests = b.addTest(.{ .root_module = home_test_test_root, .filters = home_test_test_filters });
+          """
+          assert s.count(a)==1; s=s.replace(a,a+opts('home_test_tests','home_rt_pkg')+('    home_test_test_root.strip = true;\n' if link.endswith('strip') else ''))
+          open('build.zig','w').write(s)
+          PY
       - name: Run the tests
         run: zig build test -Dfilter=${{ matrix.filter }} --summary all -freference-trace=8
-
-  diagnostics:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/checkout@v6
-        with:
-          repository: zig-utils/zig-tls
-          ref: v0.2.0
-          path: pantry/zig-tls
-      - uses: actions/checkout@v6
-        with:
-          repository: pickier/pickier
-          ref: v0.4.6
-          path: pantry/pickier
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: '0.17.0-dev.2163+89ff10d56'
-      - name: Install the compression libraries
-        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libbrotli-dev libzstd-dev
-      - name: Run Diagnostic Snapshot Tests (Native only)
-        run: zig build test-diagnostics --summary all
-
-  later:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/checkout@v6
-        with:
-          repository: zig-utils/zig-tls
-          ref: v0.2.0
-          path: pantry/zig-tls
-      - uses: actions/checkout@v6
-        with:
-          repository: pickier/pickier
-          ref: v0.4.6
-          path: pantry/pickier
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: '0.17.0-dev.2163+89ff10d56'
-      - name: Install the compression libraries
-        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libbrotli-dev libzstd-dev
-      - name: Build Home Compiler (Native)
-        run: zig build
-      - name: Run Integration Tests (Unix)
-        if: success() || failure()
-        run: |
-          chmod +x tests/integration/test_runner.sh
-          ./tests/integration/test_runner.sh
-      - name: Verify aarch64-freestanding Kernel Cross-Assembly (#582, #583, #584)
-        if: success() || failure()
-        run: |
-          cat <<'EOF' > /tmp/ci_kernel_arm64.home
-          export fn kmain(uart: u64) u32 {
-              mmio_write32(uart, 0x41)
-              barrier_full()
-              let v: u32 = mmio_read32(uart)
-              barrier_loads()
-              barrier_stores()
-              barrier_sync()
-              return v
-          }
-          EOF
-          ./zig-out/bin/home build --kernel --target=aarch64-freestanding --emit=obj /tmp/ci_kernel_arm64.home -o /tmp/ci_kernel_arm64.o
-          readelf -h /tmp/ci_kernel_arm64.o | grep -q 'AArch64'
-          rm -f /tmp/ci_kernel_arm64.home /tmp/ci_kernel_arm64.o
-      - name: Run Runtime Regression Tests (Unix)
-        if: success() || failure()
-        run: |
-          chmod +x scripts/runtime-regression.sh
-          ./scripts/runtime-regression.sh
-      - name: Test Native Codegen (Unix)
-        if: success() || failure()
-        run: |
-          ./zig-out/bin/home parse tests/integration/11_ternary_advanced.home
-          ./zig-out/bin/home parse tests/integration/17_switch_advanced.home
-          ./zig-out/bin/home parse tests/integration/20_combined_features.home
