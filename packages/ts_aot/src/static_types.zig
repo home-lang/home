@@ -11,6 +11,7 @@ const hir_mod = @import("hir");
 const TypedKind = @import("aot_rt").compiled_array.TypedKind;
 const mg = @import("module_graph.zig");
 const sema_mod = @import("sema.zig");
+const HttpParams = @import("http_params.zig").HttpParams;
 const lower = @import("lower.zig");
 
 const Hir = hir_mod.Hir;
@@ -188,6 +189,8 @@ pub const StaticTypes = struct {
     expected_elements: std.AutoHashMap(Key, Type),
     /// The type of an array literal, where its place needs one that holds boxed values.
     expected_arrays: std.AutoHashMap(Key, Type),
+    /// Parameters that receive the `req` and `res` of an HTTP server.
+    http_params: HttpParams,
 
     const DeclMap = std.StringHashMap(?TypeNode);
     const Key = struct { module: mg.ModuleId, node: NodeId };
@@ -206,6 +209,7 @@ pub const StaticTypes = struct {
             .expected_types = std.AutoHashMap(Key, TypeNode).init(allocator),
             .expected_elements = std.AutoHashMap(Key, Type).init(allocator),
             .expected_arrays = std.AutoHashMap(Key, Type).init(allocator),
+            .http_params = try HttpParams.collect(allocator, graph),
         };
         errdefer self.deinit();
         for (graph.init_order.items) |mod_id| {
@@ -391,6 +395,7 @@ pub const StaticTypes = struct {
         self.expected_types.deinit();
         self.expected_elements.deinit();
         self.expected_arrays.deinit();
+        self.http_params.deinit();
         self.arena.deinit();
     }
 

@@ -963,7 +963,7 @@ pub const LowerContext = struct {
     fn declareClosure(self: *LowerContext, mod: *const mg.LoadedModule, sym: []const u8, tag: []const u8, node: NodeId, outer: *const static_types.Scope) !void {
         const ret = (try self.fnResult(mod, node, outer, 0)).ty;
         try self.fn_nodes.put(sym, .{ .mod = mod, .node = node });
-        var sig = try self.callbackSig(mod, node, outer, ret);
+        try self.callback_sigs.put(sym, try self.callbackSig(mod, node, outer, ret));
         const flow = self.flow.?;
         const mask = try flow.paramMask(mod, node, tag, false);
         try self.fn_float_param_masks.put(sym, mask);
@@ -972,13 +972,6 @@ pub const LowerContext = struct {
             errdefer self.allocator.free(params);
             try self.owned_param_slices.append(self.allocator, params);
         }
-        var sig_differs = false;
-        for (params, 0..) |*ty, i| if (runtimeParamType(sym, i)) |given| {
-            if (ty.* != .aot_obj_t) ty.* = given;
-            sig_differs = true;
-        };
-        if (sig_differs) sig.params = params;
-        try self.callback_sigs.put(sym, sig);
         try self.fn_param_types.put(sym, params);
         try self.fn_return_types.put(sym, if (ret == .i64_t and flow.returnsFloat(mod, node)) .f64_t else ret);
     }
@@ -996,7 +989,7 @@ pub const LowerContext = struct {
         const hir = &mod.hir;
         const fp = hir_mod.fnDeclOf(hir, node);
         for (params, hir_mod.fnParams(hir, node), 0..) |*ty, pid, i| {
-            if (!isNumeric(ty.*)) continue;
+            if (!isNumeric(ty.*) or types.http_params.get(mod.id, node, i) != null) continue;
             const pp = hir_mod.parameterOf(hir, pid);
             const is_annotated = pp.type_annotation != hir_mod.none_node_id;
             const t = if (is_annotated) try types.fromNode(mod, pp.type_annotation) else try types.defaultType(mod, node, i);
@@ -1182,12 +1175,11 @@ pub const LowerContext = struct {
             } else if (!pp.flags.is_rest and !is_pat_param and pty == .i64_t and has_float_call_arg and isNumberTypeAnnotation(&mod.hir, &mod.sint, pp.type_annotation)) {
                 pty = .f64_t;
             }
-            if (runtimeParamType(sym_name, user_pi)) |given| {
-                if (pty != .aot_obj_t) pty = given;
-            }
+            const http_param = self.types.?.http_params.get(mod.id, fn_id, user_pi);
+            if (http_param != null and !is_pat_param) pty = http_param.?.valType();
             try f.param_types.append(self.allocator, pty);
             const pv = try f.emit(entry, .{ .id = 0, .op = .param, .ty = pty, .imm_i64 = p_idx });
-            if (std.mem.startsWith(u8, sym_name, "__fn_http_handler_") and user_pi == 1) {
+            if (http_param == .response) {
                 try builder.http_res_vals.put(pv, {});
             }
             var param_sid: ?sema_mod.ShapeId = null;
@@ -1308,26 +1300,22 @@ const KnownClosure = struct {
     direct: ir.ValueId,
 };
 
-/// Whether `id` is `http.createServer(...)`, or that with `.listen(...)` after it.
-fn isHttpServer(hir: *const Hir, sint: *const StringInterner, id: NodeId) bool {
-    if (id == hir_mod.none_node_id or hir.kindOf(id) != .call_expr) return false;
+/// Whether the call `id` is `http.createServer(...)`.
+pub fn isCreateHttpServer(hir: *const Hir, sint: *const StringInterner, id: NodeId) bool {
     const callee = hir_mod.callOf(hir, id).callee;
     if (hir.kindOf(callee) != .member_access) return false;
     const mp = hir_mod.memberOf(hir, callee);
-    const name = sint.get(mp.name);
-    if (std.mem.eql(u8, name, "listen")) return isHttpServer(hir, sint, mp.object);
-    return std.mem.eql(u8, name, "createServer") and std.mem.eql(u8, objBindingName(hir, sint, mp.object) orelse "", "http");
+    return std.mem.eql(u8, sint.get(mp.name), "createServer") and std.mem.eql(u8, objBindingName(hir, sint, mp.object) orelse "", "http");
 }
 
-/// What the runtime passes for parameter `index` of the function `sym`, when it is one the runtime
-/// calls with values of its own: a request is an object, and a response a number that stands for it.
-fn runtimeParamType(sym: []const u8, index: usize) ?ir.ValType {
-    if (!std.mem.startsWith(u8, sym, "__fn_http_handler_")) return null;
-    return switch (index) {
-        0 => .nanbox_t,
-        1 => .i64_t,
-        else => null,
-    };
+/// Whether `id` is `http.createServer(...)`, or that with `.listen(...)` after it.
+fn isHttpServer(hir: *const Hir, sint: *const StringInterner, id: NodeId) bool {
+    if (id == hir_mod.none_node_id or hir.kindOf(id) != .call_expr) return false;
+    if (isCreateHttpServer(hir, sint, id)) return true;
+    const callee = hir_mod.callOf(hir, id).callee;
+    if (hir.kindOf(callee) != .member_access) return false;
+    const mp = hir_mod.memberOf(hir, callee);
+    return std.mem.eql(u8, sint.get(mp.name), "listen") and isHttpServer(hir, sint, mp.object);
 }
 
 const CallbackSig = struct {
@@ -1381,7 +1369,7 @@ pub fn runsCallbackInline(method: []const u8) bool {
 
 /// Append the statements and expressions directly inside `id`. Names being declared, property names
 /// and types are left out.
-fn appendChildren(allocator: std.mem.Allocator, hir: *const Hir, id: NodeId, out: *std.ArrayListUnmanaged(NodeId)) !void {
+pub fn appendChildren(allocator: std.mem.Allocator, hir: *const Hir, id: NodeId, out: *std.ArrayListUnmanaged(NodeId)) !void {
     if (id == hir_mod.none_node_id) return;
     switch (hir.kindOf(id)) {
         .export_decl => try out.append(allocator, hir_mod.exportOf(hir, id).decl),
@@ -13085,6 +13073,9 @@ fn computeFnParamTypes(
             }
         } else if (!pp.flags.is_rest and !is_pat_param and pty == .i64_t and has_float_call_arg and isNumberTypeAnnotation(hir, sint, pp.type_annotation)) {
             pty = .f64_t;
+        }
+        if (!is_pat_param) {
+            if (types.http_params.get(mod.id, fn_id, user_pi)) |http_param| pty = http_param.valType();
         }
         out[oi] = pty;
         oi += 1;

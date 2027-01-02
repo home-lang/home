@@ -1584,7 +1584,7 @@ test "AOT native binary matches Node.js on timers and parameters taken apart" {
     , "x:y:c:d\n");
 }
 
-test "AOT native HTTP server sends responses that end after the handler returned" {
+test "AOT native HTTP server answers from handlers by name and after they returned" {
     if (!can_run_compiled_programs) return error.SkipZigTest;
     const io = std.testing.io;
     Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
@@ -1598,7 +1598,7 @@ test "AOT native HTTP server sends responses that end after the handler returned
         \\const server = http.createServer((req, res) => {
         \\  const delay = 1.5 * 100;
         \\  if (req.url === "/now") { res.end(req.url); return; }
-        \\  if (req.url === "/stop") { res.end("bye"); parts.close(); server.close(() => { console.log("closed", late); clearTimeout(guard); }); return; }
+        \\  if (req.url === "/stop") { res.end("bye"); parts.close(); named.close(); short.close(); server.close(() => { console.log("closed", late); clearTimeout(guard); }); return; }
         \\  setTimeout(() => {
         \\    late++;
         \\    res.writeHead(201, { "X-Url": req.url });
@@ -1606,9 +1606,27 @@ test "AOT native HTTP server sends responses that end after the handler returned
         \\    res.end("again");
         \\  }, delay);
         \\});
+        \\// Handlers and helpers that get `req` and `res` by name. The fraction makes other parameters f64.
+        \\function send(out, status, text) { const half = 1.5; out.writeHead(status, { "X-Half": String(half) }); out.end(text); }
+        \\const notFound = (request, response) => send(response, 404, request.url);
+        \\const named = http.createServer(route);
+        \\function route(req: http.IncomingMessage, res: http.ServerResponse) {
+        \\  if (req.url === "/none") return notFound(req, res);
+        \\  setTimeout(() => send(res, 200, req.method + " " + req.url), 1);
+        \\}
+        \\const arrow = (req, res) => { const half = 0.5; res.end(req.url + half); };
+        \\const short = http.createServer(arrow);
         \\const parts = http.createServer(({ url }, res) => { setTimeout(() => res.end(url), 1); });
         \\parts.listen(0, () => {
         \\  const address = parts.address();
+        \\  console.log(typeof address === "object" && address ? address.port : 0);
+        \\});
+        \\named.listen(0, () => {
+        \\  const address = named.address();
+        \\  console.log(typeof address === "object" && address ? address.port : 0);
+        \\});
+        \\short.listen(0, () => {
+        \\  const address = short.address();
         \\  console.log(typeof address === "object" && address ? address.port : 0);
         \\});
         \\server.listen(0, () => {
@@ -1643,6 +1661,10 @@ test "AOT native HTTP server sends responses that end after the handler returned
     };
     const parts = try Client.connect(try out.interface.takeDelimiter('\n') orelse return error.EndOfStream);
     defer parts.stream.close(io);
+    const named = try Client.connect(try out.interface.takeDelimiter('\n') orelse return error.EndOfStream);
+    defer named.stream.close(io);
+    const short = try Client.connect(try out.interface.takeDelimiter('\n') orelse return error.EndOfStream);
+    defer short.stream.close(io);
     const port = try out.interface.takeDelimiter('\n') orelse return error.EndOfStream;
     const slow = try Client.connect(port);
     defer slow.stream.close(io);
@@ -1655,6 +1677,14 @@ test "AOT native HTTP server sends responses that end after the handler returned
     try quick.expect("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n/now");
     try parts.expect("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n/parts");
     try slow.expect("HTTP/1.1 201 Created\r\nX-Url: /late\r\nContent-Length: 9\r\n\r\nGET /late");
+
+    try named.send("/none");
+    try named.expect("HTTP/1.1 404 Not Found\r\nX-Half: 1.5\r\nContent-Length: 5\r\n\r\n/none");
+    try named.send("/some");
+    try named.expect("HTTP/1.1 200 OK\r\nX-Half: 1.5\r\nContent-Length: 9\r\n\r\nGET /some");
+    try short.send("/arrow");
+    try short.expect("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n/arrow0.5");
+
     try slow.send("/stop");
     try slow.expect("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbye");
     try std.testing.expectEqualStrings("closed 1", try out.interface.takeDelimiter('\n') orelse return error.EndOfStream);
