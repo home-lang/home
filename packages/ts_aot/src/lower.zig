@@ -105,6 +105,8 @@ const ModuleGlobalInfo = struct {
     is_date: bool = false,
     is_http_server: bool = false,
     regex_id: ?cp_mod.RegexId = null,
+    /// The module of a variable that starts as a function and holds other ones later.
+    function_module: ?mg.ModuleId = null,
 };
 
 const CookedStr = struct {
@@ -562,9 +564,13 @@ pub const LowerContext = struct {
                 if (!is_exported and !fn_ident_refs.contains(vname) and !isHttpServer(&mod.hir, &mod.sint, vp.init)) continue;
                 if (ctx.module_globals.contains(vname)) continue;
                 var init_regex_id: ?cp_mod.RegexId = null;
+                var function_module: ?mg.ModuleId = null;
                 if (vp.init != hir_mod.none_node_id) {
                     const ik = mod.hir.kindOf(vp.init);
-                    if (ik == .arrow_fn or ik == .fn_expr) continue;
+                    if (ik == .arrow_fn or ik == .fn_expr) {
+                        if (k == .const_decl or !canChangeFunction(&mod.hir, vp.init) or !try isAssignedIn(allocator, mod, vname)) continue;
+                        function_module = mod.id;
+                    }
                     if (ik == .literal_regex) {
                         const sp = mod.hir.spanOf(vp.init);
                         if (sp.end <= mod.source.len and sp.end > sp.start + 1 and mod.source[sp.start] == '/') {
@@ -598,6 +604,8 @@ pub const LowerContext = struct {
                     }
                 }
                 if (t == .maybe and holdsBoxed(t.maybe.*)) info.ty = .nanbox_t;
+                if (t.present() == .function) info.ty = .nanbox_t;
+                info.function_module = function_module;
                 ctx.next_global_slot += 1;
                 const owned_name = try allocator.dupe(u8, vname);
                 try ctx.owned_keys.append(allocator, owned_name);
@@ -1493,6 +1501,47 @@ fn holdsBoxed(t: StaticType) bool {
     return t == .string or t == .number or t == .boolean;
 }
 
+/// Whether a variable that starts as the function `node` can be given other functions. Only a call
+/// that knows its function can fill in the arguments it leaves out.
+fn canChangeFunction(hir: *const Hir, node: NodeId) bool {
+    for (hir_mod.fnParams(hir, node)) |id| {
+        const param = hir_mod.parameterOf(hir, id);
+        if (param.default_value != hir_mod.none_node_id or param.flags.is_optional or param.flags.is_rest) return false;
+    }
+    return true;
+}
+
+/// Whether anything in `mod` assigns to a variable called `name`.
+fn isAssignedIn(allocator: std.mem.Allocator, mod: *const mg.LoadedModule, name: []const u8) !bool {
+    var assigned = std.StringHashMap(void).init(allocator);
+    defer assigned.deinit();
+    for (0..mod.hir.nodeCount()) |index| {
+        const id: NodeId = @intCast(index);
+        if (id == hir_mod.none_node_id) continue;
+        switch (mod.hir.kindOf(id)) {
+            .assignment => try collectAssigned(allocator, &mod.hir, &mod.sint, hir_mod.assignmentOf(&mod.hir, id).target, &assigned),
+            .for_of_stmt, .for_in_stmt => try collectAssigned(allocator, &mod.hir, &mod.sint, hir_mod.forInOf(&mod.hir, id).target, &assigned),
+            else => {},
+        }
+    }
+    return assigned.contains(name);
+}
+
+/// Add the variables that an assignment to `target` changes to `names`.
+fn collectAssigned(allocator: std.mem.Allocator, hir: *const Hir, sint: *const StringInterner, target: NodeId, names: *std.StringHashMap(void)) anyerror!void {
+    if (target == hir_mod.none_node_id) return;
+    switch (hir.kindOf(target)) {
+        .identifier => if (identText(hir, sint, target)) |name| try names.put(name, {}),
+        .member_access, .element_access, .let_decl, .const_decl, .var_decl => {},
+        else => {
+            var children: std.ArrayListUnmanaged(NodeId) = .empty;
+            defer children.deinit(allocator);
+            try appendChildren(allocator, hir, target, &children);
+            for (children.items) |child| try collectAssigned(allocator, hir, sint, child, names);
+        },
+    }
+}
+
 /// Whether a variable starts as `null` or `undefined`, without a type that says what it holds later.
 fn startsEmpty(hir: *const Hir, vp: hir_mod.VarDeclPayload) bool {
     if (vp.type_annotation != hir_mod.none_node_id and hir.kindOf(vp.type_annotation) != .union_type) return false;
@@ -1961,6 +2010,23 @@ const FnBuilder = struct {
                 // Arrow function / function expression binding (`const f = (x) => ...`), supporting lexical captures!
                 if (vp.init != hir_mod.none_node_id and (self.hir.kindOf(vp.init) == .arrow_fn or self.hir.kindOf(vp.init) == .fn_expr)) {
                     const clo_res = try self.lowerClosureFunction(vp.init, vname);
+                    if (self.is_module_init and self.scope_depth == 0) {
+                        if (self.ctx.module_globals.get(vname)) |ginfo| if (ginfo.function_module == self.mod.id) {
+                            try self.emitGlobalStore(ginfo, clo_res.closure_val);
+                            _ = self.mutable_locals.remove(vname);
+                            _ = self.env.remove(vname);
+                            _ = self.local_fn_aliases.remove(vname);
+                            try self.local_types.put(vname, var_type);
+                            return;
+                        };
+                    }
+                    // A call cannot know which function a variable holds once it may have changed.
+                    if (is_mut and self.assigned.contains(vname) and canChangeFunction(self.hir, vp.init)) {
+                        try self.declareVariable(vname, try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t }));
+                        try self.storeVariable(vname, clo_res.closure_val);
+                        try self.local_types.put(vname, var_type);
+                        return;
+                    }
                     _ = self.mutable_locals.remove(vname);
                     if (clo_res.has_captures) {
                         _ = self.local_fn_aliases.remove(vname);
@@ -2907,6 +2973,11 @@ const FnBuilder = struct {
         return self.env.contains(name) or self.mutable_locals.contains(name) or self.boxed_cells.contains(name);
     }
 
+    /// Whether `name` is a variable, here or at the top of a module, and not a function of the program.
+    fn isVariable(self: *const FnBuilder, name: []const u8) bool {
+        return isLocalName(self, name) or (self.ctx.module_globals.contains(name) and !self.ctx.fn_decls.contains(name));
+    }
+
     fn typeOf(self: *FnBuilder, id: NodeId) !StaticType {
         return self.ctx.types.?.expression(&self.scope(), id);
     }
@@ -3335,17 +3406,7 @@ const FnBuilder = struct {
     }
 
     fn scanAssigned(self: *FnBuilder, target: NodeId) anyerror!void {
-        if (target == hir_mod.none_node_id) return;
-        switch (self.hir.kindOf(target)) {
-            .identifier => if (identText(self.hir, self.sint, target)) |name| try self.assigned.put(name, {}),
-            .member_access, .element_access, .let_decl, .const_decl, .var_decl => {},
-            else => {
-                var children: std.ArrayListUnmanaged(NodeId) = .empty;
-                defer children.deinit(self.allocator);
-                try appendChildren(self.allocator, self.hir, target, &children);
-                for (children.items) |child| try self.scanAssigned(child);
-            },
-        }
+        try collectAssigned(self.allocator, self.hir, self.sint, target, &self.assigned);
     }
 
     /// Declare a variable that holds `val` at first. A closure has to see later assignments, so a
@@ -3804,7 +3865,7 @@ const FnBuilder = struct {
             const params = hir_mod.fnParams(&decl.mod.hir, decl.node);
             return params.len == 0 or !hir_mod.parameterOf(&decl.mod.hir, params[params.len - 1]).flags.is_rest;
         }
-        return isLocalName(self, name) and try self.typeOf(node) == .function;
+        return self.isVariable(name) and try self.typeOf(node) == .function;
     }
 
     /// The name of the built-in function `node` stands for, when `callBuiltin` can call it.
@@ -10163,7 +10224,7 @@ const FnBuilder = struct {
                     }
                     // Indirect call through a first-class function parameter / variable (`fn_cb(x)`)!
                     // Such a name hides a function of the program.
-                    if (isLocalName(self, fname)) {
+                    if (self.isVariable(fname)) {
                         const clo_v = try self.lowerExpr(cp.callee);
                         if (self.known_closures.get(clo_v)) |known| {
                             try self.coerceCallArgs(known.symbol, lowered_args.items);

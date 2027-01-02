@@ -1661,6 +1661,52 @@ test "AOT native binary matches Node.js on parameters and variables named like a
     , "1.5 2 101\n");
 }
 
+test "AOT native binary matches Node.js on variables that get another function" {
+    if (!can_run_compiled_programs) return error.SkipZigTest;
+    Io.Dir.cwd().access(std.testing.io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+    try expectNativeOutput("changed functions",
+        \\function six(n: number) { return n * 6; }
+        \\function inside() { let cb = (n: number) => n * 5; const a = cb(1); cb = (n: number) => n * 6; return a + "," + cb(1); }
+        \\function branch(x: boolean) { let cb = (n: number) => n * 5; if (x) cb = six; return cb(1); }
+        \\function loop() { let cb = (n: number) => n + 1; let out = ""; for (let i = 0; i < 3; i++) { out += cb(i) + ","; cb = (n: number) => n * 10; } return out; }
+        \\function shared() { let cb = (n: number) => n * 5; const swap = () => { cb = (n: number) => n * 6; }; const use = () => cb(1); const a = use(); swap(); return a + "," + use() + "," + cb(1); }
+        \\function text() { let cb = (s: string) => s + "a"; cb = (s: string) => s + "b"; return cb("x"); }
+        \\function captured(k: number) { let cb = (n: number) => n * k; cb = (n: number) => n + k; return [1, 2].map(cb).join("-"); }
+        \\function optional() { let cb = (n: number, k = 2) => n * k; return cb(3) + cb(3, 5); }
+        \\function nullable(x: boolean) { let cb: ((s: string) => string) | null = null; if (x) cb = (s: string) => s + "c"; return cb ? cb("x") : "none"; }
+        \\console.log(inside(), branch(true), branch(false), loop(), shared());
+        \\console.log(text(), captured(4), optional(), nullable(true), nullable(false));
+    , "5,6 6 5 1,10,20, 5,6,6\nxb 5-6 21 xc none\n");
+    try expectNativeOutput("changed functions of a module",
+        \\let cb = (n: number) => n * 5;
+        \\let hook: ((s: string) => string) | null = null;
+        \\const make = (k: number) => (n: number) => n * k;
+        \\const triple = make(3);
+        \\class Box { swap() { cb = (n: number) => n * 7; } }
+        \\function swap() { cb = (n: number) => n * 6; }
+        \\function use() { return cb(1) + ":" + [1, 2].map(cb).join("-"); }
+        \\function listen() { hook = (s: string) => s + "!"; }
+        \\function emit(s: string) { return hook ? hook(s) : "none"; }
+        \\function tripled() { return triple(2); }
+        \\console.log(use(), cb(1), emit("a"), tripled());
+        \\swap();
+        \\listen();
+        \\console.log(use(), cb(1), emit("a"));
+        \\cb = (n: number) => n * 8;
+        \\console.log(use(), cb(1));
+        \\new Box().swap();
+        \\console.log(use(), cb(1));
+    , "5:5-10 5 none 6\n6:6-12 6 a!\n8:8-16 8\n7:7-14 7\n");
+    try expectNativeOutput("changed functions with fractions",
+        \\let scale = (n: number) => n * 2;
+        \\function halve() { scale = (n: number) => n * 0.5; }
+        \\function inside() { let cb = (n: number) => n * 5; const a = cb(1.5); cb = (n: number) => n + 0.25; return a + "," + cb(1); }
+        \\console.log(scale(1), inside());
+        \\halve();
+        \\console.log(scale(1), scale(4));
+    , "2 7.5,1.25\n0.5 2\n");
+}
+
 test "AOT native HTTP server answers from handlers by name and after they returned" {
     if (!can_run_compiled_programs) return error.SkipZigTest;
     const io = std.testing.io;

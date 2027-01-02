@@ -1305,7 +1305,7 @@ pub const StaticTypes = struct {
                 if (std.mem.eql(u8, name, "Array")) return self.arrayCall(scope, args);
                 return conversions.get(name) orelse .unknown;
             }
-            const callee = try self.typeOf(scope, call.callee);
+            const callee = (try self.typeOf(scope, call.callee)).present();
             return if (callee == .function) callee.function.* else .unknown;
         }
 
