@@ -4423,7 +4423,10 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
             var rand_bytes: [8]u8 = undefined;
             g_io.random(&rand_bytes);
             const suffix = std.fmt.bytesToHex(rand_bytes, .lower);
-            const tmp_asm = try std.fmt.allocPrint(allocator, "{s}.{s}.tmp.s", .{ out_path, suffix });
+            // `zig cc` has no `--`, so a name that starts with `-` is kept apart
+            // from the options by its folder.
+            const folder = if (std.fs.path.isAbsolute(out_path)) "" else "./";
+            const tmp_asm = try std.fmt.allocPrint(allocator, "{s}{s}.{s}.tmp.s", .{ folder, out_path, suffix });
             defer allocator.free(tmp_asm);
             defer Io.Dir.cwd().deleteFile(g_io, tmp_asm) catch {};
             {
@@ -4436,7 +4439,7 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
                 .aarch64 => "aarch64-freestanding",
             };
             const asm_res = try std.process.run(allocator, g_io, .{
-                .argv = &.{ "zig", "cc", "-c", "-x", "assembler", "-target", zig_target, "-o", out_path, "--", tmp_asm },
+                .argv = &.{ "zig", "cc", "-c", "-x", "assembler", "-target", zig_target, "-o", out_path, tmp_asm },
             });
             defer allocator.free(asm_res.stdout);
             defer allocator.free(asm_res.stderr);

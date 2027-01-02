@@ -5747,6 +5747,9 @@ pub const sys = struct {
     pub const sigemptyset = @import("sys/sys.zig").sigemptyset;
     pub const sigaddset = @import("sys/sys.zig").sigaddset;
     pub const lseek = @import("sys/sys.zig").lseek;
+    pub const fcntl = @import("sys/sys.zig").fcntl;
+    pub const linkat = @import("sys/sys.zig").linkat;
+    pub const send = @import("sys/sys.zig").send;
     pub const WindowsSymlinkOptions = @import("sys/sys.zig").WindowsSymlinkOptions;
     pub const existsAt = @import("sys/sys.zig").existsAt;
     // Linux only; callers check `Environment.isLinux` first.
@@ -5756,6 +5759,7 @@ pub const sys = struct {
     pub const fstatx = @import("sys/sys.zig").fstatx;
     pub const lstatx = @import("sys/sys.zig").lstatx;
     pub const linkatTmpfile = @import("sys/sys.zig").linkatTmpfile;
+    pub const pidfd_open = @import("sys/sys.zig").pidfd_open;
     pub const canUseMemfd = @import("sys/sys.zig").canUseMemfd;
     pub const memfd_create = @import("sys/sys.zig").memfd_create;
     pub const preallocate_length = @import("sys/sys.zig").preallocate_length;
