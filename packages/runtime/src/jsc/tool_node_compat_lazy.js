@@ -14067,10 +14067,17 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
       }
     }
     globalThis.Blob = HomeBlob;
-  } else if (globalThis.Blob.prototype && typeof globalThis.Blob.prototype.stream !== 'function') {
+  } else if (globalThis.Blob.prototype && !globalThis.Blob.prototype.__homeFastStreamWrapped) {
+    const _origBlobStream = typeof globalThis.Blob.prototype.stream === 'function' ? globalThis.Blob.prototype.stream : null;
+    Object.defineProperty(globalThis.Blob.prototype, '__homeFastStreamWrapped', { value: true, configurable: true });
     globalThis.Blob.prototype.stream = function stream() {
       const self = this;
       if (self._bytes instanceof Uint8Array) return makeByteStream(self._bytes, self.type);
+      if (typeof globalThis.__home_tool_blob_bytes === 'function') {
+        const raw = globalThis.__home_tool_blob_bytes(self);
+        if (raw instanceof Uint8Array) return makeByteStream(raw, self.type);
+      }
+      if (_origBlobStream) return _origBlobStream.call(self);
       return new globalThis.ReadableStream({
         async start(controller) {
           try {
@@ -15785,9 +15792,14 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
   class HomeHeaders {
     constructor(init) {
       this._map = new Map();
+      this._caseMap = new Map();
       this._cookies = [];
       if (!init) return;
-      if (init instanceof HomeHeaders || (typeof init.forEach === 'function' && typeof init.get === 'function')) {
+      if (init instanceof HomeHeaders) {
+        init._wirePairs().forEach(([k, v]) => this.append(k, v));
+      } else if (typeof init._wirePairs === 'function') {
+        init._wirePairs().forEach(([k, v]) => this.append(k, v));
+      } else if (typeof init.forEach === 'function' && typeof init.get === 'function') {
         init.forEach((v, k) => this.append(k, v));
       } else if (Array.isArray(init)) {
         for (let i = 0; i < init.length; i++) {
@@ -15799,17 +15811,21 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
       }
     }
     append(name, value) {
-      const k = String(name).toLowerCase();
+      const rawName = String(name);
+      const k = rawName.toLowerCase();
       const v = String(value);
       if (k === 'set-cookie') { this._cookies.push(v); return; }
+      if (!this._caseMap.has(k)) this._caseMap.set(k, rawName);
       const ex = this._map.get(k);
       const sep = k === 'cookie' ? '; ' : ', ';
       this._map.set(k, ex === undefined ? v : ex + sep + v);
     }
     set(name, value) {
-      const k = String(name).toLowerCase();
+      const rawName = String(name);
+      const k = rawName.toLowerCase();
       const v = String(value);
       if (k === 'set-cookie') { this._cookies = [v]; return; }
+      this._caseMap.set(k, rawName);
       this._map.set(k, v);
     }
     get(name) {
@@ -15826,6 +15842,13 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
       const k = String(name).toLowerCase();
       if (k === 'set-cookie') { this._cookies = []; return; }
       this._map.delete(k);
+      this._caseMap.delete(k);
+    }
+    _wirePairs() {
+      const out = [];
+      this._map.forEach((v, k) => out.push([this._caseMap.get(k) || k, v]));
+      for (let i = 0; i < this._cookies.length; i++) out.push(['Set-Cookie', this._cookies[i]]);
+      return out;
     }
     getSetCookie() { return this._cookies.slice(); }
     getAll(name) {
@@ -15869,6 +15892,36 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
     const origHas = OrigHeaders.prototype.has;
     const origDelete = OrigHeaders.prototype.delete;
     const origForEach = OrigHeaders.prototype.forEach;
+    const headerWireCase = new WeakMap();
+    const recordWireCase = (inst, name, overwrite) => {
+      if (!inst || typeof inst !== 'object') return;
+      const raw = String(name);
+      const lk = raw.toLowerCase();
+      let cm = headerWireCase.get(inst);
+      if (!cm) { cm = new Map(); headerWireCase.set(inst, cm); }
+      if (overwrite || !cm.has(lk)) cm.set(lk, raw);
+    };
+    const recordWireCaseFromInit = (inst, init) => {
+      if (!init || typeof init !== 'object') return;
+      const srcMap = headerWireCase.get(init);
+      if (srcMap) {
+        let cm = headerWireCase.get(inst);
+        if (!cm) { cm = new Map(); headerWireCase.set(inst, cm); }
+        srcMap.forEach((origName, lk) => cm.set(lk, origName));
+        return;
+      }
+      if (Array.isArray(init)) {
+        for (let i = 0; i < init.length; i++) {
+          if (Array.isArray(init[i]) && init[i].length >= 2) recordWireCase(inst, init[i][0], false);
+        }
+      } else if (typeof init._wirePairs === 'function') {
+        const ps = init._wirePairs();
+        for (let i = 0; i < ps.length; i++) recordWireCase(inst, ps[i][0], false);
+      } else if (typeof init[Symbol.iterator] !== 'function') {
+        const keys = Object.keys(init);
+        for (let i = 0; i < keys.length; i++) recordWireCase(inst, keys[i], false);
+      }
+    };
     const isValidHeaderToken = (s) => /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(s);
     const reformatHeaderErr = (err, name, value) => {
       const m = err && typeof err.message === 'string' ? err.message : '';
@@ -15893,18 +15946,23 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
       if (String(name).toLowerCase() === 'cookie' && this.has('cookie')) {
         try {
           origSet.call(this, 'cookie', origGet.call(this, 'cookie') + '; ' + String(value));
+          recordWireCase(this, name, false);
         } catch (e) { reformatHeaderErr(e, name, value); }
         return;
       }
       try {
-        return origAppend.call(this, name, value);
+        const res = origAppend.call(this, name, value);
+        recordWireCase(this, name, false);
+        return res;
       } catch (e) { reformatHeaderErr(e, name, value); }
     };
     OrigHeaders.prototype.set = function set(name, value) {
       checkHdrRecv(this);
       if (arguments.length < 2) throw new TypeError("Failed to execute 'set' on 'Headers': 2 arguments required");
       try {
-        return origSet.call(this, name, value);
+        const res = origSet.call(this, name, value);
+        recordWireCase(this, name, true);
+        return res;
       } catch (e) { reformatHeaderErr(e, name, value); }
     };
     OrigHeaders.prototype.get = function get(name) {
@@ -15920,8 +15978,24 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
     OrigHeaders.prototype.delete = function _delete(name) {
       checkHdrRecv(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'delete' on 'Headers': 1 argument required");
+      const cm = headerWireCase.get(this);
+      if (cm) cm.delete(String(name).toLowerCase());
       return origDelete.call(this, name);
     };
+    Object.defineProperty(OrigHeaders.prototype, '_wirePairs', {
+      value: function _wirePairs() {
+        const cm = headerWireCase.get(this);
+        const out = [];
+        origForEach.call(this, (v, k) => {
+          const lk = String(k).toLowerCase();
+          out.push([(cm && cm.get(lk)) || k, v]);
+        });
+        return out;
+      },
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
     const origEntriesFn = OrigHeaders.prototype.entries;
     const snapshotEntries = (self) => {
       if (typeof self._allEntries === 'function') return self._allEntries();
@@ -16022,6 +16096,7 @@ globalThis.__home_tool_init_app_headers = function(_savedOrigHeaders) {
       let inst;
       try {
         inst = init === undefined ? new OrigHeaders() : new OrigHeaders(init);
+        if (init !== undefined) recordWireCaseFromInit(inst, init);
       } catch (e) {
         if (init && typeof init === 'object' && !(init instanceof OrigHeaders)) {
           inst = new OrigHeaders();

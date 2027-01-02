@@ -1233,11 +1233,13 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
                         continue;
                     }
                     if (std.ascii.eqlIgnoreCase(k, "content-type")) {
-                        std_headers.content_type = .{ .override = v };
+                        std_headers.content_type = .omit;
+                        try extra_headers.append(arena, .{ .name = k, .value = v });
                         continue;
                     }
                     if (std.ascii.eqlIgnoreCase(k, "authorization")) {
-                        std_headers.authorization = .{ .override = v };
+                        std_headers.authorization = .omit;
+                        try extra_headers.append(arena, .{ .name = k, .value = v });
                         continue;
                     }
                     try extra_headers.append(arena, .{ .name = k, .value = v });
@@ -1403,6 +1405,26 @@ fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u
             '\r' => try out.appendSlice(allocator, "\\r"),
             '\t' => try out.appendSlice(allocator, "\\t"),
             0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => {
+                var esc: [6]u8 = undefined;
+                const slice = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{ch}) catch unreachable;
+                try out.appendSlice(allocator, slice);
+            },
+            else => try out.append(allocator, ch),
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+fn appendJsonLatin1String(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
+    try out.append(allocator, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f, 0x80...0xff => {
                 var esc: [6]u8 = undefined;
                 const slice = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{ch}) catch unreachable;
                 try out.appendSlice(allocator, slice);
@@ -2058,9 +2080,9 @@ pub const Host = struct {
             if (!first) try hdr_json.append(self.allocator, ',');
             first = false;
             try hdr_json.append(self.allocator, '[');
-            try appendJsonString(self.allocator, &hdr_json, name);
+            try appendJsonLatin1String(self.allocator, &hdr_json, name);
             try hdr_json.append(self.allocator, ',');
-            try appendJsonString(self.allocator, &hdr_json, val);
+            try appendJsonLatin1String(self.allocator, &hdr_json, val);
             try hdr_json.append(self.allocator, ']');
         }
         try hdr_json.append(self.allocator, ']');

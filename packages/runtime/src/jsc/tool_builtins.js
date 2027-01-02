@@ -109,6 +109,7 @@
   delete globalThis.__home_tool_bun_hash;
   const nativeBlobBytes = globalThis.__home_tool_blob_bytes;
   delete globalThis.__home_tool_blob_bytes;
+  if (typeof nativeBlobBytes === 'function') globalThis.__home_native_blob_bytes = nativeBlobBytes;
   // A Blob's bytes for a call that cannot wait for them, null for anything else.
   function blobBytes(value) {
     if (value === null || typeof value !== 'object') return null;

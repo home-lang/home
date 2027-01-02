@@ -627,6 +627,7 @@
 
   function headersToPairs(h) {
     if (!h) return [];
+    if (typeof h._wirePairs === 'function') return h._wirePairs();
     if (typeof h._pairs === 'function') return h._pairs();
     const out = [];
     if (typeof h.forEach === 'function') h.forEach((v, k) => out.push([k, v]));
@@ -768,6 +769,19 @@
     return [makeBranch(0), makeBranch(1)];
   }
 
+  if (typeof globalThis.Blob === 'function' && globalThis.Blob.prototype && !globalThis.Blob.prototype.__homeFastStreamWrapped) {
+    const _origNativeBlobStream = typeof globalThis.Blob.prototype.stream === 'function' ? globalThis.Blob.prototype.stream : null;
+    Object.defineProperty(globalThis.Blob.prototype, '__homeFastStreamWrapped', { value: true, configurable: true });
+    globalThis.Blob.prototype.stream = function stream() {
+      if (this && this._bytes instanceof Uint8Array) return makeByteStream(this._bytes, this.type);
+      if (typeof globalThis.__home_native_blob_bytes === 'function') {
+        const raw = globalThis.__home_native_blob_bytes(this);
+        if (raw instanceof Uint8Array) return makeByteStream(raw, this.type);
+      }
+      if (_origNativeBlobStream) return _origNativeBlobStream.call(this);
+      return makeByteStream(new Uint8Array(0), this && this.type);
+    };
+  }
   function makeByteStream(bytes, blobType) {
     let consumed = false;
     const data = bytes && bytes.byteLength > 0 ? bytes : null;

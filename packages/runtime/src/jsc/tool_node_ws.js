@@ -29,8 +29,42 @@ globalThis.__home_tool_init_ws = function(deps) {
     function syntaxError(message) { return new DOMException(message, 'SyntaxError'); }
 
     function socketAddress(input) {
+      const raw = String(input);
+      if (/^wss?\+unix:\/\//i.test(raw)) {
+        const secure = raw.slice(0, 3).toLowerCase() === 'wss';
+        const rest = raw.slice(secure ? 11 : 10);
+        if (!rest || rest.startsWith('#') || rest.startsWith(':')) {
+          throw new SyntaxError(`Invalid unix socket url for WebSocket ${raw}`);
+        }
+        if (rest.includes('#')) {
+          throw syntaxError(`URL has fragment component ${raw}`);
+        }
+        let unixPath = rest;
+        let httpTarget = '/';
+        const colonSlash = rest.indexOf(':/');
+        if (colonSlash > 0) {
+          unixPath = rest.slice(0, colonSlash);
+          httpTarget = rest.slice(colonSlash + 1);
+        }
+        if (!unixPath) throw new SyntaxError(`Invalid unix socket url for WebSocket ${raw}`);
+        const qIdx = httpTarget.indexOf('?');
+        const pathname = qIdx === -1 ? httpTarget : httpTarget.slice(0, qIdx);
+        const search = qIdx === -1 ? '' : httpTarget.slice(qIdx);
+        return {
+          protocol: secure ? 'wss:' : 'ws:',
+          href: raw,
+          host: 'localhost',
+          hostname: 'localhost',
+          port: '',
+          pathname: pathname || '/',
+          search,
+          username: '',
+          password: '',
+          unixPath,
+        };
+      }
       let u;
-      try { u = new URL(String(input)); } catch { throw syntaxError(`Invalid url for WebSocket ${input}`); }
+      try { u = new URL(raw); } catch { throw syntaxError(`Invalid url for WebSocket ${input}`); }
       if (u.protocol === 'http:') u.protocol = 'ws:';
       else if (u.protocol === 'https:') u.protocol = 'wss:';
       if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw syntaxError(`Wrong url scheme for WebSocket ${u.href}`);
@@ -101,9 +135,14 @@ globalThis.__home_tool_init_ws = function(deps) {
         const key = crypto.randomBytes(16).toString('base64');
         const tls = builtins.tls || builtins['node:tls'];
         if (secure && !(tls && typeof tls.connect === 'function')) throw new Error('This build of Home cannot open a wss: connection');
-        const sock = secure
-          ? tls.connect({ ...(net.isIP(host) ? {} : { servername: host }), ...(settings.tls && typeof settings.tls === 'object' ? settings.tls : {}), host, port })
-          : net.connect(port, host);
+        const unixPath = u.unixPath || (settings && typeof settings.unix === 'string' && settings.unix.length > 0 ? settings.unix : null);
+        const sock = unixPath
+          ? (secure
+            ? tls.connect({ path: unixPath, ...(settings.tls && typeof settings.tls === 'object' ? settings.tls : {}) })
+            : net.connect(unixPath))
+          : (secure
+            ? tls.connect({ ...(net.isIP(host) ? {} : { servername: host }), ...(settings.tls && typeof settings.tls === 'object' ? settings.tls : {}), host, port })
+            : net.connect(port, host));
 
         // Each event is a task of its own, as in a browser, so a listener added
         // after `await`ing one event is there for the next. The first of a run
