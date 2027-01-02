@@ -2302,11 +2302,24 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   bunApi.ArrayBufferSink = ArrayBufferSink;
 
   // ---- Bun.peek ----
+  const isNativePromise = (v) => {
+    if (!v || typeof v !== 'object') return false;
+    const bMap = globalThis.__home_tool_builtins;
+    const ut = bMap && (bMap['util/types'] || bMap['node:util/types']);
+    if (ut && typeof ut.isPromise === 'function') return ut.isPromise(v);
+    return v instanceof Promise;
+  };
   function peek(val) {
+    if (!isNativePromise(val)) return val;
+    const st = globalThis.__home_promise_states && globalThis.__home_promise_states.get(val);
+    if (st) return st.value;
     return val;
   }
   peek.status = function status(val) {
-    return (val && typeof val.then === 'function') ? 'pending' : 'fulfilled';
+    if (!isNativePromise(val)) return 'fulfilled';
+    const st = globalThis.__home_promise_states && globalThis.__home_promise_states.get(val);
+    if (st) return st.status;
+    return 'pending';
   };
   bunApi.peek = peek;
 
@@ -3352,16 +3365,14 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       opts = Object.assign({}, input, opts);
       if (typeof opts.url === 'string') urlStr = opts.url;
       else if (opts.url instanceof URL) urlStr = opts.url.href;
-    } else if (input === undefined) {
-      const hasExplicitOpts = Object.keys(opts).length > 0;
+    } else if (input === undefined || input === null) {
       if (typeof opts.url === 'string') urlStr = opts.url;
       else if (opts.url instanceof URL) urlStr = opts.url.href;
-      else if (!hasExplicitOpts) {
-        urlStr = env.DATABASE_URL || env.DATABASEURL || env.POSTGRES_URL || env.PGURL || env.PG_URL || env.MYSQL_URL || env.MYSQLURL || env.MARIADB_URL || env.SQLITE_URL || ':memory:';
-      }
     }
 
     let adapter = opts.adapter || null;
+    if (adapter === 'postgresql') adapter = 'postgres';
+    if (adapter === 'mysql2' || adapter === 'mariadb') adapter = 'mysql';
     let filename = opts.filename || null;
     let hostname = opts.hostname || opts.host || null;
     let port = opts.port !== undefined && opts.port !== null ? Number(opts.port) : null;
@@ -3369,6 +3380,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     let username = opts.username || opts.user || null;
     let password = opts.password !== undefined ? opts.password : (opts.pass !== undefined ? opts.pass : null);
     let tls = opts.tls !== undefined ? opts.tls : (opts.ssl !== undefined ? opts.ssl : false);
+    let sslMode = tls ? 2 : 0;
     let path = opts.path || null;
     let readonly = opts.readonly !== undefined ? Boolean(opts.readonly) : undefined;
     let create = opts.create !== undefined ? Boolean(opts.create) : undefined;
@@ -3396,95 +3408,183 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       return base;
     };
 
+    let forcedAdapterFromEnv = null;
+    let forcedTlsFromEnv = false;
+    if (urlStr === null && !filename) {
+      const pickEnvUrl = (pairs) => {
+        for (let i = 0; i < pairs.length; i++) {
+          const [key, envAdapter, isTls] = pairs[i];
+          const val = env[key];
+          if (typeof val === 'string' && val.length > 0) {
+            urlStr = val;
+            if (envAdapter) forcedAdapterFromEnv = envAdapter;
+            if (isTls) forcedTlsFromEnv = true;
+            return true;
+          }
+        }
+        return false;
+      };
+      if (adapter === 'mysql') {
+        pickEnvUrl([
+          ['TLS_MYSQL_DATABASE_URL', 'mysql', true],
+          ['TLS_MARIADB_DATABASE_URL', 'mysql', true],
+          ['MYSQL_URL', 'mysql', false],
+          ['MYSQLURL', 'mysql', false],
+          ['MARIADB_URL', 'mysql', false],
+          ['MARIADBURL', 'mysql', false],
+        ]);
+      } else if (adapter === 'postgres') {
+        pickEnvUrl([
+          ['TLS_POSTGRES_DATABASE_URL', 'postgres', true],
+          ['POSTGRES_URL', 'postgres', false],
+          ['PGURL', 'postgres', false],
+          ['PG_URL', 'postgres', false],
+          ['TLS_DATABASE_URL', null, true],
+          ['DATABASE_URL', null, false],
+          ['DATABASEURL', null, false],
+        ]);
+      } else if (!adapter && !hostname && !port && !database && !username && password === null && !path && readonly === undefined && create === undefined) {
+        pickEnvUrl([
+          ['TLS_POSTGRES_DATABASE_URL', 'postgres', true],
+          ['POSTGRES_URL', 'postgres', false],
+          ['PGURL', 'postgres', false],
+          ['PG_URL', 'postgres', false],
+          ['TLS_MYSQL_DATABASE_URL', 'mysql', true],
+          ['TLS_MARIADB_DATABASE_URL', 'mysql', true],
+          ['MYSQL_URL', 'mysql', false],
+          ['MYSQLURL', 'mysql', false],
+          ['MARIADB_URL', 'mysql', false],
+          ['MARIADBURL', 'mysql', false],
+          ['TLS_DATABASE_URL', null, true],
+          ['DATABASE_URL', null, false],
+          ['DATABASEURL', null, false],
+          ['SQLITE_URL', 'sqlite', false],
+          ['SQLITEURL', 'sqlite', false],
+        ]);
+      }
+    }
+
+    if (forcedTlsFromEnv) {
+      if (!tls) tls = true;
+      sslMode = 2;
+    }
+    if (forcedAdapterFromEnv && !adapter) {
+      adapter = forcedAdapterFromEnv;
+    }
+
+    const parseNetworkUrl = (rawUrl, effectiveAdapter) => {
+      const hasProto = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawUrl);
+      const parseStr = hasProto ? rawUrl : `${effectiveAdapter === 'mysql' ? 'mysql' : 'postgres'}://${rawUrl}`;
+      const u = new URL(parseStr);
+      const proto = u.protocol.replace(/:$/, '').toLowerCase();
+      if (!adapter) {
+        if (proto.startsWith('mysql') || proto === 'mariadb') adapter = 'mysql';
+        else adapter = 'postgres';
+      }
+      if (!hostname && u.hostname) hostname = u.hostname;
+      if (port === null && u.port) port = Number(u.port);
+      if (!database && u.pathname && u.pathname !== '/') {
+        database = decodeURIComponent(u.pathname.replace(/^\//, ''));
+      }
+      if (!username && u.username) username = decodeURIComponent(u.username);
+      if (password === null && u.password) password = decodeURIComponent(u.password);
+      const sslParam = u.searchParams.get('sslmode') || u.searchParams.get('ssl');
+      if (sslParam) {
+        if (sslParam === 'disable' || sslParam === 'false' || sslParam === '0') {
+          tls = false;
+          sslMode = 0;
+        } else if (sslParam === 'prefer') {
+          tls = { rejectUnauthorized: false };
+          sslMode = 1;
+        } else if (sslParam === 'require' || sslParam === 'true' || sslParam === '1') {
+          tls = { rejectUnauthorized: false };
+          sslMode = 2;
+        } else if (sslParam === 'verify-ca') {
+          tls = { rejectUnauthorized: true };
+          sslMode = 3;
+        } else if (sslParam === 'verify-full') {
+          tls = { rejectUnauthorized: true };
+          sslMode = 4;
+        }
+      }
+      const sock = u.searchParams.get('host') || u.searchParams.get('socketPath');
+      if (!path && sock && sock.startsWith('/')) path = sock;
+    };
+
+    const parseSqliteUrl = (rawUrl) => {
+      if (/^sqlite(?:\+[^:]*)?:\/\//i.test(rawUrl)) {
+        const rest = applySqliteQuery(rawUrl.replace(/^sqlite(?:\+[^:]*)?:\/\//i, ''));
+        filename = filename || (rest === '' || rest === ':memory:' ? ':memory:' : rest);
+      } else if (/^sqlite:/i.test(rawUrl)) {
+        const rest = applySqliteQuery(rawUrl.slice(7));
+        filename = filename || (rest === '' || rest === ':memory:' ? ':memory:' : rest);
+      } else if (/^file:\/\//i.test(rawUrl)) {
+        const baseUrl = applySqliteQuery(rawUrl);
+        let rest;
+        try {
+          if (bunApi && typeof bunApi.fileURLToPath === 'function') {
+            rest = bunApi.fileURLToPath(baseUrl);
+          } else if (urlApi && typeof urlApi.fileURLToPath === 'function') {
+            rest = urlApi.fileURLToPath(baseUrl);
+          } else {
+            rest = baseUrl.slice(7);
+          }
+        } catch {
+          rest = baseUrl.slice(7);
+        }
+        filename = filename || (rest === '' ? ':memory:' : rest);
+      } else if (/^file:/i.test(rawUrl)) {
+        const rest = applySqliteQuery(rawUrl.slice(5));
+        filename = filename || (rest === '' ? ':memory:' : rest);
+      } else {
+        const rest = applySqliteQuery(rawUrl);
+        filename = filename || (rest === '' ? ':memory:' : rest);
+      }
+    };
+
     if (urlStr !== null) {
       if (adapter === 'sqlite') {
-        if (/^sqlite(?:\+[^:]*)?:\/\//i.test(urlStr)) {
-          const rest = applySqliteQuery(urlStr.replace(/^sqlite(?:\+[^:]*)?:\/\//i, ''));
-          filename = filename || (rest === '' || rest === ':memory:' ? ':memory:' : rest);
-        } else if (/^sqlite:/i.test(urlStr)) {
-          const rest = applySqliteQuery(urlStr.slice(7));
-          filename = filename || (rest === '' || rest === ':memory:' ? ':memory:' : rest);
-        } else if (/^file:\/\//i.test(urlStr)) {
-          let rest = applySqliteQuery(urlStr);
-          try {
-            rest = urlApi && typeof urlApi.fileURLToPath === 'function' ? urlApi.fileURLToPath(rest) : rest.slice(7);
-          } catch {
-            rest = rest.slice(7);
-          }
-          filename = filename || (rest === '' ? ':memory:' : rest);
-        } else if (/^file:/i.test(urlStr)) {
-          const rest = applySqliteQuery(urlStr.slice(5));
-          filename = filename || (rest === '' ? ':memory:' : rest);
-        } else if (!/^(postgres|postgresql|mysql|mysql2|mariadb):\/\//i.test(urlStr)) {
-          const rest = applySqliteQuery(urlStr);
-          filename = filename || (rest === '' ? ':memory:' : rest);
+        if (!/^(postgres|postgresql|mysql|mysql2|mariadb):\/\//i.test(urlStr)) {
+          parseSqliteUrl(urlStr);
         }
-      } else if (urlStr === ':memory:' || urlStr.endsWith('.sqlite') || urlStr.endsWith('.sqlite3') || urlStr.endsWith('.db')) {
+      } else if (/^unix:\/\//i.test(urlStr)) {
+        const qIdx = urlStr.indexOf('?');
+        const sockPath = (qIdx === -1 ? urlStr : urlStr.slice(0, qIdx)).slice(7);
+        path = path || sockPath;
+        if (!adapter) adapter = 'postgres';
+      } else if (/^sqlite(?:\+[^:]*)?:/i.test(urlStr) || /^file:/i.test(urlStr)) {
         adapter = adapter || 'sqlite';
-        filename = filename || urlStr;
-      } else if (/^sqlite(?:\+[^:]*)?:\/\//i.test(urlStr)) {
-        adapter = adapter || 'sqlite';
-        const rest = applySqliteQuery(urlStr.replace(/^sqlite(?:\+[^:]*)?:\/\//i, ''));
-        filename = filename || (rest === '' || rest === ':memory:' ? ':memory:' : rest);
-      } else if (/^sqlite:/i.test(urlStr)) {
-        adapter = adapter || 'sqlite';
-        const rest = applySqliteQuery(urlStr.slice(7));
-        filename = filename || (rest === '' || rest === ':memory:' ? ':memory:' : rest);
-      } else if (/^file:\/\//i.test(urlStr)) {
-        adapter = adapter || 'sqlite';
-        let rest = applySqliteQuery(urlStr);
-        try {
-          rest = urlApi && typeof urlApi.fileURLToPath === 'function' ? urlApi.fileURLToPath(rest) : rest.slice(7);
-        } catch {
-          rest = rest.slice(7);
-        }
-        filename = filename || (rest === '' ? ':memory:' : rest);
-      } else if (/^file:/i.test(urlStr)) {
-        adapter = adapter || 'sqlite';
-        const rest = applySqliteQuery(urlStr.slice(5));
-        filename = filename || (rest === '' ? ':memory:' : rest);
+        parseSqliteUrl(urlStr);
       } else if (/^(postgres|postgresql|mysql|mysql2|mariadb):\/\//i.test(urlStr)) {
-        const u = new URL(urlStr);
-        const proto = u.protocol.replace(/:$/, '').toLowerCase();
-        adapter = adapter || (proto.startsWith('postgres') ? 'postgres' : 'mysql');
-        hostname = hostname || u.hostname || 'localhost';
-        port = port || (u.port ? Number(u.port) : (adapter === 'postgres' ? 5432 : 3306));
-        database = database || (u.pathname ? decodeURIComponent(u.pathname.replace(/^\//, '')) : '');
-        username = username || (u.username ? decodeURIComponent(u.username) : '');
-        password = password !== null ? password : (u.password ? decodeURIComponent(u.password) : null);
-        const sslMode = u.searchParams.get('sslmode') || u.searchParams.get('ssl');
-        if (sslMode) {
-          if (sslMode === 'disable' || sslMode === 'false' || sslMode === '0') tls = false;
-          else if (sslMode === 'require' || sslMode === 'true' || sslMode === '1' || sslMode === 'verify-full' || sslMode === 'verify-ca' || sslMode === 'prefer') {
-            tls = { rejectUnauthorized: sslMode === 'verify-full' || sslMode === 'verify-ca' };
-          }
-        }
-        const sock = u.searchParams.get('host') || u.searchParams.get('socketPath');
-        if (sock && sock.startsWith('/')) path = sock;
-      } else {
+        parseNetworkUrl(urlStr, adapter || 'postgres');
+      } else if (urlStr === ':memory:' || (!adapter && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(urlStr) && (urlStr === '' || urlStr.endsWith('.sqlite') || urlStr.endsWith('.sqlite3') || urlStr.endsWith('.db')) && !urlStr.includes('@'))) {
         adapter = adapter || 'sqlite';
-        filename = filename || (urlStr === '' ? ':memory:' : urlStr);
+        parseSqliteUrl(urlStr);
+      } else {
+        // URL without protocol (e.g. "user:pass@host/db" or "host:3306/db") defaults to postgres unless adapter set
+        adapter = adapter || 'postgres';
+        parseNetworkUrl(urlStr, adapter);
       }
     }
 
     if (!adapter) {
       if (filename || readonly !== undefined || create !== undefined) adapter = 'sqlite';
-      else if (hostname || port || database || username || password !== null || env.PGHOST || env.PGDATABASE) adapter = 'postgres';
+      else if (hostname || port || database || username || password !== null || path || env.PGHOST || env.PGDATABASE) adapter = 'postgres';
       else if (env.MYSQL_HOST || env.MYSQL_DATABASE) adapter = 'mysql';
-      else { adapter = 'sqlite'; filename = ':memory:'; }
+      else { adapter = 'postgres'; }
     }
     if (adapter === 'postgres') {
       hostname = hostname || env.PGHOST || 'localhost';
       port = port || Number(env.PGPORT || 5432);
-      database = database || env.PGDATABASE || env.USER || 'postgres';
       username = username || env.PGUSER || env.USER || 'postgres';
+      database = database || env.PGDATABASE || username || 'postgres';
       if (password === null && env.PGPASSWORD !== undefined) password = env.PGPASSWORD;
     } else if (adapter === 'mysql' || adapter === 'mariadb') {
       adapter = 'mysql';
       hostname = hostname || env.MYSQL_HOST || 'localhost';
       port = port || Number(env.MYSQL_PORT || 3306);
-      database = database || env.MYSQL_DATABASE || '';
-      username = username || env.MYSQL_USER || 'root';
+      username = username || env.MYSQL_USER || env.MYSQL_USERNAME || env.USER || 'root';
+      database = database || env.MYSQL_DATABASE || 'mysql';
       if (password === null && env.MYSQL_PASSWORD !== undefined) password = env.MYSQL_PASSWORD;
     } else {
       adapter = 'sqlite';
@@ -3499,9 +3599,16 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       username,
       password,
       tls,
+      sslMode,
       path,
-      readonly: readonly !== undefined ? readonly : false,
-      create: create !== undefined ? create : true,
+      readonly,
+      create,
+      url: urlStr,
+      max: opts.max !== undefined ? opts.max : 20,
+      idleTimeout: opts.idleTimeout !== undefined ? opts.idleTimeout : 0,
+      maxLifetime: opts.maxLifetime !== undefined ? opts.maxLifetime : 0,
+      connectionTimeout: opts.connectionTimeout !== undefined ? opts.connectionTimeout : 30,
+      bigint: Boolean(opts.bigint),
     };
   }
 
@@ -3564,10 +3671,10 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         if (!sqliteApi || typeof sqliteApi.Database !== 'function') {
           throw new SQLiteError('Native bun:sqlite Database engine is unavailable');
         }
-        db = new sqliteApi.Database(normalized.filename, {
-          readonly: normalized.readonly,
-          create: normalized.create,
-        });
+        const dbOpts = {};
+        if (normalized.readonly !== undefined) dbOpts.readonly = Boolean(normalized.readonly);
+        if (normalized.create !== undefined) dbOpts.create = Boolean(normalized.create);
+        db = new sqliteApi.Database(normalized.filename, dbOpts);
       }
       return db;
     };

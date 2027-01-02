@@ -136,9 +136,7 @@
     }
     toJSON() {
       receiver(this);
-      // Only actual supported measurements are serialized. Node timing and
-      // event-loop telemetry are absent, rather than populated with zeros.
-      return { timeOrigin };
+      return { timeOrigin, timing: {} };
     }
   }
   Object.defineProperty(Performance.prototype, Symbol.toStringTag, { value: 'Performance', configurable: true });

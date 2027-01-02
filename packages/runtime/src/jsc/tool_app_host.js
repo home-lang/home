@@ -4,6 +4,40 @@
 // async subprocess pipes, zero-copy POSIX file I/O, and POSIX signal dispatch.
 (function () {
   'use strict';
+  if (!globalThis.__home_promise_states) {
+    const __homePromiseStates = new WeakMap();
+    globalThis.__home_promise_states = __homePromiseStates;
+    try {
+      const _origPromiseResolve = Promise.resolve;
+      const _origPromiseReject = Promise.reject;
+      const _isThenable = (v) => v !== null && (typeof v === 'object' || typeof v === 'function') && typeof v.then === 'function';
+      Object.defineProperty(Promise, 'resolve', {
+        value: function resolve(value) {
+          const p = _origPromiseResolve.call(this, value);
+          if (this === Promise && p && typeof p === 'object' && !_isThenable(value)) {
+            __homePromiseStates.set(p, { status: 'fulfilled', value });
+          }
+          return p;
+        },
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+      Object.defineProperty(Promise, 'reject', {
+        value: function reject(reason) {
+          const p = _origPromiseReject.call(this, reason);
+          if (this === Promise && p && typeof p === 'object') {
+            __homePromiseStates.set(p, { status: 'rejected', value: reason });
+          }
+          return p;
+        },
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    } catch {}
+  }
+
 
   const httpServe = globalThis.__home_app_http_serve;
   const httpServeRaw = globalThis.__home_app_http_serve_raw;

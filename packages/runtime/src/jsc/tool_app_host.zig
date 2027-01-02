@@ -977,6 +977,60 @@ fn fetchWorker(slot_idx: usize) void {
     };
 }
 
+const PreparedUnixAddr = struct {
+    addr: c.sockaddr.un,
+    dir_fd: c_int = -1,
+    fn deinit(self: *PreparedUnixAddr) void {
+        if (self.dir_fd >= 0) {
+            _ = c.close(self.dir_fd);
+            self.dir_fd = -1;
+        }
+    }
+};
+
+fn prepareUnixSockaddr(allocator: std.mem.Allocator, unix_path: []const u8, unlink_existing: bool) !PreparedUnixAddr {
+    var res = PreparedUnixAddr{
+        .addr = c.sockaddr.un{ .path = std.mem.zeroes(@FieldType(c.sockaddr.un, "path")) },
+    };
+    if (unix_path.len == 0) return error.UnixSocketPathTooLong;
+    if (unix_path.len < res.addr.path.len) {
+        @memcpy(res.addr.path[0..unix_path.len], unix_path);
+        res.addr.path[unix_path.len] = 0;
+        if (unlink_existing and unix_path[0] != 0) {
+            if (allocator.dupeSentinel(u8, unix_path, 0)) |up_z| {
+                _ = c.unlink(up_z.ptr);
+                allocator.free(up_z);
+            } else |_| {}
+        }
+        return res;
+    }
+    if (comptime builtin.os.tag == .linux) {
+        if (unix_path[0] != 0) {
+            const dir_name = std.fs.path.dirname(unix_path) orelse return error.UnixSocketPathTooLong;
+            const base_name = std.fs.path.basename(unix_path);
+            if (base_name.len == 0 or base_name.len >= 64) return error.UnixSocketPathTooLong;
+            const dir_z = try allocator.dupeSentinel(u8, dir_name, 0);
+            defer allocator.free(dir_z);
+            const o_flags: c.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true };
+            const dir_fd = c.open(dir_z.ptr, o_flags, @as(c.mode_t, 0));
+            if (dir_fd < 0) return error.UnixSocketPathTooLong;
+            errdefer _ = c.close(dir_fd);
+            if (unlink_existing) {
+                if (allocator.dupeSentinel(u8, base_name, 0)) |base_z| {
+                    _ = c.unlinkat(dir_fd, base_z.ptr, 0);
+                    allocator.free(base_z);
+                } else |_| {}
+            }
+            const fd_path = std.fmt.bufPrint(&res.addr.path, "/proc/self/fd/{d}/{s}", .{ dir_fd, base_name }) catch return error.UnixSocketPathTooLong;
+            if (fd_path.len >= res.addr.path.len) return error.UnixSocketPathTooLong;
+            res.addr.path[fd_path.len] = 0;
+            res.dir_fd = dir_fd;
+            return res;
+        }
+    }
+    return error.UnixSocketPathTooLong;
+}
+
 fn runUnixFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot, unix_path: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -986,12 +1040,10 @@ fn runUnixFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot, unix_path: []
     if (fd < 0) return error.SocketCreateFailed;
     defer _ = c.close(fd);
 
-    var addr = c.sockaddr.un{ .path = std.mem.zeroes(@FieldType(c.sockaddr.un, "path")) };
-    if (unix_path.len >= addr.path.len) return error.UnixSocketPathTooLong;
-    @memcpy(addr.path[0..unix_path.len], unix_path);
-    addr.path[unix_path.len] = 0;
+    var prep = try prepareUnixSockaddr(arena, unix_path, false);
+    defer prep.deinit();
 
-    if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) {
+    if (c.connect(fd, @ptrCast(&prep.addr), @sizeOf(c.sockaddr.un)) != 0) {
         return error.ConnectionRefused;
     }
     defer slot.clearConnection();
@@ -2547,26 +2599,18 @@ fn httpServeUnixNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
         return api.JSValueMakeNull(cx);
     };
 
-    var addr = c.sockaddr.un{ .path = std.mem.zeroes(@FieldType(c.sockaddr.un, "path")) };
-    if (unix_path.len == 0 or unix_path.len >= addr.path.len) {
+    var prep = prepareUnixSockaddr(host.allocator, unix_path, true) catch {
         host.allocator.free(unix_path);
         return api.JSValueMakeNull(cx);
-    }
-    @memcpy(addr.path[0..unix_path.len], unix_path);
-    addr.path[unix_path.len] = 0;
-
-    // Remove any stale socket file at this path before binding.
-    if (host.allocator.dupeSentinel(u8, unix_path, 0)) |up_z| {
-        _ = c.unlink(up_z.ptr);
-        host.allocator.free(up_z);
-    } else |_| {}
+    };
+    defer prep.deinit();
 
     const fd = socket(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (fd < 0) {
         host.allocator.free(unix_path);
         return api.JSValueMakeNull(cx);
     }
-    if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) {
+    if (c.bind(fd, @ptrCast(&prep.addr), @sizeOf(c.sockaddr.un)) != 0) {
         _ = c.close(fd);
         host.allocator.free(unix_path);
         return api.JSValueMakeNull(cx);

@@ -12195,8 +12195,12 @@ globalThis.__home_tool_init_app_fetch_serve = function(deps) {
     // Its contexts have to last until the server has them.
     const secure = hasTls ? builtins.tls[Symbol.for('home.tls.internals')].serveOptions(tlsList) : undefined;
     if (unixPath && !unixPath.startsWith('\0')) {
+      const isLinux = globalThis.process && globalThis.process.platform === 'linux';
       const maxSunPath = (globalThis.process && globalThis.process.platform === 'darwin') ? 103 : 107;
-      if (encodeUtf8(unixPath).byteLength > maxSunPath) {
+      const pathBytes = encodeUtf8(unixPath).byteLength;
+      const lastSlash = unixPath.lastIndexOf('/');
+      const baseBytes = lastSlash >= 0 ? encodeUtf8(unixPath.slice(lastSlash + 1)).byteLength : pathBytes;
+      if (pathBytes > maxSunPath && (!isLinux || baseBytes >= 64)) {
         const err = new Error(`Failed to start unix server on ${unixPath}: socket path is too long (ENAMETOOLONG)`);
         err.code = 'ENAMETOOLONG';
         throw err;
@@ -14578,12 +14582,37 @@ globalThis.__home_tool_init_app_req_resp = function(deps) {
       if (s.homeFilePath) return readFileZeroCopy(s.homeFilePath);
       return s.bodyBytes || new Uint8Array(0);
     }
-    async bytes() { return this._consumeBytes(); }
-    async arrayBuffer() {
-      const b = await this._consumeBytes();
-      return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+    bytes() {
+      let s;
+      try { s = getRespState(this); } catch (e) { return Promise.reject(e); }
+      if (!s.bodyStream && !s.bodyFormData && !s.bodyBlob && !s.bodyFileTemp && !s.homeFilePath) {
+        if (s.bodyUsed) return Promise.reject(new TypeError('Body already used'));
+        s.bodyUsed = true;
+        return Promise.resolve(s.bodyBytes || new Uint8Array(0));
+      }
+      return this._consumeBytes();
     }
-    async text() { return decodeUtf8StripBom(await this._consumeBytes()); }
+    arrayBuffer() {
+      let s;
+      try { s = getRespState(this); } catch (e) { return Promise.reject(e); }
+      if (!s.bodyStream && !s.bodyFormData && !s.bodyBlob && !s.bodyFileTemp && !s.homeFilePath) {
+        if (s.bodyUsed) return Promise.reject(new TypeError('Body already used'));
+        s.bodyUsed = true;
+        const b = s.bodyBytes || new Uint8Array(0);
+        return Promise.resolve(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
+      }
+      return this._consumeBytes().then((b) => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
+    }
+    text() {
+      let s;
+      try { s = getRespState(this); } catch (e) { return Promise.reject(e); }
+      if (!s.bodyStream && !s.bodyFormData && !s.bodyBlob && !s.bodyFileTemp && !s.homeFilePath) {
+        if (s.bodyUsed) return Promise.reject(new TypeError('Body already used'));
+        s.bodyUsed = true;
+        return Promise.resolve(decodeUtf8StripBom(s.bodyBytes || new Uint8Array(0)));
+      }
+      return this._consumeBytes().then((b) => decodeUtf8StripBom(b));
+    }
     async json() { return JSON.parse(await this.text()); }
     async blob() {
       const s = getRespState(this);
