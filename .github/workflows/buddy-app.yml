@@ -9,14 +9,14 @@ jobs:
   build:
     strategy:
       fail-fast: false
-      matrix: { machine: [macos-latest] }
+      matrix: { machine: [macos-15] }
     runs-on: ${{ matrix.machine }}
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v6
         with: { ref: ba5e82330f0d24174ad6aaa792a56df501cf1212 }
       - uses: actions/checkout@v6
-        with: { repository: zig-utils/zig-js, ref: d4cc41c78f7af6e89037d64c0305535108238489, path: deps/zig-js }
+        with: { repository: zig-utils/zig-js, ref: fbec74730db3f67b416a1ec480c07c87840979a3, path: deps/zig-js }
       - uses: actions/checkout@v6
         with: { repository: zig-utils/zig-tls, ref: v0.2.0, path: pantry/zig-tls }
       - uses: oven-sh/setup-bun@v2
