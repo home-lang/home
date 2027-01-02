@@ -38,6 +38,63 @@ permissions:
   contents: read
 
 jobs:
+  # Temporary, for the test branch only.
+  time-library-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: 'true'
+      - uses: actions/checkout@v6
+        with:
+          repository: zig-utils/zig-tls
+          ref: v0.2.0
+          path: pantry/zig-tls
+      - uses: actions/checkout@v6
+        with:
+          repository: pickier/pickier
+          ref: v0.4.6
+          path: pantry/pickier
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.0-dev.2163+89ff10d56'
+      - name: Build home-tsc
+        run: zig build home-tsc -Doptimize=safe
+      - name: Time the library checks
+        run: |
+          cat > "$RUNNER_TEMP/time.py" <<'EOF'
+          import json, os, re, subprocess, time
+          root = os.getcwd()
+          libs = root + '/_submodules/typescript-go/internal/bundled/libs'
+          failed = False
+          for name, roots, strict in (('es6', ['es6'], True), ('esnext-dom', ['esnext', 'dom'], False)):
+              out = os.path.join(os.environ['RUNNER_TEMP'], name)
+              os.makedirs(out)
+              files = []
+              def add(lib):
+                  if f'my.{lib}.d.ts' in files: return
+                  text = open(f'{libs}/lib.{lib}.d.ts', encoding='utf-8').read()
+                  for reference in re.findall(r'^/// <reference lib="([^"]+)"', text, re.M): add(reference)
+                  if f'my.{lib}.d.ts' in files: return
+                  with open(f'{out}/my.{lib}.d.ts', 'w', encoding='utf-8') as f:
+                      f.write(re.sub(r'^/// <reference (no-default-)?lib.*$', '', text, flags=re.M))
+                  files.append(f'my.{lib}.d.ts')
+              for lib in roots: add(lib)
+              open(f'{out}/a.ts', 'w').write('export {};\n')
+              options = dict(noLib=True, target='esnext', strict=strict, noEmit=True, skipLibCheck=False, types=[])
+              json.dump(dict(compilerOptions=options, files=files + ['a.ts']), open(f'{out}/tsconfig.json', 'w'))
+              start = time.time()
+              try:
+                  r = subprocess.run([root + '/zig-out/bin/home-tsc', '-p', '.', '--pretty', 'false'], cwd=out, capture_output=True, text=True, timeout=300)
+              except subprocess.TimeoutExpired:
+                  print(f'{name}: {len(files)} files, no result after 300 s'); failed = True; continue
+              print(f'{name}: {len(files)} files, {time.time() - start:.1f} s, exit code {r.returncode}')
+              print((r.stdout + r.stderr)[:3000])
+          raise SystemExit(failed)
+          EOF
+          python3 "$RUNNER_TEMP/time.py"
+
   build-and-test-home:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
