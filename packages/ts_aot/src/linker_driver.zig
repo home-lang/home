@@ -1634,6 +1634,33 @@ test "AOT native binary matches Node.js on functions in constants that other fun
     , "a1b2 2\n21\n");
 }
 
+test "AOT native binary matches Node.js on parameters and variables named like a function" {
+    if (!can_run_compiled_programs) return error.SkipZigTest;
+    Io.Dir.cwd().access(std.testing.io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+    try expectNativeOutput("hidden functions",
+        \\function cb(n: number) { return n + 100; }
+        \\function label(n: number) { return n + 200; }
+        \\function list(xs: (string | number)[]) { return xs.length; }
+        \\function viaParam(cb: (n: number) => number) { return cb(1); }
+        \\function viaMap(cb: (n: number) => number) { return [1, 2].map(cb).join(); }
+        \\function viaInner(cb: (n: number) => number) { const go = () => cb(1); return go(); }
+        \\function viaText(label: (s: string) => string) { return label("a") + "!"; }
+        \\function viaList(list: (xs: number[]) => number) { return list([1, 2, 3]); }
+        \\function viaConst() { const cb = (n: number) => n * 5; return cb(1); }
+        \\function viaNested() { function cb(n: number) { return n * 7; } return cb(1); }
+        \\function viaNumber(cb: number) { return cb * 2; }
+        \\console.log(viaParam((n) => n * 3), viaMap((n) => n * 3), viaInner((n) => n * 4), viaText((s) => s + s));
+        \\console.log(viaList((xs) => xs[0] + xs[2]), viaConst(), viaNested(), viaNumber(4));
+        \\console.log(cb(1), [1].map(cb).join(), label(1), list(["a", 1]));
+    , "3 3,6 4 aa!\n4 5 7 8\n101 101 201 2\n");
+    // A fraction changes how numbers are passed.
+    try expectNativeOutput("hidden functions with fractions",
+        \\function cb(n: number) { return n + 100; }
+        \\function viaParam(cb: (n: number) => number) { return cb(1); }
+        \\console.log(viaParam((n) => n * 1.5), viaParam((n) => n + 1), cb(1));
+    , "1.5 2 101\n");
+}
+
 test "AOT native HTTP server answers from handlers by name and after they returned" {
     if (!can_run_compiled_programs) return error.SkipZigTest;
     const io = std.testing.io;

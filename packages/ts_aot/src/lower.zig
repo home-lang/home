@@ -3791,7 +3791,7 @@ const FnBuilder = struct {
     /// The function a callback name stands for, when a direct call can reach it.
     fn callbackTarget(self: *FnBuilder, name: []const u8) ?[]const u8 {
         if (self.local_fn_aliases.get(name)) |sym| return sym;
-        if (isLocalName(self, name) and !self.ctx.fn_return_types.contains(name)) return null;
+        if (isLocalName(self, name)) return null;
         return if (self.ctx.fn_decls.contains(name)) name else null;
     }
 
@@ -10162,7 +10162,8 @@ const FnBuilder = struct {
                         });
                     }
                     // Indirect call through a first-class function parameter / variable (`fn_cb(x)`)!
-                    if (!self.ctx.fn_return_types.contains(fname) and (self.env.contains(fname) or self.mutable_locals.contains(fname))) {
+                    // Such a name hides a function of the program.
+                    if (isLocalName(self, fname)) {
                         const clo_v = try self.lowerExpr(cp.callee);
                         if (self.known_closures.get(clo_v)) |known| {
                             try self.coerceCallArgs(known.symbol, lowered_args.items);

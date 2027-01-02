@@ -273,6 +273,7 @@ pub const StaticTypes = struct {
                 .call_expr, .new_expr => {
                     const name = lower.identText(hir, &mod.sint, hir_mod.callOf(hir, id).callee) orelse continue;
                     const decl = (if (hir.kindOf(id) == .new_expr) self.constructorOf(name) else self.functions.get(name) orelse null) orelse continue;
+                    if (isHidden(mod, id, name)) continue;
                     const params = hir_mod.fnParams(&decl.mod.hir, decl.node);
                     const args = hir_mod.callArgs(hir, id);
                     for (args[0..@min(args.len, params.len)], params[0..@min(args.len, params.len)]) |arg, pid| {
@@ -284,6 +285,29 @@ pub const StaticTypes = struct {
                 else => {},
             }
         }
+    }
+
+    /// Whether a parameter or variable around `id` has the name of what the module calls `name`.
+    fn isHidden(mod: *const mg.LoadedModule, id: NodeId, name: []const u8) bool {
+        const hir = &mod.hir;
+        var node = hir.parents.items[id];
+        while (node != none and node != mod.root) : (node = hir.parents.items[node]) {
+            const is_function = switch (hir.kindOf(node)) {
+                .fn_decl, .fn_expr, .arrow_fn => true,
+                .block_stmt => false,
+                else => continue,
+            };
+            for (if (is_function) hir_mod.fnParams(hir, node) else hir_mod.blockStmts(hir, node)) |child| {
+                const declared = switch (hir.kindOf(child)) {
+                    .parameter => hir_mod.parameterOf(hir, child).name,
+                    .let_decl, .const_decl, .var_decl => hir_mod.varDeclOf(hir, child).name,
+                    .fn_decl => hir_mod.fnDeclOf(hir, child).name,
+                    else => continue,
+                };
+                if (std.mem.eql(u8, lower.identText(hir, &mod.sint, declared) orelse continue, name)) return true;
+            }
+        }
+        return false;
     }
 
     /// `expect` for the values returned by the statement `id`.
