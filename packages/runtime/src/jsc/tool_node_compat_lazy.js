@@ -2055,6 +2055,7 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
     }
     if (typeof modMod.runMain !== 'function') {
       modMod.runMain = function runMain(mainId) {
+        if (new.target) throw new TypeError('runMain is not a constructor');
         const target = mainId !== undefined ? String(mainId) : (globalThis.process && globalThis.process.argv && globalThis.process.argv[1]);
         if (target && globalThis.Home && typeof globalThis.Home._loadMain === 'function') {
           return globalThis.Home._loadMain(target);
@@ -13534,7 +13535,7 @@ globalThis.__home_tool_init_app_spawn = function(deps) {
           cancelled = true;
           pipe.destroy();
         },
-      });
+      }, { highWaterMark: 0 });
     }
 
     // Full app-runtime Bun.spawn with real streaming stdout/stderr pipes

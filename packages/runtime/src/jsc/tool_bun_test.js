@@ -702,7 +702,19 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         });
       },
       toBe(expected) { check(Object.is(actual, expected), () => `Expected ${fmt(actual)} to be ${fmt(expected)}`); },
-      toEqual(expected) { check(matchEqual(actual, expected, false), () => `Expected ${fmt(actual)} to equal ${fmt(expected)}`); },
+      toEqual(expected) {
+        if (expected && typeof expected === 'object' && expected[ASYM] && typeof expected._tryMatch === 'function') {
+          const r = expected._tryMatch(actual);
+          if (r && typeof r.then === 'function') {
+            return r.then((ok) => {
+              check(Boolean(ok), () => `Expected ${fmt(actual)} to equal ${fmt(expected)}`);
+            });
+          }
+          check(Boolean(r), () => `Expected ${fmt(actual)} to equal ${fmt(expected)}`);
+          return;
+        }
+        check(matchEqual(actual, expected, false), () => `Expected ${fmt(actual)} to equal ${fmt(expected)}`);
+      },
       toStrictEqual(expected) { check(matchEqual(actual, expected, true), () => `Expected ${fmt(actual)} to strictly equal ${fmt(expected)}`); },
       toBeDefined() { check(actual !== undefined, `Expected value to be defined, got undefined`); },
       toBeUndefined() { check(actual === undefined, () => `Expected ${fmt(actual)} to be undefined`); },
@@ -815,9 +827,15 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       toEndWith(suffix) { check(typeof actual === 'string' && actual.endsWith(suffix), () => `Expected ${fmt(actual)} to end with ${fmt(suffix)}`); },
       toInclude(substr) { check(typeof actual === 'string' && actual.includes(substr), () => `Expected ${fmt(actual)} to include ${fmt(substr)}`); },
       toIncludeRepeated(substr, times) {
-        const sub = String(substr);
+        if (typeof substr !== 'string' || substr.length === 0) {
+          throw new TypeError('toIncludeRepeated requires a non-empty string');
+        }
+        if (typeof times !== 'number' || !Number.isInteger(times) || times < 0 || Object.is(times, -0)) {
+          throw new RangeError('toIncludeRepeated requires a non-negative integer count');
+        }
+        const sub = substr;
         let count = 0;
-        if (typeof actual === 'string' && sub.length > 0) {
+        if (typeof actual === 'string') {
           let pos = 0;
           while ((pos = actual.indexOf(sub, pos)) !== -1) {
             count++;
@@ -957,20 +975,45 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       toBeDate() { check(actual instanceof Date, () => `Expected ${fmt(actual)} to be a Date`); },
       toBeValidDate() { check(actual instanceof Date && !Number.isNaN(actual.getTime()), () => `Expected ${fmt(actual)} to be a valid Date`); },
       toBeEmpty() {
-        const empty = actual == null ? false : typeof actual === 'string' || Array.isArray(actual) ? actual.length === 0 : (actual instanceof Set || actual instanceof Map) ? actual.size === 0 : typeof actual === 'object' ? Object.keys(actual).length === 0 : false;
+        let empty = false;
+        if (actual == null) {
+          empty = false;
+        } else if (typeof actual === 'string' || actual instanceof String || Array.isArray(actual)) {
+          empty = actual.length === 0;
+        } else if (actual instanceof Set || actual instanceof Map) {
+          empty = actual.size === 0;
+        } else if (ArrayBuffer.isView(actual) || actual instanceof ArrayBuffer) {
+          empty = actual.byteLength === 0;
+        } else if (typeof actual === 'object') {
+          if (typeof actual.size === 'number' && typeof actual.arrayBuffer === 'function') {
+            empty = actual.size === 0;
+          } else if (typeof actual[Symbol.iterator] === 'function') {
+            const it = actual[Symbol.iterator]();
+            empty = Boolean(it.next().done);
+          } else {
+            empty = Object.keys(actual).length === 0;
+          }
+        }
         check(empty, () => `Expected ${fmt(actual)} to be empty`);
       },
       toBeEmptyObject() { check(actual !== null && typeof actual === 'object' && !Array.isArray(actual) && Object.keys(actual).length === 0, () => `Expected ${fmt(actual)} to be empty object`); },
       toBeArray() { check(Array.isArray(actual), () => `Expected ${fmt(actual)} to be an Array`); },
       toBeArrayOfSize(n) { check(Array.isArray(actual) && actual.length === n, `Expected array of size ${n}, got ${Array.isArray(actual) ? actual.length : typeof actual}`); },
       toBeObject() { check(actual !== null && typeof actual === 'object' && !Array.isArray(actual), () => `Expected ${fmt(actual)} to be an Object`); },
-      toBeString() { check(typeof actual === 'string', () => `Expected ${fmt(actual)} to be a string`); },
-      toBeNumber() { check(typeof actual === 'number' && !Number.isNaN(actual), () => `Expected ${fmt(actual)} to be a number`); },
+      toBeString() { check(typeof actual === 'string' || actual instanceof String, () => `Expected ${fmt(actual)} to be a string`); },
+      toBeNumber() { check(typeof actual === 'number' || actual instanceof Number, () => `Expected ${fmt(actual)} to be a number`); },
+      toBeFinite() { check(typeof actual === 'number' && Number.isFinite(actual), () => `Expected ${fmt(actual)} to be finite`); },
       toBeInteger() { check(Number.isInteger(actual), () => `Expected ${fmt(actual)} to be an integer`); },
       toBePositive() { check(typeof actual === 'number' && actual > 0 && Number.isFinite(actual), () => `Expected ${fmt(actual)} to be positive`); },
       toBeNegative() { check(typeof actual === 'number' && actual < 0 && Number.isFinite(actual), () => `Expected ${fmt(actual)} to be negative`); },
-      toBeEven() { check(typeof actual === 'number' && actual % 2 === 0, () => `Expected ${fmt(actual)} to be even`); },
-      toBeOdd() { check(typeof actual === 'number' && Math.abs(actual % 2) === 1, () => `Expected ${fmt(actual)} to be odd`); },
+      toBeEven() {
+        const ok = typeof actual === 'bigint' ? (actual % 2n === 0n) : (typeof actual === 'number' && Number.isFinite(actual) && actual % 2 === 0);
+        check(ok, () => `Expected ${fmt(actual)} to be even`);
+      },
+      toBeOdd() {
+        const ok = typeof actual === 'bigint' ? (actual % 2n === 1n || actual % 2n === -1n) : (typeof actual === 'number' && Number.isFinite(actual) && Math.abs(actual % 2) === 1);
+        check(ok, () => `Expected ${fmt(actual)} to be odd`);
+      },
       toBeBoolean() { check(typeof actual === 'boolean', () => `Expected ${fmt(actual)} to be a boolean`); },
       toBeTrue() { check(actual === true, () => `Expected ${fmt(actual)} to be true`); },
       toBeFalse() { check(actual === false, () => `Expected ${fmt(actual)} to be false`); },
@@ -981,9 +1024,38 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       toInclude(sub) { check(typeof actual === 'string' && actual.includes(sub), () => `Expected ${fmt(actual)} to include ${fmt(sub)}`); },
       toStartWith(prefix) { check(typeof actual === 'string' && actual.startsWith(prefix), () => `Expected ${fmt(actual)} to start with ${fmt(prefix)}`); },
       toEndWith(suffix) { check(typeof actual === 'string' && actual.endsWith(suffix), () => `Expected ${fmt(actual)} to end with ${fmt(suffix)}`); },
-      toSatisfy(pred) { check(Boolean(pred(actual)), () => `Expected ${fmt(actual)} to satisfy predicate`); },
-      pass() { check(true, 'Expected pass'); },
-      fail(msg) { check(false, msg !== undefined ? String(msg) : 'expect().fail() called'); },
+      toEqualIgnoringWhitespace(expected) {
+        if (typeof expected !== 'string') {
+          throw new TypeError('toEqualIgnoringWhitespace requires argument to be a string');
+        }
+        const ok = typeof actual === 'string' && actual.replace(/\s+/g, '') === expected.replace(/\s+/g, '');
+        check(ok, () => `Expected ${fmt(actual)} to equal ${fmt(expected)} ignoring whitespace`);
+      },
+      toHaveBeenCalledOnce() {
+        const calls = actual && actual.mock ? actual.mock.calls : [];
+        check(calls.length === 1, () => `Expected mock to have been called once, got ${calls.length}`);
+      },
+      toSatisfy(pred) {
+        let ok;
+        try {
+          ok = Boolean(pred(actual));
+        } catch (err) {
+          throw new Error(`predicate threw an exception: ${err && err.message ? err.message : String(err)}`);
+        }
+        check(ok, () => `Expected ${fmt(actual)} to satisfy predicate`);
+      },
+      pass(msg) {
+        if (msg !== undefined && typeof msg !== 'string') {
+          throw new TypeError("Expected message to be a string for 'pass'.");
+        }
+        check(true, msg !== undefined ? msg : 'passes by .pass() assertion');
+      },
+      fail(msg) {
+        if (msg !== undefined && typeof msg !== 'string') {
+          throw new TypeError("Expected message to be a string for 'fail'.");
+        }
+        check(false, msg !== undefined ? msg : 'fails by .fail() assertion');
+      },
       toRun(expectedStdout) {
         const args = Array.isArray(actual) ? actual.map(String) : [String(actual)];
         const proc = globalThis.Bun && typeof globalThis.Bun.spawnSync === 'function'
@@ -1057,31 +1129,59 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         check(ok, `Inline snapshot mismatch:\n  Expected: ${normExp}\n  Received: ${snapInner}`);
       },
     };
+    const makeMatcherContext = (isNotFlag) => ({
+      isNot: isNotFlag,
+      equals: (a, b) => matchEqual(a, b, false),
+      promise: '',
+      utils: {
+        matcherHint: (name) => String(name || ''),
+        printExpected: fmt,
+        printReceived: fmt,
+        stringify: fmt,
+        RECEIVED_COLOR: (s) => String(s),
+        EXPECTED_COLOR: (s) => String(s),
+        DIM_COLOR: (s) => String(s),
+        INVERTED_COLOR: (s) => String(s),
+        BOLD_WEIGHT: (s) => String(s),
+      },
+    });
     for (const [k, fn] of Object.entries(customMatchers)) {
       m[k] = (...args) => {
         const applyResult = (resolved) => {
-          if (resolved && typeof resolved === 'object') {
-            const ok = Boolean(resolved.pass);
-            if (negated ? ok : !ok) {
-              const msg = typeof resolved.message === 'function'
-                ? resolved.message()
-                : (negated ? `Expected NOT: Custom matcher ${k} failed` : `Custom matcher ${k} failed`);
-              const err = new Error(withCustomMessage(msg));
-              err.name = 'ExpectError';
-              throw err;
+          if (!resolved || typeof resolved !== 'object' || !('pass' in resolved)) {
+            let valStr;
+            if (resolved === undefined) valStr = 'undefined';
+            else if (resolved === null) valStr = 'null';
+            else if (typeof resolved === 'object') {
+              try { valStr = JSON.stringify(resolved); } catch { valStr = String(resolved); }
+            } else {
+              valStr = String(resolved);
             }
+            const err = new Error(
+              `Unexpected return from matcher function \`${k}\`.\n` +
+              `Matcher functions should return an object in the following format:\n` +
+              `  {message?: string | function, pass: boolean}\n` +
+              `'${valStr}' was returned`
+            );
+            err.name = 'ExpectError';
+            throw err;
+          }
+          const ok = Boolean(resolved.pass);
+          if (negated ? ok : !ok) {
+            let rawMsg;
+            if (typeof resolved.message === 'function') {
+              rawMsg = `${resolved.message()}`;
+            } else if (resolved.message !== undefined) {
+              rawMsg = `${resolved.message}`;
+            } else {
+              rawMsg = 'No message was specified for this matcher.';
+            }
+            const err = new Error(withCustomMessage(rawMsg));
+            err.name = 'ExpectError';
+            throw err;
           }
         };
-        const matcherContext = {
-          isNot: negated,
-          equals: isDeepStrictEqual,
-          promise: '',
-          utils: {
-            matcherHint: (name) => name,
-            printExpected: fmt,
-            printReceived: fmt,
-          },
-        };
+        const matcherContext = makeMatcherContext(negated);
         const res = fn.call(matcherContext, actual, ...args);
         if (res && (typeof res === 'object' || typeof res === 'function') && typeof res.then === 'function') {
           return Promise.resolve(res).then(applyResult);
@@ -1124,35 +1224,71 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     if (!matchers || typeof matchers !== 'object') {
       throw new TypeError('expect.extend requires an object of matchers');
     }
-    const entries = Object.entries(matchers);
+    const seen = new Set();
+    const entries = [];
+    let cur = matchers;
+    while (cur && cur !== Object.prototype) {
+      const keys = Object.getOwnPropertyNames(cur);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k === 'constructor' || seen.has(k)) continue;
+        seen.add(k);
+        entries.push([k, matchers[k]]);
+      }
+      cur = Object.getPrototypeOf(cur);
+    }
     for (let i = 0; i < entries.length; i++) {
       const [k, v] = entries[i];
       if (typeof v !== 'function' || /^class\b/.test(Function.prototype.toString.call(v))) {
-        throw new TypeError(`expect.extend: \`${k}\` is not a valid matcher. Must be a function, is "${typeof v}"`);
+        const tname = v === null ? 'null' : typeof v;
+        throw new TypeError(`expect.extend: \`${k}\` is not a valid matcher. Must be a function, is "${tname}"`);
       }
     }
-    if (matchers && typeof matchers === 'object') {
-      for (const [k, v] of entries) {
-        if (typeof v === 'function') {
-          customMatchers[k] = v;
-          if (!(k in expect)) {
-            expect[k] = (...expectedArgs) => asymmetric(
-              actual => {
-                const res = v.call({ isNot: false, equals: isDeepStrictEqual, utils: {} }, actual, ...expectedArgs);
-                return Boolean(res && res.pass);
-              },
-              k,
-            );
-          }
-          if (expect.not && !(k in expect.not)) {
-            expect.not[k] = (...expectedArgs) => asymmetric(
-              actual => {
-                const res = v.call({ isNot: true, equals: isDeepStrictEqual, utils: {} }, actual, ...expectedArgs);
-                return !Boolean(res && res.pass);
-              },
-              `Not${k}`,
-            );
-          }
+    const makeAsyncCtx = (isNotFlag) => ({
+      isNot: isNotFlag,
+      equals: (a, b) => matchEqual(a, b, false),
+      promise: '',
+      utils: {
+        matcherHint: (name) => String(name || ''),
+        printExpected: fmt,
+        printReceived: fmt,
+        stringify: fmt,
+        RECEIVED_COLOR: (s) => String(s),
+        EXPECTED_COLOR: (s) => String(s),
+        DIM_COLOR: (s) => String(s),
+        INVERTED_COLOR: (s) => String(s),
+        BOLD_WEIGHT: (s) => String(s),
+      },
+    });
+    for (const [k, v] of entries) {
+      if (typeof v === 'function') {
+        customMatchers[k] = v;
+        const makeCustomAsym = (isNotFlag, label) => (...expectedArgs) => {
+          const evalSyncOrAsync = (actual) => {
+            const fn = customMatchers[k] || v;
+            const res = fn.call(makeAsyncCtx(isNotFlag), actual, ...expectedArgs);
+            if (res && (typeof res === 'object' || typeof res === 'function') && typeof res.then === 'function') {
+              return Promise.resolve(res).then((resolved) => {
+                const ok = Boolean(resolved && resolved.pass);
+                return isNotFlag ? !ok : ok;
+              });
+            }
+            const ok = Boolean(res && res.pass);
+            return isNotFlag ? !ok : ok;
+          };
+          const obj = asymmetric(
+            actual => {
+              const r = evalSyncOrAsync(actual);
+              return (r && typeof r.then === 'function') ? true : Boolean(r);
+            },
+            label,
+          );
+          obj._tryMatch = evalSyncOrAsync;
+          return obj;
+        };
+        expect[k] = makeCustomAsym(false, k);
+        if (expect.not) {
+          expect.not[k] = makeCustomAsym(true, `Not${k}`);
         }
       }
     }

@@ -925,7 +925,11 @@
     const rawInt = opts.interval !== undefined ? Number(opts.interval) : 5007;
     const interval = Math.max(5, Number.isFinite(rawInt) && rawInt >= 0 ? rawInt : 5007);
     const asBigInt = Boolean(opts.bigint);
-    const key = posixPath.resolve(filePath(filename));
+    let wfTarget = filename;
+    if (typeof wfTarget === 'string' && wfTarget.startsWith('file://')) {
+      try { wfTarget = new URL(wfTarget); } catch {}
+    }
+    const key = posixPath.resolve(filePath(wfTarget));
     let entry = statWatchers.get(key);
     if (!entry) {
       const watcher = new eventsApi.EventEmitter();
@@ -1006,7 +1010,11 @@
     return time;
   };
   fs.unwatchFile = function unwatchFile(filename, listener) {
-    const key = posixPath.resolve(filePath(filename));
+    let wfTarget = filename;
+    if (typeof wfTarget === 'string' && wfTarget.startsWith('file://')) {
+      try { wfTarget = new URL(wfTarget); } catch {}
+    }
+    const key = posixPath.resolve(filePath(wfTarget));
     const entry = statWatchers.get(key);
     if (!entry) return;
     if (typeof listener === 'function') {

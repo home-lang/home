@@ -2950,11 +2950,13 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\      require('node:fs').appendFileSync(outFile, record);
             \\    }
             \\    if (stats.fail > 0) {
-            \\      console.error(`FAIL ${_entryPath} (${stats.pass} pass, ${stats.fail} fail, ${stats.skip} skip)`);
+            \\      console.error(`FAIL ${_entryPath} (${stats.pass} pass, ${stats.fail} fail, ${stats.skip} skip)\n ${stats.pass} pass\n ${stats.fail} fail`);
             \\      _origProcess.exitCode = 1;
             \\    } else if (!opts.onlyFailures) {
             \\      const filt = stats.filtered ? `, ${stats.filtered} filtered` : '';
-            \\      console.log(`PASS ${_entryPath} (${stats.pass} pass, ${stats.skip} skip, ${stats.todo} todo${filt})`);
+            \\      console.error(`PASS ${_entryPath} (${stats.pass} pass, 0 fail, ${stats.skip} skip, ${stats.todo} todo${filt})\n ${stats.pass} pass\n 0 fail`);
+            \\    } else {
+            \\      console.error(` ${stats.pass} pass\n 0 fail`);
             \\    }
             \\    const totalCases = (stats.pass || 0) + (stats.fail || 0) + (stats.skip || 0) + (stats.todo || 0);
             \\    const allowNodeTestDrain = stats.fail === 0 && _origProcess && _origProcess._homeNodeTestUsed;
