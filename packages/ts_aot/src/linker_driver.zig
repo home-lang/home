@@ -1683,8 +1683,8 @@ test "AOT native HTTP server answers from handlers by name and after they return
         \\    res.end("again");
         \\  }, delay);
         \\});
-        \\// Handlers and helpers that get `req` and `res` by name. The fraction makes other parameters f64.
-        \\function send(out, status, text) { const half = 1.5; out.writeHead(status, { "X-Half": String(half) }); out.end(text); }
+        \\// Handlers and helpers that get `req` and `res` by name. Fractions change how numbers are passed.
+        \\function send(out: http.ServerResponse, status: number, text: string) { const half = 1.5; out.writeHead(status, { "X-Half": String(half) }); out.end(text); }
         \\const notFound = (request, response) => send(response, 404, request.url);
         \\const named = http.createServer(route);
         \\function route(req: http.IncomingMessage, res: http.ServerResponse) {
