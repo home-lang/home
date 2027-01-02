@@ -5,7 +5,7 @@ description: Live per-category pass counts across the complete upstream TypeScri
 
 # Compatibility & 100% Coverage Roadmap
 
-_Generated on 2027-01-01 19:29 UTC against commit `3692b47ae` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
+_Generated on 2027-01-02 04:09 UTC against commit `8261dccf9` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
 
 > **100% honest accounting:** Every upstream test suite required for true 100% compatibility is included in the denominator — including suites we have not wired yet (such as TypeScript `fourslash/`, Bun `napi/`, or Node.js `http2`/`tls`/`dgram`/`cluster`). Platform or environment skips (`1..0 # Skipped:`, Windows/Linux-only guards, or Bun `*.test.*` files with `0 pass`) are reported strictly under **Skipped** and are **never** counted as passing.
 
@@ -402,9 +402,9 @@ _Generated on 2027-01-01 19:29 UTC against commit `3692b47ae` (`zig-js@0.2.4`) d
 | 2 | `at new NodeAssertionError (<eval>:<line>)` |
 | 2 | `Uncaught uncaughtException: Error: Failed to build native addon` |
 | 1 | `Error: Expected function to throw` |
-| 1 | `Error: Expected thrown error (error:1E08010C:DECODER routines::unsupported) to match 'error:06000066:public key routines` |
-| 1 | `Error: Expected { address: '172.253.122.113', family: 4 } to equal { address: '172.253.122.102', family: 4 }` |
+| 1 | `Error: Expected { address: '172.253.62.138', family: 4 } to equal { address: '172.253.62.101', family: 4 }` |
 | 1 | `Error: Expected '' to be '{"size":5,"isFile":true,"isSymbolicLink":false}'` |
+| 1 | `Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat` |
 
 ### Official TypeScript Conformance Suite (coarse)
 
