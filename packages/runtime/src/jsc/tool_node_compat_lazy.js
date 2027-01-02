@@ -6640,6 +6640,8 @@ globalThis.__home_tool_init_compat_lazy = function(deps) {
       const winFlag = validateWinOpt(options);
       const isWin = winFlag !== undefined ? winFlag : (globalThis.process && globalThis.process.platform === 'win32');
       if (!isWin) {
+        // No scheme or host to check: the three slashes say both.
+        if (typeof pathInput === 'string' && pathInput.startsWith('file:///')) return origFileURLToPath.call(this, pathInput);
         let uCheck = null;
         if (typeof pathInput === 'string') {
           try { uCheck = new URL(pathInput); } catch {}

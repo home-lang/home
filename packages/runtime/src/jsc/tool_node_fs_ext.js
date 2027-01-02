@@ -593,6 +593,7 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
     }
 
     // Wrap statSync / lstatSync / stat / lstat / promises.stat / promises.lstat for URL/Buffer path + `{ bigint: true }`
+    const directStats = [['statSync', fs.statSync], ['lstatSync', fs.lstatSync]];
     const _arr4 = ['statSync', 'lstatSync'];
     for (let _i4 = 0; _i4 < _arr4.length; _i4++) {
       const name = _arr4[_i4];
@@ -1223,6 +1224,15 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
           return orig.call(this, resolved, ...rest);
         }, orig);
       }
+    }
+    // A plain path that asks for no BigInts needs nothing the wrappers above do.
+    for (const [name, direct] of directStats) {
+      if (typeof direct !== 'function') continue;
+      const careful = fs[name];
+      fs[name] = preserveProps(function(p, opts = undefined) {
+        const isPlain = typeof p === 'string' && (opts === undefined || (opts !== null && typeof opts === 'object' && !opts.bigint)) && !p.includes('\0');
+        return (isPlain ? direct : careful).call(this, p, opts);
+      }, careful);
     }
     const validateSymlinkType = (type) => {
       if (type === undefined || type === null) return undefined;

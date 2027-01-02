@@ -3114,11 +3114,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     };
 
+    const DOT_SEGMENT = /\/\.\.?(?:\/|$)/;
+    // Nothing to take out of the middle or the end: no empty, `.` or `..` segment.
+    const isTidy = (p) => p.indexOf('//') === -1 && (p.indexOf('/.') === -1 || !DOT_SEGMENT.test(p));
+
     function normalizeString(pathStr, allowAboveRoot, separator, isPathSep) {
       if (separator === '/') {
         const len = pathStr.length;
         if (len === 0) return '';
-        if (pathStr.indexOf('//') === -1 && pathStr.indexOf('/.') === -1 && pathStr.charCodeAt(0) !== 46) {
+        if (pathStr.charCodeAt(0) !== 46 && isTidy(pathStr)) {
           const start = pathStr.charCodeAt(0) === 47 ? 1 : 0;
           const end = len > start && pathStr.charCodeAt(len - 1) === 47 ? len - 1 : len;
           return start === 0 && end === len ? pathStr : pathStr.slice(start, end);
@@ -3211,6 +3215,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       sep: '/',
       delimiter: ':',
       resolve(...args) {
+        // The last one is often absolute already, and has the final say.
+        const last = args[args.length - 1];
+        if (typeof last === 'string' && last.length > 1 && last.charCodeAt(0) === 47 && last.charCodeAt(last.length - 1) !== 47 && isTidy(last)) return last;
         let resolvedPath = '';
         let resolvedAbsolute = false;
         for (let i = args.length - 1; i >= -1 && !resolvedAbsolute; i--) {
@@ -3227,6 +3234,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       normalize(p) {
         validatePathString(p, 'path');
         if (p.length === 0) return '.';
+        if (p.charCodeAt(0) !== 46 && isTidy(p)) return p;
         const isAbsolute = p.charCodeAt(0) === 47;
         const trailingSeparator = p.charCodeAt(p.length - 1) === 47;
         p = normalizeString(p, !isAbsolute, '/', isPosixSep);
@@ -3243,14 +3251,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       },
       join(...args) {
         if (args.length === 0) return '.';
-        const parts = [];
+        let joined = '';
         for (let i = 0; i < args.length; ++i) {
           const arg = args[i];
           validatePathString(arg, 'path');
-          if (arg.length > 0) parts.push(arg);
+          if (arg.length > 0) joined = joined.length === 0 ? arg : `${joined}/${arg}`;
         }
-        if (parts.length === 0) return '.';
-        return posixImpl.normalize(parts.length === 1 ? parts[0] : parts.join('/'));
+        return posixImpl.normalize(joined);
       },
       relative(from, to) {
         validatePathString(from, 'from');
@@ -3259,6 +3266,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         from = posixImpl.resolve(from);
         to = posixImpl.resolve(to);
         if (from === to) return '';
+        if (from.length > 1 && to.startsWith(from) && to.charCodeAt(from.length) === 47) return to.slice(from.length + 1);
         const fromStart = 1;
         const fromEnd = from.length;
         const fromLen = fromEnd - fromStart;
@@ -3294,6 +3302,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         validatePathString(p, 'path');
         if (p.length === 0) return '.';
         const hasRoot = p.charCodeAt(0) === 47;
+        const slash = p.lastIndexOf('/');
+        if (slash !== p.length - 1) {
+          if (slash > 1) return p.slice(0, slash);
+          if (slash === -1) return '.';
+          if (slash === 0) return '/';
+          return hasRoot ? '//' : p.slice(0, 1);
+        }
         let end = -1;
         let matchedSlash = true;
         for (let i = p.length - 1; i >= 1; --i) {
@@ -3310,6 +3325,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       basename(p, suffix) {
         if (suffix !== undefined) validatePathString(suffix, 'suffix');
         validatePathString(p, 'path');
+        const slash = p.lastIndexOf('/');
+        if (slash !== p.length - 1) {
+          const base = slash === -1 ? p : p.slice(slash + 1);
+          if (suffix === undefined || suffix.length === 0) return base;
+          if (suffix === p) return '';
+          return base.length > suffix.length && base.endsWith(suffix) ? base.slice(0, base.length - suffix.length) : base;
+        }
         let start = 0;
         let end = -1;
         let matchedSlash = true;
@@ -3350,6 +3372,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       },
       extname(p) {
         validatePathString(p, 'path');
+        const slash = p.lastIndexOf('/');
+        if (slash !== p.length - 1) {
+          const dot = p.lastIndexOf('.');
+          // A name that starts with its only dot has no extension, nor has `..`.
+          if (dot <= slash + 1 || (dot === p.length - 1 && dot === slash + 2 && p.charCodeAt(slash + 1) === 46)) return '';
+          return p.slice(dot);
+        }
         let startDot = -1;
         let startPart = 0;
         let end = -1;
@@ -6348,6 +6377,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const origPathToFileURL = urlMod.pathToFileURL;
     const isWinPlatform = globalThis.process && globalThis.process.platform === 'win32';
     const fileURLToPathLazy = function fileURLToPath(pathInput, options) {
+      if (options === undefined && !isWinPlatform && typeof pathInput === 'string' && pathInput.startsWith('file:///')) return origFileURLToPath.call(this, pathInput);
       ensureCompatLazy().initUrlWin32(origFileURLToPath, origPathToFileURL);
       return urlMod.fileURLToPath.call(this, pathInput, options);
     };

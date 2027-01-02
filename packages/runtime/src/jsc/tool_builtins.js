@@ -347,23 +347,23 @@
   }
   // https://nodejs.org/api/process.html#processchdirdirectory
   // Available only in this owner-thread repository tool, with real OS state.
-  const originalProcessCwd = process.cwd;
+  // Only chdir moves this process, and a worker is a process of its own, so the
+  // folder is asked for once. Node keeps it in the same way.
+  const readCwd = process.cwd;
   let _cachedCwd = null;
-  function fastCwd() {
-    if (process.cwd === originalProcessCwd) {
-      if (_cachedCwd === null) _cachedCwd = originalProcessCwd();
-      return _cachedCwd;
-    }
-    return process.cwd();
-  }
+  const originalProcessCwd = function cwd() {
+    if (_cachedCwd === null) _cachedCwd = readCwd();
+    return _cachedCwd;
+  };
+  process.cwd = originalProcessCwd;
   process.chdir = function(directory) {
-    _cachedCwd = null;
     if (typeof directory !== 'string') nodeArgumentError('ERR_INVALID_ARG_TYPE', 'The directory argument must be a string');
     // Preserve the tool's existing refusal of NUL paths; never silently visit
     // the truncated C-string prefix (Node/Bun differ on this edge case).
     if (directory.includes('\0')) nodeArgumentError('ERR_INVALID_ARG_VALUE', 'Directory paths cannot contain NUL bytes');
     const previous = originalProcessCwd();
     const result = nativeFs('chdir', directory);
+    _cachedCwd = null;
     if (result === null) throw new Error('Native chdir failed');
     if (result.error) {
       const error = new Error(`${result.error}: chdir '${previous}' -> '${directory}'`);
@@ -789,7 +789,12 @@
   function statMs(at) { return statFields[at] * 1000 + statFields[at + 1] / 1000000; }
   function readStats() {
     const f = statFields;
-    const stats = new Stats(f[0], f[1], f[2], f[3], f[4], 0, f[5], f[6], f[7], f[8], statMs(9), statMs(11), statMs(13), statMs(15));
+    // The constructor's fields in the constructor's order, without the call.
+    const stats = {
+      __proto__: Stats.prototype,
+      dev: f[0], mode: f[1], nlink: f[2], uid: f[3], gid: f[4], rdev: 0, blksize: f[5], ino: f[6], size: f[7], blocks: f[8],
+      atimeMs: statMs(9), mtimeMs: statMs(11), ctimeMs: statMs(13), birthtimeMs: statMs(15),
+    };
     Object.defineProperty(stats, STAT_TIMES_SYM, {
       value: [f[9], f[10], f[11], f[12], f[13], f[14], f[15], f[16]], enumerable: false, configurable: true, writable: true,
     });
@@ -1333,7 +1338,13 @@
     throw error;
   }
 
+  const DOT_SEGMENT = /\/\.\.?(?:\/|$)/;
   function fileReferrer(filename) {
+    // Most are a plain path behind the scheme, with nothing to decode or resolve.
+    if (filename.startsWith('file:///') && typeof globalThis.__home_tool_is_clean_file_url_path === 'function') {
+      const path = filename.slice(7);
+      if (globalThis.__home_tool_is_clean_file_url_path(path) && !path.includes('//') && !(path.includes('/.') && DOT_SEGMENT.test(path))) return path;
+    }
     let text = filename.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '').replace(/[\t\r\n]/g, '').replace(/\\/g, '/');
     // URL input is a Unicode scalar-value string; lone UTF-16 surrogates are
     // replaced, whereas valid surrogate pairs retain their code point.
@@ -1611,7 +1622,7 @@
       if (typeof ProviderURL !== 'function') unsupported('Home pathToFileURL requires the linked provider URL constructor');
       let resolved;
       if (path.length > 0 && path.charCodeAt(0) !== 47 && path.indexOf('/') === -1 && path !== '.' && path !== '..') {
-        const cwd = fastCwd();
+        const cwd = process.cwd();
         resolved = cwd === '/' ? '/' + path : cwd + '/' + path;
       } else {
         resolved = posixPath.resolve(path);
