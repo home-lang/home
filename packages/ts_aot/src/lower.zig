@@ -197,6 +197,9 @@ pub const LowerContext = struct {
     fn_nodes: std.StringHashMap(ClassDeclRef),
     /// The call in `main` to the function that registers object fields by name.
     shape_table_call: ?struct { function: usize, inst: ir.ValueId } = null,
+    /// How many arguments a call passes at least when it does not know its function: enough to tell
+    /// any function with optional parameters which ones are left out.
+    optional_arity: usize = 0,
     callback_adapters: std.StringHashMap([]const u8),
     owned_param_slices: std.ArrayListUnmanaged([]ir.ValType) = .empty,
     enum_members: std.StringHashMap(EnumConstVal),
@@ -532,6 +535,10 @@ pub const LowerContext = struct {
         }
 
         // Pass 0b: register module-level globals referenced by any function/class or exported across modules.
+        for (graph.init_order.items) |mod_id| {
+            const mod = &graph.modules.items[mod_id];
+            if (mod.kind != .json) ctx.optional_arity = @max(ctx.optional_arity, optionalArity(&mod.hir));
+        }
         var fn_ident_refs = std.StringHashMap(void).init(allocator);
         defer fn_ident_refs.deinit();
         for (graph.init_order.items) |mod_id| {
@@ -1059,7 +1066,9 @@ pub const LowerContext = struct {
         const sig = self.callback_sigs.get(name) orelse return name;
         const params = self.fn_param_types.get(name) orelse return name;
         const ret = self.fn_return_types.get(name) orelse return name;
-        if (ret == sig.ret and std.mem.eql(ir.ValType, params, sig.params)) return name;
+        const decl = self.fn_nodes.get(name);
+        const has_optional = if (decl) |d| hasOptionalParams(&d.mod.hir, d.node) else false;
+        if (!has_optional and ret == sig.ret and std.mem.eql(ir.ValType, params, sig.params)) return name;
 
         const sym = try std.fmt.allocPrint(self.allocator, "__cb_{s}", .{name});
         {
@@ -1078,13 +1087,21 @@ pub const LowerContext = struct {
             try f.param_types.append(self.allocator, ty);
             args[i] = try f.emit(entry, .{ .id = 0, .op = .param, .ty = ty, .imm_i64 = @intCast(i) });
         }
-        for (args, params) |*arg, want| arg.* = try emitCallbackAs(&f, entry, arg.*, want);
+        var block = entry;
+        if (has_optional) {
+            var builder = FnBuilder.init(self, decl.?.mod, &f, entry, null);
+            defer builder.deinit();
+            for (args, params, 0..) |*arg, want, i| arg.* = try builder.givenOrDefault(decl.?, i, arg.*, args, want);
+            block = builder.cur_block;
+        } else {
+            for (args, params) |*arg, want| arg.* = try emitCallbackAs(&f, entry, arg.*, want);
+        }
         const direct = if (has_env)
-            try f.emit(entry, .{ .id = 0, .op = .alloc_closure, .ty = .js_closure_t, .a = env, .symbol = try f.internSymbol(name) })
+            try f.emit(block, .{ .id = 0, .op = .alloc_closure, .ty = .js_closure_t, .a = env, .symbol = try f.internSymbol(name) })
         else
             ir.NONE_VAL;
         const span = try f.emitCallArgs(args);
-        const result = try f.emit(entry, .{
+        const result = try f.emit(block, .{
             .id = 0,
             .op = if (has_env) .call_closure else .call_static,
             .ty = ret,
@@ -1093,7 +1110,7 @@ pub const LowerContext = struct {
             .args_start = span.start,
             .args_len = span.len,
         });
-        _ = try f.emit(entry, .{ .id = 0, .op = .ret, .ty = .void_t, .a = try emitCallbackAs(&f, entry, result, sig.ret) });
+        _ = try f.emit(block, .{ .id = 0, .op = .ret, .ty = .void_t, .a = try emitCallbackAs(&f, block, result, sig.ret) });
         try self.module_ir.functions.append(self.allocator, f);
         return sym;
     }
@@ -1502,13 +1519,34 @@ fn holdsBoxed(t: StaticType) bool {
 }
 
 /// Whether a variable that starts as the function `node` can be given other functions. Only a call
-/// that knows its function can fill in the arguments it leaves out.
+/// that knows its function can collect the arguments of a rest parameter.
 fn canChangeFunction(hir: *const Hir, node: NodeId) bool {
+    for (hir_mod.fnParams(hir, node)) |id| if (hir_mod.parameterOf(hir, id).flags.is_rest) return false;
+    return true;
+}
+
+fn hasOptionalParams(hir: *const Hir, node: NodeId) bool {
     for (hir_mod.fnParams(hir, node)) |id| {
         const param = hir_mod.parameterOf(hir, id);
-        if (param.default_value != hir_mod.none_node_id or param.flags.is_optional or param.flags.is_rest) return false;
+        if (param.default_value != hir_mod.none_node_id or param.flags.is_optional) return true;
     }
-    return true;
+    return false;
+}
+
+/// The most parameters that a function with optional ones has.
+fn optionalArity(hir: *const Hir) usize {
+    var most: usize = 0;
+    for (0..hir.nodeCount()) |index| {
+        const id: NodeId = @intCast(index);
+        if (id == hir_mod.none_node_id) continue;
+        switch (hir.kindOf(id)) {
+            .fn_decl, .fn_expr, .arrow_fn => if (hasOptionalParams(hir, id)) {
+                most = @max(most, hir_mod.fnParams(hir, id).len);
+            },
+            else => {},
+        }
+    }
+    return most;
 }
 
 /// Whether anything in `mod` assigns to a variable called `name`.
@@ -3603,9 +3641,11 @@ const FnBuilder = struct {
     /// known, and `result` is that of the result.
     fn callUnknown(self: *FnBuilder, closure: ir.ValueId, args: []const ir.ValueId, types: []const StaticType, result: StaticType) !ir.ValueId {
         const boxed = self.ctx.flow.?.float_callbacks;
-        const given = try self.allocator.dupe(ir.ValueId, args);
+        const given = try self.allocator.alloc(ir.ValueId, @max(args.len, self.ctx.optional_arity));
         defer self.allocator.free(given);
-        if (boxed) for (given, 0..) |*v, i| {
+        @memcpy(given[0..args.len], args);
+        for (given[args.len..]) |*v| v.* = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+        if (boxed) for (given[0..args.len], 0..) |*v, i| {
             const is_number = self.isNumberValue(v.*) or (i < types.len and types[i] == .number and isNumeric(self.f.insts.items[v.*].ty));
             if (is_number) v.* = try self.boxToNanbox(v.*);
         };
@@ -3797,6 +3837,41 @@ const FnBuilder = struct {
         return self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = ty, .a = slot });
     }
 
+    /// What parameter `index` of `decl` gets, as a `want`, from a call that passes `given` without
+    /// knowing the function. `args` holds the parameters before it.
+    fn givenOrDefault(self: *FnBuilder, decl: ClassDeclRef, index: usize, given: ir.ValueId, args: []const ir.ValueId, want: ir.ValType) !ir.ValueId {
+        const params = hir_mod.fnParams(&decl.mod.hir, decl.node);
+        const have = self.f.insts.items[given].ty;
+        const is_optional = index < params.len and blk: {
+            const pp = hir_mod.parameterOf(&decl.mod.hir, params[index]);
+            break :blk pp.default_value != hir_mod.none_node_id or pp.flags.is_optional;
+        };
+        // Such calls pass nothing in the registers for f64.
+        if (!is_optional or have == .f64_t) return emitCallbackAs(self.f, self.cur_block, given, want);
+        const is_missing = try self.callRuntime("__home_rt_is_undef_nanbox", .bool_t, &.{given});
+        const slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = want, .imm_i64 = 1 });
+        const default_bb = try self.f.addBlock();
+        const given_bb = try self.f.addBlock();
+        const merge_bb = try self.f.addBlock();
+        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = is_missing, .target_block = default_bb, .else_block = given_bb });
+        self.cur_block = default_bb;
+        var value = (try self.lowerDefault(decl, index, args, false)) orelse switch (want) {
+            .nanbox_t => try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t }),
+            .f64_t => try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = std.math.nan(f64) }),
+            else => try self.constInt(0),
+        };
+        const t = try self.ctx.types.?.fromNode(decl.mod, hir_mod.parameterOf(&decl.mod.hir, params[index]).type_annotation);
+        value = try self.toBoxedArray(try self.toNumberArray(value, t, false), t);
+        value = try self.coerceStore(value, want);
+        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = value });
+        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = merge_bb });
+        self.cur_block = given_bb;
+        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = try emitCallbackAs(self.f, self.cur_block, given, want) });
+        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = merge_bb });
+        self.cur_block = merge_bb;
+        return self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = want, .a = slot });
+    }
+
     /// Evaluate the default value of parameter `index` where it is declared: it sees the parameters
     /// before it and `this`, not the variables of the caller.
     fn lowerDefault(self: *FnBuilder, decl: ClassDeclRef, index: usize, args: []const ir.ValueId, has_this: bool) !?ir.ValueId {
@@ -3901,6 +3976,7 @@ const FnBuilder = struct {
         const result = try self.ctx.types.?.callbackResult(&self.scope(), node, types);
         const known = self.known_closures.get(closure) orelse return self.callUnknown(closure, args.items, types, result);
         args.shrinkRetainingCapacity(@min(given.len, self.ctx.fn_param_types.get(known.symbol).?.len));
+        try self.fillDefaults(known.symbol, &args, &.{}, false);
         try self.coerceCallArgs(known.symbol, args.items);
         const span = try self.f.emitCallArgs(args.items);
         return self.f.emit(self.cur_block, .{
@@ -10227,6 +10303,7 @@ const FnBuilder = struct {
                     if (self.isVariable(fname)) {
                         const clo_v = try self.lowerExpr(cp.callee);
                         if (self.known_closures.get(clo_v)) |known| {
+                            try self.fillDefaults(known.symbol, &lowered_args, args_hir, false);
                             try self.coerceCallArgs(known.symbol, lowered_args.items);
                             const span = try self.f.emitCallArgs(lowered_args.items);
                             return self.f.emit(self.cur_block, .{

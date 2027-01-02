@@ -1707,6 +1707,33 @@ test "AOT native binary matches Node.js on variables that get another function" 
     , "2 7.5,1.25\n0.5 2\n");
 }
 
+test "AOT native binary matches Node.js on arguments left out of calls through variables" {
+    if (!can_run_compiled_programs) return error.SkipZigTest;
+    Io.Dir.cwd().access(std.testing.io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return error.SkipZigTest;
+    try expectNativeOutput("left out arguments",
+        \\function twice(n: number, k = 2) { return n * k; }
+        \\function changed() { let cb = (n: number, k = 2) => n * k; const a = cb(3); cb = (n: number, k = 4) => n + k; return a + "," + cb(3) + "," + cb(3, 5) + "," + cb(3, undefined); }
+        \\function shared() { let cb = (n: number, k = 2) => n * k; const swap = () => { cb = (n: number) => n; }; const a = cb(3); swap(); return a + "," + cb(3); }
+        \\function text() { let cb = (s: string, t = "z") => s + t; const a = cb("a"); cb = (s: string, t?: string) => t ? s + t : s + "-"; return a + "," + cb("a") + "," + cb("a", "b"); }
+        \\function earlier() { let cb = (n: number, k = n + 1) => n * k; const a = cb(3); cb = (n: number, k = n + 2) => n * k; return a + "," + cb(3); }
+        \\function captured(j: number) { const cb = (n: number, k = 2) => n * k + j; return cb(3) + "," + cb(3, 5); }
+        \\function use(cb: (n: number, k?: number) => number) { return cb(3) + "," + cb(3, 5); }
+        \\let mark = (s: string, end = "!") => s + end;
+        \\function remark() { mark = (s: string, end = "?") => s + end; }
+        \\function marked(s: string) { return mark(s) + mark(s, "."); }
+        \\console.log(changed(), shared(), text(), earlier(), captured(100));
+        \\console.log(use(twice), use((n, k = 3) => n * k), use((n) => n), [1, 2].map(twice).join());
+        \\console.log(marked("a"), mark("b"));
+        \\remark();
+        \\console.log(marked("a"), mark("b"));
+    , "6,7,8,7 6,3 az,a-,ab 12,15 106,115\n6,15 9,15 3,3 0,2\na!a. b!\na?a. b?\n");
+    try expectNativeOutput("left out arguments with fractions",
+        \\function use(cb: (n: number, k?: number) => number) { return cb(1.5) + "," + cb(1, 2.5); }
+        \\function changed() { let cb = (n: number, k = 2) => n * k; const a = cb(1.5); cb = (n: number, k = 0.5) => n * k; return a + "," + cb(3) + "," + cb(3, 1.5); }
+        \\console.log(use((n, k = 0.5) => n * k), changed());
+    , "0.75,2.5 3,1.5,4.5\n");
+}
+
 test "AOT native HTTP server answers from handlers by name and after they returned" {
     if (!can_run_compiled_programs) return error.SkipZigTest;
     const io = std.testing.io;
